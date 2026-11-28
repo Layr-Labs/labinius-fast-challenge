@@ -3,6 +3,9 @@
 use super::{repair, Repair, N, P1};
 use std::arch::aarch64::*;
 
+#[path = "sms_gap.rs"]
+mod gap;
+
 const Q: i32 = 487;
 const HALF_Q: i32 = Q / 2;
 const P: i32 = P1 as i32;
@@ -46,8 +49,10 @@ pub(super) fn mean_side(mean: &[i64]) -> MeanSide {
 const MATE: usize = N / 2;
 const SITES: usize = MATE / 4;
 pub(super) const PIVOT: i16 = 7200;
-// Each rounded-up excess e satisfies facet <= PIVOT + 4e.
-const MASS_LIMIT: i32 = ((19 * P_SQUARE - 1 - 20 * P as i64 * PIVOT as i64) / (16 * P as i64)) as i32;
+// A class with zero syndrome may skip ranking only if its mass proves this gap.
+const MARGIN: i64 = 7 * P_SQUARE;
+const MASS_LIMIT: i32 = ((160 * P_SQUARE - MARGIN - 1 - 160 * P as i64 * PIVOT as i64) /
+    (128 * P as i64)) as i32;
 const _: () = assert!(MASS_LIMIT >= 0 && MASS_LIMIT <= u16::MAX as i32);
 const _: () = assert!(SITES * ((P as usize - PIVOT as usize + 3) / 4) <= u16::MAX as usize);
 
@@ -134,7 +139,7 @@ fn facet(a: i32, b: i32) -> i32 {
     (2 * a + b).abs().max((a + 2 * b).abs()).max((a - b).abs())
 }
 
-fn has_margin(r: &[[i16; 8]; N], class: usize, lane: usize, pick: ([Move; 2], usize), locked: &[Move; 2], mass: i32) -> bool {
+fn guarded(r: &[[i16; 8]; N], class: usize, lane: usize, pick: ([Move; 2], usize), locked: &[Move; 2], mass: i32, sides: Option<[i32; 2]>) -> bool {
     let (moves, weight) = pick;
     let mut cost = 0;
     for m in moves.into_iter().filter(|m| m.site != SITES) {
@@ -148,10 +153,10 @@ fn has_margin(r: &[[i16; 8]; N], class: usize, lane: usize, pick: ([Move; 2], us
     let count = 5 - weight;
     let enough = |facets: i32| {
         let lower = count as i64 * P_SQUARE - i64::from(P) * i64::from(facets);
-        4 * (lower - cost) > P_SQUARE
+        32 * (lower - cost) > MARGIN
     };
     // Each active mate has facet <= PIVOT + four times its excess.
-    if weight != 0 && enough(count as i32 * i32::from(PIVOT) + 4 * mass) {
+    if enough(count as i32 * i32::from(PIVOT) + 4 * mass) {
         return true;
     }
     let mut top = [0; 5];
@@ -169,7 +174,8 @@ fn has_margin(r: &[[i16; 8]; N], class: usize, lane: usize, pick: ([Move; 2], us
             }
         }
     }
-    enough(top.iter().sum::<i32>())
+    enough(top.iter().sum::<i32>()) ||
+        sides.is_some_and(|s| gap::excludes(r, class, lane, locked, cost, weight, s))
 }
 
 const fn squares_and_inverses() -> ([i16; Q as usize], [i32; Q as usize]) {
@@ -232,7 +238,7 @@ unsafe fn recover_lane<const MIN_REVEALS: usize>(
 ) -> usize {
     let mut locked = [NONE; 2];
     for step in 0..=locked.len() {
-        if let Some(pick) = solve(sides[0], sides[1]).filter(|&p| step >= MIN_REVEALS && has_margin(r, class, lane, p, &locked, mass)) {
+        if let Some(pick) = solve(sides[0], sides[1]).filter(|&p| step >= MIN_REVEALS && guarded(r, class, lane, p, &locked, mass, Some(sides))) {
             for m in pick.0.into_iter().chain(locked).filter(|m| m.site != SITES) {
                 let k = 4 * m.site + class;
                 *dev.add(8 * k + lane) += P * m.a;
@@ -321,6 +327,10 @@ pub(super) unsafe fn scan(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn has_margin(r: &[[i16; 8]; N], class: usize, lane: usize, p: ([Move; 2], usize), locked: &[Move; 2], mass: i32) -> bool {
+        guarded(r, class, lane, p, locked, mass, None)
+    }
 
     fn class_mass(r: &[[i16; 8]; N], class: usize, lane: usize) -> i32 {
         (0..SITES).map(|i| {
@@ -494,7 +504,7 @@ mod tests {
                     }
                     let bound: i64 = facets[..5-w].iter().map(|&v| P_SQUARE-i64::from(P*v)).sum();
                     assert_eq!(has_margin(&r, 0, 0, (moves, w), &locked, mass),
-                               valid && 4 * (bound-cost) > P_SQUARE);
+                               valid && 32 * (bound-cost) > MARGIN);
                 }
             }
         }
@@ -508,7 +518,7 @@ mod tests {
             r[k][0] = 4860;
             r[k + MATE][0] = 1;
         }
-        assert!(!has_margin(&r, 0, 0, ([NONE; 2], 0), &[NONE; 2], 0));
+        assert!(!has_margin(&r, 0, 0, ([NONE; 2], 0), &[NONE; 2], class_mass(&r, 0, 0)));
         assert!(!has_margin(&[[0; 8]; N], 0, 0, ([INDEX[1], NONE], 1), &[INDEX[1], NONE], 0));
     }
 

@@ -32,11 +32,11 @@ pub const DIGITS: usize = lattice::DIGITS;
 /// Rows per element: `A mod 9721`, then the four digit rows, all transformed modulo 9721.
 pub const ROWS: usize = 1 + DIGITS;
 /// Elements per statistically recombined digit chunk.
-pub const CHUNK: usize = 96;
+pub const CHUNK: usize = 104;
 const _: () = assert!(CHUNK % LOCK == 0);
-// This digest identifies the natural-order digit image used for the C96 hex
+// This digest identifies the natural-order digit image used for the C104 hex
 // certificate. The mean images are built from those exact digits below.
-const CERTIFIED_DIGITS: &str = "51a04e510c156dd6ad5b1d41f712923cc33c186d95549d0e0362acbb7aade228";
+const CERTIFIED_DIGITS: &str = "665cc58bf2998fa9399c3b4e9c51f4c7a05de2322400a9a79c27f56e572f8dd7";
 /// Unit terms of one reduced product coefficient: a witness coefficient `i < 512` times a
 /// coefficient `x < 648` folds onto coefficient `i + x` and, for `i + x >= 648`, two more.
 const TERMS: i64 = 836;
@@ -363,9 +363,6 @@ const _: () = assert!(KEY_SCALE * super::FOLD as i64 % P1 as i64 == 1 && KEY_SCA
 const LOCK: usize = 8;
 /// Elements transformed per pass over the accumulators: two tiles, so that each accumulator is
 /// read and written once per two tiles.
-const PASS: usize = 2 * LOCK;
-const _: () = assert!(CHUNK % PASS == 0);
-
 /// The accumulators of slot `s`, row `r`: `acc[idx..idx + 4]`, two columns per `i64` pair.
 #[inline(always)]
 const fn idx(s: usize, r: usize) -> usize {
@@ -410,9 +407,9 @@ unsafe fn dot(acc: *mut int64x2_t, a: &[int16x8_t; 4], b: &[int16x8_t; 4], key: 
 
 /// Key groups (tiles of [`LOCK`] elements) per sweep of [`sink`] over the accumulators.
 const SINK: usize = CHUNK / LOCK;
-/// Elements transformed per sweep: up to twelve tiles, each accumulator read and written once.
+/// Elements transformed per sweep: up to thirteen tiles, each accumulator read and written once.
 const SWEEP: usize = SINK * LOCK;
-const _: () = assert!(CHUNK % SWEEP == 0 && SWEEP % PASS == 0);
+const _: () = assert!(CHUNK % SWEEP == 0 && SWEEP % LOCK == 0);
 
 type NarrowedDigits = [[int16x8_t; N]; DIGITS];
 

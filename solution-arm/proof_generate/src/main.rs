@@ -61,6 +61,27 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_SIDE, "sms-side.bin");
+image!(C112_DATA, "c112-data.bin");
+image!(C112_MEANS, "c112-means.bin");
+image!(C112_MU, "c112-mu.bin");
+image!(C112_META, "c112-meta.bin");
+image!(C112_DIGITS, "c112-digits.bin");
+image!(C112_MEAN_INT, "c112-mean-int.bin");
+image!(C112_SIDE, "c112-side.bin");
+image!(LEADER_DATA, "leader-data.bin");
+image!(LEADER_MEANS, "leader-means.bin");
+image!(LEADER_MU, "leader-mu.bin");
+image!(LEADER_META, "leader-meta.bin");
+image!(LEADER_DIGITS, "leader-digits.bin");
+image!(LEADER_MEAN_INT, "leader-mean-int.bin");
+image!(LEADER_THRESHOLD, "leader-threshold.bin");
+image!(C96_DATA, "c96-data.bin");
+image!(C96_MEANS, "c96-means.bin");
+image!(C96_MU, "c96-mu.bin");
+image!(C96_META, "c96-meta.bin");
+image!(C96_DIGITS, "c96-digits.bin");
+image!(C96_MEAN_INT, "c96-mean-int.bin");
+image!(C96_SIDE, "c96-side.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -371,6 +392,9 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+#[cfg(target_arch = "aarch64")]
+mod hex104_compare;
+
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
@@ -392,6 +416,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -900,6 +928,11 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     commit(values, modulus, &mut commitment);
     labinius::par::pool();
     timer.lap("commit");
+    prove_body(seed, modulus, values, timer, commitment)
+}
+
+fn prove_body(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer,
+              commitment: Vec<u8>) -> ProofParts {
     // No output prefault here: the switch that follows runs on every core from its first
     // round, and idle population workers measurably slowed it. The final encode faults the
     // file pages itself, in parallel.
@@ -961,7 +994,23 @@ fn main() {
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
     timer.lap("read");
+    #[cfg(target_arch = "aarch64")]
+    let comparison = if modulus == ntt::neon::sms::MODULUS {
+        output.wait_setup();
+        ntt::neon::sms_c96::map_key(&C96_DATA.0);
+        ntt::neon::sms_c112::map_key(&C112_DATA.0);
+        ntt::neon::sms_leader::map_key(&LEADER_DATA.0);
+        let truth = hex104_compare::compare(&values, &seed, modulus);
+        timer.0 = std::time::Instant::now();
+        Some(truth)
+    } else { None };
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(truth) = comparison {
+        assert!(proof.commitment == truth.commitment);
+        assert!(output::encode_vec(&proof) == truth.proof);
+        eprintln!("hex104 closing=ordinary_c104 equal=true bytes={}", truth.proof.len());
+    }
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));

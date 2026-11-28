@@ -826,3 +826,7 @@ pub mod tests {
         }
     }
 }
+
+#[cfg(target_arch = "aarch64")]
+#[path = "neon_c144/ntt_neon.rs"]
+pub mod neon_c144;

@@ -30,6 +30,12 @@ fn main() {
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
+    for f in ["src/neon_c144/ntt_neon.rs", "src/neon_c144/ntt_sms.rs", "src/neon_c144/sms_lattice.rs", "src/neon_c144/ternary_key.rs", "src/neon_c144/ternary_repair.rs"] {
+        println!("cargo:rerun-if-changed={f}");
+    }
+    for (name, bytes) in ["c144-data.bin", "c144-means.bin", "c144-mu.bin", "c144-meta.bin", "c144-digits.bin", "c144-mean-int.bin", "c144-threshold.bin"].into_iter().zip(c144_images()) {
+        std::fs::write(dir.join(name), bytes).expect("write the C144 key image");
+    }
     let [data, means, mu, meta, digits, mean_int, threshold] = sms_images();
     for (name, bytes) in [
         ("sms-data.bin", data),
@@ -79,4 +85,18 @@ fn image() -> Vec<u8> {
 #[cfg(not(target_arch = "aarch64"))]
 fn image() -> Vec<u8> {
     Vec::new()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn c144_images() -> [Vec<u8>; 7] {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
+        return Default::default();
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    ntt::neon_c144::sms::matrix(RING_ELEMENTS, workers).images()
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn c144_images() -> [Vec<u8>; 7] {
+    Default::default()
 }

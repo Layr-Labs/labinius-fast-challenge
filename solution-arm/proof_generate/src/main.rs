@@ -10,6 +10,8 @@
 //! product. The field switch, row evaluation, and fold follow the checker's reference prover.
 mod hugealloc;
 mod output;
+#[cfg(target_arch = "aarch64")]
+mod ternary_diagnostic;
 use output::{Output, ProofParts};
 mod ntt;
 
@@ -61,6 +63,13 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_THRESHOLD, "sms-threshold.bin");
+image!(C144_DATA, "c144-data.bin");
+image!(C144_MEANS, "c144-means.bin");
+image!(C144_MU, "c144-mu.bin");
+image!(C144_META, "c144-meta.bin");
+image!(C144_DIGITS, "c144-digits.bin");
+image!(C144_MEAN_INT, "c144-mean-int.bin");
+image!(C144_THRESHOLD, "c144-threshold.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -392,6 +401,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -952,16 +965,22 @@ fn main() {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
+    let mut timer = Timer(std::time::Instant::now(), Vec::new());
+    let values = read_table(&args[4]);
+    timer.lap("read");
+    #[cfg(target_arch = "aarch64")]
+    let expected = (modulus == MODULUS).then(|| ternary_diagnostic::compare(&seed, &values));
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
-    let values = read_table(&args[4]);
-    timer.lap("read");
+    timer.0 = std::time::Instant::now();
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(target_arch = "aarch64")] if let Some(expected) = expected {
+        assert_eq!(&*proof.commitment, expected.as_slice(), "normal C128 proof commitment");
+        eprintln!("ternary_dual proof_bytes_checked={}", expected.len());
+    }
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));

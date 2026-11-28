@@ -60,7 +60,22 @@ image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
-image!(SMS_THRESHOLD, "sms-threshold.bin");
+image!(SMS_SIDE, "sms-side.bin");
+image!(SMS_PARITY, "sms-parity.bin");
+image!(LEADER_DATA, "leader-data.bin");
+image!(LEADER_MEANS, "leader-means.bin");
+image!(LEADER_MU, "leader-mu.bin");
+image!(LEADER_META, "leader-meta.bin");
+image!(LEADER_DIGITS, "leader-digits.bin");
+image!(LEADER_MEAN_INT, "leader-mean-int.bin");
+image!(LEADER_THRESHOLD, "leader-threshold.bin");
+image!(C64_DATA, "c64-data.bin");
+image!(C64_MEANS, "c64-means.bin");
+image!(C64_MU, "c64-mu.bin");
+image!(C64_META, "c64-meta.bin");
+image!(C64_DIGITS, "c64-digits.bin");
+image!(C64_MEAN_INT, "c64-mean-int.bin");
+image!(C64_SIDE, "c64-side.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -371,13 +386,16 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+#[cfg(target_arch = "aarch64")]
+mod zero_diagnostic;
+
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_THRESHOLD.0, RING_ELEMENTS)
+        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PARITY.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        sms::commit(values, &matrix, threads(), modulus, out);
+        zero_diagnostic::paired(values, &matrix, out);
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -392,6 +410,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -1075,11 +1097,12 @@ mod tests {
         {
             use ntt::neon::sms;
             let built = sms::matrix(RING_ELEMENTS, 8);
-            let embedded = sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_THRESHOLD.0, RING_ELEMENTS)
+            let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PARITY.0, RING_ELEMENTS) }
                 .expect("the build embeds the SMS images");
             assert!(built.data == embedded.data && built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
-            assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.threshold == embedded.threshold);
-            assert_eq!(built.margin, embedded.margin);
+            assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.mean_side == embedded.mean_side);
+            assert!(built.certified && embedded.certified);
+            assert!(built.packed_parity == embedded.packed_parity);
         }
         use ntt::neon::sms;
         let q = sms::MODULUS;
@@ -1087,7 +1110,7 @@ mod tests {
         let matrix = rq::ajtai_matrix(q, RING_ELEMENTS);
         let want = commit_reference(&values, &matrix, q);
         let a = sms::matrix(RING_ELEMENTS, 8);
-        eprintln!("sms margin {}", a.margin);
+        assert!(a.certified);
         for workers in [1, 3] {
             assert!(unpack(&sms_packed(&values, &a, workers, q), q) == want, "workers {workers}");
         }
@@ -1102,7 +1125,30 @@ mod tests {
             assert!(unpack(&sms_packed(&values, &a, 3, q), q) == want, "{elements} elements");
         }
     }
-    /// With every repair threshold at zero each chunk deviation is recomputed exactly by
+    #[test]
+    fn c72_nine_tile_paths_match_schoolbook() {
+        use ntt::neon::sms;
+        let q = sms::MODULUS;
+        assert_eq!(sms::CHUNK, 72);
+        for (elements, cols) in [(72usize, 1usize), (136, 17), (143, 16), (145, 9)] {
+            let mut values = vec![B128::ZERO; cols * 4 * elements];
+            for col in 0..cols {
+                for e in 0..elements {
+                    let bit = (91 * e + 17 * col + 3) % 512;
+                    values[(col * elements + e) * 4 + bit / 128] = B128(1u128 << (bit % 128));
+                }
+            }
+            let matrix = rq::ajtai_matrix(q, elements);
+            let want = commit_reference(&values, &matrix, q);
+            let a = sms::matrix(elements, 1);
+            assert!(!a.certified);
+            let got = unpack(&sms_packed(&values, &a, 1, q), q);
+            assert!(got == want, "{elements} elements {cols} columns");
+            eprintln!("{elements} elements {cols} columns matched");
+        }
+    }
+
+    /// Without a certificate each chunk deviation is recomputed exactly by
     /// `sms::repair`, and the commitment still agrees with the schoolbook one.
     #[test]
     fn sms_forced_repairs_match_reference() {
@@ -1113,7 +1159,7 @@ mod tests {
             let matrix = rq::ajtai_matrix(q, elements);
             let want = commit_reference(&values, &matrix, q);
             let mut a = sms::matrix(elements, 3);
-            a.threshold = std::borrow::Cow::Owned(vec![0; a.threshold.len()]);
+            a.certified = false;
             assert!(unpack(&sms_packed(&values, &a, workers, q), q) == want, "{elements} elements, every coefficient repaired");
         }
     }

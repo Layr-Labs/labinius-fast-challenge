@@ -1395,8 +1395,22 @@ pub unsafe fn inverse_lazy_io2(
 #[inline(always)]
 pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     x: [&mut [int16x8_t; N]; 2],
-    mut input: impl FnMut(usize, usize) -> int16x8_t,
+    input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
+) {
+    inverse_lazy_io2_map::<DIGIT, false>(x, input, |h, s, v| {
+        output(h, s, v);
+        v
+    });
+}
+
+/// For STORE, the scratch receives the callback's result in coefficient order.
+/// The endpoint loads every slot of one butterfly before replacing its outputs.
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_io2_map<const DIGIT: bool, const STORE: bool>(
+    x: [&mut [int16x8_t; N]; 2],
+    mut input: impl FnMut(usize, usize) -> int16x8_t,
+    mut output: impl FnMut(usize, usize, int16x8_t) -> int16x8_t,
 ) {
     const { assert!(PRIMES[1] == 9721) };
     let k = vld1q_s16(kernels()[1].k.as_ptr());
@@ -1489,7 +1503,11 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
         }
         for (h, w) in v.iter().enumerate() {
             for (i, &y) in w.iter().enumerate() {
-                output(h, j + 81 * i, y);
+                let slot = j + 81 * i;
+                let y = output(h, slot, y);
+                if STORE {
+                    *xs[h].add(slot) = y;
+                }
             }
         }
     }
@@ -2397,3 +2415,17 @@ mod indices_asm_tests {
 
 #[path = "ntt_neon_weighted.rs"]
 mod weighted;
+
+#[path = "ntt_sms_leader.rs"]
+pub mod sms_leader;
+#[path = "ntt_sms_c64.rs"]
+pub mod sms_c64;
+
+#[path = "zero_profile.rs"]
+mod profile;
+#[path = "ntt_sms_profile_leader.rs"]
+pub mod sms_profile_leader;
+#[path = "ntt_sms_profile_c64.rs"]
+pub mod sms_profile_c64;
+#[path = "ntt_sms_profile_c72.rs"]
+pub mod sms_profile_c72;

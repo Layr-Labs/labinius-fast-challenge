@@ -10,6 +10,8 @@
 //! product. The field switch, row evaluation, and fold follow the checker's reference prover.
 mod hugealloc;
 mod output;
+#[cfg(target_arch = "aarch64")]
+mod cross_diag;
 use output::{Output, ProofParts};
 mod ntt;
 
@@ -61,7 +63,15 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_THRESHOLD, "sms-threshold.bin");
-const MODULUS: u128 = ntt::neon::sms::MODULUS;
+image!(P17497_DATA, "sms17497-data.bin");
+image!(P17497_MEANS, "sms17497-means.bin");
+image!(P17497_PLAN149_MEANS, "sms17497-plan149-means.bin");
+image!(P17497_MU, "sms17497-mu.bin");
+image!(P17497_META, "sms17497-meta.bin");
+image!(P17497_DIGITS, "sms17497-digits.bin");
+image!(P17497_MEAN_INT, "sms17497-mean-int.bin");
+image!(P17497_THRESHOLD, "sms17497-threshold.bin");
+const MODULUS: u128 = ntt::neon::sms17497::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
 const GROUP: usize = 8;
@@ -371,7 +381,23 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+
+#[cfg(target_arch = "aarch64")]
+fn matrix17497() -> ntt::neon::sms17497::SmsMatrix {
+    use ntt::neon::sms17497;
+    sms17497::SmsMatrix::from_images(
+        &P17497_DATA.0, &P17497_MEANS.0, &P17497_MU.0, &P17497_META.0,
+        &P17497_DIGITS.0, &P17497_MEAN_INT.0, &P17497_THRESHOLD.0, RING_ELEMENTS,
+    ).unwrap_or_else(|| sms17497::matrix(RING_ELEMENTS, threads()))
+}
+
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if modulus == ntt::neon::sms17497::MODULUS {
+        let matrix = matrix17497();
+        ntt::neon::sms17497::commit(values, &matrix, threads(), modulus, out, true);
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
@@ -392,6 +418,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_general(values, modulus, out);
+}
+
+fn commit_general(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -953,15 +983,42 @@ fn main() {
         MODULUS
     };
     // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
+    #[cfg(target_arch = "aarch64")]
+    let diagnostic = modulus == ntt::neon::sms17497::MODULUS;
+    #[cfg(not(target_arch = "aarch64"))]
+    let diagnostic = false;
+    let output = (!diagnostic).then(|| Output::start(&args[2], modulus));
+    #[cfg(target_arch = "aarch64")]
+    if diagnostic { ntt::neon::sms::map_key(&SMS_DATA.0); }
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+        if let Some(output) = &output {
+            let _ = ntt::neon::sms::BETWEEN.set(output.between());
+        }
+    }
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms17497::MODULUS {
+        ntt::neon::sms17497::map_key(&P17497_DATA.0);
+        if let Some(output) = &output {
+            let _ = ntt::neon::sms::BETWEEN.set(output.between());
+        }
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
     timer.lap("read");
+    #[cfg(target_arch = "aarch64")]
+    let expected = diagnostic.then(|| cross_diag::run(&seed, &values));
+    let output = output.unwrap_or_else(|| Output::start(&args[2], modulus));
+    #[cfg(target_arch = "aarch64")]
+    if diagnostic {
+        assert!(ntt::neon::sms::BETWEEN.set(output.between()).is_ok());
+        timer.0 = std::time::Instant::now();
+    }
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(expected) = expected {
+        cross_diag::close(&expected, &proof);
+        timer.0 = std::time::Instant::now();
+    }
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));

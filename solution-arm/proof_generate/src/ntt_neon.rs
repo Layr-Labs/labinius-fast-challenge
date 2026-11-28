@@ -1589,6 +1589,10 @@ pub mod hybrid;
 
 #[path = "ntt_sms.rs"]
 pub mod sms;
+#[path = "sms17497.rs"]
+pub mod sms17497;
+#[path = "sms17497_plan149.rs"]
+pub mod sms17497_plan149;
 
 #[cfg(test)]
 mod tests {

@@ -61,7 +61,14 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_THRESHOLD, "sms-threshold.bin");
-const MODULUS: u128 = ntt::neon::sms::MODULUS;
+image!(P17497_DATA, "sms17497-data.bin");
+image!(P17497_MEANS, "sms17497-means.bin");
+image!(P17497_MU, "sms17497-mu.bin");
+image!(P17497_META, "sms17497-meta.bin");
+image!(P17497_DIGITS, "sms17497-digits.bin");
+image!(P17497_MEAN_INT, "sms17497-mean-int.bin");
+image!(P17497_THRESHOLD, "sms17497-threshold.bin");
+const MODULUS: u128 = ntt::neon::sms17497::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
 const GROUP: usize = 8;
@@ -371,7 +378,27 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+
+#[cfg(target_arch = "aarch64")]
+fn matrix17497() -> ntt::neon::sms17497::SmsMatrix {
+    use ntt::neon::sms17497;
+    sms17497::SmsMatrix::from_images(
+        &P17497_DATA.0, &P17497_MEANS.0, &P17497_MU.0, &P17497_META.0,
+        &P17497_DIGITS.0, &P17497_MEAN_INT.0, &P17497_THRESHOLD.0, RING_ELEMENTS,
+    ).unwrap_or_else(|| sms17497::matrix(RING_ELEMENTS, threads()))
+}
+
+#[cfg(target_arch = "aarch64")]
+#[path = "prime17497_diag.rs"]
+mod prime17497_diag;
+
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
+    #[cfg(target_arch = "aarch64")]
+    if modulus == ntt::neon::sms17497::MODULUS {
+        let matrix = matrix17497();
+        prime17497_diag::paired(values, &matrix, out);
+        return;
+    }
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
@@ -392,6 +419,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_general(values,modulus,out);
+}
+
+fn commit_general(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -956,6 +987,10 @@ fn main() {
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
+        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    }
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms17497::MODULUS {
+        ntt::neon::sms17497::map_key(&P17497_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());

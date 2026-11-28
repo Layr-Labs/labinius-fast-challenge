@@ -88,7 +88,7 @@ pub struct SmsMatrix {
 }
 
 /// `len` little-endian `T` at `image`, if it is exactly that long and aligned.
-fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
+pub(super) fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
     if image.len() != len * core::mem::size_of::<T>()
         || image.as_ptr() as usize % core::mem::align_of::<T>() != 0
         || cfg!(target_endian = "big")
@@ -123,7 +123,7 @@ pub fn map_key(image: &'static [u8]) {
 /// `image` (bytes of this executable's file) mapped from `/proc/self/exe` at an address congruent
 /// to its file offset modulo 2 MiB, with `MADV_HUGEPAGE`; `None` if anything is not as expected.
 #[cfg(target_os = "linux")]
-fn map_image(image: &'static [u8]) -> Option<usize> {
+pub(super) fn map_image(image: &'static [u8]) -> Option<usize> {
     use std::os::fd::AsRawFd;
     extern "C" {
         fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -174,7 +174,7 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
     }
 }
 #[cfg(not(target_os = "linux"))]
-fn map_image(_: &'static [u8]) -> Option<usize> { None }
+pub(super) fn map_image(_: &'static [u8]) -> Option<usize> { None }
 
 /// [`map_key`]'s mapping of `image`, if there is one.
 fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
@@ -250,7 +250,7 @@ pub fn element_digits(coefficients: &[u128], out: &mut [i16]) {
 /// `s2`, where `M(L)[m][i]` is coefficient `m` of `X^i L mod X^648 - X^324 + 1`: for `m >= 324`
 /// `L[m - i] + L[m + 324 - i]`, for `m < 324` `L[m - i] - L[m + 648 - i] - L[m + 972 - i]` (`L`
 /// zero outside `0..648`), a function of `x = m - i`, so both sums are prefix-sum windows.
-fn moment_rows(l: &[i16], s1: &mut [i64], s2: &mut [i64]) {
+pub(super) fn moment_rows(l: &[i16], s1: &mut [i64], s2: &mut [i64]) {
     let at = |x: i64| -> i64 { if (0..N as i64).contains(&x) { l[x as usize] as i64 } else { 0 } };
     const W: usize = 512 + N - 1;
     let mut fh = [0i64; W + 1];
@@ -792,7 +792,7 @@ unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16
 /// Each lane is an independent transform, so a 64-bit lane then holds one column's four elements
 /// and `sdot` reads it directly, with no transpose. Elements past the column read as zero.
 #[inline(always)]
-unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: usize, t: usize) -> [*const u8; LANES] {
+pub(super) unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: usize, t: usize) -> [*const u8; LANES] {
     let (h, q) = (t / 4, t % 4);
     core::array::from_fn(|lane| {
         let (l, k) = (lane / 4, lane % 4);
@@ -805,7 +805,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 16;
+pub(super) const PF_T: usize = 16;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -815,7 +815,7 @@ const PF_T: usize = 16;
 /// commit lap with and without it (234-235 ms against 233-234): the table stream does not stall
 /// there, so this is neutral, kept as the measured variant.
 #[inline(always)]
-unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
+pub(super) unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
     let (h, q) = (t / 4, t % 4);
     for l in 0..2 {
         let (w, stride) = words[2 * q + l];
@@ -830,10 +830,10 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 
 /// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
 /// [`PF_T`] ahead (in-process A/B on the grader, diagnostic 422a97c9: about 0.5 ms per commitment).
-const PF_L1: usize = 4;
+pub(super) const PF_L1: usize = 4;
 
 #[inline(always)]
-unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
+pub(super) unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
     let (h, q) = (t / 4, t % 4);
     for l in 0..2 {
         let (w, stride) = words[2 * q + l];
@@ -996,7 +996,7 @@ unsafe fn chunk_row_exact(narrowed: &[int16x8_t; N], r: usize, mr: &[i16], dev: 
 
 /// `dev += dev16` lane by lane (two 32-bit vectors per 16-bit one), and `dev16 = 0`.
 #[inline(never)]
-unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
+pub(super) unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
     debug_assert_eq!(dev.len(), 2 * dev16.len());
     for (s, v) in dev16.iter_mut().enumerate() {
         *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
@@ -1426,7 +1426,7 @@ impl Drop for Arena {
 /// buffer is not needed.
 /// Pins the calling commit worker to the `w`-th CPU it may run on, so the scheduler does not move it,
 /// and its L1/L2 working set, to another core mid-commit. A hint: on any error it changes nothing.
-fn pin_worker(w: usize) {
+pub(super) fn pin_worker(w: usize) {
     #[cfg(target_os = "linux")]
     unsafe {
         extern "C" {

@@ -3,25 +3,20 @@
 //!
 //! `t mod 9721` comes from the transform exactly as in [`super::commit`] ("base" row).
 //!
-//! `t mod M`: [`lattice::digits_pair`] writes every coefficient pair `(A_j, A_{j+324})` of an
-//! element, modulo `M`, as five small digit pairs `(L_{d,j}, L_{d,j+324})`, `|digit| <= 34`, with
-//! `A = sum_d W_d L_d (mod M)` for the fixed ring constants `W_d = u_d + v_d Y`, `Y = X^324`
-//! ([`lattice::WEIGHTS`]). So `t = sum_d W_d sum_m L_{d,m} s_m (mod M)`. The same witness transform
-//! is multiplied into five more accumulators against the transformed digit rows modulo 9721; per
-//! chunk `c` of [`CHUNK`] elements the integer sums `S_{d,c} = sum_{m in c} L_{d,m} s_m` come back
-//! from their residues modulo 9721 as `mean_{d,c} + centered((S - mean_{d,c}) mod 9721)`.
-//!
-//! That last step is STATISTICAL: `mean_{d,c}` is the expectation of `S_{d,c}` for uniform random
-//! witness bits, and the recovery is exact whenever `|S - mean| <= 4860`. [`matrix`] computes the
-//! smallest margin `z = (4860 - 0.5) / sigma` over every chunk, digit and coefficient and refuses
-//! a matrix below [`MIN_MARGIN`] standard deviations (as the x86 build does). Everything else is
-//! exact.
+//! Four signed digit rows reconstruct the same public matrix modulo `M`.
+//! Full-size keys also vanish at two evaluations modulo 487 for each class
+//! of coefficient indices modulo four. The digit inverse gives centered
+//! residues modulo 9721. The side checks recover sparse additions of 9721.
+//! A class that fails the recovery check uses the exact integer repair.
+//! The build enables statistical recovery only for the certified key image.
 use super::*;
 use crate::ntt::{centered, for_blocks};
 
-#[path = "sms_lattice.rs"]
+#[path = "sms_lattice4.rs"]
 #[allow(dead_code)]
 mod lattice;
+#[path = "sms_zero.rs"]
+mod zero;
 
 /// The transform prime, by index into [`PRIMES`].
 const PB: usize = 1;
@@ -34,29 +29,23 @@ const _: () = assert!(MODULUS == 35_039_150_080);
 const _: () = assert!(MODULUS >= 34_816_965_049, "the module-BKZ floor");
 /// Digit rows per element.
 pub const DIGITS: usize = lattice::DIGITS;
-/// Rows per element: `A mod 9721`, then the five digit rows, all transformed modulo 9721.
+/// Rows per element: `A mod 9721`, then the four digit rows, all transformed modulo 9721.
 pub const ROWS: usize = 1 + DIGITS;
 /// Elements per statistically recombined digit chunk.
-pub const CHUNK: usize = 128;
+pub const CHUNK: usize = 64;
 const _: () = assert!(CHUNK % LOCK == 0);
-/// Nodes of the encoder's closest-vector search. The search runs when the public key is built.
-/// [`matrix`] computes the smallest margin and the Hoeffding union bound over every chunk,
-/// digit and coefficient of a column from the public matrix and refuses a weaker one; `build.rs`
-/// prints both for the [`CHUNK`] in use.
-const SEARCH: usize = 512;
-/// The smallest admissible reconstruction margin, in standard deviations.
-pub const MIN_MARGIN: f64 = 7.5;
-/// The extra margin offsets the increased number of chunk ends.
-const BUILD_MARGIN: f64 = 7.64;
-/// The largest admissible failure bound of one column (`sum 2 exp(-z^2 / 2)`, Hoeffding, over
-/// every chunk, digit and coefficient): 1e-7, i.e. below 1e-4 for a proof's 1024 columns. A failed
-/// recombination gives a wrong commitment, which the verifier rejects.
-pub const MAX_COLUMN_FAILURE: f64 = 1e-7;
+// This digest identifies the natural-order digit image used for the C64 G1
+// certificate. The mean images are built from those exact digits below.
+const CERTIFIED_DIGITS: &str = "51a04e510c156dd6ad5b1d41f712923cc33c186d95549d0e0362acbb7aade228";
 /// Unit terms of one reduced product coefficient: a witness coefficient `i < 512` times a
 /// coefficient `x < 648` folds onto coefficient `i + x` and, for `i + x >= 648`, two more.
 const TERMS: i64 = 836;
-// every chunk digit sum and its mean fit in i32 with room: |S| <= CHUNK * TERMS * MAX_DIGIT_ABS
-const _: () = assert!((CHUNK as i64) * TERMS * (lattice::MAX_DIGIT_ABS as i64) * 4 < i32::MAX as i64);
+// Partial matrices can use the encoder's nearest-plane result. Its largest
+// coordinate bound is below 62. For exact repair, at most two coefficients
+// contribute to any one weight, so even this wider digit fits the byte dot.
+const REPAIR_DIGIT_MAX: i16 = 63;
+const _: () = assert!(2 * REPAIR_DIGIT_MAX <= i8::MAX as i16);
+const _: () = assert!(2 * crate::RING_ELEMENTS as i64 * TERMS * (REPAIR_DIGIT_MAX as i64) < i32::MAX as i64);
 
 /// The SMS matrix: in the transform domain, slot `j` of row `r` of element `m` is
 /// `data[(((m / 8) N + j) ROWS + r) 8 + m % 8]`, centered residues, so that one vector holds the
@@ -72,19 +61,14 @@ pub struct SmsMatrix {
     /// `sum_{d, c} W_d mean_{d,c} mod M`, by coefficient.
     pub mu: std::borrow::Cow<'static, [u32]>,
     /// The digit rows in the coefficient domain, `digits[(m DIGITS + d) N + coefficient]`
-    /// (`|digit| <= 34`), read only by [`repair`].
+    /// (`|digit| <= 42`), read only by [`repair`].
     pub digits: std::borrow::Cow<'static, [i8]>,
     /// The exact integer mean `floor(S1 / 2)` of each chunk's digit sums,
     /// `mean_int[(c DIGITS + d) N + coefficient]`.
     pub mean_int: std::borrow::Cow<'static, [i32]>,
-    /// Per chunk and digit, `P - B` (0 if `B >= P`): a centered residue at least this large in
-    /// magnitude is ambiguous and recomputed exactly ([`repair`]); below it, it is the only
-    /// value in `[-B, B]` with its residue.
-    pub threshold: std::borrow::Cow<'static, [i16]>,
-    /// The smallest recovery margin `(B - 1/2) / sigma` in standard deviations.
-    pub margin: f64,
-    /// Hoeffding union bound on one column's reconstruction failing, for uniform random bits.
-    pub column_failure: f64,
+    /// Two evaluations of each floor mean in each coefficient class.
+    pub mean_side: std::borrow::Cow<'static, [zero::MeanSide]>,
+    pub certified: bool,
 }
 
 /// `len` little-endian `T` at `image`, if it is exactly that long and aligned.
@@ -192,7 +176,8 @@ pub static BETWEEN: std::sync::OnceLock<Box<dyn Fn(usize, usize) + Send + Sync>>
 impl SmsMatrix {
     /// The matrix from build-time images of [`matrix`]`(elements)`: `data`, `mean_residues`
     /// (i16) and `mu` (u32), little-endian, and `meta` = margin and column failure bound (f64).
-    pub fn from_images(data: &'static [u8], means: &'static [u8], mu: &'static [u8], meta: &'static [u8], digits: &'static [u8], mean_int: &'static [u8], threshold: &'static [u8], elements: usize) -> Option<SmsMatrix> {
+    /// All images must come from one call to `images` in the build script.
+    pub unsafe fn from_images(data: &'static [u8], means: &'static [u8], mu: &'static [u8], meta: &'static [u8], digits: &'static [u8], mean_int: &'static [u8], mean_side: &'static [u8], elements: usize) -> Option<SmsMatrix> {
         let chunks = elements.div_ceil(CHUNK);
         let data = key_copy(data).unwrap_or(data);
         let data = view::<i16>(data, ROWS * elements.div_ceil(LOCK) * LOCK * N)?;
@@ -200,31 +185,26 @@ impl SmsMatrix {
         let mu = view::<u32>(mu, N)?;
         let digits = view::<i8>(digits, elements * DIGITS * N)?;
         let mean_int = view::<i32>(mean_int, chunks * DIGITS * N)?;
-        let threshold = view::<i16>(threshold, chunks * DIGITS)?;
-        if meta.len() != 16 {
-            return None;
-        }
-        let margin = f64::from_le_bytes(meta[..8].try_into().ok()?);
-        let column_failure = f64::from_le_bytes(meta[8..].try_into().ok()?);
-        if !(margin >= MIN_MARGIN && column_failure <= MAX_COLUMN_FAILURE) {
-            return None;
-        }
+        let mean_side = view::<zero::MeanSide>(mean_side, chunks * DIGITS)?;
+        let certified = match meta {
+            [0] => false,
+            [1] if elements == crate::RING_ELEMENTS => true,
+            _ => return None,
+        };
         use std::borrow::Cow::Borrowed;
-        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), threshold: Borrowed(threshold), margin, column_failure })
+        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), certified })
     }
 
     /// The seven images [`SmsMatrix::from_images`] reads.
     pub fn images(&self) -> [Vec<u8>; 7] {
-        let mut meta = self.margin.to_le_bytes().to_vec();
-        meta.extend_from_slice(&self.column_failure.to_le_bytes());
         [
             self.data.iter().flat_map(|v| v.to_le_bytes()).collect(),
             self.mean_residues.iter().flat_map(|v| v.to_le_bytes()).collect(),
             self.mu.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            meta,
+            vec![u8::from(self.certified)],
             self.digits.iter().map(|&v| v as u8).collect(),
             self.mean_int.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            self.threshold.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            self.mean_side.iter().flatten().flatten().flat_map(|v| v.to_le_bytes()).collect(),
         ]
     }
 
@@ -235,15 +215,9 @@ impl SmsMatrix {
 }
 
 /// The digit rows of one element (coefficients modulo [`MODULUS`]): `out[d N + j]`.
-pub fn element_digits(coefficients: &[u128], out: &mut [i16]) {
-    debug_assert!(coefficients.len() == N && out.len() == DIGITS * N);
-    for j in 0..N / 2 {
-        let (lo, hi) = lattice::digits_pair_limit(coefficients[j], coefficients[j + N / 2], SEARCH);
-        for d in 0..DIGITS {
-            out[d * N + j] = lo[d] as i16;
-            out[d * N + j + N / 2] = hi[d] as i16;
-        }
-    }
+#[cfg(test)]
+fn element_digits(coefficients: &[u128], out: &mut [i16]) {
+    lattice::Encoder::new().element_digits(coefficients, out, true);
 }
 
 /// `sum_i M(L)[m][i]^k` over the 512 witness coefficients `i` for `k = 1, 2`, added into `s1`,
@@ -295,8 +269,10 @@ fn add_weighted(acc: &mut [i64], d: usize, e: &[i64]) {
 /// The SMS matrix over `elements` elements, built on `workers` threads.
 pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
     let p = P1;
-    // coefficient rows: A mod p centered, then the five digit rows
+    // coefficient rows: A mod p centered, then the four digit rows
     let mut raw = vec![0i16; ROWS * N * elements];
+    let encoder = lattice::Encoder::new();
+    let full_shape = elements == crate::RING_ELEMENTS;
     for_blocks(&mut raw, ROWS * N, 1, workers, |first, block| {
         let mut c = vec![0u128; N];
         for (e, rows) in block.chunks_exact_mut(ROWS * N).enumerate() {
@@ -304,7 +280,7 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
             for (o, &v) in rows[..N].iter_mut().zip(&c) {
                 *o = centered((v % p as u128) as i64, p);
             }
-            element_digits(&c, &mut rows[N..]);
+            encoder.element_digits(&c, &mut rows[N..], full_shape);
         }
     });
     // chunk moments
@@ -319,48 +295,30 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
             }
         }
     });
-    // Per chunk and digit, the recovery bound `B`: the largest `ceil(Z sigma + 1/2)` over the
-    // coefficients, `Z` = [`BUILD_MARGIN`]. A deviation `S - mean` within `[-B, B]` is recovered
-    // exactly: from its residue when that is below `P - B` in magnitude, else by [`repair`].
-    let mut margin = f64::INFINITY;
-    let mut column_failure = 0f64;
     let mut mean_residues = vec![0i16; chunks * DIGITS * N];
     let mut mean_int = vec![0i32; chunks * DIGITS * N];
-    let mut threshold = vec![0i16; chunks * DIGITS];
+    let mut mean_side = vec![[[0i16; 2]; 4]; chunks * DIGITS];
     let mut mu = vec![0i64; N];
-    for c in 0..chunks {
-        for d in 0..DIGITS {
-            let (s1, s2) = moments[(c * DIGITS + d) * 2 * N..][..2 * N].split_at(N);
-            let mut mean = vec![0i64; N];
-            let mut bound = 0i64;
-            for k in 0..N {
-                // mean s1 / 2, variance s2 / 4
-                mean[k] = s1[k].div_euclid(2);
-                let sigma = (s2[k] as f64 / 4.0).sqrt();
-                bound = bound.max((BUILD_MARGIN * sigma + 0.5).ceil() as i64 + 1);
-                mean_residues[(c * DIGITS + d) * N + k] = centered(mean[k], p);
-                mean_int[(c * DIGITS + d) * N + k] = i32::try_from(mean[k]).expect("a chunk mean fits i32");
-            }
-            for k in 0..N {
-                let sigma = (s2[k] as f64 / 4.0).sqrt();
-                if sigma > 0.0 {
-                    let z = (bound as f64 - 0.5) / sigma;
-                    margin = margin.min(z);
-                    column_failure += 2.0 * (-z * z / 2.0).exp();
-                }
-            }
-            threshold[c * DIGITS + d] = (p as i64 - bound).max(0) as i16;
-            add_weighted(&mut mu, d, &mean);
+    for row in 0..chunks * DIGITS {
+        let s1 = &moments[row * 2 * N..][..N];
+        let mean: [i64; N] = std::array::from_fn(|k| s1[k].div_euclid(2));
+        for k in 0..N {
+            mean_residues[row * N + k] = centered(mean[k], p);
+            mean_int[row * N + k] = i32::try_from(mean[k]).expect("a chunk mean fits i32");
         }
+        mean_side[row] = zero::mean_side(&mean);
+        add_weighted(&mut mu, row % DIGITS, &mean);
     }
-    assert!(margin >= MIN_MARGIN, "SMS recovery margin {margin} below {MIN_MARGIN}");
-    assert!(column_failure <= MAX_COLUMN_FAILURE, "SMS column failure bound {column_failure:e} above {MAX_COLUMN_FAILURE:e}");
     let digits: Vec<i8> = (0..elements * DIGITS * N)
         .map(|i| {
             let (m, rest) = (i / (DIGITS * N), i % (DIGITS * N));
-            i8::try_from(raw[(ROWS * m + 1) * N + rest]).expect("a digit fits i8")
+            let digit = raw[(ROWS * m + 1) * N + rest];
+            assert!(digit.abs() <= REPAIR_DIGIT_MAX);
+            digit as i8
         })
         .collect();
+    let digit_bytes = unsafe { core::slice::from_raw_parts(digits.as_ptr().cast(), digits.len()) };
+    let certified = full_shape && blake3::hash(digit_bytes).to_hex().as_str() == CERTIFIED_DIGITS;
     let mu = mu.into_iter().map(|v| v.rem_euclid(TAIL as i64) as u32).collect();
     // the transformed rows, eight elements per vector
     let mut data = vec![0i16; elements.div_ceil(LOCK) * N * ROWS * LOCK];
@@ -390,7 +348,7 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
         }
     });
     use std::borrow::Cow::Owned;
-    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), threshold: Owned(threshold), margin, column_failure }
+    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), certified }
 }
 
 /// `324^-1 mod p` (`324 = 2^2 3^4`, [`super::FOLD`], the product of the radices), carried by every
@@ -504,9 +462,9 @@ macro_rules! narrow_saturated_row {
     };
 }
 
-/// Accumulate all six rows of each slot together. Registers z8-z31 hold the
-/// four column pairs of each row. z0-z5 hold the six indexed key operands.
-/// Load each witness once and use it for all six rows before loading the next.
+/// Accumulate all five rows of each slot together. Registers z8-z27 hold the
+/// four column pairs of each row. z0-z4 hold the five indexed key operands.
+/// Load each witness once and use it for all five rows before loading the next.
 /// Keep the slot loop inside the assembler so the callee saves occur once per sweep.
 #[cfg(target_feature = "sve")]
 #[inline(never)]
@@ -517,7 +475,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
     const { assert!(!REPLAY || (FRESH && TERMINAL)) };
     const XS: usize = N * 16;
     const KS: usize = N * ROWS * LOCK * 2;
-    const _: () = assert!(ROWS == 6 && LOCK == 8);
+    const _: () = assert!(ROWS == 5 && LOCK == 8);
     debug_assert!(acc.len() == ROWS * 4 * N && (1..=SINK).contains(&groups));
     macro_rules! run {
         ([$($init:literal),* $(,)?], [$($post:expr),* $(,)?], [$($before:literal),*], [$($after:literal),*], $($extra:tt)*) => {
@@ -535,7 +493,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "3:",
                 "ldp q0, q1, [{kp}]",
                 "ldp q2, q3, [{kp}, #32]",
-                "ldp q4, q5, [{kp}, #64]",
+                "ldr q4, [{kp}, #64]",
                 "ldr q6, [{zp}]",
                 "ldr q7, [{zp}, #{xs1}]",
                 ".if {keep_base}",
@@ -550,8 +508,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "sdot z21.d, z7.h, z3.h[0]",
                 "sdot z24.d, z6.h, z4.h[0]",
                 "sdot z25.d, z7.h, z4.h[0]",
-                "sdot z28.d, z6.h, z5.h[0]",
-                "sdot z29.d, z7.h, z5.h[0]",
                 "ldr q6, [{zp}, #{xs2}]",
                 "ldr q7, [{zp}, #{xs3}]",
                 "add {zp}, {zp}, {xs4}",
@@ -567,8 +523,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "sdot z23.d, z7.h, z3.h[0]",
                 "sdot z26.d, z6.h, z4.h[0]",
                 "sdot z27.d, z7.h, z4.h[0]",
-                "sdot z30.d, z6.h, z5.h[0]",
-                "sdot z31.d, z7.h, z5.h[0]",
                 "ldr q6, [{zp}]",
                 "ldr q7, [{zp}, #{xs1}]",
                 ".if {keep_base}",
@@ -583,8 +537,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "sdot z21.d, z7.h, z3.h[1]",
                 "sdot z24.d, z6.h, z4.h[1]",
                 "sdot z25.d, z7.h, z4.h[1]",
-                "sdot z28.d, z6.h, z5.h[1]",
-                "sdot z29.d, z7.h, z5.h[1]",
                 "ldr q6, [{zp}, #{xs2}]",
                 "ldr q7, [{zp}, #{xs3}]",
                 "add {zp}, {zp}, {xs4}",
@@ -601,8 +553,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "sdot z23.d, z7.h, z3.h[1]",
                 "sdot z26.d, z6.h, z4.h[1]",
                 "sdot z27.d, z7.h, z4.h[1]",
-                "sdot z30.d, z6.h, z5.h[1]",
-                "sdot z31.d, z7.h, z5.h[1]",
                 "subs {n}, {n}, #1",
                 "b.ne 3b",
                 ".if {keep_base}",
@@ -610,9 +560,9 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "stp q10, q11, [{a}, #32]",
                 ".endif",
                 $($post,)*
-                "add {a}, {a}, #384",
+                "add {a}, {a}, #320",
                 "add {z}, {z}, #16",
-                "add {k}, {k}, #96",
+                "add {k}, {k}, #80",
                 "subs {slots}, {slots}, #1",
                 "b.ne 2b",
                 $($after,)*
@@ -632,13 +582,12 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 n = out(reg) _,
                 $($extra)*
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _,
-                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v4") _, out("v6") _, out("v7") _,
                 out("v8") _, out("v9") _, out("v10") _, out("v11") _,
                 out("v12") _, out("v13") _, out("v14") _, out("v15") _,
                 out("v16") _, out("v17") _, out("v18") _, out("v19") _,
                 out("v20") _, out("v21") _, out("v22") _, out("v23") _,
                 out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
                 options(nostack)
             )
         };
@@ -655,8 +604,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                     "movi v22.16b, #0", "movi v23.16b, #0",
                     "movi v24.16b, #0", "movi v25.16b, #0",
                     "movi v26.16b, #0", "movi v27.16b, #0",
-                    "movi v28.16b, #0", "movi v29.16b, #0",
-                    "movi v30.16b, #0", "movi v31.16b, #0",
                 ], [$($post),*], [$($before),*], [$($after),*], $($extra)*);
             } else {
                 run!([
@@ -664,7 +611,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                     "ldp q16, q17, [{a}, #128]", "ldp q18, q19, [{a}, #160]",
                     "ldp q20, q21, [{a}, #192]", "ldp q22, q23, [{a}, #224]",
                     "ldp q24, q25, [{a}, #256]", "ldp q26, q27, [{a}, #288]",
-                    "ldp q28, q29, [{a}, #320]", "ldp q30, q31, [{a}, #352]",
                 ], [$($post),*], [$($before),*], [$($after),*], $($extra)*);
             }
         }};
@@ -680,14 +626,13 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
             narrow_saturated_row!(16, 17, 18, 19, "{row1}"),
             narrow_saturated_row!(20, 21, 22, 23, "{row2}"),
             narrow_saturated_row!(24, 25, 26, 27, "{row3}"),
-            narrow_saturated_row!(28, 29, 30, 31, "{row4}"),
             "add {compact}, {compact}, #16",
         ], ["mrs {saved}, fpsr", "msr fpsr, xzr"], ["mrs {status}, fpsr", "msr fpsr, {saved}"],
             saved = out(reg) _,
             status = lateout(reg) status,
             coefficients = in(reg) NARROW_COEFFICIENTS.as_ptr(),
             compact = inout(reg) compact => _,
-            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N, row4 = const 64 * N,
+            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
         );
         return status & (1 << 27) != 0;
     } else if TERMINAL {
@@ -697,12 +642,11 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
             narrow_terminal_row!(16, 17, 18, 19, "{row1}"),
             narrow_terminal_row!(20, 21, 22, 23, "{row2}"),
             narrow_terminal_row!(24, 25, 26, 27, "{row3}"),
-            narrow_terminal_row!(28, 29, 30, 31, "{row4}"),
             "add {compact}, {compact}, #16",
         ], [], [],
             coefficients = in(reg) NARROW_COEFFICIENTS.as_ptr(),
             compact = inout(reg) compact => _,
-            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N, row4 = const 64 * N,
+            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
         );
     } else {
         run_with_init!([
@@ -714,8 +658,6 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
             "stp q22, q23, [{a}, #224]",
             "stp q24, q25, [{a}, #256]",
             "stp q26, q27, [{a}, #288]",
-            "stp q28, q29, [{a}, #320]",
-            "stp q30, q31, [{a}, #352]",
         ], [], [],);
     }
     false
@@ -746,7 +688,7 @@ unsafe fn replay_terminal(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
-    // The first pass has committed the base row. Replace only the five digit outputs.
+    // The first pass has committed the base row. Replace only the four digit outputs.
     sink_sve::<true, true, true>(xs, keys, acc, groups, compact);
 }
 
@@ -928,70 +870,33 @@ unsafe fn chunk_row(acc: &[int64x2_t], r: usize, mr: &[i16], dev: &mut [int32x4_
     });
 }
 
-#[inline(always)]
-unsafe fn chunk_row2(narrowed: [&[int16x8_t; N]; 2], r: usize, mr: [&[i16]; 2], dev: [*mut int32x4_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair) {
-    let thr = [vdupq_n_s16(ctx.a.threshold[ctx.c * DIGITS + r - 1]), vdupq_n_s16(ctx.a.threshold[ctx.c * DIGITS + r])];
-    super::inverse_lazy_io2_mode::<true>(y, |h, s| *narrowed[h].get_unchecked(s), |h, s, x| {
-        let mut v = canonical(vsubq_s16(x, vld1q_dup_s16(mr[h].as_ptr().add(s))));
-        let dv = dev[h];
-        let flag = vcgeq_s16(vabsq_s16(v), thr[h]);
-        if vmaxvq_u16(flag) != 0 {
-            v = repair_lanes(ctx, r - 1 + h, s, v, flag, dv);
-        }
-        *dv.add(2 * s) = vaddw_s16(*dv.add(2 * s), vget_low_s16(v));
-        *dv.add(2 * s + 1) = vaddw_high_s16(*dv.add(2 * s + 1), v);
-    });
-}
-
-
 /// Chunks whose deviations are summed in 16 bits before [`flush16`] widens them: a centered
 /// deviation is at most `(p - 1) / 2` in magnitude.
 const FLUSH: usize = 6;
 const _: () = assert!(FLUSH as i32 * ((P1 as i32 - 1) / 2) <= i16::MAX as i32);
 
-/// [`chunk_row2`] with a short last step. Per slot the reference tests the deviations against the
-/// row's repair threshold, moves the flag to a general register, branches, and adds the eight
-/// lanes into two 32-bit vectors (five more instructions and 32 bytes of load and store); a row
-/// rarely has an ambiguous lane. Here the last step only centers, keeps the
-/// lane-wise maximum magnitude of the row and adds into one 16-bit vector (`dev16`, widened into
-/// `dev` every [`FLUSH`] chunks). A row whose maximum reaches the threshold is done again by
-/// [`chunk_row_exact`], which takes the 16-bit additions back. The sums are the same integers.
+/// Run two digit inverses together. Accumulate the centered parts in narrow
+/// storage, then add sparse or exact corrections to the wide sums.
 #[inline(always)]
-unsafe fn chunk_row2_fast(narrowed: [&[int16x8_t; N]; 2], r: [usize; 2], mr: [&[i16]; 2], dev: [*mut int32x4_t; 2], dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: [&Repair; 2]) {
-    let [y0, y1] = y;
-    let mut top = [vdupq_n_u16(0); 2];
-    super::inverse_lazy_io2_mode::<true>([&mut *y0, &mut *y1], |h, s| *narrowed[h].get_unchecked(s), |h, s, x| {
-        let v = canonical(vsubq_s16(x, vld1q_dup_s16(mr[h].as_ptr().add(s))));
-        top[h] = vmaxq_u16(top[h], vreinterpretq_u16_s16(vabsq_s16(v)));
-        let sum = dev16[h].add(s);
-        *sum = vaddq_s16(*sum, v);
-    });
-    let ys = [y0, y1];
-    for (h, y) in ys.into_iter().enumerate() {
-        // `|v| >= threshold` in some slot and lane (a threshold of 0 flags every lane, as there)
-        if vmaxvq_u16(top[h]) as i32 >= ctx[h].a.threshold[ctx[h].c * DIGITS + r[h] - 1] as i32 {
-            chunk_row_exact(narrowed[h], r[h], mr[h], dev[h], dev16[h], y, ctx[h]);
+unsafe fn chunk_row2(
+    narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
+    dev16: [*mut int16x8_t; 2], mut y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+) {
+    let mr = [ctx.a.mean_residues(ctx.c, d), ctx.a.mean_residues(ctx.c, d + 1)];
+    let [y0, y1] = &mut y;
+    super::inverse_lazy_io2_map::<true, true>([&mut **y0, &mut **y1],
+        |h, s| *narrowed[h].get_unchecked(s),
+        |h, s, x| {
+            let v = canonical(vsubq_s16(x, vld1q_dup_s16(mr[h].as_ptr().add(s))));
+            let sum = dev16[h].add(s);
+            *sum = vaddq_s16(*sum, v);
+            v
         }
+    );
+    for h in 0..2 {
+        let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + d + h]);
+        zero::scan(d + h, y[h], side, ctx, dev[h]);
     }
-}
-
-/// Row `r` of a chunk end exactly as [`chunk_row2`] does it, after [`chunk_row2_fast`] has added
-/// the row's deviations into `dev16`: each slot's deviation is taken out of `dev16` again and
-/// goes into `dev` with its ambiguous lanes recomputed ([`repair_lanes`]).
-#[cold]
-#[inline(never)]
-unsafe fn chunk_row_exact(narrowed: &[int16x8_t; N], r: usize, mr: &[i16], dev: *mut int32x4_t, dev16: *mut int16x8_t, y: &mut [int16x8_t; N], ctx: &Repair) {
-    let thr = vdupq_n_s16(ctx.a.threshold[ctx.c * DIGITS + r - 1]);
-    super::inverse_lazy_io_mode::<true>(y, |s| *narrowed.get_unchecked(s), |s, x| {
-        let mut v = canonical(vsubq_s16(x, vld1q_dup_s16(mr.as_ptr().add(s))));
-        *dev16.add(s) = vsubq_s16(*dev16.add(s), v);
-        let flag = vcgeq_s16(vabsq_s16(v), thr);
-        if vmaxvq_u16(flag) != 0 {
-            v = repair_lanes(ctx, r - 1, s, v, flag, dev);
-        }
-        *dev.add(2 * s) = vaddw_s16(*dev.add(2 * s), vget_low_s16(v));
-        *dev.add(2 * s + 1) = vaddw_high_s16(*dev.add(2 * s + 1), v);
-    });
 }
 
 /// `dev += dev16` lane by lane (two 32-bit vectors per 16-bit one), and `dev16 = 0`.
@@ -1010,31 +915,6 @@ struct Repair<'a> {
     words: &'a [(*const u8, usize); LANES],
     a: &'a SmsMatrix,
     c: usize,
-}
-
-/// The flagged lanes of slot `s`'s deviations `v` (digit `d`) recomputed exactly and added to
-/// their `dev` lanes; returned with those lanes zeroed, so the caller's ordinary sum skips them.
-#[cold]
-#[inline(never)]
-unsafe fn repair_lanes(ctx: &Repair, d: usize, s: usize, v: int16x8_t, flag: uint16x8_t, dv: *mut int32x4_t) -> int16x8_t {
-    let mut lanes = [0i16; 8];
-    vst1q_s16(lanes.as_mut_ptr(), v);
-    let mut flags = [0u16; 8];
-    vst1q_u16(flags.as_mut_ptr(), flag);
-    let mut sums = [[0i32; 4]; 2];
-    vst1q_s32(sums[0].as_mut_ptr(), *dv.add(2 * s));
-    vst1q_s32(sums[1].as_mut_ptr(), *dv.add(2 * s + 1));
-    for lane in 0..8 {
-        if flags[lane] != 0 {
-            let exact = repair(ctx.words[lane], ctx.a, ctx.c, d, s);
-            debug_assert_eq!((exact - lanes[lane] as i64).rem_euclid(P1 as i64), 0, "the exact deviation has the residue's class");
-            sums[lane / 4][lane % 4] += i32::try_from(exact).expect("a chunk deviation fits i32");
-            lanes[lane] = 0;
-        }
-    }
-    *dv.add(2 * s) = vld1q_s32(sums[0].as_ptr());
-    *dv.add(2 * s + 1) = vld1q_s32(sums[1].as_ptr());
-    vld1q_s16(lanes.as_ptr())
 }
 
 /// Front padding of [`repair`]'s reversed digit row: at least `N` and a multiple of 16.
@@ -1058,7 +938,7 @@ unsafe fn sdot(mut acc: int32x4_t, a: int8x16_t, b: int8x16_t) -> int32x4_t {
 #[inline(never)]
 pub unsafe fn repair(col: (*const u8, usize), a: &SmsMatrix, c: usize, d: usize, k: usize) -> i64 {
     const PRE: usize = REPAIR_PRE;
-    const _: () = assert!(PRE >= N && PRE % 16 == 0 && 3 * (lattice::MAX_DIGIT_ABS as i32) <= i8::MAX as i32);
+    const _: () = assert!(PRE >= N && PRE % 16 == 0);
     // buf[PRE + j] = L[N - 1 - j]; zero elsewhere, so L[x] = buf[PRE + N - 1 - x] for any x the
     // windows reach (x in -511 .. 1158)
     let mut buf = [0i8; PRE + N + 512 + 16];
@@ -1189,7 +1069,6 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 unsafe fn sums<const V: u8>(
     words: &[(*const u8, usize); LANES],
     a: &SmsMatrix,
-    m: &mut [int16x8_t; BITS],
     nib: &mut [uint8x16_t; N / 4],
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
@@ -1197,7 +1076,9 @@ unsafe fn sums<const V: u8>(
     narrowed: &mut NarrowedDigits,
     y: &mut [int16x8_t; N],
     dev: &mut [int32x4_t],
+    dev16: &mut [int16x8_t],
 ) {
+    dev16.fill(vdupq_n_s16(0));
     let kern = &kernels()[PB];
     for s in 0..N {
         acc[idx(s, 0)..][..4].fill(vdupq_n_s64(0));
@@ -1219,36 +1100,20 @@ unsafe fn sums<const V: u8>(
         sink_terminal::<true>(xs, keys, acc, groups, narrowed);
         e = end;
         let c = (end - 1) / CHUNK;
-        const _: () = assert!(DIGITS == 5);
         let ctx = &Repair { words, a, c };
         let dv = dev.as_mut_ptr();
-        for d in (0..DIGITS - 1).step_by(2) {
-            let mr = [a.mean_residues(c, d), a.mean_residues(c, d + 1)];
-            let rows = [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)];
-            chunk_row2([&narrowed[d], &narrowed[d + 1]], 1 + d, mr, rows, [&mut *y, &mut xs[0]], ctx);
+        let dv16 = dev16.as_mut_ptr();
+        for d in (0..DIGITS).step_by(2) {
+            chunk_row2([&narrowed[d], &narrowed[d + 1]], d,
+                [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
+                [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *y, &mut xs[0]], ctx);
         }
-        chunk_last_row(&narrowed[DIGITS - 1], dv.add((DIGITS - 1) * 2 * N), y, ctx);
+        if (c + 1) % FLUSH == 0 || end == a.elements {
+            flush16(dev, dev16);
+        }
     }
     narrow(acc, 0, y);
     super::inverse_folded::<PB>(y);
-}
-
-/// Process the fifth digit when there is no second batch to pair it with.
-#[inline(always)]
-unsafe fn chunk_last_row(narrowed: &[int16x8_t; N], dv: *mut int32x4_t, y: &mut [int16x8_t; N], ctx: &Repair) {
-    let d = DIGITS - 1;
-    let mr = ctx.a.mean_residues(ctx.c, d);
-    let thr = vdupq_n_s16(ctx.a.threshold[ctx.c * DIGITS + d]);
-    super::inverse_lazy_io_mode::<true>(y, |s| *narrowed.get_unchecked(s), |s, x| {
-        let mut v = canonical(vsubq_s16(x, vld1q_dup_s16(mr.as_ptr().add(s))));
-        let slot = dv.add(2 * s);
-        let flag = vcgeq_s16(vabsq_s16(v), thr);
-        if vmaxvq_u16(flag) != 0 {
-            v = repair_lanes(ctx, d, s, v, flag, dv);
-        }
-        *slot = vaddw_s16(*slot, vget_low_s16(v));
-        *slot.add(1) = vaddw_high_s16(*slot.add(1), v);
-    });
 }
 
 /// [`sums`] for two batches against one sweep of the key (after IvanLudvig's submission
@@ -1323,23 +1188,12 @@ unsafe fn sums2<const V: u8>(
         for t in 0..2 {
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
-            for d in (0..DIGITS - 1).step_by(2) {
-                let mr = [a.mean_residues(c, d), a.mean_residues(c, d + 1)];
-                let rows = [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)];
-                let rows16 = [dv16.add(d * N), dv16.add((d + 1) * N)];
-                chunk_row2_fast([&narrowed[t][d], &narrowed[t][d + 1]], [1 + d, 2 + d], mr, rows, rows16,
-                    [&mut *ys[t], &mut xs[0]], [&ctx[t], &ctx[t]]);
+            for d in (0..DIGITS).step_by(2) {
+                chunk_row2([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                    [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
+                    [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t]);
             }
         }
-        let d = DIGITS - 1;
-        let mr = a.mean_residues(c, d);
-        let [dv0, dv1] = &mut devs;
-        let rows = [dv0.as_mut_ptr().add(d * 2 * N), dv1.as_mut_ptr().add(d * 2 * N)];
-        let [d16a, d16b] = &mut dev16;
-        let rows16 = [d16a.as_mut_ptr().add(d * N), d16b.as_mut_ptr().add(d * N)];
-        let [y0, y1] = &mut ys;
-        chunk_row2_fast([&narrowed[0][d], &narrowed[1][d]], [d + 1, d + 1], [mr, mr], rows, rows16,
-            [&mut **y0, &mut **y1], [&ctx[0], &ctx[1]]);
         if (c + 1) % FLUSH == 0 || end == a.elements {
             for t in 0..2 {
                 flush16(devs[t], dev16[t]);
@@ -1387,7 +1241,6 @@ struct Scratch {
     /// The 16-bit deviation sums of the two batches between [`flush16`]s.
     dev16: [[int16x8_t; DIGITS * N]; 2],
     y2: [int16x8_t; N],
-    m: [int16x8_t; BITS],
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
     tail: [[i64; LANES]; N],
@@ -1450,7 +1303,7 @@ fn pin_worker(w: usize) {
     let _ = w;
 }
 
-/// V17 uses five digits, 128-element chunks and a one-pass six-row sink.
+/// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     commit_v::<17>(values, a, workers, q, out, true)
 }
@@ -1470,7 +1323,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         pin_worker(first * workers / columns);
         let arena = Arena::new();
-        let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, m, nib, y, tail } = &mut *arena.0;
+        let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, nib, y, tail } = &mut *arena.0;
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -1496,7 +1349,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     let [d16a, d16b] = dev16;
                     sums2::<V>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
                 } else {
-                    sums::<V>(&batch_words(b), a, m, nib, xs, sc, acc, &mut narrowed[0], y, dev);
+                    sums::<V>(&batch_words(b), a, nib, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
                 }
             } else {
                 core::mem::swap(dev, dev2);
@@ -1520,6 +1373,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 let mut hi = [vdupq_n_s64(a.mu[h] as i64); 4];
                 for d in 0..DIGITS {
                     let (u, v) = lattice::WEIGHTS[d];
+                    let (u, v) = (u as i32, v as i32);
                     let w = u + v;
                     for half in 0..2 {
                         let x = dev[d * 2 * N + 2 * k + half];
@@ -1756,6 +1610,15 @@ mod tests {
                 check::<false>(&xs, &keys, &initial, groups);
             }
         }
+        // Both extrema exceed i32 in the terminal digit rows and use exact
+        // narrowing on the SVE saturation replay.
+        let keys = vec![P1 as i16 / 2; SINK * N * ROWS * LOCK];
+        for bound in [i16::MIN, i16::MAX] {
+            unsafe {
+                xs.fill([vdupq_n_s16(bound); N]);
+                check::<true>(&xs, &keys, &initial, SINK);
+            }
+        }
     }
 
     /// A fresh sweep ([`sink`]`::<true>`) over accumulators holding garbage in the digit rows equals
@@ -1931,52 +1794,6 @@ mod timing {
             super::super::transform_general(PB, &mut lanes);
         }
         let tr = t.elapsed();
-        // search limit against digit size and the margin at several chunk sizes
-        let elements = 4096;
-        let all: Vec<Vec<u128>> = (0..elements).map(|i| { let mut c = vec![0u128; N]; crate::rq::ajtai_element(MODULUS, elements, i, &mut c); c }).collect();
-        for limit in [1usize, 4, 16, 64, 512] {
-            let t = std::time::Instant::now();
-            let mut raw = vec![0i16; elements * DIGITS * N];
-            let mut maxd = 0;
-            std::thread::scope(|sc| {
-                for (w, block) in raw.chunks_mut(elements / 8 * DIGITS * N).enumerate() {
-                    let all = &all;
-                    sc.spawn(move || {
-                        for (e, out) in block.chunks_exact_mut(DIGITS * N).enumerate() {
-                            let c = &all[w * elements / 8 + e];
-                            for j in 0..N / 2 {
-                                let (lo, hi) = lattice::digits_pair_limit(c[j], c[j + N / 2], limit);
-                                for d in 0..DIGITS {
-                                    out[d * N + j] = lo[d] as i16;
-                                    out[d * N + j + N / 2] = hi[d] as i16;
-                                }
-                            }
-                        }
-                    });
-                }
-            });
-            let el = t.elapsed();
-            for v in &raw { maxd = maxd.max(v.abs()); }
-            let rms = (raw.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / raw.len() as f64).sqrt();
-            let mut out = format!("limit {limit}: {el:?} (8 threads) max {maxd} rms {rms:.2}");
-            for chunk in [256usize, 128, 64] {
-                let mut margin = f64::INFINITY;
-                for c in 0..elements / chunk {
-                    for d in 0..DIGITS {
-                        let (mut s1, mut s2) = (vec![0i64; N], vec![0i64; N]);
-                        for m in c * chunk..(c + 1) * chunk {
-                            moment_rows(&raw[(m * DIGITS + d) * N..][..N], &mut s1, &mut s2);
-                        }
-                        for k in 0..N {
-                            let sigma = (s2[k] as f64 / 4.0).sqrt();
-                            if sigma > 0.0 { margin = margin.min((4860.0 - 0.5) / sigma); }
-                        }
-                    }
-                }
-                out += &format!(" z{chunk}={margin:.2}");
-            }
-            println!("{out}");
-        }
         println!("per element: ajtai {:?} digits {:?} moments {:?} transforms {:?}", ajtai / n as u32, (both - ajtai) / n as u32, mom / n as u32, tr / n as u32);
     }
 }

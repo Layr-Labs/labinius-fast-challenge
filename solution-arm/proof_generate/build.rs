@@ -1,11 +1,5 @@
-//! Precompute the commitment matrix of the default (single-transform SMS) modulus: its seven
-//! transformed rows per element, the digit chunks' mean residues, the means' weighted total, and
-//! the reconstruction margin and failure bound, certified here from the public matrix alone.
-//! `A` is public parameter data: a function of the fixed matrix seed, the modulus and the element
-//! count alone, never of the instance seed. So it is computed here, once, at build time, with the
-//! prover's own NEON kernels, and embedded in the binary (the x86 track embeds its key the same
-//! way). On a build host that is not AArch64, an empty image is written and the prover builds the
-//! matrix when it runs.
+//! Build the fixed public commitment key and the digit means. Public parameters
+//! determine both images independently of the input seed and table.
 #![allow(dead_code, unused_imports)]
 use std::env;
 use std::path::PathBuf;
@@ -23,14 +17,17 @@ const RING_ELEMENTS: usize = 4096;
 
 fn main() {
     let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    for f in ["build.rs", "src/ntt.rs", "src/ntt_neon.rs", "src/ntt_hybrid.rs", "src/ntt_sms.rs", "src/sms_lattice.rs", "src/ntt_neon_weighted_tables.rs", "src/rq.rs"] {
+    for f in ["build.rs", "src/ntt.rs", "src/ntt_neon.rs", "src/ntt_hybrid.rs", "src/ntt_sms.rs", "src/sms_lattice4.rs", "src/sms_lattice4_encode.rs", "src/sms_key_shape.rs", "src/sms_zero.rs", "src/ntt_neon_weighted_tables.rs", "src/rq.rs"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
-    let [data, means, mu, meta, digits, mean_int, threshold] = sms_images();
+    for (name, bytes) in ["leader-data.bin", "leader-means.bin", "leader-mu.bin", "leader-meta.bin", "leader-digits.bin", "leader-mean-int.bin", "leader-threshold.bin"].into_iter().zip(leader_images()) {
+        std::fs::write(dir.join(name), bytes).expect("write the matching leader key");
+    }
+    let [data, means, mu, meta, digits, mean_int, mean_side] = sms_images();
     for (name, bytes) in [
         ("sms-data.bin", data),
         ("sms-means.bin", means),
@@ -38,7 +35,7 @@ fn main() {
         ("sms-meta.bin", meta),
         ("sms-digits.bin", digits),
         ("sms-mean-int.bin", mean_int),
-        ("sms-threshold.bin", threshold),
+        ("sms-side.bin", mean_side),
     ] {
         std::fs::write(dir.join(name), bytes).expect("write an SMS image");
     }
@@ -50,13 +47,8 @@ fn sms_images() -> [Vec<u8>; 7] {
         return Default::default();
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // `matrix` asserts the margin and the column failure bound.
     let m = ntt::neon::sms::matrix(RING_ELEMENTS, workers);
-    println!(
-        "cargo:warning=SMS recovery margin {:.3} sigma, Hoeffding failure bound {:.3e} per column, {:.3e} per 1024-column proof, repair thresholds {}..{}",
-        m.margin, m.column_failure, 1024.0 * m.column_failure,
-        m.threshold.iter().min().unwrap(), m.threshold.iter().max().unwrap()
-    );
+    println!("cargo:warning=SMS C64 side certificate active: {}", m.certified);
     m.images()
 }
 
@@ -79,4 +71,18 @@ fn image() -> Vec<u8> {
 #[cfg(not(target_arch = "aarch64"))]
 fn image() -> Vec<u8> {
     Vec::new()
+}
+
+#[cfg(target_arch = "aarch64")]
+fn leader_images() -> [Vec<u8>; 7] {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
+        return Default::default();
+    }
+    let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
+    ntt::neon::sms_leader::matrix(RING_ELEMENTS, workers).images()
+}
+
+#[cfg(not(target_arch = "aarch64"))]
+fn leader_images() -> [Vec<u8>; 7] {
+    Default::default()
 }

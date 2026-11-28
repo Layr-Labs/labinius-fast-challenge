@@ -849,6 +849,10 @@ impl Proof {
 }
 
 fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
+    switch_proof_at(values, lo, hi, t, 0)
+}
+
+fn switch_proof_at(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript, threshold: usize) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
     #[cfg(target_arch = "aarch64")]
     if let Some(prepared) = labinius::fields::lean::Prepared::new(values, hi) {
         let partials = prepared.partials();
@@ -857,7 +861,7 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
         t.absorb_b128(&[value]);
         t.absorb_b128(&partials);
         let batch = cf::eq_expand_f162(&t.sample_f162(b"switch-batch", 7));
-        let mut switch = labinius::fields::lean::Switch::new(values, prepared, &batch);
+        let mut switch = labinius::fields::lean::Switch::with_dense_half(values, prepared, &batch, threshold);
         let mut rounds = Vec::with_capacity(LOG_PACKED);
         let mut coords = Vec::with_capacity(LOG_PACKED);
         for _ in 0..LOG_PACKED {
@@ -906,6 +910,9 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let mut t = transcript(seed, modulus, &commitment);
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
+    #[cfg(target_arch = "aarch64")]
+    late_switch_compare(values, &lo, &hi, &t);
+    timer.0 = std::time::Instant::now();
     let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
     t.absorb_f162(&[opened]);
     timer.lap("switch");
@@ -1288,4 +1295,32 @@ mod tests {
             }
         }
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn late_switch_compare(values: &[B128], lo: &[B128], hi: &[B128], transcript: &Transcript) {
+    const CUTS: [usize; 4] = [0, 4096, 8192, 16384];
+    const ORDER: [[usize; 4]; 4] = [[0,1,3,2],[1,2,0,3],[2,3,1,0],[3,0,2,1]];
+    let mut t = transcript.clone();
+    let reference = switch_proof_at(values, lo, hi, &mut t, CUTS[0]);
+    // Check the state used by the next proof phase too.
+    let binding = t.sample_f162(b"late-switch-check", 1);
+    eprintln!("late_switch begin workers={} proof_control=0", threads());
+    for cut in CUTS.into_iter().skip(1) {
+        let mut t = transcript.clone();
+        assert_eq!(switch_proof_at(values, lo, hi, &mut t, cut), reference);
+        assert_eq!(t.sample_f162(b"late-switch-check", 1), binding);
+    }
+    for (round, row) in ORDER.iter().enumerate() {
+        for (position, &route) in row.iter().enumerate() {
+            let mut t = transcript.clone();
+            let start = std::time::Instant::now();
+            let got = switch_proof_at(values, lo, hi, &mut t, CUTS[route]);
+            let ms = start.elapsed().as_secs_f64() * 1000.;
+            assert_eq!(got, reference);
+            assert_eq!(t.sample_f162(b"late-switch-check", 1), binding);
+            eprintln!("late_switch time route={} round={round} position={position} ms={ms:.6} equal=true",CUTS[route]);
+        }
+    }
+    eprintln!("late_switch end all_equal=true normal_proof_next=true");
 }

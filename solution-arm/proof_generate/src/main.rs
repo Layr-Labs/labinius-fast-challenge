@@ -60,7 +60,7 @@ image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
-image!(SMS_THRESHOLD, "sms-threshold.bin");
+image!(SMS_SIDE, "sms-side.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -375,7 +375,7 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_THRESHOLD.0, RING_ELEMENTS)
+        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
         sms::commit(values, &matrix, threads(), modulus, out);
         return;
@@ -1075,11 +1075,11 @@ mod tests {
         {
             use ntt::neon::sms;
             let built = sms::matrix(RING_ELEMENTS, 8);
-            let embedded = sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_THRESHOLD.0, RING_ELEMENTS)
+            let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, RING_ELEMENTS) }
                 .expect("the build embeds the SMS images");
             assert!(built.data == embedded.data && built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
-            assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.threshold == embedded.threshold);
-            assert_eq!(built.margin, embedded.margin);
+            assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.mean_side == embedded.mean_side);
+            assert!(built.certified && embedded.certified);
         }
         use ntt::neon::sms;
         let q = sms::MODULUS;
@@ -1087,7 +1087,7 @@ mod tests {
         let matrix = rq::ajtai_matrix(q, RING_ELEMENTS);
         let want = commit_reference(&values, &matrix, q);
         let a = sms::matrix(RING_ELEMENTS, 8);
-        eprintln!("sms margin {}", a.margin);
+        assert!(a.certified);
         for workers in [1, 3] {
             assert!(unpack(&sms_packed(&values, &a, workers, q), q) == want, "workers {workers}");
         }
@@ -1102,7 +1102,7 @@ mod tests {
             assert!(unpack(&sms_packed(&values, &a, 3, q), q) == want, "{elements} elements");
         }
     }
-    /// With every repair threshold at zero each chunk deviation is recomputed exactly by
+    /// Without a certificate each chunk deviation is recomputed exactly by
     /// `sms::repair`, and the commitment still agrees with the schoolbook one.
     #[test]
     fn sms_forced_repairs_match_reference() {
@@ -1113,7 +1113,7 @@ mod tests {
             let matrix = rq::ajtai_matrix(q, elements);
             let want = commit_reference(&values, &matrix, q);
             let mut a = sms::matrix(elements, 3);
-            a.threshold = std::borrow::Cow::Owned(vec![0; a.threshold.len()]);
+            a.certified = false;
             assert!(unpack(&sms_packed(&values, &a, workers, q), q) == want, "{elements} elements, every coefficient repaired");
         }
     }

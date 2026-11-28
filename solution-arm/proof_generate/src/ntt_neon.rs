@@ -1395,8 +1395,23 @@ pub unsafe fn inverse_lazy_io2(
 #[inline(always)]
 pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     x: [&mut [int16x8_t; N]; 2],
-    mut input: impl FnMut(usize, usize) -> int16x8_t,
+    input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
+) {
+    inverse_lazy_io2_blocks::<DIGIT>(x, input, |h, j, w, _| {
+        for (i, value) in w.into_iter().enumerate() {
+            output(h, j + 81 * i, value);
+        }
+    });
+}
+
+/// The last inverse outputs reach the callback as four degree-324 pairs.
+/// The pointer identifies the same row's scratch array.
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
+    x: [&mut [int16x8_t; N]; 2],
+    mut input: impl FnMut(usize, usize) -> int16x8_t,
+    mut output: impl FnMut(usize, usize, [int16x8_t; 8], *mut int16x8_t),
 ) {
     const { assert!(PRIMES[1] == 9721) };
     let k = vld1q_s16(kernels()[1].k.as_ptr());
@@ -1487,10 +1502,8 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
                 (w[i], w[i + 4]) = lazy_unsplit::<DIGIT>(u, z, uv, k);
             }
         }
-        for (h, w) in v.iter().enumerate() {
-            for (i, &y) in w.iter().enumerate() {
-                output(h, j + 81 * i, y);
-            }
+        for (h, w) in v.into_iter().enumerate() {
+            output(h, j, w, xs[h]);
         }
     }
 }

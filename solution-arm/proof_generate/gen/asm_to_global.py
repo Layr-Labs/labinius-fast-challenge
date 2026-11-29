@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
 """asm_to_global.py IN.s OUT.S: GCC assembly -> a file for core::arch::global_asm!(include_str!(..)).
-Drops .arch/.file/.ident/.cfi directives (unwinding is off: panic = abort) and comment lines
-(GCC's inline-asm markers), prefixes local labels so they cannot collide with other assembly in
-the crate, and enables the sha3 extension (EOR3)."""
+Drops .arch/.file/.ident/.cfi directives (unwinding is off: panic = abort), prefixes local labels
+so they cannot collide with other assembly in the crate, and enables the sha3 extension (EOR3)."""
 import re, sys
 src, dst = sys.argv[1], sys.argv[2]
 out = []
 for l in open(src).read().splitlines():
     s = l.strip()
-    if s.startswith(('.arch', '.file', '.ident', '.cfi_', '//', '#APP', '#NO_APP')) or s.startswith(('.section\t.note', '.section .note')):
+    if s.startswith(('.arch', '.file', '.ident', '.cfi_')) or s.startswith(('.section\t.note', '.section .note')):
         continue
     out.append(re.sub(r'\.L(\w+)', lambda m: f'.Lpbv1_{m.group(1)}', l))
 body = '\n'.join(out) + '\n'

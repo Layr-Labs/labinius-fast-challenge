@@ -12,6 +12,7 @@ mod hugealloc;
 mod output;
 use output::{Output, ProofParts};
 mod ntt;
+mod full_match;
 
 #[global_allocator]
 static ALLOCATOR: hugealloc::Allocator = hugealloc::Allocator;
@@ -372,13 +373,25 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
-fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
+fn commit<const ROUTE: usize>(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
-        use ntt::neon::sms;
-        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
-            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        sms::commit(values, &matrix, threads(), modulus, out);
+        macro_rules! commit_sms {
+            ($module:path) => {{
+                use $module as sms;
+                let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+                    .expect("certified phase key layout");
+                        assert!(matrix.certified && matrix.comparison_phase_active());
+                sms::commit(values, &matrix, threads(), modulus, out);
+            }};
+        }
+        match ROUTE {
+            0 => commit_sms!(ntt::neon::sms),
+            1 => commit_sms!(ntt::neon::sms_forward),
+            2 => commit_sms!(ntt::neon::sms),
+            3 => commit_sms!(ntt::neon::sms_forward),
+            _ => unreachable!("unknown forward route"),
+        }
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -393,6 +406,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -637,11 +654,11 @@ fn expand_mask(words: &[B128], mask: &mut [i8; WITNESS_COEFFICIENTS]) {
     }
 }
 
-fn fold(values: &[B128], challenges: &[ShortChallenge]) -> Vec<RingElement648> {
+fn fold<const ROUTE: usize>(values: &[B128], challenges: &[ShortChallenge]) -> Vec<RingElement648> {
     // The NEON bit-sliced fold's 16-plane counters hold sums below 2^15.
     #[cfg(target_arch = "aarch64")]
     if challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
-        return fold_neon(values, challenges);
+        return fold_neon::<ROUTE>(values, challenges);
     }
     // The scheduled bit-sliced fold's 15-bit counters hold the total weight plus its padding.
     if let Some(out) = fold_scheduled(values, challenges) {
@@ -657,20 +674,29 @@ fn fold(values: &[B128], challenges: &[ShortChallenge]) -> Vec<RingElement648> {
 /// The NEON bit-sliced fold (`fold_bits::neon`): 128-lane blocks, negacyclic slot pairs,
 /// plain-op full adders, the elements written in place.
 #[cfg(target_arch = "aarch64")]
-fn fold_neon(values: &[B128], challenges: &[ShortChallenge]) -> Vec<RingElement648> {
-    use labinius::fold_bits as fb;
-    const _: () = assert!(COLUMN_LEN % fb::neon::LANES == 0 && fb::N == rq::N);
-    let cs: Vec<fb::Challenge> = challenges
-        .iter()
-        .map(|c| fb::Challenge {
-            positions: c.positions,
-            signs: c.signs,
-            weight: c.weight,
-        })
-        .collect();
-    // SAFETY: `B128` is `repr(transparent)` over `u128`.
-    let words = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u128, values.len()) };
-    fb::neon::fold(words, COLUMN_LEN, &cs, threads())
+fn fold_neon<const ROUTE: usize>(values: &[B128], challenges: &[ShortChallenge]) -> Vec<RingElement648> {
+    macro_rules! fold_route {
+        ($module:path) => {{
+            use $module as fb;
+            const _: () = assert!(COLUMN_LEN % fb::neon::LANES == 0 && fb::N == rq::N);
+            let cs: Vec<fb::Challenge> = challenges
+                .iter()
+                .map(|c| fb::Challenge {
+                    positions: c.positions,
+                    signs: c.signs,
+                    weight: c.weight,
+                })
+                .collect();
+            // SAFETY: `B128` is `repr(transparent)` over `u128`.
+            let words = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u128, values.len()) };
+            fb::neon::fold(words, COLUMN_LEN, &cs, threads())
+        }};
+    }
+    if ROUTE >= 2 {
+        fold_route!(labinius::fold_bits_sparse)
+    } else {
+        fold_route!(labinius::fold_bits)
+    }
 }
 
 /// The x86 track's scheduled bit-sliced fold (`fold_bits2`) on NEON, written straight into the
@@ -895,10 +921,10 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     (partials, rounds, coords, opened)
 }
 
-fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
+fn prove<const ROUTE: usize>(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
-    commit(values, modulus, &mut commitment);
+    commit::<ROUTE>(values, modulus, &mut commitment);
     labinius::par::pool();
     timer.lap("commit");
     // No output prefault here: the switch that follows runs on every core from its first
@@ -914,7 +940,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
-    let folded = FoldedWitness::of(fold(values, &challenges));
+    let folded = FoldedWitness::of(fold::<ROUTE>(values, &challenges));
     timer.lap("fold");
     ProofParts {
         modulus,
@@ -939,6 +965,17 @@ impl Timer {
 }
 
 fn main() {
+    match std::env::var(full_match::CHILD).ok().as_deref() {
+        Some("0") => child::<0>(),
+        Some("1") => child::<1>(),
+        Some("2") => child::<2>(),
+        Some("3") => child::<3>(),
+        Some(_) => panic!("invalid child route"),
+        None => full_match::compare(&std::env::args().collect::<Vec<_>>()),
+    }
+}
+
+fn child<const ROUTE: usize>() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -955,19 +992,37 @@ fn main() {
     };
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
+    let mut key_map = false;
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+        macro_rules! map_key {
+            ($module:path) => {{
+                use $module as sms;
+                sms::map_key(&SMS_DATA.0);
+                let _ = sms::BETWEEN.set(output.between());
+                sms::comparison_key_mapped()
+            }};
+        }
+        key_map = match ROUTE {
+            0 => map_key!(ntt::neon::sms),
+            1 => map_key!(ntt::neon::sms_forward),
+            2 => map_key!(ntt::neon::sms),
+            3 => map_key!(ntt::neon::sms_forward),
+            _ => unreachable!("unknown forward route"),
+        };
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
     // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
     timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    let proof = prove::<ROUTE>(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
+    let output_map = output.comparison_mapped();
+    let layout = SMS_META.0[0];
+    let sve = cfg!(target_feature = "sve");
+    eprintln!("fullmatch-child child={ROUTE} key_map={key_map} output_map={output_map} wire_map=false layout={layout} sve={sve}");
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));
@@ -1193,7 +1248,7 @@ mod tests {
             })
             .collect();
         let mut packed = vec![0u8; COLUMNS * rq::N * rq::coefficient_bytes(modulus)];
-        commit(&values, modulus, &mut packed);
+        commit::<0>(&values, modulus, &mut packed);
         let fast = unpack(&packed, modulus);
         let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
         for j in 0..2 {

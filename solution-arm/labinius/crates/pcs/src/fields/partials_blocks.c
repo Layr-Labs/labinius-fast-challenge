@@ -24,15 +24,6 @@ static inline __attribute__((always_inline)) void patterns(const uint8_t *p, uin
 void labinius_partials_blocks_v1(const uint8x16_t *tabs, const uint8_t *words, size_t stride,
                                  size_t base, size_t end, size_t blocks, uint8x16_t *sums) {
   uint8_t pats[8 * 128] __attribute__((aligned(64)));
-  // One base register per table, so each lookup is LDR q [base, offset] (GCC otherwise shares
-  // one base and adds every offset to it first), and the mask in one register.
-  const uint8_t *tb[8];
-  for (int x = 0; x < 8; x++) {
-    tb[x] = (const uint8_t *)tabs + 4096 * x;
-    __asm__("" : "+r"(tb[x]));
-  }
-  uint64_t mask = 0xff0;
-  __asm__("" : "+r"(mask));
   for (size_t q = 0; q < blocks; q++) {
     size_t ahead = q + 2, at = base;
     if (ahead >= blocks) { ahead -= blocks; at = base + 64; }
@@ -48,19 +39,9 @@ void labinius_partials_blocks_v1(const uint8x16_t *tabs, const uint8_t *words, s
       for (int x = 0; x < 8; x++) memcpy(&idx[x], pats + 128 * x + kb, 8);
 #pragma GCC unroll 8
       for (int kk = 0; kk < 8; kk++) {
-        // Byte offset of each lookup (pattern byte kk times 16) in one instruction: UBFIZ for the
-        // low byte, AND with a shifted operand for the others; left to itself GCC emits
-        // UBFX + ADD (shifted) + LDR, one more instruction per lookup.
-        uint64_t o[8];
-#pragma GCC unroll 8
-        for (int x = 0; x < 8; x++) {
-          if (kk == 0) __asm__("ubfiz %0, %1, 4, 8" : "=r"(o[x]) : "r"(idx[x]));
-          else __asm__("and %0, %1, %2, lsr %3" : "=r"(o[x]) : "r"(mask), "r"(idx[x]), "i"(8 * kk - 4));
-        }
-#define V(x) vld1q_u8(tb[x] + o[x])
-        uint8x16_t a = veor3q_u8(V(0), V(1), V(2)), b = veor3q_u8(V(3), V(4), V(5));
-        uint8x16_t c = veor3q_u8(sum[kb + kk], V(6), V(7));
-        sum[kb + kk] = veor3q_u8(c, a, b);
+#define V(x) tabs[256 * (x) + ((idx[x] >> (8 * kk)) & 255)]
+        uint8x16_t a = veor3q_u8(V(0), V(1), V(2)), b = veor3q_u8(V(3), V(4), V(5)), c = veorq_u8(V(6), V(7));
+        sum[kb + kk] = veorq_u8(sum[kb + kk], veorq_u8(veorq_u8(a, b), c));
 #undef V
       }
     }

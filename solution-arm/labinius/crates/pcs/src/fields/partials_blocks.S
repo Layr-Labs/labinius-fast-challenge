@@ -142,7 +142,8 @@ labinius_partials_blocks_v1:
 	ldr	x23, [x3, 248]
 	ubfiz x2, x23, 4, 8
 	ldr	q4, [x13, x2]
-	eor3	v5.16b, v5.16b, v6.16b, v4.16b
+	eor	v5.16b, v5.16b, v6.16b
+	eor	v5.16b, v5.16b, v4.16b
 	ldr	x10, [x3, 376]
 	ubfiz x2, x10, 4, 8
 	ldr	q4, [x14, x2]
@@ -152,8 +153,9 @@ labinius_partials_blocks_v1:
 	ldr	x7, [x3, 632]
 	ubfiz x2, x7, 4, 8
 	ldr	q6, [x16, x2]
-	eor3	v4.16b, v4.16b, v7.16b, v6.16b
-	ldp	q1, q0, [x1]
+	eor	v4.16b, v4.16b, v7.16b
+	eor	v4.16b, v4.16b, v6.16b
+	ldp	q26, q0, [x1]
 	add	x1, x1, 128
 	ldr	x4, [x3, 760]
 	ubfiz x2, x4, 4, 8
@@ -161,22 +163,23 @@ labinius_partials_blocks_v1:
 	ldr	x2, [x3, 888]
 	ubfiz x5, x2, 4, 8
 	ldr	q6, [x18, x5]
-	eor3	v1.16b, v1.16b, v7.16b, v6.16b
-	eor3	v1.16b, v1.16b, v5.16b, v4.16b
+	eor3	v26.16b, v26.16b, v7.16b, v6.16b
+	eor3	v26.16b, v26.16b, v5.16b, v4.16b
 	and x5, x0, x24, lsr 4
-	str	q1, [x1, -128]
 	ldr	q5, [x12, x5]
 	and x5, x0, x23, lsr 4
 	ldr	q1, [x13, x5]
 	and x5, x0, x10, lsr 4
 	ldr	q4, [x11, x30]
-	eor3	v4.16b, v4.16b, v5.16b, v1.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v4.16b, v4.16b, v1.16b
 	ldr	q1, [x14, x5]
 	and x5, x0, x8, lsr 4
 	ldr	q6, [x15, x5]
 	and x5, x0, x7, lsr 4
 	ldr	q5, [x16, x5]
-	eor3	v1.16b, v1.16b, v6.16b, v5.16b
+	eor	v1.16b, v1.16b, v6.16b
+	eor	v1.16b, v1.16b, v5.16b
 	and x5, x0, x4, lsr 4
 	ldr	q6, [x17, x5]
 	and x5, x0, x2, lsr 4
@@ -184,42 +187,45 @@ labinius_partials_blocks_v1:
 	eor3	v0.16b, v0.16b, v6.16b, v5.16b
 	eor3	v0.16b, v0.16b, v4.16b, v1.16b
 	and x5, x0, x24, lsr 12
-	str	q0, [x1, -112]
+	stp	q26, q0, [x1, -128]
 	ldr	q1, [x12, x5]
 	and x5, x0, x23, lsr 12
 	ldr	q0, [x13, x5]
 	and x5, x0, x10, lsr 12
 	ldr	q4, [x11, x27]
-	eor3	v4.16b, v4.16b, v1.16b, v0.16b
+	eor	v4.16b, v4.16b, v1.16b
+	eor	v4.16b, v4.16b, v0.16b
 	and x27, x0, x2, lsr 36
 	ldr	q1, [x14, x5]
 	and x5, x0, x8, lsr 12
 	ldr	q5, [x15, x5]
 	and x5, x0, x7, lsr 12
 	ldr	q0, [x16, x5]
-	eor3	v1.16b, v1.16b, v5.16b, v0.16b
+	eor	v1.16b, v1.16b, v5.16b
+	eor	v1.16b, v1.16b, v0.16b
 	and x5, x0, x4, lsr 12
-	ldr	q0, [x1, -96]
+	ldr	q26, [x1, -96]
 	ldr	q6, [x17, x5]
 	and x5, x0, x2, lsr 12
 	ldr	q5, [x18, x5]
-	eor3	v0.16b, v0.16b, v6.16b, v5.16b
-	eor3	v0.16b, v0.16b, v4.16b, v1.16b
+	eor3	v26.16b, v26.16b, v6.16b, v5.16b
+	eor3	v26.16b, v26.16b, v4.16b, v1.16b
 	and x5, x0, x26, lsr 20
-	str	q0, [x1, -96]
 	ldr	q4, [x11, x5]
 	and x5, x0, x24, lsr 20
 	ldr	q1, [x12, x5]
 	and x5, x0, x23, lsr 20
 	ldr	q0, [x13, x5]
-	eor3	v4.16b, v4.16b, v1.16b, v0.16b
+	eor	v4.16b, v4.16b, v1.16b
+	eor	v4.16b, v4.16b, v0.16b
 	and x5, x0, x10, lsr 20
 	ldr	q1, [x14, x5]
 	and x5, x0, x8, lsr 20
 	ldr	q5, [x15, x5]
 	and x5, x0, x7, lsr 20
 	ldr	q0, [x16, x5]
-	eor3	v1.16b, v1.16b, v5.16b, v0.16b
+	eor	v1.16b, v1.16b, v5.16b
+	eor	v1.16b, v1.16b, v0.16b
 	and x5, x0, x4, lsr 20
 	ldr	q0, [x1, -80]
 	ldr	q6, [x17, x5]
@@ -228,42 +234,45 @@ labinius_partials_blocks_v1:
 	eor3	v0.16b, v0.16b, v6.16b, v5.16b
 	eor3	v0.16b, v0.16b, v4.16b, v1.16b
 	and x5, x0, x26, lsr 28
-	str	q0, [x1, -80]
+	stp	q26, q0, [x1, -96]
 	ldr	q4, [x11, x5]
 	and x5, x0, x24, lsr 28
 	ldr	q1, [x12, x5]
 	and x5, x0, x23, lsr 28
 	ldr	q0, [x13, x5]
-	eor3	v4.16b, v4.16b, v1.16b, v0.16b
+	eor	v4.16b, v4.16b, v1.16b
+	eor	v4.16b, v4.16b, v0.16b
 	and x5, x0, x10, lsr 28
 	ldr	q1, [x14, x5]
 	and x5, x0, x8, lsr 28
 	ldr	q5, [x15, x5]
 	and x5, x0, x7, lsr 28
 	ldr	q0, [x16, x5]
-	eor3	v1.16b, v1.16b, v5.16b, v0.16b
+	eor	v1.16b, v1.16b, v5.16b
+	eor	v1.16b, v1.16b, v0.16b
 	and x5, x0, x4, lsr 28
-	ldr	q0, [x1, -64]
+	ldr	q26, [x1, -64]
 	ldr	q6, [x17, x5]
 	and x5, x0, x2, lsr 28
 	ldr	q5, [x18, x5]
-	eor3	v0.16b, v0.16b, v6.16b, v5.16b
-	eor3	v0.16b, v0.16b, v4.16b, v1.16b
+	eor3	v26.16b, v26.16b, v6.16b, v5.16b
+	eor3	v26.16b, v26.16b, v4.16b, v1.16b
 	and x5, x0, x26, lsr 36
-	str	q0, [x1, -64]
 	ldr	q4, [x11, x5]
 	and x5, x0, x24, lsr 36
 	ldr	q1, [x12, x5]
 	and x5, x0, x23, lsr 36
 	ldr	q0, [x13, x5]
-	eor3	v4.16b, v4.16b, v1.16b, v0.16b
+	eor	v4.16b, v4.16b, v1.16b
+	eor	v4.16b, v4.16b, v0.16b
 	and x5, x0, x10, lsr 36
 	ldr	q1, [x14, x5]
 	and x5, x0, x8, lsr 36
 	ldr	q5, [x15, x5]
 	and x5, x0, x7, lsr 36
 	ldr	q0, [x16, x5]
-	eor3	v1.16b, v1.16b, v5.16b, v0.16b
+	eor	v1.16b, v1.16b, v5.16b
+	eor	v1.16b, v1.16b, v0.16b
 	and x5, x0, x4, lsr 36
 	ldr	q0, [x1, -48]
 	ldr	q6, [x17, x5]
@@ -271,35 +280,37 @@ labinius_partials_blocks_v1:
 	ldr	q5, [x18, x27]
 	eor3	v0.16b, v0.16b, v6.16b, v5.16b
 	eor3	v0.16b, v0.16b, v4.16b, v1.16b
-	str	q0, [x1, -48]
+	stp	q26, q0, [x1, -64]
 	ldr	q5, [x11, x5]
 	and x5, x0, x24, lsr 44
 	ldr	q6, [x12, x5]
 	and x5, x0, x23, lsr 44
 	ldr	q4, [x13, x5]
-	eor3	v5.16b, v5.16b, v6.16b, v4.16b
+	eor	v5.16b, v5.16b, v6.16b
+	eor	v5.16b, v5.16b, v4.16b
 	and x5, x0, x10, lsr 44
 	ldr	q4, [x14, x5]
 	and x5, x0, x8, lsr 44
 	ldr	q7, [x15, x5]
 	and x5, x0, x7, lsr 44
 	ldr	q6, [x16, x5]
-	eor3	v4.16b, v4.16b, v7.16b, v6.16b
+	eor	v4.16b, v4.16b, v7.16b
+	eor	v4.16b, v4.16b, v6.16b
 	and x5, x0, x4, lsr 44
-	ldr	q1, [x1, -32]
+	ldr	q26, [x1, -32]
 	and x24, x0, x24, lsr 52
 	ldr	q7, [x17, x5]
 	and x5, x0, x2, lsr 44
 	ldr	q6, [x18, x5]
-	eor3	v1.16b, v1.16b, v7.16b, v6.16b
-	eor3	v1.16b, v1.16b, v5.16b, v4.16b
-	str	q1, [x1, -32]
+	eor3	v26.16b, v26.16b, v7.16b, v6.16b
+	eor3	v26.16b, v26.16b, v5.16b, v4.16b
 	ldr	q5, [x12, x24]
 	and x26, x0, x26, lsr 52
 	ldr	q4, [x11, x26]
 	and x23, x0, x23, lsr 52
 	ldr	q1, [x13, x23]
-	eor3	v4.16b, v4.16b, v5.16b, v1.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v4.16b, v4.16b, v1.16b
 	and x8, x0, x8, lsr 52
 	ldr	q6, [x15, x8]
 	and x7, x0, x7, lsr 52
@@ -308,13 +319,14 @@ labinius_partials_blocks_v1:
 	ldr	q0, [x1, -16]
 	and x4, x0, x4, lsr 52
 	ldr	q1, [x14, x10]
-	eor3	v1.16b, v1.16b, v6.16b, v5.16b
+	eor	v1.16b, v1.16b, v6.16b
+	eor	v1.16b, v1.16b, v5.16b
 	and x2, x0, x2, lsr 52
 	ldr	q6, [x17, x4]
 	ldr	q5, [x18, x2]
 	eor3	v0.16b, v0.16b, v6.16b, v5.16b
 	eor3	v0.16b, v0.16b, v4.16b, v1.16b
-	str	q0, [x1, -16]
+	stp	q26, q0, [x1, -32]
 	cmp	x1, x21
 	bne	.Lpbv1_6
 	ldp	x7, x30, [sp, 96]

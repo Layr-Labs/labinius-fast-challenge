@@ -12,6 +12,7 @@ mod hugealloc;
 mod output;
 use output::{Output, ProofParts};
 mod ntt;
+mod full_match;
 
 #[global_allocator]
 static ALLOCATOR: hugealloc::Allocator = hugealloc::Allocator;
@@ -377,7 +378,8 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
         let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
-            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
+            .expect("certified phase key layout");
+        assert!(matrix.certified && matrix.comparison_phase_active());
         sms::commit(values, &matrix, threads(), modulus, out);
         return;
     }
@@ -393,6 +395,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -849,28 +855,41 @@ impl Proof {
     }
 }
 
-fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
+fn switch_proof<const ROUTE: usize>(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
     #[cfg(target_arch = "aarch64")]
-    if let Some(prepared) = labinius::fields::lean::Prepared::new(values, hi) {
-        let partials = prepared.partials();
-        let value = partials.iter().zip(cf::eq_expand_b128(lo))
-            .fold(B128::ZERO, |a, (&v, e)| a + v * e);
-        t.absorb_b128(&[value]);
-        t.absorb_b128(&partials);
-        let batch = cf::eq_expand_f162(&t.sample_f162(b"switch-batch", 7));
-        let mut switch = labinius::fields::lean::Switch::new(values, prepared, &batch);
-        let mut rounds = Vec::with_capacity(LOG_PACKED);
-        let mut coords = Vec::with_capacity(LOG_PACKED);
-        for _ in 0..LOG_PACKED {
-            let msg = switch.msg();
-            t.absorb_f162(&msg);
-            let r = t.sample_f162(b"switch-round", 1)[0];
-            rounds.push(msg.map(|v| v.0));
-            coords.push(r);
-            switch.fold(r);
+    {
+        macro_rules! run_switch {
+            ($module:path) => {{
+                use $module as selected;
+                let prepared = selected::Prepared::new(values, hi).expect("full native switch input");
+                let partials = prepared.partials();
+                let value = partials.iter().zip(cf::eq_expand_b128(lo))
+                    .fold(B128::ZERO, |a, (&v, e)| a + v * e);
+                t.absorb_b128(&[value]);
+                t.absorb_b128(&partials);
+                let batch = cf::eq_expand_f162(&t.sample_f162(b"switch-batch", 7));
+                let mut switch = selected::Switch::new(values, prepared, &batch);
+                let mut rounds = Vec::with_capacity(LOG_PACKED);
+                let mut coords = Vec::with_capacity(LOG_PACKED);
+                for _ in 0..LOG_PACKED {
+                    let msg = switch.msg();
+                    t.absorb_f162(&msg);
+                    let r = t.sample_f162(b"switch-round", 1)[0];
+                    rounds.push(msg.map(|v| v.0));
+                    coords.push(r);
+                    switch.fold(r);
+                }
+                return (partials, rounds, coords, switch.final_eval());
+            }};
         }
-        return (partials, rounds, coords, switch.final_eval());
+        if ROUTE == 0 {
+            run_switch!(labinius::fields::lean);
+        } else {
+            run_switch!(labinius::fields::lean_paired);
+        }
     }
+    #[cfg(not(target_arch = "aarch64"))]
+    {
     let mut ws = cf::Workspace::new(LOG_PACKED, 1);
     let partials = ws.partial_evals(0, values, hi);
     let value = partials
@@ -893,9 +912,10 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     }
     let opened = switch.final_eval();
     (partials, rounds, coords, opened)
+    }
 }
 
-fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
+fn prove<const ROUTE: usize>(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> (ProofParts, u128, blake3::Hash) {
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
     commit(values, modulus, &mut commitment);
@@ -907,7 +927,9 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let mut t = transcript(seed, modulus, &commitment);
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
-    let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
+    let switch_start = std::time::Instant::now();
+    let (partials, rounds, coords, opened) = switch_proof::<ROUTE>(values, &lo, &hi, &mut t);
+    let switch_ns = switch_start.elapsed().as_nanos();
     t.absorb_f162(&[opened]);
     timer.lap("switch");
     let (p0, _) = split_point(&coords);
@@ -916,7 +938,18 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let challenges = folding_challenges(&mut t, &row);
     let folded = FoldedWitness::of(fold(values, &challenges));
     timer.lap("fold");
-    ProofParts {
+    let mut digest = blake3::Hasher::new();
+    for value in &partials { digest.update(&value.0.to_le_bytes()); }
+    for round in &rounds {
+        for value in round {
+            for limb in value { digest.update(&limb.to_le_bytes()); }
+        }
+    }
+    for value in coords.iter().chain(std::iter::once(&opened)) {
+        for limb in value.0 { digest.update(&limb.to_le_bytes()); }
+    }
+    let switch_digest = digest.finalize();
+    (ProofParts {
         modulus,
         commitment,
         partials: partials.iter().map(|v| v.0).collect(),
@@ -924,7 +957,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
         opened: opened.0,
         row: wire::pack_row_evaluation(&row),
         folded,
-    }
+    }, switch_ns, switch_digest)
 }
 
 /// Phase times on stderr, diagnostic only.
@@ -939,6 +972,15 @@ impl Timer {
 }
 
 fn main() {
+    match std::env::var(full_match::CHILD).ok().as_deref() {
+        Some("0") => child::<0>(),
+        Some("1") => child::<1>(),
+        Some(_) => panic!("invalid child route"),
+        None => full_match::compare(&std::env::args().collect::<Vec<_>>()),
+    }
+}
+
+fn child<const ROUTE: usize>() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -964,10 +1006,15 @@ fn main() {
     // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
     timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    let (proof, switch_ns, switch_digest) = prove::<ROUTE>(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
+    let key_map = ntt::neon::sms::comparison_key_mapped();
+    let output_map = output.comparison_mapped();
+    let layout = SMS_META.0[0];
+    let sve = cfg!(target_feature = "sve");
+    eprintln!("fullmatch-child child={ROUTE} key_map={key_map} output_map={output_map} layout={layout} sve={sve} switch_ns={switch_ns} switch_digest={switch_digest}");
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

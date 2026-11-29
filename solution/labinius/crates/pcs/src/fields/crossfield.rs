@@ -1308,41 +1308,45 @@ unsafe fn partials_row<const AHEAD: usize>(
         } else {
             core::ptr::null()
         };
-        for bank in 0..16/K {
-            let base = bank * K;
-            let mut a0 = [
-                acc_q[0][base], acc_q[0][base + 1], acc_q[0][base + 2], acc_q[0][base + 3],
-                acc_q[0][base + 4], acc_q[0][base + 5], acc_q[0][base + 6], acc_q[0][base + 7],
-            ];
-            let mut a1 = [
-                acc_q[1][base], acc_q[1][base + 1], acc_q[1][base + 2], acc_q[1][base + 3],
-                acc_q[1][base + 4], acc_q[1][base + 5], acc_q[1][base + 6], acc_q[1][base + 7],
-            ];
-            let mut g=0;
-            while g<groups {
-                if !next.is_null() {
-                    // Partition the same next-block hint sequence across the two banks.
-                    let count=16/K;
-                    for off in 0..2/count {
-                        let pg=bank*groups/count+g/count+off;
-                        let p=next.add(8*pg)as*const i8;
-                        _mm_prefetch::<_MM_HINT_T1>(p);_mm_prefetch::<_MM_HINT_T1>(p.add(64));
+        macro_rules! run_banks {
+            ($has_next:expr) => {{
+                for bank in 0..16/K {
+                    let base = bank * K;
+                    let mut a0 = [
+                        acc_q[0][base], acc_q[0][base + 1], acc_q[0][base + 2], acc_q[0][base + 3],
+                        acc_q[0][base + 4], acc_q[0][base + 5], acc_q[0][base + 6], acc_q[0][base + 7],
+                    ];
+                    let mut a1 = [
+                        acc_q[1][base], acc_q[1][base + 1], acc_q[1][base + 2], acc_q[1][base + 3],
+                        acc_q[1][base + 4], acc_q[1][base + 5], acc_q[1][base + 6], acc_q[1][base + 7],
+                    ];
+                    let mut g=0;
+                    while g<groups {
+                        if $has_next {
+                            let count=16/K;
+                            for off in 0..2/count {
+                                let pg=bank*groups/count+g/count+off;
+                                let p=next.add(8*pg)as*const i8;
+                                _mm_prefetch::<_MM_HINT_T1>(p);_mm_prefetch::<_MM_HINT_T1>(p.add(64));
+                            }
+                        }
+                        let x0=*xs.add(g);let x1=*xs.add(g+1);
+                        let m0=(aps.add(g)as*const i64).add(base);
+                        let m1=(aps.add(g+1)as*const i64).add(base);
+                        for k in 0..K {
+                            let b0=_mm512_set1_epi64(*m0.add(k));
+                            let b1=_mm512_set1_epi64(*m1.add(k));
+                            a0[k]=xor3(a0[k],affine(x0[0],b0),affine(x1[0],b1));
+                            a1[k]=xor3(a1[k],affine(x0[1],b0),affine(x1[1],b1));
+                        }
+                        g+=2;
                     }
+                    acc_q[0][base..base+K].copy_from_slice(&a0);
+                    acc_q[1][base..base+K].copy_from_slice(&a1);
                 }
-                let x0=*xs.add(g);let x1=*xs.add(g+1);
-                let m0=(aps.add(g)as*const i64).add(base);
-                let m1=(aps.add(g+1)as*const i64).add(base);
-                for k in 0..K {
-                    let b0=_mm512_set1_epi64(*m0.add(k));
-                    let b1=_mm512_set1_epi64(*m1.add(k));
-                    a0[k]=xor3(a0[k],affine(x0[0],b0),affine(x1[0],b1));
-                    a1[k]=xor3(a1[k],affine(x0[1],b0),affine(x1[1],b1));
-                }
-                g+=2;
-            }
-            acc_q[0][base..base+K].copy_from_slice(&a0);
-            acc_q[1][base..base+K].copy_from_slice(&a1);
+            }};
         }
+        if !next.is_null() { run_banks!(true); } else { run_banks!(false); }
     }
 }
 
@@ -1856,7 +1860,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 33;
+const MATERIALIZE_AHEAD: usize = 29;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {

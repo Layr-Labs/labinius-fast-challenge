@@ -18,3 +18,6 @@ pub mod sumcheck;
 
 #[cfg(target_arch = "aarch64")]
 pub mod lean;
+
+#[cfg(target_arch = "aarch64")]
+pub mod lean_linear;

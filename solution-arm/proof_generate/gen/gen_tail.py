@@ -19,7 +19,7 @@ multiplies by lanes 4..7 of `k`, so only one twiddle register is live next to th
 """
 import re
 import sys
-from sched import Ins, schedule, allocate
+from sched import Ins, schedule, schedule_v02, allocate
 import gen_pc
 
 
@@ -128,7 +128,15 @@ def pair_memory(asm, op, base):
     return [a for a in asm if a is not None]
 
 
-def node_asm(n, rel, K, B, width=6, ls=2, cap=31, reserve=1, omit6=False, omit5=0):
+def node_asm(n, rel, K, B, width=6, ls=2, cap=31, reserve=1, omit6=False, omit5=0, direct_v02=False):
+    if direct_v02:
+        guarded, low = build(n, rel, omit6=omit6, omit5=omit5)
+        prefer_d = 20 if omit5 else 0
+        a_needs_m = 2 if omit5 else True
+        seq, cyc = schedule_v02(guarded, width=width, ls=ls, budget=B, skew=K, cap=cap,
+                                m_bonus=20, prefer_d=prefer_d, a_needs_m=a_needs_m)
+        asm, live = allocate(seq, {'k': 15}, low)
+        return asm, cyc, live
     ins, low = build(n, rel)
     seq, cyc = schedule(ins, width=width, ls=ls, budget=B, skew=K, cap=cap, reserve=reserve)
     if omit5 or omit6:
@@ -181,7 +189,7 @@ def kinds():
     return order
 
 
-def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memory_pairs=None):
+def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memory_pairs=None, direct_v02=False):
     """One body per node reduction kind, called per node with the node's base pointers."""
     ks = kinds()
     out = []
@@ -193,7 +201,8 @@ def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memo
     for i, k in enumerate(ks):
         n = next(m for m in range(24) if gen_pc.kind(m) == k)
         asm, _, _ = node_asm(n, True, K, B, width=width, ls=ls, reserve=reserve,
-                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0)
+                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0,
+                              direct_v02=direct_v02)
         if memory_pairs == 'both':
             asm = pair_memory(asm, 'ldr', 'XPTR')
         if memory_pairs:

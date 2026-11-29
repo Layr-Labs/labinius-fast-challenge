@@ -1244,10 +1244,22 @@ unsafe fn r13(a: int16x8_t, k: int16x8_t) -> int16x8_t {
 /// butterfly, with three Barrett products instead of four.
 #[inline(always)]
 unsafe fn ib3(y0: int16x8_t, y1: int16x8_t, y2: int16x8_t, t: int16x8_t, k: int16x8_t) -> (int16x8_t, int16x8_t, int16x8_t) {
-    let a = r13(vaddq_s16(vaddq_s16(y0, y1), y2), k);
-    let e = mulc::<4, 5>(vsubq_s16(y1, y2), t, k);
-    let b = mulc::<0, 1>(vaddq_s16(vsubq_s16(y0, y2), e), t, k);
-    let c = mulc::<2, 3>(vsubq_s16(vsubq_s16(y0, y1), e), t, k);
+    let s = vaddq_s16(y1, y2);
+    let d = vsubq_s16(y1, y2);
+    let h = vqrdmulhq_laneq_s16::<5>(d, t);
+    let mut z = y2;
+    core::arch::asm!(
+        "mls {r:v}.8h, {d:v}.8h, {t:v}.h[4]",
+        "mla {r:v}.8h, {h:v}.8h, {k:v}.h[0]",
+        r = inout(vreg) z,
+        d = in(vreg) d, t = in(vreg_low16) t,
+        h = in(vreg) h, k = in(vreg_low16) k,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    let v = vsubq_s16(s, z);
+    let a = r13(vaddq_s16(y0, s), k);
+    let b = mulc::<0, 1>(vsubq_s16(y0, z), t, k);
+    let c = mulc::<2, 3>(vsubq_s16(y0, v), t, k);
     (a, b, c)
 }
 

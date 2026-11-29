@@ -426,7 +426,7 @@ const _: () = assert!(STREAMS == 7 && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 4;
+const PREFETCH_SLOTS: usize = 2;
 
 // Quarter-scaled witnesses and reciprocal public keys preserve every product.
 // The64-pair window retains the baseline's statistical accumulation strategy;
@@ -576,14 +576,14 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             if PREFETCH_SLOTS > 0 {
                 let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
                 let p2 = p.wrapping_add(N * STREAMS * LOCK * 4);
-                _mm_prefetch::<_MM_HINT_T1>(p);
-                _mm_prefetch::<_MM_HINT_T1>(p2);
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(192));
+                _mm_prefetch::<_MM_HINT_T0>(p);
+                _mm_prefetch::<_MM_HINT_T0>(p2);
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(192));
+                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(192));
             }
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
@@ -866,7 +866,7 @@ impl SmsWorker {
             acc: zeroed_slice(1),
             pend: zeroed_slice(1),
             total: zeroed_slice(1),
-            idx: zeroed_slice(16),
+            idx: zeroed_slice(19),
             w: zeroed_slice(6 * 16),
         }
     }
@@ -1207,7 +1207,7 @@ fn bench_mode() -> u32 {
 /// A batch counter on a cache line of its own.
 #[repr(align(128))]
 struct Progress(std::sync::atomic::AtomicUsize);
-const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(3000);
+const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(6000);
 /// Maximum lead (in pair batches) between two hyperthread siblings on one physical core.
 const PAIR_LEAD: usize = 2 * PP;
 /// Longest single `umwait` of a waiting sibling, in TSC cycles (a few microseconds): the wait
@@ -1499,7 +1499,8 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 if !coupled.load(Ordering::Relaxed) {
                     return;
                 }
-                if other.load(Ordering::Acquire) + PAIR_LEAD >= d {
+                let o = other.load(Ordering::Acquire);
+                if o + PAIR_LEAD >= d || o + 8 * PAIR_LEAD < d {
                     return;
                 }
                 // The partner's progress is on a line of its own: with WAITPKG this thread

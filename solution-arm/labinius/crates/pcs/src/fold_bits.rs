@@ -1099,28 +1099,28 @@ pub mod neon {
     /// Slot pairs; the odd slot of the last pair (243) is a dummy.
     const PAIRS: usize = SLOTS.div_ceil(2);
     /// Most columns per group: the groups split the columns as evenly as they can.
-    pub const GROUP: usize = 30;
+    pub const GROUP: usize = 31;
     /// Zero planes in front of the first column (plane 1 is column 0's leading guard).
     const GUARD: usize = 2;
     /// Planes per column: 128 and the trailing zero guard (the next column's leading guard).
     const STRIDE: usize = WORD_BITS + 1;
-    /// The first of the two zero planes and the two all-ones planes after the columns, which
-    /// the padding entries of a list's tail point at.
-    const PAD_ZERO: usize = GUARD + GROUP * STRIDE;
-    const PAD_ONES: usize = PAD_ZERO + 2;
-    /// The group's plane buffer.
-    const PLANES: usize = PAD_ONES + 2;
+    /// The zero and all-one pairs immediately after this group's columns.
+    fn pad_zero(columns: usize) -> usize { GUARD + columns * STRIDE }
+    const PLANES: usize = GUARD + GROUP * STRIDE + 4;
+    const OFFSET_PERIOD: usize = (u16::MAX as usize + 1) / 16;
+
     /// Entries of a subtree: lists run in subtrees of eight, the last one padded.
     const SUB: usize = 8;
     /// Counter bits kept in registers during a pair's pass.
     const LO: usize = 6;
     /// Counter bits above them, in memory: counts stay below `2^15`.
     const HI: usize = 9;
-    /// Planes added to every offset. This is the largest bias that keeps the padding offsets in
-    /// u16. Later columns can use every position; the first column only merges positions it fits.
+    /// Bias plus a leading halo so wrapped u16 byte offsets can address mirrored planes.
     const BIAS_PLANES: usize = 219;
-    const _: () = assert!(16 * (GUARD + (GROUP - 1) * STRIDE + BIAS_PLANES + WORD_BITS) <= u16::MAX as usize);
-    const _: () = assert!(16 * (BIAS_PLANES + PLANES) <= u16::MAX as usize);
+    const MIRROR_FROM: usize = OFFSET_PERIOD - BIAS_PLANES;
+    const _: () = assert!(PLANES <= OFFSET_PERIOD);
+    const _: () = assert!(GUARD + (GROUP - 2) * STRIDE + BIAS_PLANES + WORD_BITS < OFFSET_PERIOD);
+    const _: () = assert!(BIAS_PLANES + GUARD + (GROUP - 1) * STRIDE + 3 < OFFSET_PERIOD);
     const _: () = assert!(GUARD + BIAS_PLANES >= Q162);
 
     type V = uint8x16_t;
@@ -1254,7 +1254,7 @@ pub mod neon {
                     core::array::from_fn(|sign| {
                         let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
                         let full = lo + (hi - lo) / SUB * SUB;
-                        let pad = [PAD_ZERO, PAD_ONES][sign];
+                        let pad = pad_zero(cs.len()) + 2 * sign;
                         let pad = (16 * (BIAS_PLANES + pad) - 32 * i) as u16;
                         core::array::from_fn(|k| if full + k < hi { list[sign][full + k] } else { pad })
                     })
@@ -1308,9 +1308,7 @@ pub mod neon {
 
         fn width(h: usize) -> Workspace {
             unsafe {
-                let mut planes = vec![vdupq_n_u8(0); PLANES];
-                planes[PAD_ONES] = vdupq_n_u8(0xFF);
-                planes[PAD_ONES + 1] = vdupq_n_u8(0xFF);
+                let planes = vec![vdupq_n_u8(0); BIAS_PLANES + PLANES];
                 Workspace {
                     planes,
                     lo: vec![vdupq_n_u8(0); PAIRS * 2 * LO],
@@ -1937,7 +1935,8 @@ pub mod neon {
         ws.lo.fill(z);
         if ws.hi.len() < PAIRS * 2 * HIGH { ws.hi.resize(PAIRS * 2 * HIGH, z); }
         ws.hi[..PAIRS * 2 * HIGH].fill(z);
-        let planes = ws.planes.as_mut_ptr();
+        let halo = ws.planes.as_mut_ptr();
+        let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut claimed = None;
@@ -1953,7 +1952,15 @@ pub mod neon {
             if gi + 1 == groups.len() {
                 claimed = claim();
             }
-            let base = (planes as *const u8).wrapping_sub(16 * BIAS_PLANES);
+            let padding = planes.add(pad_zero(g.columns));
+            padding.write(z);
+            padding.add(1).write(z);
+            padding.add(2).write(vdupq_n_u8(0xFF));
+            padding.add(3).write(vdupq_n_u8(0xFF));
+            if g.columns == GROUP {
+                core::ptr::copy_nonoverlapping(planes.add(MIRROR_FROM), halo, PLANES - MIRROR_FROM);
+            }
+            let base = halo.cast::<u8>();
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
@@ -2227,7 +2234,7 @@ pub mod neon {
                         }
                         let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
                         let full = lo + (hi - lo) / SUB * SUB;
-                        let pad = (16 * (BIAS_PLANES + [PAD_ZERO, PAD_ONES][sign]) - 32 * i) as u16;
+                        let pad = (16 * (BIAS_PLANES + (pad_zero(group.columns) + 2 * sign)) - 32 * i) as u16;
                         for k in 0..SUB {
                             let e = if full + k < hi { group.list[sign][full + k] } else { pad };
                             assert_eq!(group.tail[i][sign][k], e, "tail of group {g} pair {i} sign {sign}");

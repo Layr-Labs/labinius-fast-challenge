@@ -52,6 +52,9 @@ pub struct Kernel {
     /// [`pass_tail`]'s level-6 pairs per level-3 node: those of its nine level-5 children
     /// `9 n + m` at `t6[n][m / 2]`, lanes `4 (m % 2)..`, the pairs of `d` laid out per node.
     t6: [[[i16; 8]; 5]; 24],
+    /// Two vectors of level-five twiddle pairs per group of nine output slots.
+    forward_diagonal: [[i16; 48]; 24],
+    forward_diagonal_fixed: [i16; 8],
     /// `round(2^31 / p)` for the reduction of the `i32` sums.
     v32: i32,
     /// Levels 0 to 2 and the level-3 twiddles of the binary transform as nibble tables
@@ -124,6 +127,26 @@ impl Kernel {
                 t6[n][m / 2][4 * (m % 2)..4 * (m % 2) + 4].copy_from_slice(&d[q / 2][4 * (q % 2)..4 * (q % 2) + 4]);
             }
         }
+        let mut forward_diagonal = [[0; 48]; 24];
+        let mut forward_diagonal_fixed = [0; 8];
+        if p == 9721 {
+            forward_diagonal_fixed[..2].copy_from_slice(&tw(1512));
+            forward_diagonal_fixed[2..4].copy_from_slice(&tw(216));
+            for (n, node) in forward_diagonal.iter_mut().enumerate() {
+                for m in 0..3 {
+                    let e = plan.exps[4][3 * n + m] as usize / 3;
+                    let mut out = 16 * m;
+                    for j in 0..3 {
+                        for k in usize::from(j == 0)..3 {
+                            let exponent = (e * k + (e / 3) * j + 432 * usize::from(j == 2)) % 1944;
+                            node[out..out + 2].copy_from_slice(&tw(exponent));
+                            out += 2;
+                        }
+                    }
+                    assert_eq!(out, 16 * (m + 1));
+                }
+            }
+        }
         let mut lut = [[[0i16; 16]; 6]; 4];
         for (n, tables) in lut.iter_mut().enumerate() {
             let tau = plan.root(plan.exps[1][n] as usize / 2);
@@ -160,6 +183,8 @@ impl Kernel {
             kc,
             kc_band,
             t6,
+            forward_diagonal,
+            forward_diagonal_fixed,
             v32: ((1u64 << 32) / p as u64).div_ceil(2) as i32,
             lut,
         }
@@ -832,6 +857,9 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 
 #[path = "ntt_neon_asm.rs"]
 mod asm;
+#[path = "ntt_neon_forward_diagonal.rs"]
+mod forward_diagonal;
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal};
 #[path = "ntt_neon_idx.rs"]
 mod idx;
 pub use idx::indices_asm;
@@ -1279,123 +1307,6 @@ unsafe fn ib3(y0: int16x8_t, y1: int16x8_t, y2: int16x8_t, t: int16x8_t, k: int1
     (a, b, c)
 }
 
-#[inline(always)]
-unsafe fn ib3_early<const RAW: bool, const GUARDS: u8>(y0: int16x8_t, y1: int16x8_t, y2: int16x8_t, t: int16x8_t, k: int16x8_t) -> (int16x8_t, int16x8_t, int16x8_t) {
-    let s = vaddq_s16(y1, y2);
-    let d = vsubq_s16(y1, y2);
-    let h = vqrdmulhq_laneq_s16::<5>(d, t);
-    let mut z = y2;
-    core::arch::asm!(
-        "mls {r:v}.8h, {d:v}.8h, {t:v}.h[4]",
-        "mla {r:v}.8h, {h:v}.8h, {k:v}.h[0]",
-        r = inout(vreg) z,
-        d = in(vreg) d, t = in(vreg_low16) t,
-        h = in(vreg) h, k = in(vreg_low16) k,
-        options(pure, nomem, nostack, preserves_flags),
-    );
-    let v = vsubq_s16(s, z);
-    let sum = early_add::<0>(y0, s, GUARDS);
-    let a = if RAW { sum } else { r13(sum, k) };
-    let b = mulc::<0, 1>(early_add::<1>(y0, z, GUARDS), t, k);
-    let c = mulc::<2, 3>(early_add::<2>(y0, v, GUARDS), t, k);
-    (a, b, c)
-}
-const EARLY_MASK: u8 = 3;
-#[inline(always)]
-unsafe fn early_add<const KIND: usize>(a: int16x8_t, b: int16x8_t, guards: u8) -> int16x8_t {
-    if guards & (1 << KIND) != 0 {
-        let r: int16x8_t;
-        if KIND == 0 {
-            core::arch::asm!("sqadd {r:v}.8h, {a:v}.8h, {b:v}.8h",
-                r = lateout(vreg) r, a = in(vreg) a, b = in(vreg) b,
-                options(nomem, nostack, preserves_flags));
-        } else {
-            core::arch::asm!("sqsub {r:v}.8h, {a:v}.8h, {b:v}.8h",
-                r = lateout(vreg) r, a = in(vreg) a, b = in(vreg) b,
-                options(nomem, nostack, preserves_flags));
-        }
-        r
-    } else if KIND == 0 {
-        vaddq_s16(a, b)
-    } else {
-        vsubq_s16(a, b)
-    }
-}
-
-#[inline(never)]
-unsafe fn early_stage<const MASK: u8>(
-    xs: [*mut int16x8_t; 2], input: [&[int16x8_t; N]; 2], r3: &[[i16; 8]], k: int16x8_t,
-) -> bool {
-    // Mode 9 centers only the middle group and does not use FPSR.
-    let guard = MASK != 0 && MASK != 9;
-    let saved: u64;
-    if guard {
-        core::arch::asm!("mrs {saved}, fpsr", "msr fpsr, xzr",
-            saved = out(reg) saved, options(nostack, preserves_flags));
-    } else {
-        saved = 0;
-    }
-    for m in 0..72 {
-        let at = 9 * m;
-        let mut v: [[int16x8_t; 9]; 2] =
-            core::array::from_fn(|h| core::array::from_fn(|j| *input[h].get_unchecked(at + j)));
-        macro_rules! l6 {
-            ($g:literal) => {{
-                let t = vld1q_s16(r3.get_unchecked(3 * m + $g).as_ptr());
-                for w in &mut v {
-                    let (a,b,c) = (w[3*$g],w[3*$g+1],w[3*$g+2]);
-                    let (a,b,c) = if (MASK & (1 << $g)) != 0 || (MASK == 9 && $g == 1) {
-                        ib3_early::<true,0>(a,b,c,t,k)
-                    } else {
-                        ib3(a,b,c,t,k)
-                    };
-                    let a = if MASK == 9 && $g == 1 {
-                        let q = vqdmulhq_laneq_s16::<6>(a,k);
-                        vmlsq_laneq_s16::<0>(a, vrshrq_n_s16::<12>(q), k)
-                    } else {
-                        a
-                    };
-                    (w[3*$g],w[3*$g+1],w[3*$g+2]) = (a,b,c);
-                }
-            }};
-        }
-        l6!(0);
-        l6!(1);
-        l6!(2);
-        let t = vld1q_s16(r3.get_unchecked(216 + m).as_ptr());
-        macro_rules! l5 {
-            ($j:literal) => {{
-                for w in &mut v {
-                    let (a,b,c) = (w[$j],w[$j+3],w[$j+6]);
-                    (w[$j],w[$j+3],w[$j+6]) = if $j == 0 && guard {
-                        if MASK.count_ones() == 1 {
-                            ib3_early::<false,1>(a,b,c,t,k)
-                        } else {
-                            ib3_early::<false,7>(a,b,c,t,k)
-                        }
-                    } else {
-                        ib3(a,b,c,t,k)
-                    };
-                }
-            }};
-        }
-        l5!(0);
-        l5!(1);
-        l5!(2);
-        for (h,w) in v.iter().enumerate() {
-            core::ptr::copy_nonoverlapping(w.as_ptr(),xs[h].add(at),9);
-        }
-    }
-    if !guard {
-        return false;
-    }
-    let status: u64;
-    core::arch::asm!("mrs {status}, fpsr", "msr fpsr, {saved}",
-        saved = in(reg) saved, status = out(reg) status, options(nostack, preserves_flags));
-    status & (1 << 27) != 0
-}
-
-
 /// The radix-2 step: `a = y0 + y1` (cheaply reduced), `b = tau^-1 (y0 - y1)`: twice the inverse.
 #[inline(always)]
 unsafe fn ib2(y0: int16x8_t, y1: int16x8_t, t: int16x8_t, k: int16x8_t) -> (int16x8_t, int16x8_t) {
@@ -1551,7 +1462,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
 ) {
-    inverse_lazy_io2_blocks::<DIGIT>(x, false, None, input, |h, j, w, _| {
+    inverse_lazy_io2_blocks::<DIGIT>(x, false, input, |h, j, w, _| {
         for (i, value) in w.into_iter().enumerate() {
             output(h, j + 81 * i, value);
         }
@@ -1564,7 +1475,6 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
 pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     x: [&mut [int16x8_t; N]; 2],
     phase: bool,
-    early: Option<[&[int16x8_t; N]; 2]>,
     mut input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, [int16x8_t; 8], *mut int16x8_t),
 ) {
@@ -1574,12 +1484,6 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     let (r3, r2) = (&inv.r3[..], &inv.r2[..]);
     let [x0, x1] = x;
     let xs: [*mut int16x8_t; 2] = [x0.as_mut_ptr(), x1.as_mut_ptr()];
-    if let Some(narrowed) = early {
-        let clipped = early_stage::<EARLY_MASK>(xs, narrowed, r3, k);
-        if clipped {
-            early_stage::<0>(xs, narrowed, r3, k);
-        }
-    } else {
     // levels 6 and 5, per level-4 node m (slots 9 m..9 m + 9)
     for m in 0..72 {
         let base = 9 * m;
@@ -1601,7 +1505,6 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
                 *xs[h].add(base + i) = y;
             }
         }
-    }
     }
     // level 4, per level-3 node n (27 slots): (j, j + 9, j + 18)
     for n in 0..24 {

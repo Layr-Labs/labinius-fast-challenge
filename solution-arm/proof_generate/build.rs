@@ -17,7 +17,7 @@ const RING_ELEMENTS: usize = 4096;
 
 fn main() {
     let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-    for f in ["build.rs", "src/ntt.rs", "src/ntt_neon.rs", "src/ntt_hybrid.rs", "src/ntt_sms.rs", "src/sms_lattice4.rs", "src/sms_lattice4_encode.rs", "src/sms_key_shape.rs", "src/sms_zero.rs", "src/sms_gap.rs", "src/sms_scan487.S", "src/ntt_neon_weighted_tables.rs", "src/rq.rs"] {
+    for f in ["build.rs", "src/ntt.rs", "src/ntt_neon.rs", "src/ntt_neon_forward_diagonal.rs", "src/ntt_hybrid.rs", "src/ntt_sms.rs", "src/sms_lattice4.rs", "src/sms_lattice4_encode.rs", "src/sms_key_shape.rs", "src/sms_zero.rs", "src/sms_gap.rs", "src/sms_scan487.S", "src/ntt_neon_weighted_tables.rs", "src/rq.rs"] {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
@@ -25,9 +25,21 @@ fn main() {
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
-    let [data, means, mu, meta, digits, mean_int, mean_side, phases] = sms_images();
+    let (stock, diagonal) = sms_image_pairs();
+    if !stock[0].is_empty() {
+        assert!(matches!((stock[3].as_slice(), diagonal[3].as_slice()), ([1], [5]) | ([2], [6])));
+        assert_eq!(stock[0].len(), diagonal[0].len());
+        assert_ne!(stock[0], diagonal[0]);
+        for i in [1, 2, 4, 5, 6, 7] {
+            assert_eq!(stock[i], diagonal[i], "shared SMS image {i}");
+        }
+    }
+    let [data, means, mu, meta, digits, mean_int, mean_side, phases] = stock;
+    let [diagonal_data, _, _, diagonal_meta, _, _, _, _] = diagonal;
     for (name, bytes) in [
         ("sms-data.bin", data),
+        ("sms-data-diagonal.bin", diagonal_data),
+        ("sms-meta-diagonal.bin", diagonal_meta),
         ("sms-means.bin", means),
         ("sms-mu.bin", mu),
         ("sms-meta.bin", meta),
@@ -41,7 +53,7 @@ fn main() {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn sms_images() -> [Vec<u8>; 8] {
+fn sms_image_pairs() -> ([Vec<u8>; 8], [Vec<u8>; 8]) {
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         return Default::default();
     }
@@ -50,11 +62,11 @@ fn sms_images() -> [Vec<u8>; 8] {
     println!("cargo:warning=SMS C104 hex certificate active: {}", m.certified);
     let use_phase = env::var("CARGO_CFG_TARGET_FEATURE")
         .is_ok_and(|features| features.split(',').any(|f| f == "sve"));
-    m.images(use_phase)
+    (m.images(use_phase, false), m.images(use_phase, true))
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn sms_images() -> [Vec<u8>; 8] {
+fn sms_image_pairs() -> ([Vec<u8>; 8], [Vec<u8>; 8]) {
     Default::default()
 }
 

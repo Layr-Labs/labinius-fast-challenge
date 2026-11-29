@@ -12,6 +12,7 @@ mod hugealloc;
 mod output;
 use output::{Output, ProofParts};
 mod ntt;
+mod full_match;
 
 #[global_allocator]
 static ALLOCATOR: hugealloc::Allocator = hugealloc::Allocator;
@@ -58,6 +59,17 @@ image!(SMS_DATA, "sms-data.bin");
 image!(SMS_MEANS, "sms-means.bin");
 image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");
+image!(SMS_DIAGONAL_DATA, "sms-data-diagonal.bin");
+image!(SMS_DIAGONAL_META, "sms-meta-diagonal.bin");
+
+#[cfg(target_arch = "aarch64")]
+fn comparison_key(route: usize) -> (&'static [u8], &'static [u8]) {
+    match route {
+        0 => (&SMS_DATA.0, &SMS_META.0),
+        1 => (&SMS_DIAGONAL_DATA.0, &SMS_DIAGONAL_META.0),
+        _ => unreachable!(),
+    }
+}
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_SIDE, "sms-side.bin");
@@ -372,12 +384,20 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+#[cfg(test)]
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
+    commit_route(values, modulus, out, 0);
+}
+
+fn commit_route(values: &[B128], modulus: u128, out: &mut [u8], route: usize) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
-            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
+        let (data, meta) = comparison_key(route);
+        let matrix = unsafe { sms::SmsMatrix::from_images(data, &SMS_MEANS.0, &SMS_MU.0, meta, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+            .expect("certified route-specific SMS image");
+        assert!(matrix.certified && matrix.comparison_phase_active());
+        assert_eq!(matrix.comparison_gauged(), route == 1);
         sms::commit(values, &matrix, threads(), modulus, out);
         return;
     }
@@ -393,6 +413,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -895,10 +919,12 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     (partials, rounds, coords, opened)
 }
 
-fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
+fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output, route: usize) -> (ProofParts, u128) {
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
-    commit(values, modulus, &mut commitment);
+    let start = std::time::Instant::now();
+    commit_route(values, modulus, &mut commitment, route);
+    let commit_ns = start.elapsed().as_nanos();
     labinius::par::pool();
     timer.lap("commit");
     // No output prefault here: the switch that follows runs on every core from its first
@@ -916,7 +942,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let challenges = folding_challenges(&mut t, &row);
     let folded = FoldedWitness::of(fold(values, &challenges));
     timer.lap("fold");
-    ProofParts {
+    (ProofParts {
         modulus,
         commitment,
         partials: partials.iter().map(|v| v.0).collect(),
@@ -924,7 +950,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
         opened: opened.0,
         row: wire::pack_row_evaluation(&row),
         folded,
-    }
+    }, commit_ns)
 }
 
 /// Phase times on stderr, diagnostic only.
@@ -939,6 +965,15 @@ impl Timer {
 }
 
 fn main() {
+    match std::env::var(full_match::CHILD).ok().as_deref() {
+        Some("0") => child(0),
+        Some("1") => child(1),
+        Some(_) => panic!("invalid child route"),
+        None => full_match::compare(&std::env::args().collect::<Vec<_>>()),
+    }
+}
+
+fn child(route: usize) {
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -956,7 +991,7 @@ fn main() {
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
+        ntt::neon::sms::map_key(comparison_key(route).0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
@@ -964,10 +999,16 @@ fn main() {
     // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
     timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    let (proof, commit_ns) = prove(&seed, modulus, &values, &mut timer, &output, route);
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
+    let key_map = ntt::neon::sms::comparison_key_mapped();
+    let output_map = output.comparison_mapped();
+    let layout = comparison_key(route).1[0];
+    let sve = cfg!(target_feature = "sve");
+    let inverse = full_match::INVERSES[route];
+    eprintln!("fullmatch-child child={route} key_map={key_map} output_map={output_map} layout={layout} sve={sve} commit_ns={commit_ns} inverse={inverse}");
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));
@@ -1080,7 +1121,7 @@ mod tests {
             let built = sms::matrix(RING_ELEMENTS, 8);
             let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
                 .expect("the build embeds the SMS images");
-            let images = built.images(SMS_META.0 == [2]);
+            let images = built.images(matches!(SMS_META.0, [2] | [6]), matches!(SMS_META.0, [5] | [6]));
             assert!(images[0].as_slice() == &SMS_DATA.0 && images[7].as_slice() == &SMS_PHASE.0);
             assert!(built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
             assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.mean_side == embedded.mean_side);

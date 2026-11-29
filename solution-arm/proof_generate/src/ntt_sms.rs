@@ -68,6 +68,7 @@ pub struct SmsMatrix {
     pub mean_residues: std::borrow::Cow<'static, [i16]>,
     /// Present only for the certified image whose digit rows carry -65536.
     phase: Option<&'static [i16]>,
+    gauged: bool,
     /// `sum_{d, c} W_d mean_{d,c} mod M`, by coefficient.
     pub mu: std::borrow::Cow<'static, [u32]>,
     /// The digit rows in the coefficient domain, `digits[(m DIGITS + d) N + coefficient]`
@@ -102,6 +103,8 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// anonymous huge pages for this (eight threads, about 1.3 ms before the commit could start).
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
 
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
@@ -184,6 +187,9 @@ fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
 pub static BETWEEN: std::sync::OnceLock<Box<dyn Fn(usize, usize) + Send + Sync>> = std::sync::OnceLock::new();
 
 impl SmsMatrix {
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
+    pub fn comparison_gauged(&self) -> bool { self.gauged }
+
     /// The matrix from build-time images of [`matrix`]`(elements)`: `data`, `mean_residues`
     /// (i16) and `mu` (u32), little-endian, and `meta` = margin and column failure bound (f64).
     /// All images must come from one call to `images` in the build script.
@@ -196,26 +202,35 @@ impl SmsMatrix {
         let digits = view::<i8>(digits, elements * DIGITS * N)?;
         let mean_int = view::<i32>(mean_int, chunks * DIGITS * N)?;
         let mean_side = view::<zero::MeanSide>(mean_side, chunks * DIGITS)?;
-        let (certified, phase) = match meta {
-            [0] if phases.is_empty() => (false, None),
-            [1] if phases.is_empty() && elements == crate::RING_ELEMENTS => (true, None),
-            [2] if elements == crate::RING_ELEMENTS => (true, Some(view::<i16>(phases, chunks * DIGITS * N)?)),
+        let (certified, gauged, phase) = match meta {
+            [0] if phases.is_empty() => (false, false, None),
+            [1] if phases.is_empty() && elements == crate::RING_ELEMENTS => (true, false, None),
+            [5] if phases.is_empty() && elements == crate::RING_ELEMENTS => (true, true, None),
+            [2] | [6] if elements == crate::RING_ELEMENTS => (true, meta == [6], Some(view::<i16>(phases, chunks * DIGITS * N)?)),
             _ => return None,
         };
         use std::borrow::Cow::Borrowed;
-        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), phase, certified })
+        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), phase, gauged, certified })
     }
 
     /// The images [`SmsMatrix::from_images`] reads. The phase image retains the
     /// original means and scales only the transformed digit rows after compensation.
-    pub fn images(&self, use_phase: bool) -> [Vec<u8>; 8] {
+    pub fn images(&self, use_phase: bool, gauge: bool) -> [Vec<u8>; 8] {
         let use_phase = use_phase && self.certified;
+        let gauge = gauge && self.certified && self.elements == crate::RING_ELEMENTS;
         let data = self.data.iter().enumerate().flat_map(|(i, &v)| {
-            if use_phase && i / LOCK % ROWS != 0 {
-                centered(-65536 * i64::from(v), P1).to_le_bytes()
-            } else {
-                v.to_le_bytes()
+            let row_slot = i / LOCK;
+            let slot = (row_slot / ROWS) % N;
+            let mut word = i64::from(v);
+            if use_phase && row_slot % ROWS != 0 {
+                word *= -65536;
             }
+            // The means and base seed already include the original forward bias.
+            // Only the transformed key rows need the reciprocal diagonal.
+            if gauge && slot % 9 >= 6 {
+                word *= 5389;
+            }
+            if word == i64::from(v) { v.to_le_bytes() } else { centered(word, P1).to_le_bytes() }
         }).collect();
         let phase = if use_phase {
             self.mean_residues[..self.mean_residues.len() - N].iter()
@@ -227,7 +242,7 @@ impl SmsMatrix {
             data,
             self.mean_residues.iter().flat_map(|v| v.to_le_bytes()).collect(),
             self.mu.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            vec![if use_phase { 2 } else { u8::from(self.certified) }],
+            vec![if gauge { 5 + u8::from(use_phase) } else if use_phase { 2 } else { u8::from(self.certified) }],
             self.digits.iter().map(|&v| v as u8).collect(),
             self.mean_int.iter().flat_map(|v| v.to_le_bytes()).collect(),
             self.mean_side.iter().flatten().flatten().flat_map(|v| v.to_le_bytes()).collect(),
@@ -381,7 +396,7 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
     });
     compensate_forward(&data, &mut mean_residues);
     use std::borrow::Cow::Owned;
-    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), phase: None, certified }
+    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), phase: None, gauged: false, certified }
 }
 
 /// Correct only the prime-domain means and seed for the affine lookup.
@@ -947,7 +962,7 @@ unsafe fn chunk_row2(
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
     let [y0, y1] = y;
-    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
+    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(),
         |h, s| *narrowed[h].get_unchecked(s),
         |_, j, vals, dst| {
             // The inverse has already loaded these eight slots. Other j use disjoint slots.
@@ -1107,6 +1122,11 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
         17 => { guarded_tail_once(sc, x, kern); }
+        18 => {
+            if pass_tail_guarded_diagonal(sc, x, kern) & (1 << 27) != 0 {
+                replay_tail_diagonal(sc, x, kern);
+            }
+        }
         _ => pass_tail_band_exact(sc, x, kern),
     }
 }
@@ -1127,6 +1147,12 @@ unsafe fn guarded_tail_once(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &
 #[inline(never)]
 unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
     pass_tail_band_exact(sc, x, kern);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
+    pass_tail_band_exact_diagonal(sc, x, kern);
 }
 
 #[inline(never)]
@@ -1368,12 +1394,17 @@ unsafe fn seed_base(acc: &mut [int64x2_t], seed: &[i64; N]) {
 
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
-    commit_v::<17>(values, a, workers, q, out, true)
+    if a.gauged {
+        commit_v::<18>(values, a, workers, q, out, true)
+    } else {
+        commit_v::<17>(values, a, workers, q, out, true)
+    }
 }
 
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] between batch pairs.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
     let columns = values.len() / len;

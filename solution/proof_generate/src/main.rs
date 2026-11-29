@@ -246,6 +246,19 @@ mod huge {
         }
     }
 
+    /// Fault this thread's initial 2 MB carving chunk early (idle time before commit).
+    pub fn warm_carve() {
+        let (_, end) = CARVE.get();
+        if end != 0 {
+            return;
+        }
+        let chunk = unsafe { fresh_chunk() };
+        if chunk != 0 {
+            unsafe { core::ptr::write_volatile(chunk as *mut u8, 0) };
+            CARVE.set((chunk, chunk + HUGE));
+        }
+    }
+
     /// A fresh (zero, untouched) 2 MB chunk: the next of the reserved range, or a mapping
     /// of its own once that is used up (or was never reserved); 0 on failure.
     unsafe fn fresh_chunk() -> usize {
@@ -1145,11 +1158,12 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out_addr = out.as_mut_ptr() as usize;
     let placement = labinius::par::CorePlacement::for_logical(runs.len());
+    let taken: Vec<std::sync::atomic::AtomicBool> = (0..runs.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
     let p = sms::P as u64;
     let inv = sms::inv_tail();
-    labinius::par::pool().run(runs.len(), |r| {
-        let _affinity = placement.as_ref().and_then(|p| p.pin(r));
-        let mut residues = vec![0i16; 32 * N];
+    labinius::par::pool().run(runs.len(), |_| {
+        let _affinity = placement.as_ref().and_then(|p| p.pin(p.claim(&taken)));
+        let mut residues = [0i16; 32 * N];
         loop {
             let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if blk >= blocks {
@@ -1531,6 +1545,7 @@ unsafe fn encode_into(parts: &ProofParts, layout: &ProofLayout, out: *mut u8) {
 struct Output {
     state: std::sync::Arc<OutputState>,
     job: &'static labinius::par::IdleJob,
+    bg: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
     populate: std::sync::OnceLock<&'static labinius::par::IdleJob>,
 }
 
@@ -1661,15 +1676,23 @@ impl Output {
         // up to the commitment's end, which the commitment's lift writes in place (it used to
         // fill a separate buffer of its own that the encoding then copied into the file).
         let worker_state = state.clone();
-        let job = labinius::par::pool().idle(4, move |i| match i {
-            0 => worker_state.chunk(0),
-            1 => labinius::challenge::warm(),
-            2 => labinius::par::warm_topology(),
-            _ => worker_state.populate_commitment(),
+        let bg = std::thread::spawn(move || {
+            worker_state.chunk(0);
+            worker_state.populate_commitment();
+            labinius::challenge::warm();
+        });
+        let warm_workers = threads().saturating_sub(1);
+        let job = labinius::par::pool().idle(1 + warm_workers, move |i| match i {
+            0 => labinius::par::warm_topology(),
+            _ => {
+                #[cfg(target_os = "linux")]
+                huge::warm_carve();
+            }
         });
         Output {
             state,
             job,
+            bg: std::sync::Mutex::new(Some(bg)),
             populate: std::sync::OnceLock::new(),
         }
     }
@@ -1678,6 +1701,9 @@ impl Output {
     /// (stopped if it is not), when it has the expected length.
     fn commitment_into(&self, bytes: usize) -> Option<CommitmentData> {
         labinius::par::pool().quiesce(self.job);
+        if let Some(h) = self.bg.lock().unwrap().take() {
+            let _ = h.join();
+        }
         if bytes != self.state.layout.commitment_bytes {
             return None;
         }
@@ -1708,7 +1734,8 @@ impl Output {
         let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
-                for k in 1..=chunks {
+                let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
+                for k in first_k..=chunks {
                     worker_state.chunk(k);
                 }
                 labinius::fold::prewarm(COLUMNS, workers);

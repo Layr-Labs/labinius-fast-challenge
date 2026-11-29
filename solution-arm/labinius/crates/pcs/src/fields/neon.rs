@@ -177,10 +177,11 @@ pub(super) fn poly_from_eq_rows(eqs: &[&[B128]], tabs: &[ByteTables], w: [&mut [
             for (eq, tab) in eqs.iter().zip(tabs) {
                 let x = eq.get_unchecked(j).0;
                 let (l, t) = (tab.lo.as_ptr(), tab.top.as_ptr());
-                for b in 0..16 {
-                    let s = 256 * b + ((x >> (8 * b)) & 0xff) as usize;
-                    lo = veorq_u64(lo, vld1q_u64(l.add(s) as *const u64));
-                    top ^= *t.add(s);
+                for b in (0..16).step_by(2) {
+                    let s0 = 256 * b + ((x >> (8 * b)) & 0xff) as usize;
+                    let s1 = 256 * (b + 1) + ((x >> (8 * (b + 1))) & 0xff) as usize;
+                    lo = veor3q_u64(lo, vld1q_u64(l.add(s0) as *const u64), vld1q_u64(l.add(s1) as *const u64));
+                    top ^= *t.add(s0) ^ *t.add(s1);
                 }
             }
             *w0.get_unchecked_mut(j) = vgetq_lane_u64::<0>(lo);
@@ -713,14 +714,25 @@ impl ByteTables {
         unsafe {
             let mut lo = vdupq_n_u64(0);
             let mut top = 0u64;
-            for b in 0..16 {
-                let s = 256 * b + ((x.0 >> (8 * b)) & 255) as usize;
-                lo = veorq_u64(lo, vld1q_u64(self.lo.as_ptr().add(s) as *const u64));
-                top ^= *self.top.get_unchecked(s);
+            // Two lookups per EOR3: half the vector XORs (the switch rounds run on every core).
+            for b in (0..16).step_by(2) {
+                let s0 = 256 * b + ((x.0 >> (8 * b)) & 255) as usize;
+                let s1 = 256 * (b + 1) + ((x.0 >> (8 * (b + 1))) & 255) as usize;
+                lo = veor3q_u64(lo, vld1q_u64(self.lo.as_ptr().add(s0) as *const u64), vld1q_u64(self.lo.as_ptr().add(s1) as *const u64));
+                top ^= *self.top.get_unchecked(s0) ^ *self.top.get_unchecked(s1);
             }
             F162([vgetq_lane_u64::<0>(lo), vgetq_lane_u64::<1>(lo), top])
         }
     }
+}
+
+/// `v` as a whole register. The PMULLs read one lane each, so LLVM otherwise loads every
+/// broadcast weight as its two lanes (`LDR d`, and `ADD` + `LD1R` for lane 1): three
+/// instructions per weight where one `LDR q` does.
+#[inline(always)]
+unsafe fn whole(mut v: uint64x2_t) -> uint64x2_t {
+    core::arch::asm!("/* {0:v} */", inout(vreg) v, options(pure, nomem, nostack, preserves_flags));
+    v
 }
 
 /// `acc += w * (two words p)`, unreduced (limb product 2 is always zero: B128 has two limbs).
@@ -762,6 +774,8 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                 let mut a = if group == 0 { [[z; 6]; 2] } else { scratch[i] };
                 let mut b = if group == 0 { [[z; 6]; 2] } else { scratch[i + 1] };
                 for (g, w) in ws.iter().enumerate() {
+                    let w: [uint64x2_t; 6] = core::array::from_fn(|j| whole(w[j]));
+                    let w = &w;
                     let q = 8 * group + g;
                     let row = words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64;
                     if i + 2 * 8 + 2 <= pairs {

@@ -181,9 +181,25 @@ def guard_status(body):
     assert body.endswith("    );\n}\n")
     return body[:-2] + "    status\n}\n"
 
+def apply_guarded_order(body):
+    # Frozen node bodies from the fused epsilon dependency schedule.
+    order_path = os.path.join(os.path.dirname(__file__), "guarded_tail_order.txt")
+    with open(order_path) as order:
+        nodes = order.read().strip().split("\n\n")
+    assert len(nodes) == 2
+    for label, lines in zip((20, 21), nodes):
+        tag = f'        "{label}:",\n'
+        start = body.index(tag) + len(tag)
+        end = body.index('        "ret",', start)
+        for token, operand in zip("XYCD", "xyct"):
+            lines = lines.replace(f"{token}PTR", f"{{{operand}}}")
+        body = body[:start] + "".join(f'        "{line}",\n' for line in lines.splitlines()) + body[end:]
+    return body
+
+
 # Keep j=0 and guard the two other level-5 first inputs in each 9-slot group.
 # Node 10 already omits all nine level-5 reductions.
 l5_mask = lambda n: 0 if n == 10 else 0b110110110
 # Loads unpaired, stores paired: measured 0.1 ms faster per commit than pairing both on Neoverse V2.
-out += "\n" + guard_status(pass_quarter_tail("pass_tail_guarded", lambda n: True, l5_mask, memory_pairs="str"))
+out += "\n" + guard_status(apply_guarded_order(pass_quarter_tail("pass_tail_guarded", lambda n: True, l5_mask, memory_pairs="str")))
 open(os.path.join(os.path.dirname(__file__), '..', 'src', 'ntt_neon_asm.rs'), 'w', newline='').write(out.replace('\n', '\r\n'))

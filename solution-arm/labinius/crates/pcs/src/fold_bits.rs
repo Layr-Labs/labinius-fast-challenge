@@ -1397,7 +1397,7 @@ pub mod neon {
             }
             for i in [0, 2, 4, 6] {
                 let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
             for (i, &x) in a.iter().enumerate() {
@@ -1438,7 +1438,7 @@ pub mod neon {
             }
             for i in [0, 2, 4, 6] {
                 let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
             // Register `i`, byte `k`, bit `j`: bit `8k + i` of word `8g + j`.

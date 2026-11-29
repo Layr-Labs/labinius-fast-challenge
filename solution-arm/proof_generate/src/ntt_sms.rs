@@ -103,6 +103,8 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
 
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
+
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
 pub fn map_key(image: &'static [u8]) {
@@ -240,6 +242,8 @@ impl SmsMatrix {
         &self.mean_residues[(c * DIGITS + d) * N..][..N]
     }
 
+    #[inline]
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
     #[inline]
     fn phase_residues(&self, c: usize, d: usize) -> Option<&[i16]> {
         self.phase.map(|p| &p[(c * DIGITS + d) * N..][..N])
@@ -1106,7 +1110,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         1 => pass_tail(sc, x, kern),
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
-        17 => { guarded_tail_once(sc, x, kern); }
+        17 | 18 | 19 => { guarded_tail_once::<V>(sc, x, kern); }
         _ => pass_tail_calls_c(sc, x, kern),
     }
 }
@@ -1114,8 +1118,13 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
 // The guarded body only reads sc. Consume the captured QC before this transform
 // overwrites sc or either sink reads x.
 #[inline(always)]
-unsafe fn guarded_tail_once(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) -> bool {
-    let status = pass_tail_guarded(sc, x, kern);
+unsafe fn guarded_tail_once<const V: u8>(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) -> bool {
+    let status = match V {
+        17 => pass_tail_guarded(sc, x, kern),
+        18 => pass_tail_guarded_c(sc, x, kern),
+        19 => pass_tail_guarded_b(sc, x, kern),
+        _ => unreachable!(),
+    };
     let clipped = status & (1 << 27) != 0;
     if clipped {
         replay_tail(sc, x, kern);

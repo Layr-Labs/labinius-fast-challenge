@@ -1397,7 +1397,7 @@ pub mod neon {
             }
             for i in [0, 2, 4, 6] {
                 let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
             for (i, &x) in a.iter().enumerate() {
@@ -1438,7 +1438,7 @@ pub mod neon {
             }
             for i in [0, 2, 4, 6] {
                 let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
             // Register `i`, byte `k`, bit `j`: bit `8k + i` of word `8g + j`.
@@ -2157,12 +2157,453 @@ pub mod neon {
         next
     }
 
+
+    /// Plane-index variant of [`pass`]: entries in `pos`/`neg`/`tail` are `u16` plane indices
+    /// (range 0..65535 -> up to 507 columns per group, zero u16 wraparound, zero halo mirror!).
+    /// When `LSL4 == false`, computes byte offset once per pair via `((w << 4) & 0xFFFF0)` /
+    /// `((w >> shift) & 0xFFFF0)` so both `be` and `bo` loads stay 1-uOp unscaled `ldr q`.
+    /// When `LSL4 == true`, indexes `*const V` directly (`ldr q, [be, o, lsl #4]`).
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_plane<const HIGH: usize, const LSL4: bool>(
+        be: *const u8,
+        pos: *const u16,
+        pos8: usize,
+        neg: *const u16,
+        neg8: usize,
+        tail: &[[u16; SUB]; 2],
+        lo: *mut V,
+        hi: *mut V,
+    ) {
+        let bo = be.add(16);
+        let z = vdupq_n_u8(0);
+        let ones = vdupq_n_u8(0xFF);
+        let mut s0: [V; LO] = core::array::from_fn(|b| *lo.add(b));
+        let mut s1: [V; LO] = core::array::from_fn(|b| *lo.add(LO + b));
+        let (mut r0, mut r1) = (z, z);
+        let mut h0 = [z; HB];
+        let mut h1 = [z; HB];
+        let mut hn = 0usize;
+        let (mut w0, mut w1) = (z, z);
+        let mut t: *const u16;
+        macro_rules! add_h {
+            ($c0:expr, $c1:expr) => {{
+                let (mut c0, mut c1) = ($c0, $c1);
+                for b in 0..HB - 1 {
+                    let u0 = vandq_u8(h0[b], c0);
+                    h0[b] = veorq_u8(h0[b], c0);
+                    let u1 = vandq_u8(h1[b], c1);
+                    h1[b] = veorq_u8(h1[b], c1);
+                    (c0, c1) = (u0, u1);
+                }
+                h0[HB - 1] = veorq_u8(h0[HB - 1], c0);
+                h1[HB - 1] = veorq_u8(h1[HB - 1], c1);
+            }};
+        }
+        macro_rules! two {
+            ($off:expr, $neg:literal) => {{
+                let w = (t.add($off & !3) as *const u64).read_unaligned();
+                let (a0, a1, b0, b1) = if LSL4 {
+                    let o0 = (w >> (16 * ($off % 4))) as u16 as usize;
+                    let o1 = (w >> (16 * ($off % 4 + 1))) as u16 as usize;
+                    (*(be as *const V).add(o0), *(bo as *const V).add(o0),
+                     *(be as *const V).add(o1), *(bo as *const V).add(o1))
+                } else {
+                    let (o0, o1) = if $off % 4 == 0 {
+                        (((w << 4) & 0xFFFF0) as usize, ((w >> 12) & 0xFFFF0) as usize)
+                    } else {
+                        (((w >> 28) & 0xFFFF0) as usize, ((w >> 44) & 0xFFFF0) as usize)
+                    };
+                    (vld1q_u8(be.add(o0)), vld1q_u8(bo.add(o0)),
+                     vld1q_u8(be.add(o1)), vld1q_u8(bo.add(o1)))
+                };
+                if ($off / 2) % 2 == 0 {
+                    (fa(&mut s0[0], a0, b0), fa(&mut s1[0], a1, b1))
+                } else {
+                    (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1))
+                }
+            }};
+        }
+        macro_rules! level {
+            ($bit:literal, $lower:ident, $off:expr, $neg:literal) => {{
+                let (x0, x1) = $lower!($off, $neg);
+                let (y0, y1) = $lower!($off + (1 << $bit), $neg);
+                (fa3(&mut s0[$bit], x0, y0), fa3(&mut s1[$bit], x1, y1))
+            }};
+        }
+        macro_rules! four { ($off:expr, $neg:literal) => { level!(1, two, $off, $neg) }; }
+        macro_rules! eight { ($off:expr, $neg:literal) => { level!(2, four, $off, $neg) }; }
+        macro_rules! fix { ($c:expr, $neg:literal) => { if $neg { vmvnq_u8($c) } else { $c } }; }
+        macro_rules! half5 {
+            ($e0:expr, $e1:expr, $neg:literal) => {{
+                let (e0, e1) = ($e0, $e1);
+                let (c0, c1) = if $neg {
+                    (vbicq_u8(e0, s0[5]), vbicq_u8(e1, s1[5]))
+                } else {
+                    (vandq_u8(e0, s0[5]), vandq_u8(e1, s1[5]))
+                };
+                s0[5] = veorq_u8(s0[5], e0);
+                s1[5] = veorq_u8(s1[5], e1);
+                add_h!(c0, c1);
+            }};
+        }
+        macro_rules! entries {
+            ($list:expr, $n8:expr, $tail:expr, $neg:literal, $merge:literal) => {{
+                let none = if $neg { ones } else { z };
+                let (mut p30, mut p31) = (none, none);
+                let (mut p40, mut p41) = (none, none);
+                t = $list;
+                macro_rules! tree32 {
+                    () => {{
+                        let (a0, a1) = eight!(0, $neg);
+                        let (b0, b1) = eight!(SUB, $neg);
+                        let d0 = fa3(&mut s0[3], a0, b0);
+                        let d1 = fa3(&mut s1[3], a1, b1);
+                        let (a0, a1) = eight!(2 * SUB, $neg);
+                        let (b0, b1) = eight!(3 * SUB, $neg);
+                        let f0 = fa3(&mut s0[3], a0, b0);
+                        let f1 = fa3(&mut s1[3], a1, b1);
+                        let e = (fa3(&mut s0[4], d0, f0), fa3(&mut s1[4], d1, f1));
+                        t = t.add(4 * SUB);
+                        e
+                    }};
+                }
+                macro_rules! need_h {
+                    () => {{
+                        if hn == H_MAX {
+                            flush::<HIGH>(hi, &h0);
+                            flush::<HIGH>(hi.add(HIGH), &h1);
+                            h0 = [z; HB];
+                            h1 = [z; HB];
+                            hn = 0;
+                        }
+                    }};
+                }
+                for _ in 0..$n8 / 8 {
+                    let (x0, x1) = tree32!();
+                    let (y0, y1) = tree32!();
+                    let c0 = fa3(&mut s0[5], x0, y0);
+                    let c1 = fa3(&mut s1[5], x1, y1);
+                    need_h!();
+                    add_h!(fix!(c0, $neg), fix!(c1, $neg));
+                    hn += 1;
+                }
+                if ($n8 / 4) % 2 == 1 {
+                    let (e0, e1) = tree32!();
+                    need_h!();
+                    half5!(fix!(e0, $neg), fix!(e1, $neg), $neg);
+                    hn += 1;
+                }
+                let left = $n8 % 4;
+                if left != 0 {
+                    (p30, p31) = eight!(0, $neg);
+                    t = t.add(SUB);
+                    if left != 1 {
+                        let (c0, c1) = eight!(0, $neg);
+                        t = t.add(SUB);
+                        p40 = fa3(&mut s0[3], p30, c0);
+                        p41 = fa3(&mut s1[3], p31, c1);
+                        (p30, p31) = (none, none);
+                        if left != 2 {
+                            (p30, p31) = eight!(0, $neg);
+                        }
+                    }
+                }
+                t = $tail.as_ptr();
+                let (c0, c1) = if $merge {
+                    let (x0, x1) = four!(0, $neg);
+                    let (u0, u1) = two!(4, $neg);
+                    let w = (t.add(4) as *const u64).read_unaligned();
+                    let (a0, a1) = if LSL4 {
+                        let o = (w >> 32) as u16 as usize;
+                        (*(be as *const V).add(o), *(bo as *const V).add(o))
+                    } else {
+                        let o = ((w >> 28) & 0xFFFF0) as usize;
+                        (vld1q_u8(be.add(o)), vld1q_u8(bo.add(o)))
+                    };
+                    let (v0, v1) = (fa(&mut s0[0], a0, r0), fa(&mut s1[0], a1, r1));
+                    let (y0, y1) = (fa3(&mut s0[1], u0, v0), fa3(&mut s1[1], u1, v1));
+                    (fa3(&mut s0[2], x0, y0), fa3(&mut s1[2], x1, y1))
+                } else {
+                    eight!(0, $neg)
+                };
+                let d0 = fa3(&mut s0[3], p30, c0);
+                let d1 = fa3(&mut s1[3], p31, c1);
+                let e0 = fa3(&mut s0[4], p40, d0);
+                let e1 = fa3(&mut s1[4], p41, d1);
+                if $merge {
+                    let (x0, x1) = (vmvnq_u8(w0), vmvnq_u8(w1));
+                    let c0 = fa3(&mut s0[5], e0, x0);
+                    let c1 = fa3(&mut s1[5], e1, x1);
+                    need_h!();
+                    add_h!(fix!(c0, $neg), fix!(c1, $neg));
+                    hn += 1;
+                } else {
+                    (w0, w1) = (e0, e1);
+                }
+            }};
+        }
+        entries!(pos, pos8, tail[0], false, false);
+        for b in 0..LO {
+            s0[b] = vmvnq_u8(s0[b]);
+            s1[b] = vmvnq_u8(s1[b]);
+        }
+        (r0, r1) = (vmvnq_u8(r0), vmvnq_u8(r1));
+        entries!(neg, neg8, tail[1], true, true);
+        for b in 0..LO {
+            s0[b] = vmvnq_u8(s0[b]);
+            s1[b] = vmvnq_u8(s1[b]);
+        }
+        debug_assert!(hn <= H_MAX);
+        flush::<HIGH>(hi, &h0);
+        flush::<HIGH>(hi.add(HIGH), &h1);
+        for b in 0..LO {
+            *lo.add(b) = s0[b];
+            *lo.add(LO + b) = s1[b];
+        }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fold_block_large<const HIGH: usize, const WIDTH: i32, const BIAS: usize, const LSL4: bool>(
+        words: *const u128,
+        column_words: usize,
+        groups: &[&Group],
+        bias: &[i32; SLOTS + 1],
+        checkpoints: &[Checkpoint],
+        bounded: bool,
+        block: usize,
+        ws: &mut Workspace,
+        out: *mut RingElement,
+    ) -> bool {
+        let z = vdupq_n_u8(0);
+        ws.lo.fill(z);
+        if ws.hi.len() < PAIRS * 2 * HIGH { ws.hi.resize(PAIRS * 2 * HIGH, z); }
+        ws.hi[..PAIRS * 2 * HIGH].fill(z);
+        let halo = ws.planes.as_mut_ptr();
+        let planes = halo.add(BIAS);
+        let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
+        let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let mut failed = z;
+        let mut check_at = 0;
+        for (gi, g) in groups.iter().enumerate() {
+            if g.columns > 0 {
+                pf_slice_l2strm(src(g.first, block));
+                for jl in 0..g.columns {
+                    let dst = planes.add(GUARD + jl * STRIDE);
+                    if jl + 1 < g.columns {
+                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                    } else {
+                        slice(src(g.first + jl, block), dst, tmp);
+                    }
+                }
+            }
+            let padding = planes.add(pad_zero(g.columns));
+            padding.write(z);
+            padding.add(1).write(z);
+            padding.add(2).write(vdupq_n_u8(0xFF));
+            padding.add(3).write(vdupq_n_u8(0xFF));
+            let base = halo.cast::<u8>();
+            for i in 0..PAIRS {
+                let w = *g.win.get_unchecked(i);
+                let be = base.wrapping_add(32 * i);
+                pass_plane::<HIGH, LSL4>(
+                    be,
+                    g.list[0].as_ptr().add(w[0] as usize),
+                    (w[1] - w[0]) as usize / SUB,
+                    g.list[1].as_ptr().add(w[2] as usize),
+                    (w[3] - w[2]) as usize / SUB,
+                    g.tail.get_unchecked(i),
+                    lo.add(2 * LO * i),
+                    hi.add(2 * HIGH * i),
+                );
+            }
+            if HIGH != HI && checkpoints[check_at].group == gi + 1 {
+                failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
+                check_at += 1;
+            }
+        }
+        if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
+        if bounded {
+            let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
+            fold_finish_two::<HIGH>(lo, hi, bias, lower, out);
+            return true;
+        }
+        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 16]);
+        for s in 0..SLOTS {
+            let (i, odd) = (s / 2, s % 2);
+            let l = lo.add(2 * LO * i + LO * odd);
+            let h = hi.add(2 * HIGH * i + HIGH * odd);
+            let p: [V; 16] = core::array::from_fn(|b| {
+                if b < LO { *l.add(b) } else if b < LO + HIGH { *h.add(b - LO) } else { z }
+            });
+            let values = &mut ws.counts[s];
+            *values = unslice(p);
+            if HIGH != HI {
+                let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
+                let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+                for x in values { *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask)); }
+            }
+        }
+        for e in 0..BLOCK_ELEMENTS {
+            core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
+        }
+        let mut overflow = vdupq_n_s16(0);
+        for s in 0..Q162 {
+            let below = s < 81;
+            let t = if below { s + 162 } else { s + 81 };
+            let bs = vdupq_n_s16(bias[s] as i16);
+            let bt = vdupq_n_s16(bias[t] as i16);
+            let (cs, ct) = (&ws.counts[s], &ws.counts[t]);
+            for r in 0..16 {
+                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
+                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
+                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
+                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
+                let d0 = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s);
+                let d1 = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s);
+                vst1_s16(d0, vget_low_s16(v));
+                vst1_s16(d1, vget_high_s16(v));
+            }
+        }
+        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "fold overflow");
+        true
+    }
+
+    fn fold_large_group<const G: usize, const STEP: usize, const LSL4: bool>(
+        words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize,
+    ) -> Vec<RingElement> {
+        use std::sync::OnceLock;
+        const BIAS: usize = 241;
+        const {
+            assert!(GUARD + BIAS >= 81 + Q162);
+            assert!(GUARD + (G - 1) * STRIDE + BIAS + WORD_BITS <= u16::MAX as usize);
+            assert!(BIAS + GUARD + G * STRIDE + 4 <= u16::MAX as usize);
+        };
+        let g_count = challenges.len().div_ceil(G);
+        let g_first = |g: usize| g * challenges.len() / g_count;
+        let elements = column_words / 4;
+        let blocks = column_words / LANES;
+        let built: Vec<OnceLock<Group>> = (0..g_count).map(|_| OnceLock::new()).collect();
+        let workers = threads.clamp(1, blocks.max(1));
+        let pool = crate::par::pool();
+        pool.run(g_count, |g| {
+            let first = g_first(g);
+            let cs = &challenges[first..g_first(g + 1)];
+            let mut start = [[0u16; KEYS + 1]; 2];
+            let mut paired = [(0, 0); G];
+            for (jl, c) in cs.iter().enumerate() {
+                paired[jl] = lag81_pairs(c, GUARD + jl * STRIDE + BIAS);
+            }
+            let each = |f: &mut dyn FnMut(usize, usize, u16)| {
+                for (jl, c) in cs.iter().enumerate() {
+                    let col = (GUARD + jl * STRIDE + BIAS) as i32;
+                    let (moved, removed) = paired[jl];
+                    for t in 0..c.weight {
+                        if (removed >> t) & 1 == 1 { continue; }
+                        let moved = (moved >> t) & 1 == 1;
+                        let p = c.positions[t] as usize + usize::from(moved) * Q162;
+                        let negative = ((c.signs >> t) & 1 == 1) ^ (p % 2 == 1) ^ moved;
+                        let m = p as i32;
+                        f(negative as usize, (m + KEY0) as usize, (col - m) as u16);
+                        if p + WORD_BITS > SLOTS {
+                            let m = m - SLOTS as i32;
+                            f(!negative as usize, (m + KEY0) as usize, (col - m) as u16);
+                        }
+                    }
+                }
+            };
+            each(&mut |sign, key, _| start[sign][key + 1] += 1);
+            for st in start.iter_mut() {
+                for k in 0..KEYS { st[k + 1] += st[k]; }
+            }
+            let mut at = start;
+            let mut list = [vec![0u16; start[0][KEYS] as usize], vec![0u16; start[1][KEYS] as usize]];
+            each(&mut |sign, key, off| {
+                list[sign][at[sign][key] as usize] = off;
+                at[sign][key] += 1;
+            });
+            let win: Vec<[u16; 4]> = (0..PAIRS).map(|i| {
+                let lo = 2 * i;
+                let hi = (2 * i + 1 + KEY0 as usize + 1).min(KEYS);
+                [start[0][lo], start[0][hi], start[1][lo], start[1][hi]]
+            }).collect();
+            let tail = win.iter().enumerate().map(|(i, w)| {
+                core::array::from_fn(|sign| {
+                    let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
+                    let full = lo + (hi - lo) / SUB * SUB;
+                    let pad = pad_zero(cs.len()) + 2 * sign;
+                    let pad = (BIAS + pad - 2 * i) as u16;
+                    core::array::from_fn(|k| if full + k < hi { list[sign][full + k] } else { pad })
+                })
+            }).collect();
+            let leaves = (0..SLOTS).map(|s| {
+                let edge = if s % 2 == 0 { s as i32 + 1 } else { s as i32 - 128 };
+                let at = (edge + KEY0) as usize;
+                let guard = |sign: usize| if at < KEYS { start[sign][at + 1] - start[sign][at] } else { 0 };
+                let [p0,p1,n0,n1] = win[s / 2];
+                [p1-p0-guard(0), n1-n0-guard(1), guard(1)]
+            }).collect();
+            let _ = built[g].set(Group { first, columns: cs.len(), leaves, list, win, tail });
+        });
+        let groups: Vec<&Group> = built.iter().map(|g| g.get().expect("group")).collect();
+        let (bias, bounded) = schedule_bounds(&groups);
+        let plan = if threads == 8 && blocks == 128 && challenges.len() == 1024 {
+            plan::<5, 16, STEP>(&groups).or_else(|| plan::<5, 16, 1>(&groups))
+        } else { None };
+        let checkpoints = plan.as_deref();
+        let mut out: Vec<RingElement> = Vec::with_capacity(elements);
+        let out_addr = out.as_mut_ptr() as usize;
+        let words_addr = words.as_ptr() as usize;
+        let (groups, bias) = (&groups, &bias);
+        let planes_len = BIAS + GUARD + G * STRIDE + 4;
+        pool.run(workers, |w| {
+            let z = unsafe { vdupq_n_u8(0) };
+            let mut ws = Workspace {
+                planes: vec![z; planes_len],
+                lo: vec![z; PAIRS * 2 * LO],
+                hi: vec![z; PAIRS * 2 * if checkpoints.is_some() { 5 } else { HI }],
+                tmp: vec![z; WORD_BITS],
+                counts: Vec::new(),
+            };
+            let start = w * blocks / workers;
+            let end = (w + 1) * blocks / workers;
+            for b in start..end {
+                unsafe {
+                    let wp = words_addr as *const u128;
+                    let outp = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
+                    if let Some(cps) = checkpoints {
+                        let ok = fold_block_large::<5, 16, BIAS, LSL4>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp);
+                        if !ok {
+                            let ok2 = fold_block_large::<HI, 1, BIAS, LSL4>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                            debug_assert!(ok2);
+                        }
+                    } else {
+                        let ok = fold_block_large::<HI, 1, BIAS, LSL4>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                        debug_assert!(ok);
+                    }
+                }
+            }
+        });
+        unsafe { out.set_len(elements) };
+        out
+    }
+
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
         assert!(fits(challenges), "the counters would overflow");
+        match std::env::var("LABINIUS_DIAG_FOLD").ok().as_deref() {
+            Some("g48") => return fold_large_group::<48, 1, false>(words, column_words, challenges, threads),
+            Some("g48s2") => return fold_large_group::<48, 2, false>(words, column_words, challenges, threads),
+            Some("g64") => return fold_large_group::<64, 1, false>(words, column_words, challenges, threads),
+            Some("g64l4") => return fold_large_group::<64, 1, true>(words, column_words, challenges, threads),
+            Some("g74") => return fold_large_group::<74, 1, false>(words, column_words, challenges, threads),
+            Some("g86") => return fold_large_group::<86, 1, false>(words, column_words, challenges, threads),
+            _ => {}
+        }
         let elements = column_words / 4;
         let blocks = column_words / LANES;
         let ngroups = groups(challenges.len());

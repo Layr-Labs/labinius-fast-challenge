@@ -919,8 +919,8 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 }
 
 /// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
-/// [`PF_T`] ahead (in-process A/B on the grader, diagnostic 422a97c9: about 0.5 ms per commitment).
-const PF_L1: usize = 4;
+/// [`PF_T`] ahead; 1 transform (~4,000 cyc) keeps `wt` hot in 64 KiB L1D without `xs` writeback eviction.
+const PF_L1: usize = 1;
 
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
@@ -1333,6 +1333,9 @@ unsafe fn forward_batch_diagonal_full(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 {
+        prefetch_words_l1_s64(wt, e, 0);
+    }
     for i in 0..count {
         if i + PF_L1 < count {
             prefetch_words_l1_s64(wt, e, i + PF_L1);
@@ -1354,6 +1357,117 @@ unsafe fn forward_batch_diagonal_full(
     }
 }
 
+
+#[inline(always)]
+unsafe fn prefetch_words_s64_strm(ptrs: &[*const u8; LANES], e: usize, t: usize) {
+    let off = (e + 4 * (t / 4)) * 64;
+    let q = 2 * (t % 4);
+    for l in 0..2 {
+        let p = ptrs[q + l].wrapping_add(off);
+        core::arch::asm!(
+            "prfm pldl2strm, [{p}]",
+            "prfm pldl2strm, [{p}, #64]",
+            "prfm pldl2strm, [{p}, #128]",
+            "prfm pldl2strm, [{p}, #192]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn replay_batch_diagonal_full(
+    wt: &[*const u8; LANES],
+    e: usize,
+    start: usize,
+    end: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in start..end {
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_full_cfg<const L1: usize, const L2: usize, const L2_STRM: bool, const SLI7: bool, const QC_STEP: usize>(
+    wt: &[*const u8; LANES],
+    next_wt: &[*const u8; LANES],
+    e: usize,
+    count: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if L1 > 0 && count > 0 {
+        for pre in 0..L1.min(count) {
+            prefetch_words_l1_s64(wt, e, pre);
+        }
+    }
+    let mut sub_start = 0usize;
+    for i in 0..count {
+        if L1 > 0 && i + L1 < count {
+            prefetch_words_l1_s64(wt, e, i + L1);
+        }
+        let ahead = i + L2;
+        if ahead < count {
+            if L2_STRM { prefetch_words_s64_strm(wt, e, ahead); } else { prefetch_words_s64(wt, e, ahead); }
+        } else {
+            if L2_STRM { prefetch_words_s64_strm(next_wt, next_e, ahead - count); } else { prefetch_words_s64(next_wt, next_e, ahead - count); }
+        }
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        if SLI7 {
+            super::idx::indices_contiguous_sli7_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        } else {
+            indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        }
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        if QC_STEP > 1 {
+            super::pass_tail_guarded_diagonal_nofpsr_inline(sc, x, kern);
+            if i + 1 - sub_start == QC_STEP || i + 1 == count {
+                let status: u64;
+                core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+                if status & (1 << 27) != 0 {
+                    replay_batch_diagonal_full(wt, e, sub_start, i + 1, nib, xs, sc, kern);
+                }
+                sub_start = i + 1;
+            }
+        } else if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
+fn diag_commit_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LABINIUS_DIAG_COMMIT").ok().as_deref() {
+        Some("bqc4") => 1,
+        Some("bqc8_sli7") => 2,
+        Some("pft4") => 3,
+        Some("pft8_strm") => 4,
+        Some("combo") => 5,
+        _ => 0,
+    })
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_batch_diagonal(
@@ -1370,6 +1484,9 @@ unsafe fn forward_batch_diagonal(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 {
+        prefetch_words_l1(wt, e, 0);
+    }
     for i in 0..count {
         if i + PF_L1 < count {
             prefetch_words_l1(wt, e, i + PF_L1);
@@ -1433,7 +1550,14 @@ unsafe fn sums_k<const V: u8>(
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    match diag_commit_mode() {
+                        1 => forward_batch_diagonal_full_cfg::<1, 16, false, false, 4>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        2 => forward_batch_diagonal_full_cfg::<1, 16, false, true,  8>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        3 => forward_batch_diagonal_full_cfg::<1, 4,  false, false, 1>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        4 => forward_batch_diagonal_full_cfg::<1, 8,  true,  false, 1>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        5 => forward_batch_diagonal_full_cfg::<1, 8,  false, true,  1>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        _ => forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                    }
                 } else {
                     forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }
@@ -1702,6 +1826,9 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
             }
         }
     });
+    if std::env::var("LABINIUS_DIAG_FSLAB").ok().as_deref() == Some("1") {
+        std::mem::forget(slab);
+    }
 }
 
 #[cfg(test)]

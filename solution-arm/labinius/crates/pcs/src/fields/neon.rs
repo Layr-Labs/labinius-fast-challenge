@@ -381,6 +381,63 @@ impl LiftedEq {
         let tail = (2 * n < a.len()).then(|| a[2 * n]);
         Self { pairs, tail }
     }
+
+    /// Parallel fused `eq_table(ps)` + Karatsuba pair expansion directly into `LiftedPair`s,
+    /// eliminating the intermediate `393 KiB` `eq` buffer and single-threaded `655 KiB` fill.
+    pub fn from_point_par(ps: &[F162]) -> Self {
+        fn eq_doubling_local(ps: &[F162]) -> Vec<F162> {
+            let mut t = vec![F162::ZERO; 1 << ps.len()];
+            t[0] = F162::ONE;
+            let mut n = 1;
+            for &p in ps {
+                let (lo, hi) = t[..2 * n].split_at_mut(n);
+                for (x, y) in lo.iter_mut().zip(hi.iter_mut()) {
+                    let xp = *x * p;
+                    *y = xp;
+                    *x += xp;
+                }
+                n *= 2;
+            }
+            t
+        }
+        if ps.len() < 8 {
+            return Self::new(&eq_doubling_local(ps));
+        }
+        let h = ps.len() / 2;
+        let low = eq_doubling_local(&ps[..h]);
+        let high = eq_doubling_local(&ps[h..]);
+        let total_pairs = 1usize << (ps.len() - 1);
+        let mut pairs: Vec<LiftedPair> = Vec::with_capacity(total_pairs);
+        let pairs_addr = pairs.as_mut_ptr() as usize;
+        let mask = (1usize << h) - 1;
+        let (low, high) = (&low, &high);
+        let pieces = crate::par::threads().max(1) * 2;
+        let per = total_pairs.div_ceil(pieces);
+        crate::par::pool().run(pieces, |c| {
+            let start = c * per;
+            let end = (start + per).min(total_pairs);
+            if start >= end { return; }
+            unsafe {
+                let out = (pairs_addr as *mut LiftedPair).add(start);
+                for idx in 0..(end - start) {
+                    let i = start + idx;
+                    let b0 = 2 * i;
+                    let hi = *high.get_unchecked(b0 >> h);
+                    let e0 = (*low.get_unchecked(b0 & mask) * hi).0;
+                    let e1 = (*low.get_unchecked((b0 + 1) & mask) * hi).0;
+                    out.add(idx).write(LiftedPair([
+                        [e0[0], e1[0]],
+                        [e0[1], e1[1]],
+                        [e0[0] ^ e0[1], e1[0] ^ e1[1]],
+                        [e0[0] ^ e0[2], e1[0] ^ e1[2]],
+                        [e0[1] ^ e0[2], e1[1] ^ e1[2]],
+                    ]));
+                }
+            }
+        });
+        unsafe { pairs.set_len(total_pairs); }
+        Self { pairs, tail: None }
+    }
 }
 
 #[inline(never)]

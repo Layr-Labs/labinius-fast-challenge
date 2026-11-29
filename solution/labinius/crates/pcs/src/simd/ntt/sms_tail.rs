@@ -722,22 +722,232 @@ macro_rules! tail27_sms_band4_held {
     };
 }
 
+macro_rules! bfly_ip {
+    ($a0:literal, $a1:literal, $a2:literal, $t:literal, $o0:literal, $o1:literal, $o2:literal) => {
+        concat!(
+            "vpaddw zmm30, zmm", $a1, ", zmm", $a2, "\n",
+            "vpsubw zmm", $a2, ", zmm", $a0, ", zmm", $a2, "\n",
+            "vpaddw zmm", $a2, ", zmm", $a2, ", zmm", $t, "\n",
+            "vmovdqa64 [{i}+", $o1, "], zmm", $a2, "\n",
+            "vpsubw zmm", $a1, ", zmm", $a0, ", zmm", $a1, "\n",
+            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm", $t, "\n",
+            "vmovdqa64 [{i}+", $o2, "], zmm", $a1, "\n",
+            "vpaddw zmm", $a0, ", zmm", $a0, ", zmm30\n",
+            "vmovdqa64 [{i}+", $o0, "], zmm", $a0, "\n",
+        )
+    };
+}
+
+macro_rules! pfw1 {
+    ($off:literal) => {
+        concat!("prefetchw [{i}+", $off, "]\n")
+    };
+}
+
+/// Level 4 for scaled bands (`j = 1, 2, 3, 5`).
+macro_rules! tail27_l4_scaled {
+    () => {
+        concat!(
+            level4_mem!(plain 0, 9, 18, 0, 576, 1152, 28, "zmm31"),
+            level4_mem!(plain 3, 12, 21, 192, 768, 1344, 29, "zmm31"),
+            bfly!(0, 9, 18, 28),
+            level4_mem!(plain 6, 15, 24, 384, 960, 1536, 28, "zmm31"),
+            bfly!(3, 12, 21, 29),
+            level4_mem!(bar 1, 10, 19, 64, 640, 1216, 29, "zmm31"),
+            bfly!(6, 15, 24, 28),
+            level4_mem!(plain 4, 13, 22, 256, 832, 1408, 28, "zmm31"),
+            bfly!(1, 10, 19, 29),
+            level4_mem!(plain 7, 16, 25, 448, 1024, 1600, 29, "zmm31"),
+            bfly!(4, 13, 22, 28),
+            level4_mem!(lut 2, 11, 20, 128, 704, 1280, 28, "zmm31"),
+            bfly!(7, 16, 25, 29),
+            level4_mem!(plain 5, 14, 23, 320, 896, 1472, 29, "zmm31"),
+            bfly!(2, 11, 20, 28),
+            level4_mem!(plain 8, 17, 26, 512, 1088, 1664, 28, "zmm31"),
+            bfly!(5, 14, 23, 29),
+            bfly!(8, 17, 26, 28),
+        )
+    };
+}
+
+/// Level 4 for band 0 (`j = 0`).
+macro_rules! tail27_l4_band0 {
+    () => {
+        concat!(
+            "vmovdqa64 zmm0, [{i}+0]\nvmovdqa64 zmm9, [{i}+576]\nvmovdqa64 zmm18, [{i}+1152]\n",
+            "vpsubw zmm28, zmm9, zmm18\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(0, 9, 18, 28),
+            "vmovdqa64 zmm1, [{i}+64]\nvmovdqa64 zmm10, [{i}+640]\nvmovdqa64 zmm19, [{i}+1216]\n",
+            bar_a0!(1),
+            "vpsubw zmm28, zmm10, zmm19\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(1, 10, 19, 28),
+            "vmovdqa64 zmm2, [{i}+128]\nvmovdqa64 zmm11, [{i}+704]\nvmovdqa64 zmm20, [{i}+1280]\n",
+            bar_a0!(2),
+            "vpsubw zmm28, zmm11, zmm20\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(2, 11, 20, 28),
+            "vmovdqa64 zmm3, [{i}+192]\nvmovdqa64 zmm12, [{i}+768]\nvmovdqa64 zmm21, [{i}+1344]\n",
+            "vpsubw zmm28, zmm12, zmm21\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(3, 12, 21, 28),
+            "vmovdqa64 zmm4, [{i}+256]\nvmovdqa64 zmm13, [{i}+832]\nvmovdqa64 zmm22, [{i}+1408]\n",
+            "vpsubw zmm28, zmm13, zmm22\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(4, 13, 22, 28),
+            "vmovdqa64 zmm5, [{i}+320]\nvmovdqa64 zmm14, [{i}+896]\nvmovdqa64 zmm23, [{i}+1472]\n",
+            "vpsubw zmm28, zmm14, zmm23\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(5, 14, 23, 28),
+            "vmovdqa64 zmm6, [{i}+384]\nvmovdqa64 zmm15, [{i}+960]\nvmovdqa64 zmm24, [{i}+1536]\n",
+            "vpsubw zmm28, zmm15, zmm24\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(6, 15, 24, 28),
+            "vmovdqa64 zmm7, [{i}+448]\nvmovdqa64 zmm16, [{i}+1024]\nvmovdqa64 zmm25, [{i}+1600]\n",
+            "vpsubw zmm28, zmm16, zmm25\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(7, 16, 25, 28),
+            "vmovdqa64 zmm8, [{i}+512]\nvmovdqa64 zmm17, [{i}+1088]\nvmovdqa64 zmm26, [{i}+1664]\n",
+            "vpsubw zmm28, zmm17, zmm26\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            bfly!(8, 17, 26, 28),
+        )
+    };
+}
+
+/// Level 4 for band 4 (`j = 4`) with cyclic register rename `(0..8 -> 18..26, 9..17 -> 0..8,
+/// 18..26 -> 9..17)`: bit-identical arithmetic to `tail27_sms_band4`, placing outputs directly
+/// in the register layout consumed by the shared Level 5 + Level 6 body.
+macro_rules! tail27_l4_band4_renamed {
+    () => {
+        concat!(
+            "vmovdqa64 zmm18, [{i}+0]\nvmovdqa64 zmm0, [{i}+576]\nvmovdqa64 zmm9, [{i}+1152]\n",
+            band4_fold!(18, 0, 9),
+            "vmovdqa64 zmm19, [{i}+64]\nvmovdqa64 zmm1, [{i}+640]\nvmovdqa64 zmm10, [{i}+1216]\n",
+            bar_a0!(19),
+            band4_fold!(19, 1, 10),
+            "vmovdqa64 zmm20, [{i}+128]\nvmovdqa64 zmm2, [{i}+704]\nvmovdqa64 zmm11, [{i}+1280]\n",
+            bar_a0!(20),
+            band4_fold!(20, 2, 11),
+            "vmovdqa64 zmm21, [{i}+192]\nvmovdqa64 zmm3, [{i}+768]\nvmovdqa64 zmm12, [{i}+1344]\n",
+            band4_fold!(21, 3, 12),
+            "vmovdqa64 zmm22, [{i}+256]\nvmovdqa64 zmm4, [{i}+832]\nvmovdqa64 zmm13, [{i}+1408]\n",
+            band4_fold!(22, 4, 13),
+            "vmovdqa64 zmm23, [{i}+320]\nvmovdqa64 zmm5, [{i}+896]\nvmovdqa64 zmm14, [{i}+1472]\n",
+            band4_fold!(23, 5, 14),
+            "vmovdqa64 zmm24, [{i}+384]\nvmovdqa64 zmm6, [{i}+960]\nvmovdqa64 zmm15, [{i}+1536]\n",
+            band4_fold!(24, 6, 15),
+            "vmovdqa64 zmm25, [{i}+448]\nvmovdqa64 zmm7, [{i}+1024]\nvmovdqa64 zmm16, [{i}+1600]\n",
+            band4_fold!(25, 7, 16),
+            "vmovdqa64 zmm26, [{i}+512]\nvmovdqa64 zmm8, [{i}+1088]\nvmovdqa64 zmm17, [{i}+1664]\n",
+            band4_fold!(26, 8, 17),
+        )
+    };
+}
+
+/// Shared Level 5 + Level 6 body for all six bands, with the 27 `disp32` `prefetchw` hints spread
+/// singly across Level 5 and early Level 6 (avoiding 3-4 consecutive `disp32` in one 64B DSB window).
+macro_rules! tail27_l56_shared {
+    () => {
+        concat!(
+            "vpsrlw zmm28, zmm0, 11\n",
+            "vpermw zmm28, zmm28, zmmword ptr [{c}+512]\n",
+            "vpaddw zmm0, zmm0, zmm28\n",
+            mont_mem!("t5", "", 3, 6, 28, "zmm31"),
+            pfw1!(1728),
+            "vpsrlw zmm29, zmm18, 11\n",
+            "vpermw zmm29, zmm29, zmmword ptr [{c}+512]\n",
+            "vpaddw zmm18, zmm18, zmm29\n",
+            mont_mem!("t5", "+16", 21, 24, 29, "zmm31"),
+            pfw1!(2304),
+            bfly!(0, 3, 6, 28),
+            pfw1!(2880),
+            "vpsrlw zmm28, zmm9, 11\n",
+            "vpermw zmm28, zmm28, zmmword ptr [{c}+512]\n",
+            "vpaddw zmm9, zmm9, zmm28\n",
+            mont_mem!("t5", "+32", 12, 15, 28, "zmm31"),
+            pfw1!(1920),
+            bfly!(18, 21, 24, 29),
+            pfw1!(2496),
+            mont_mem!("t5", "", 4, 7, 29, "zmm31"),
+            pfw1!(3072),
+            bfly!(9, 12, 15, 28),
+            pfw1!(2112),
+            mont_mem!("t5", "+16", 22, 25, 28, "zmm31"),
+            pfw1!(2688),
+            bfly!(1, 4, 7, 29),
+            pfw1!(3264),
+            mont_mem!("t5", "+32", 13, 16, 29, "zmm31"),
+            pfw1!(1792),
+            bfly!(19, 22, 25, 28),
+            pfw1!(2368),
+            mont_mem!("t5", "", 5, 8, 28, "zmm31"),
+            pfw1!(2944),
+            bfly!(10, 13, 16, 29),
+            pfw1!(1984),
+            mont_mem!("t5", "+16", 23, 26, 29, "zmm31"),
+            pfw1!(2560),
+            bfly!(2, 5, 8, 28),
+            pfw1!(3136),
+            mont_mem!("t5", "+32", 14, 17, 28, "zmm31"),
+            pfw1!(2176),
+            bfly!(20, 23, 26, 29),
+            pfw1!(2752),
+            bfly!(11, 14, 17, 28),
+            pfw1!(3328),
+            level6_mem!(plain "", 0, 1, 2, 28, "zmm31"),
+            pfw1!(1856),
+            level6_mem!(plain "+16", 6, 7, 8, 29, "zmm31"),
+            pfw1!(2432),
+            bfly_ip!(0, 1, 2, 28, 0, 64, 128),
+            level6_mem!(plain "+32", 3, 4, 5, 28, "zmm31"),
+            pfw1!(3008),
+            bfly_ip!(6, 7, 8, 29, 192, 256, 320),
+            level6_mem!(plain "+48", 18, 19, 20, 29, "zmm31"),
+            pfw1!(2048),
+            bfly_ip!(3, 4, 5, 28, 384, 448, 512),
+            level6_mem!(plain "+64", 24, 25, 26, 28, "zmm31"),
+            pfw1!(2624),
+            bfly_ip!(18, 19, 20, 29, 576, 640, 704),
+            level6_mem!(plain "+80", 21, 22, 23, 29, "zmm31"),
+            pfw1!(3200),
+            bfly_ip!(24, 25, 26, 28, 768, 832, 896),
+            level6_mem!(plain "+96", 9, 10, 11, 28, "zmm31"),
+            pfw1!(2240),
+            bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
+            level6_mem!(plain "+112", 15, 16, 17, 29, "zmm31"),
+            pfw1!(2816),
+            bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
+            level6_mem!(plain "+128", 12, 13, 14, 28, "zmm31"),
+            pfw1!(3392),
+            bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
+            bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
+        )
+    };
+}
+
+/// Unified run of all three SMS tail bands (`kind`: `0` = scaled, `1` = band 0, `2` = band 4).
+/// Shares one ~2.5 KB Level 5 + Level 6 body across all 6 bands (halving total tail27 code
+/// footprint from 10.9 KB to ~5.6 KB so DSB lines remain warm across all 96 blocks/quarter).
 #[inline(never)]
 #[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn tail27_scaled_run(bp: *mut i16, n: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
     debug_assert!(n > 0);
     core::arch::asm!(
         "vmovdqa64 zmm27, [{c}]",
         "vmovdqa64 zmm31, [{c}+128]",
         "2:",
-        tail27_scaled_held!(),
+        "test {kind}, {kind}",
+        "jz 4f",
+        "cmp {kind}, 1",
+        "je 3f",
+        tail27_l4_band4_renamed!(),
+        "jmp 5f",
+        "3:",
+        tail27_l4_band0!(),
+        "jmp 5f",
+        "4:",
+        tail27_l4_scaled!(),
+        "5:",
+        tail27_l56_shared!(),
         "add {i}, 1728",
-        "add {o}, 1728",
         "dec {n}",
         "jnz 2b",
         i = inout(reg) bp => _,
-        o = inout(reg) bp => _,
         n = inout(reg) n => _,
+        kind = in(reg) kind,
         t4 = in(reg) t4,
         t5 = in(reg) t5,
         t6 = in(reg) t6,
@@ -778,114 +988,19 @@ unsafe fn tail27_scaled_run(bp: *mut i16, n: usize, t4: *const u32, t5: *const u
     );
 }
 
-#[inline(never)]
-#[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn tail27_sms_band0_run(bp: *mut i16, n: usize, t5: *const u32, t6: *const u32, cv: *const i16) {
-    debug_assert!(n > 0);
-    core::arch::asm!(
-        "vmovdqa64 zmm27, [{c}]",
-        "vmovdqa64 zmm31, [{c}+128]",
-        "2:",
-        tail27_sms_band0_held!(),
-        "add {i}, 1728",
-        "add {o}, 1728",
-        "dec {n}",
-        "jnz 2b",
-        i = inout(reg) bp => _,
-        o = inout(reg) bp => _,
-        n = inout(reg) n => _,
-        t5 = in(reg) t5,
-        t6 = in(reg) t6,
-        c = in(reg) cv,
-        out("zmm0") _,
-        out("zmm1") _,
-        out("zmm2") _,
-        out("zmm3") _,
-        out("zmm4") _,
-        out("zmm5") _,
-        out("zmm6") _,
-        out("zmm7") _,
-        out("zmm8") _,
-        out("zmm9") _,
-        out("zmm10") _,
-        out("zmm11") _,
-        out("zmm12") _,
-        out("zmm13") _,
-        out("zmm14") _,
-        out("zmm15") _,
-        out("zmm16") _,
-        out("zmm17") _,
-        out("zmm18") _,
-        out("zmm19") _,
-        out("zmm20") _,
-        out("zmm21") _,
-        out("zmm22") _,
-        out("zmm23") _,
-        out("zmm24") _,
-        out("zmm25") _,
-        out("zmm26") _,
-        out("zmm27") _,
-        out("zmm28") _,
-        out("zmm29") _,
-        out("zmm30") _,
-        out("zmm31") _,
-        options(nostack)
-    );
+#[inline(always)]
+unsafe fn tail27_scaled_run(bp: *mut i16, n: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+    tail27_sms_run(bp, n, 0, t4, t5, t6, cv);
 }
 
-#[inline(never)]
-#[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+#[inline(always)]
+unsafe fn tail27_sms_band0_run(bp: *mut i16, n: usize, t5: *const u32, t6: *const u32, cv: *const i16) {
+    tail27_sms_run(bp, n, 1, core::ptr::null(), t5, t6, cv);
+}
+
+#[inline(always)]
 unsafe fn tail27_sms_band4_run(bp: *mut i16, n: usize, t5: *const u32, t6: *const u32, cv: *const i16) {
-    debug_assert!(n > 0);
-    core::arch::asm!(
-        "vmovdqa64 zmm27, [{c}]",
-        "vmovdqa64 zmm31, [{c}+128]",
-        "2:",
-        tail27_sms_band4_held!(),
-        "add {i}, 1728",
-        "add {o}, 1728",
-        "dec {n}",
-        "jnz 2b",
-        i = inout(reg) bp => _,
-        o = inout(reg) bp => _,
-        n = inout(reg) n => _,
-        t5 = in(reg) t5,
-        t6 = in(reg) t6,
-        c = in(reg) cv,
-        out("zmm0") _,
-        out("zmm1") _,
-        out("zmm2") _,
-        out("zmm3") _,
-        out("zmm4") _,
-        out("zmm5") _,
-        out("zmm6") _,
-        out("zmm7") _,
-        out("zmm8") _,
-        out("zmm9") _,
-        out("zmm10") _,
-        out("zmm11") _,
-        out("zmm12") _,
-        out("zmm13") _,
-        out("zmm14") _,
-        out("zmm15") _,
-        out("zmm16") _,
-        out("zmm17") _,
-        out("zmm18") _,
-        out("zmm19") _,
-        out("zmm20") _,
-        out("zmm21") _,
-        out("zmm22") _,
-        out("zmm23") _,
-        out("zmm24") _,
-        out("zmm25") _,
-        out("zmm26") _,
-        out("zmm27") _,
-        out("zmm28") _,
-        out("zmm29") _,
-        out("zmm30") _,
-        out("zmm31") _,
-        options(nostack)
-    );
+    tail27_sms_run(bp, n, 2, core::ptr::null(), t5, t6, cv);
 }
 
 #[cfg(test)]

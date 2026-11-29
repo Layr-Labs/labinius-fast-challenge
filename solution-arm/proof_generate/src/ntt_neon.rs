@@ -48,6 +48,7 @@ pub struct Kernel {
     /// [`pass_tail`]'s per-node constant vector: `k` with node `n`'s level-4 pair (`c[n][..4]`)
     /// in lanes 4..8.
     kc: [[i16; 8]; 24],
+    kc_band: [[i16; 8]; 24],
     /// [`pass_tail`]'s level-6 pairs per level-3 node: those of its nine level-5 children
     /// `9 n + m` at `t6[n][m / 2]`, lanes `4 (m % 2)..`, the pairs of `d` laid out per node.
     t6: [[[i16; 8]; 5]; 24],
@@ -109,10 +110,15 @@ impl Kernel {
             slot[4..].copy_from_slice(&r3(plan.exps[5][2 * q + 1]));
         }
         let mut kc = [[0i16; 8]; 24];
+        let mut kc_band = [[0i16; 8]; 24];
         let mut t6 = [[[0i16; 8]; 5]; 24];
         for n in 0..24 {
             kc[n][..4].copy_from_slice(&k[..4]);
             kc[n][4..].copy_from_slice(&cc[n][..4]);
+            kc_band[n][..4].copy_from_slice(&k[..4]);
+            let eff = (plan.exps[3][n] as usize / 3 + 1944 - weighted::BAND_EXPS[n / 6]) % 1944;
+            let (t1, t2) = (tw(eff), tw(2 * eff));
+            kc_band[n][4..8].copy_from_slice(&[t1[0], t1[1], t2[0], t2[1]]);
             for m in 0..9 {
                 let q = 9 * n + m;
                 t6[n][m / 2][4 * (m % 2)..4 * (m % 2) + 4].copy_from_slice(&d[q / 2][4 * (q % 2)..4 * (q % 2) + 4]);
@@ -152,6 +158,7 @@ impl Kernel {
             c: cc,
             d,
             kc,
+            kc_band,
             t6,
             v32: ((1u64 << 32) / p as u64).div_ceil(2) as i32,
             lut,
@@ -828,7 +835,7 @@ mod asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
 pub use idx::indices_asm;
-pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_calls_c, pass_tail_guarded};
+pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_band_exact, pass_tail_calls_c, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within
 /// [`super::transform_bound`].
@@ -1220,10 +1227,6 @@ impl LazyInverse {
         let w = plan.root(super::HALF);
         u[2..4].copy_from_slice(&twiddle(p, w));
         u[4..6].copy_from_slice(&twiddle(p, plan.inv_split as u64 * w % p as u64));
-        // Twice p, used only by the digit unsplit for p = 9721.
-        if p == 9721 {
-            u[6] = (2 * p) as i16;
-        }
         LazyInverse { r3, r2, u }
     }
 }
@@ -1283,18 +1286,10 @@ unsafe fn lazy_unsplit<const DIGIT: bool>(
 ) -> (int16x8_t, int16x8_t) {
     let d = vsubq_s16(u, z);
     if DIGIT {
-        // With t = 642*d - p*h, b = 2*t - d and u - t = (u + z - b)/2.
-        // Both operands of the signed halving subtract fit i16, and their difference is even.
-        let s = vaddq_s16(u, z);
-        let h = vqrdmulhq_laneq_s16::<5>(d, uv);
-        let mut b = vmulq_laneq_s16::<0>(d, uv);
-        // Preserve the single lane MLS if LLVM reassociates the products.
-        core::arch::asm!(
-            "mls {b:v}.8h, {h:v}.8h, {uv:v}.h[6]",
-            b = inout(vreg) b, h = in(vreg) h, uv = in(vreg_low16) uv,
-            options(pure, nomem, nostack, preserves_flags),
-        );
-        (vhsubq_s16(s, b), b)
+        // w has order six and w^5 = 1 - w. For D = w - w^5,
+        // (2w - D)/D = 1/D, so 2t - d is the second coefficient.
+        let t = mulc::<4, 5>(d, uv, k);
+        (vsubq_s16(u, t), vsubq_s16(vaddq_s16(t, t), d))
     } else {
         let b = mulc::<0, 1>(d, uv, k);
         let a = r13(vsubq_s16(u, mulc::<2, 3>(b, uv, k)), k);

@@ -134,11 +134,11 @@ pub unsafe fn pass_tail(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kerne
     );
 }}
 """
-def pass_tail_calls(K=8, B=26, name="pass_tail_calls", reserve=1, width=6, ls=2, mfirst=True, omit6=None, omit5=None, memory_pairs=None):
+def pass_tail_calls(K=8, B=26, name="pass_tail_calls", reserve=1, width=6, ls=2, mfirst=True, omit6=None, omit5=None, memory_pairs=None, l4_mode=None, guard4=False, force_r4=None, kc_field="kc", fused_eps=False, mode_kb=None):
     # the scheduler reads MFIRST per call: off selects its load-first priority order
     saved = os.environ.pop('MFIRST', None)
     if mfirst: os.environ['MFIRST'] = saved or '1'
-    body = ',\n        '.join(gen_tail.emit_calls(K, B, reserve, width, ls, omit6, omit5, memory_pairs=memory_pairs))
+    body = ',\n        '.join(gen_tail.emit_calls(K, B, reserve, width, ls, omit6, omit5, memory_pairs=memory_pairs, l4_mode=l4_mode, guard4=guard4, force_r4=force_r4, fused_eps=fused_eps, mode_kb=mode_kb))
     if saved is not None: os.environ['MFIRST'] = saved
     return f"""/// [`pass_tail`] with one body per node reduction kind ({len(gen_tail.kinds())} kinds), called per node
 /// with the node's base pointers: about a third of the straight-line code (schedule skew {K},
@@ -151,7 +151,7 @@ pub unsafe fn {name}(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) 
         y = inout(reg) y.as_mut_ptr() => _,
         c = inout(reg) kern.c.as_ptr() => _,
         t = inout(reg) kern.t6.as_ptr() => _,
-        kc = in(reg) kern.kc.as_ptr(),
+        kc = in(reg) kern.{kc_field}.as_ptr(),
         out("x30") _,
         {CLOB},
         options(nostack)
@@ -181,25 +181,45 @@ def guard_status(body):
     assert body.endswith("    );\n}\n")
     return body[:-2] + "    status\n}\n"
 
-def apply_guarded_order(body):
-    # Frozen node bodies from the fused epsilon dependency schedule.
+def pass_band_tail(name, omit6, omit5, guard4, force_r4, preset=(20,30,6,1), memory_pairs="str", fused_eps=False, mode_kb=None):
+    # 3-band scaled level-4 tail: nodes 6*q+0 (+1) and 6*q+4 (-eps^2) use unit-twiddle level 4.
+    previous = gen_pc.kind
+    gen_pc.kind = lambda n: (False, 0)
+    l4_mode = lambda n: 1 if n % 6 == 0 else (2 if n % 6 == 4 else 0)
+    try:
+        k, b, w, ls = preset
+        return pass_tail_calls(k, b, name, 0, w, ls, True, omit6, omit5,
+                               memory_pairs=memory_pairs, l4_mode=l4_mode,
+                               guard4=guard4, force_r4=force_r4, kc_field="kc_band",
+                               fused_eps=fused_eps, mode_kb=mode_kb)
+    finally:
+        gen_pc.kind = previous
+
+
+def apply_regular_order(body):
+    # Reuse the frozen fused-epsilon dependency schedule (Node 0) for all 16 regular nodes (label 21:).
     order_path = os.path.join(os.path.dirname(__file__), "guarded_tail_order.txt")
     with open(order_path) as order:
         nodes = order.read().strip().split("\n\n")
     assert len(nodes) == 2
-    for label, lines in zip((20, 21), nodes):
-        tag = f'        "{label}:",\n'
-        start = body.index(tag) + len(tag)
-        end = body.index('        "ret",', start)
-        for token, operand in zip("XYCD", "xyct"):
-            lines = lines.replace(f"{token}PTR", f"{{{operand}}}")
-        body = body[:start] + "".join(f'        "{line}",\n' for line in lines.splitlines()) + body[end:]
-    return body
+    lines = nodes[0]
+    tag = '        "21:",\n'
+    start = body.index(tag) + len(tag)
+    end = body.index('        "ret",', start)
+    for token, operand in zip("XYCD", "xyct"):
+        lines = lines.replace(f"{token}PTR", f"{{{operand}}}")
+    return body[:start] + "".join(f'        "{line}",\n' for line in lines.splitlines()) + body[end:]
 
 
-# Keep j=0 and guard the two other level-5 first inputs in each 9-slot group.
-# Node 10 already omits all nine level-5 reductions.
-l5_mask = lambda n: 0 if n == 10 else 0b110110110
-# Loads unpaired, stores paired: measured 0.1 ms faster per commit than pairing both on Neoverse V2.
-out += "\n" + guard_status(apply_guarded_order(pass_quarter_tail("pass_tail_guarded", lambda n: True, l5_mask, memory_pairs="str")))
+# 3-band unit-twiddle level 4 (nodes 6*q+0 and 6*q+4 drop 2 mulc for 2 red13) with fused-epsilon
+# mls/mla butterflies. Regular nodes (16/24) use the frozen guarded_tail_order.txt Node 0 body;
+# unit nodes (8/24) guard level 4 via FPSR.QC; exact 3-band fallback on clip.
+l5_band_mask = lambda n: 0b110110110
+out += "\n" + pass_band_tail("pass_tail_band_exact", lambda n: False, lambda n: 0, guard4=False, force_r4=lambda n: True, preset=(16,28,6,2), memory_pairs="str")
+unit_only = lambda n: (n % 6) in (0, 4)
+out += "\n" + guard_status(apply_regular_order(pass_band_tail(
+    "pass_tail_guarded", lambda n: True, l5_band_mask, guard4=unit_only,
+    force_r4=lambda n: False, memory_pairs="str", fused_eps=True,
+    mode_kb={1: (16, 30), 2: (24, 30)},
+)))
 open(os.path.join(os.path.dirname(__file__), '..', 'src', 'ntt_neon_asm.rs'), 'w', newline='').write(out.replace('\n', '\r\n'))

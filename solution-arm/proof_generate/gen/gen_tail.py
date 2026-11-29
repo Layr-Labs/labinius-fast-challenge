@@ -23,7 +23,7 @@ from sched import Ins, schedule, allocate
 import gen_pc
 
 
-def build(n, rel=False, omit6=False, omit5=0):
+def build(n, rel=False, omit6=False, omit5=0, l4_mode=0, guard4=False, force_r4=None, fused_eps=False):
     """Node n's instructions. `rel`: addresses relative to per-node base pointers (x, y = slot
     27 n, c = kern.c[n], t = kern.t6[n]) so that every node of one reduction kind runs the same
     code; else absolute offsets from the transform's base pointers."""
@@ -48,9 +48,46 @@ def build(n, rel=False, omit6=False, omit5=0):
     def bfly(a, b, c, t, o, guard=False):
         b1 = mulc(b, t, o, o + 1); c1 = mulc(c, t, o + 2, o + 3)
         s = A('add', b1, c1); d = A('sub', b1, c1)
+        if fused_eps:
+            hi, u1, u = v('hi'), v('u1'), v('u')
+            emit(Ins('M', [hi], [d, 'k'], 'sqrdmulh v{d0}.8h, v{s0}.8h, v{s1}.h[3]'))
+            emit(Ins('M', [u1], [c1, d, 'k'], 'mls v{d0}.8h, v{s1}.8h, v{s2}.h[2]', tie=0))
+            emit(Ins('M', [u], [u1, hi, 'k'], 'mla v{d0}.8h, v{s1}.8h, v{s2}.h[0]', tie=0))
+            o0 = A('add', a, s, guard); o1 = A('sub', a, u, guard)
+            tt = A('sub', s, u); o2 = A('sub', a, tt, guard)
+            return [o0, o1, o2]
         e = mulc(d, 'k', 2, 3)
         return [A('add', a, s, guard), A('add', A('sub', a, c1, guard), e, guard),
                 A('sub', A('sub', a, b1, guard), e, guard)]
+    def bfly_unit(a, b, c, mode, guard=False):
+        b1 = red13(b); c1 = red13(c)
+        if mode == 1:
+            s = A('add', b1, c1); d = A('sub', b1, c1)
+            if fused_eps:
+                hi, u1, u = v('hi'), v('u1'), v('u')
+                emit(Ins('M', [hi], [d, 'k'], 'sqrdmulh v{d0}.8h, v{s0}.8h, v{s1}.h[3]'))
+                emit(Ins('M', [u1], [c1, d, 'k'], 'mls v{d0}.8h, v{s1}.8h, v{s2}.h[2]', tie=0))
+                emit(Ins('M', [u], [u1, hi, 'k'], 'mla v{d0}.8h, v{s1}.8h, v{s2}.h[0]', tie=0))
+                o0 = A('add', a, s, guard); o1 = A('sub', a, u, guard)
+                tt = A('sub', s, u); o2 = A('sub', a, tt, guard)
+                return [o0, o1, o2]
+            e = mulc(d, 'k', 2, 3)
+            return [A('add', a, s, guard), A('add', A('sub', a, c1, guard), e, guard),
+                    A('sub', A('sub', a, b1, guard), e, guard)]
+        else:
+            s = A('sub', c1, b1); d = A('add', b1, c1)
+            if fused_eps:
+                hi, u1, u = v('hi'), v('u1'), v('u')
+                emit(Ins('M', [hi], [d, 'k'], 'sqrdmulh v{d0}.8h, v{s0}.8h, v{s1}.h[3]'))
+                emit(Ins('M', [u1], [c1, d, 'k'], 'mla v{d0}.8h, v{s1}.8h, v{s2}.h[2]', tie=0))
+                emit(Ins('M', [u], [u1, hi, 'k'], 'mls v{d0}.8h, v{s1}.8h, v{s2}.h[0]', tie=0))
+                o1 = A('add', a, s, guard); o2 = A('sub', a, u, guard)
+                tt = A('sub', u, s); o0 = A('add', a, tt, guard)
+                return [o0, o1, o2]
+            e = mulc(d, 'k', 2, 3)
+            return [A('add', A('add', a, b1, guard), e, guard),
+                    A('add', a, s, guard),
+                    A('sub', A('sub', a, c1, guard), e, guard)]
     xb = 0 if rel else 16 * 27 * n
     cb = 0 if rel else 32 * n
     tb = 0 if rel else 80 * n
@@ -59,12 +96,17 @@ def build(n, rel=False, omit6=False, omit5=0):
     def tw(fmt):
         d = v('tw'); low.add(d); emit(Ins('L', [d], [], fmt)); return d
     r4, skip = gen_pc.kind(n)
+    if force_r4 is not None:
+        r4 = force_r4
     x = [None] * 27
-    # level 4 (twiddle in lanes 4..7 of k)
+    # level 4 (twiddle in lanes 4..7 of k, or unit-twiddle +1 / -eps^2)
     for p in range(9):
         a = load(p); b = load(p + 9); c = load(p + 18)
         if r4: a = red13(a)
-        x[p], x[p + 9], x[p + 18] = bfly(a, b, c, 'k', 4)
+        if l4_mode == 0:
+            x[p], x[p + 9], x[p + 18] = bfly(a, b, c, 'k', 4, guard=guard4)
+        else:
+            x[p], x[p + 9], x[p + 18] = bfly_unit(a, b, c, l4_mode, guard=guard4)
         grp[0] += 1
     # level 5
     t0 = t1 = None
@@ -128,7 +170,12 @@ def pair_memory(asm, op, base):
     return [a for a in asm if a is not None]
 
 
-def node_asm(n, rel, K, B, width=6, ls=2, cap=31, reserve=1, omit6=False, omit5=0):
+def node_asm(n, rel, K, B, width=6, ls=2, cap=31, reserve=1, omit6=False, omit5=0, l4_mode=0, guard4=False, force_r4=None, fused_eps=False):
+    if fused_eps or l4_mode != 0 or guard4 or force_r4 is not None:
+        ins, low = build(n, rel, omit6=omit6, omit5=omit5, l4_mode=l4_mode, guard4=guard4, force_r4=force_r4, fused_eps=fused_eps)
+        seq, cyc = schedule(ins, width=width, ls=ls, budget=B, skew=K, cap=cap, reserve=reserve)
+        asm, live = allocate(seq, {'k': 15}, low)
+        return asm, cyc, live
     ins, low = build(n, rel)
     seq, cyc = schedule(ins, width=width, ls=ls, budget=B, skew=K, cap=cap, reserve=reserve)
     if omit5 or omit6:
@@ -181,19 +228,28 @@ def kinds():
     return order
 
 
-def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memory_pairs=None):
+def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memory_pairs=None, l4_mode=None, guard4=False, force_r4=None, fused_eps=False, mode_kb=None):
     """One body per node reduction kind, called per node with the node's base pointers."""
-    ks = kinds()
+    g4 = guard4 if callable(guard4) else (lambda n: guard4)
+    key = lambda n: (gen_pc.kind(n), l4_mode(n) if l4_mode else 0, g4(n))
+    ks = []
+    for n in range(24):
+        k = key(n)
+        if k not in ks: ks.append(k)
     out = []
     for n in range(24):
         out.append(f'"ldr q15, [{{kc}}, #{16*n}]"')
-        out.append(f'"bl {20 + ks.index(gen_pc.kind(n))}f"')
+        out.append(f'"bl {20 + ks.index(key(n))}f"')
         out += ['"add {x}, {x}, #432"', '"add {y}, {y}, #432"', '"add {c}, {c}, #32"', '"add {t}, {t}, #80"']
     out.append('"b 9f"')
     for i, k in enumerate(ks):
-        n = next(m for m in range(24) if gen_pc.kind(m) == k)
-        asm, _, _ = node_asm(n, True, K, B, width=width, ls=ls, reserve=reserve,
-                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0)
+        n = next(m for m in range(24) if key(m) == k)
+        m4 = l4_mode(n) if l4_mode else 0
+        kn, bn = mode_kb[m4] if (mode_kb and m4 in mode_kb) else (K, B)
+        asm, _, _ = node_asm(n, True, kn, bn, width=width, ls=ls, reserve=reserve,
+                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0,
+                              l4_mode=m4, guard4=g4(n),
+                              force_r4=force_r4(n) if force_r4 else None, fused_eps=fused_eps)
         if memory_pairs == 'both':
             asm = pair_memory(asm, 'ldr', 'XPTR')
         if memory_pairs:

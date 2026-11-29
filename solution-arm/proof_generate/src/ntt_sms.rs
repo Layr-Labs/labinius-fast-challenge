@@ -1107,7 +1107,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
         17 => { guarded_tail_once(sc, x, kern); }
-        _ => pass_tail_calls_c(sc, x, kern),
+        _ => pass_tail_band_exact(sc, x, kern),
     }
 }
 
@@ -1126,7 +1126,7 @@ unsafe fn guarded_tail_once(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &
 #[cold]
 #[inline(never)]
 unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
-    pass_tail_calls_c(sc, x, kern);
+    pass_tail_band_exact(sc, x, kern);
 }
 
 #[inline(never)]

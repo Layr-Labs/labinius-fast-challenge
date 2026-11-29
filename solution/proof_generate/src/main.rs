@@ -2178,8 +2178,59 @@ fn yield_to_everything_else() {
     unsafe { sched_setscheduler(0, SCHED_IDLE, &SchedParam { priority: 0 }) };
 }
 
+/// Diagnostic: the kernel's memory event counters (`/proc/vmstat`, one read of a small procfs file)
+/// at the start of `main`, so that the end-of-run report can show what this run cost the kernel:
+/// page faults, transparent huge page allocations and fallbacks, compaction stalls and direct
+/// reclaim. An unreadable file gives an empty report and changes nothing else.
+fn vm_read() -> String {
+    std::fs::read_to_string("/proc/vmstat").unwrap_or_default()
+}
+
+/// The `labinius-vm` report line: a few memory gauges at the start of `main` (`s_`), the change
+/// of each event counter over the run (`d_`), and four `/proc/meminfo` fields at the end (`e_`, kB).
+fn vm_report(start: &str) -> String {
+    const GAUGES: [&str; 5] = ["nr_free_pages", "nr_file_pages", "nr_dirty", "nr_writeback", "nr_anon_transparent_hugepages"];
+    const EVENTS: [&str; 14] = [
+        "pgfault", "pgmajfault", "thp_fault_alloc", "thp_fault_fallback", "thp_fault_fallback_charge", "compact_stall",
+        "compact_fail", "compact_success", "allocstall_normal", "allocstall_movable", "pgscan_direct", "pgsteal_direct",
+        "pgscan_kswapd", "thp_split_pmd",
+    ];
+    let end = vm_read();
+    let parse = |s: &str| -> std::collections::HashMap<String, u64> {
+        s.lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.to_string(), it.next()?.parse().ok()?))
+            })
+            .collect()
+    };
+    let (a, b) = (parse(start), parse(&end));
+    let mut out = String::from("labinius-vm");
+    for k in GAUGES.iter() {
+        if let Some(v) = a.get(*k) {
+            out += &format!(" s_{}={}", k, v);
+        }
+    }
+    for k in EVENTS.iter() {
+        if let (Some(x), Some(y)) = (a.get(*k), b.get(*k)) {
+            out += &format!(" d_{}={}", k, y.saturating_sub(*x));
+        }
+    }
+    let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    for l in mem.lines() {
+        for k in ["MemFree:", "MemAvailable:", "Cached:", "AnonHugePages:"].iter() {
+            if let Some(r) = l.strip_prefix(*k) {
+                out += &format!(" e_{}={}", k.trim_end_matches(':'), r.trim().trim_end_matches(" kB"));
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
 fn main() {
     let main_ns = monotonic_ns();
+    let vm_start = vm_read();
     #[cfg(target_os = "linux")]
     huge::reserve();
     #[cfg(target_os = "linux")]
@@ -2207,12 +2258,13 @@ fn main() {
     output.write(proof);
     let write_time = output_clock.elapsed() - prove_return;
     let report = format!(
-        "{}labinius-output prove_return_us={} write_us={}\nlabinius-clock main_ns={} exit_ns={}\n",
+        "{}labinius-output prove_return_us={} write_us={}\nlabinius-clock main_ns={} exit_ns={}\n{}",
         PROFILE.get().map_or("", |p| p.as_str()),
         prove_return.as_micros(),
         write_time.as_micros(),
         main_ns,
-        monotonic_ns()
+        monotonic_ns(),
+        vm_report(&vm_start)
     );
     {
         use std::io::Write;

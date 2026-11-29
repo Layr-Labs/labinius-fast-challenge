@@ -881,7 +881,7 @@ pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diag
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
-pub use idx::{indices_asm, indices_asm_inline};
+pub use idx::{indices_asm, indices_asm_inline, indices_contiguous_inline};
 pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_band_exact, pass_tail_calls_c, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within

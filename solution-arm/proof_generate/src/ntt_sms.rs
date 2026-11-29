@@ -1282,6 +1282,78 @@ const K: usize = 16;
 /// `pass_lut_weighted_inline`, and `pass_tail_guarded_diagonal_nomsr_inline` into one
 /// ABI frame so callee-saved `d8..d15` and `x30` are preserved once per 104-transform
 /// batch instead of 312 times, while keeping exact per-transform FPSR.QC checking.
+#[inline(always)]
+unsafe fn prefetch_words_l1_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
+    let off = (e + 4 * (t / 4)) * 64;
+    let q = 2 * (t % 4);
+    for l in 0..2 {
+        let p = ptrs[q + l].wrapping_add(off);
+        core::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #64]",
+            "prfm pldl1keep, [{p}, #128]",
+            "prfm pldl1keep, [{p}, #192]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
+    let off = (e + 4 * (t / 4)) * 64;
+    let q = 2 * (t % 4);
+    for l in 0..2 {
+        let p = ptrs[q + l].wrapping_add(off);
+        core::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            "prfm pldl2keep, [{p}, #64]",
+            "prfm pldl2keep, [{p}, #128]",
+            "prfm pldl2keep, [{p}, #192]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
+
+/// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
+/// Hoisted completely out of the generic `pass_words` path so LLVM emits zero bounds-check
+/// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_full(
+    wt: &[*const u8; LANES],
+    next_wt: &[*const u8; LANES],
+    e: usize,
+    count: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1_s64(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words_s64(wt, e, ahead);
+        } else {
+            prefetch_words_s64(next_wt, next_e, ahead - count);
+        }
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_batch_diagonal(
@@ -1339,6 +1411,13 @@ unsafe fn sums_k<const V: u8>(
     for sums in &mut dev16[..k] {
         sums.fill(vdupq_n_s16(0));
     }
+    let all_s64 = words[..k].iter().all(|w| w.iter().all(|&(_, s)| s == 64));
+    let mut ptr_table = [[core::ptr::null::<u8>(); LANES]; K];
+    if all_s64 {
+        for t in 0..k {
+            ptr_table[t] = core::array::from_fn(|c| words[t][c].0);
+        }
+    }
     let mut e = 0usize;
     while e < a.elements {
         let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
@@ -1353,7 +1432,11 @@ unsafe fn sums_k<const V: u8>(
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
-                forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                if all_s64 && e + count <= a.elements {
+                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                } else {
+                    forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                }
             } else {
                 for i in 0..count {
                     if i + PF_L1 < count {

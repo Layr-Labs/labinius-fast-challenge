@@ -32,7 +32,7 @@ pub(super) fn pmull() -> bool {
 
 /// Rows per table group, and groups per pass (eight 4 KiB tables).
 const GROUP: usize = 8;
-const PASS: usize = 8;
+pub(super) const PASS: usize = 10;
 
 /// The eight rows at `p` as byte columns: `out[16 t + b]` collects bit `8 b + t` of rows
 /// `0..8` in bits `0..8`.
@@ -353,6 +353,108 @@ pub(super) fn dot_lifted2(a: &[F162], b0: &[B128], b1: &[B128]) -> [F162; 2] {
     }
 }
 
+/// Pre-expanded Karatsuba pairs `[a0, a1, a0^a1, a0^a2, a1^a2]` of an `F162` eq table,
+/// avoiding repeated `vld3q_u64` permutes and Karatsuba XORs across all 1,024 witness columns.
+#[repr(C, align(16))]
+pub struct LiftedPair(pub [[u64; 2]; 5]);
+
+pub struct LiftedEq {
+    pub pairs: Vec<LiftedPair>,
+    pub tail: Option<F162>,
+}
+
+impl LiftedEq {
+    pub fn new(a: &[F162]) -> Self {
+        let n = a.len() / 2;
+        let mut pairs = Vec::with_capacity(n);
+        for i in 0..n {
+            let e0 = a[2 * i].0;
+            let e1 = a[2 * i + 1].0;
+            pairs.push(LiftedPair([
+                [e0[0], e1[0]],
+                [e0[1], e1[1]],
+                [e0[0] ^ e0[1], e1[0] ^ e1[1]],
+                [e0[0] ^ e0[2], e1[0] ^ e1[2]],
+                [e0[1] ^ e0[2], e1[1] ^ e1[2]],
+            ]));
+        }
+        let tail = (2 * n < a.len()).then(|| a[2 * n]);
+        Self { pairs, tail }
+    }
+}
+
+#[inline(never)]
+pub(super) fn dot_lifted2_pre(eq: &LiftedEq, b0: &[B128], b1: &[B128]) -> [F162; 2] {
+    let pairs = eq.pairs.len();
+    debug_assert_eq!(b0.len(), 2 * pairs + usize::from(eq.tail.is_some()));
+    debug_assert_eq!(b1.len(), b0.len());
+    unsafe {
+        let mut acc0 = [vdupq_n_u64(0); 5];
+        let mut acc1 = [vdupq_n_u64(0); 5];
+        let mut ep = eq.pairs.as_ptr() as *const u64;
+        let mut p0 = b0.as_ptr() as *const u64;
+        let mut p1 = b1.as_ptr() as *const u64;
+        for _ in 0..pairs {
+            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| vld1q_u64(ep.add(2 * k)));
+            ep = ep.add(10);
+            let bb = vld2q_u64(p0);
+            p0 = p0.add(4);
+            let kb = [bb.0, bb.1, x2(bb.0, bb.1), bb.0, bb.1];
+            let cc = vld2q_u64(p1);
+            p1 = p1.add(4);
+            let kc = [cc.0, cc.1, x2(cc.0, cc.1), cc.0, cc.1];
+            for k in 0..5 {
+                acc0[k] = x2(acc0[k], pmul_lo(ka[k], kb[k]));
+                acc0[k] = x2(acc0[k], pmul_hi(ka[k], kb[k]));
+                acc1[k] = x2(acc1[k], pmul_lo(ka[k], kc[k]));
+                acc1[k] = x2(acc1[k], pmul_hi(ka[k], kc[k]));
+            }
+        }
+        let finish = |a: [uint64x2_t; 5]| {
+            reduce(assemble([to_u128(a[0]), to_u128(a[1]), 0, to_u128(a[2]), to_u128(a[3]), to_u128(a[4])]))
+        };
+        let mut out0 = finish(acc0);
+        let mut out1 = finish(acc1);
+        if let Some(t) = eq.tail {
+            out0 += t * F162::from_b128(b0[2 * pairs]);
+            out1 += t * F162::from_b128(b1[2 * pairs]);
+        }
+        [out0, out1]
+    }
+}
+
+#[inline(never)]
+pub(super) fn dot_lifted4_pre(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
+    let pairs = eq.pairs.len();
+    debug_assert!(b.iter().all(|c| c.len() == 2 * pairs + usize::from(eq.tail.is_some())));
+    unsafe {
+        let mut acc = [[vdupq_n_u64(0); 5]; 4];
+        let mut ep = eq.pairs.as_ptr() as *const u64;
+        let mut ps: [*const u64; 4] = b.map(|c| c.as_ptr() as *const u64);
+        for _ in 0..pairs {
+            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| vld1q_u64(ep.add(2 * k)));
+            ep = ep.add(10);
+            for c in 0..4 {
+                let bb = vld2q_u64(ps[c]);
+                ps[c] = ps[c].add(4);
+                let kb = [bb.0, bb.1, x2(bb.0, bb.1), bb.0, bb.1];
+                for k in 0..5 {
+                    acc[c][k] = x2(acc[c][k], pmul_lo(ka[k], kb[k]));
+                    acc[c][k] = x2(acc[c][k], pmul_hi(ka[k], kb[k]));
+                }
+            }
+        }
+        core::array::from_fn(|c| {
+            let a = acc[c];
+            let mut out = reduce(assemble([to_u128(a[0]), to_u128(a[1]), 0, to_u128(a[2]), to_u128(a[3]), to_u128(a[4])]));
+            if let Some(t) = eq.tail {
+                out += t * F162::from_b128(b[c][2 * pairs]);
+            }
+            out
+        })
+    }
+}
+
 pub(super) fn dot_lifted4(a: &[F162], b: [&[B128]; 4]) -> [F162; 4] {
     assert!(b.iter().all(|c| c.len() == a.len()));
     unsafe {
@@ -598,7 +700,8 @@ unsafe fn lookup_one<const KK: u32>(t: &[*const uint8x16_t; PASS], idx: &[u64; P
     // instead of eight `EOR`s: fewer instructions in a loop that is issue-bound.
     let a = eor3(v(0), v(1), v(2));
     let b = eor3(v(3), v(4), v(5));
-    let w = eor3(eor_plain(a, b), v(6), v(7));
+    let c = eor3(v(6), v(7), v(8));
+    let w = eor3(eor_plain(a, b), c, v(9));
     *s = eor_plain(*s, w);
 }
 
@@ -1106,11 +1209,11 @@ mod tests {
         let t: [*const uint8x16_t; PASS] = core::array::from_fn(|x| tabs.get_unchecked(x).as_ptr());
         let p = pats.as_ptr() as *const u8;
         for k in 0..128 {
-            let v = |x: usize| *t[x].add(*p.add(128 * x + k) as usize);
-            let a = veorq_u8(veorq_u8(v(0), v(1)), veorq_u8(v(2), v(3)));
-            let b = veorq_u8(veorq_u8(v(4), v(5)), veorq_u8(v(6), v(7)));
-            let s = sum.get_unchecked_mut(k);
-            *s = veorq_u8(*s, veorq_u8(a, b));
+            let mut acc = *sum.get_unchecked(k);
+            for x in 0..PASS {
+                acc = veorq_u8(acc, *t[x].add(*p.add(128 * x + k) as usize));
+            }
+            *sum.get_unchecked_mut(k) = acc;
         }
     }
 
@@ -1137,6 +1240,19 @@ mod tests {
             for k in 0..128 {
                 assert_eq!(eq_bytes(got[k]), eq_bytes(want[k]), "round {round} k {k}");
             }
+        }
+    }
+
+    #[test]
+    fn dot_lifted_pre_matches_reference() {
+        let mut rng = Rng(0x1357_9bdf_2468_ace0_fedc_ba98_7654_3210);
+        for n in [0usize, 1, 2, 3, 7, 16, 63, 64, 257] {
+            let eq: Vec<F162> = (0..n).map(|_| rng.f162()).collect();
+            let cols: [Vec<B128>; 4] = core::array::from_fn(|_| (0..n).map(|_| B128(rng.next())).collect());
+            let pre = LiftedEq::new(&eq);
+            let want: [F162; 4] = core::array::from_fn(|c| dot_lifted(&eq, &cols[c]));
+            assert_eq!(dot_lifted2_pre(&pre, &cols[0], &cols[1]), [want[0], want[1]], "k2 n={n}");
+            assert_eq!(dot_lifted4_pre(&pre, [&cols[0], &cols[1], &cols[2], &cols[3]]), want, "k4 n={n}");
         }
     }
 

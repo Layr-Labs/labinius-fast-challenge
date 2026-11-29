@@ -106,11 +106,12 @@ impl Prepared {
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
         // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
         // sums are added up per block afterwards, on the workers.
+        let step = 8 * neon::PASS;
         let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
             let mut at = start;
             neon::partial_evals_sums(words, eq.len(), end, || {
                 let base = at;
-                at += 64;
+                at += step;
                 (base < end).then_some(base)
             }, |base, tile| eq.fill(base, tile))
         });

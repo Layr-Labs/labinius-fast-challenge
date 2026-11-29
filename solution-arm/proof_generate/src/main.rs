@@ -378,7 +378,14 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         use ntt::neon::sms;
         let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
+        let profile = (threads() == 8 && values.len() == COLUMNS * COLUMN_LEN
+            && matrix.certified && SMS_META.0 == [2])
+            .then(|| sms::commitment_profile(values, &matrix, out.len()));
         sms::commit(values, &matrix, threads(), modulus, out);
+        if let Some(profile) = profile {
+            assert!(profile == out, "profiled commitment differs");
+            eprintln!("diag_commit_profile close equal=true normal_proof=true bytes={}", out.len());
+        }
         return;
     }
     #[cfg(target_arch = "aarch64")]

@@ -12,6 +12,11 @@
 use super::*;
 use crate::ntt::{centered, for_blocks};
 
+#[path = "profile_commit.rs"]
+mod profile;
+use profile::Worker;
+use std::{sync::Mutex, time::Instant};
+
 #[path = "sms_lattice4.rs"]
 #[allow(dead_code)]
 mod lattice;
@@ -942,10 +947,11 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
 /// Run two digit inverses together, then normalize and scan each row by class.
 #[inline(always)]
-unsafe fn chunk_row2(
+unsafe fn chunk_row2<const P: bool>(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
-    dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+    dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair, stats: &mut Worker,
 ) {
+    let stamp = P.then(|| stats.begin());
     let [y0, y1] = y;
     super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(),
         |h, s| *narrowed[h].get_unchecked(s),
@@ -955,12 +961,14 @@ unsafe fn chunk_row2(
                 dst.add(j + 81 * i).write(value);
             }
         });
+    let stamp = stats.split(profile::INVERSE, stamp);
     for (h, raw) in [y0, y1].into_iter().enumerate() {
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
         zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
     }
+    stats.split(profile::CLASS_REPAIR, stamp);
 }
 
 /// `dev += dev16` lane by lane (two 32-bit vectors per 16-bit one), and `dev16 = 0`.
@@ -1165,9 +1173,9 @@ unsafe fn sums<const V: u8>(
         let dv = dev.as_mut_ptr();
         let dv16 = dev16.as_mut_ptr();
         for d in (0..DIGITS).step_by(2) {
-            chunk_row2([&narrowed[d], &narrowed[d + 1]], d,
+            chunk_row2::<false>([&narrowed[d], &narrowed[d + 1]], d,
                 [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
-                [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *y, &mut xs[0]], ctx);
+                [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *y, &mut xs[0]], ctx, &mut Worker::default());
         }
         if (c + 1) % FLUSH == 0 || end == a.elements {
             flush16(dev, dev16);
@@ -1181,7 +1189,7 @@ unsafe fn sums<const V: u8>(
 /// ce686fcc): per sweep, batch A's transforms into `xs` and their sink, then batch B's into the
 /// same `xs` and their sink against the same key lines, which are then still cached.
 #[inline(never)]
-unsafe fn sums2<const V: u8>(
+unsafe fn sums2<const V: u8, const P: bool>(
     words: [&[(*const u8, usize); LANES]; 2],
     a: &SmsMatrix,
     nib: &mut [uint8x16_t; N / 4],
@@ -1192,6 +1200,7 @@ unsafe fn sums2<const V: u8>(
     y: [&mut [int16x8_t; N]; 2],
     dev: [&mut [int32x4_t]; 2],
     dev16: [&mut [int16x8_t]; 2],
+    stats: &mut Worker,
 ) {
     let kern = &kernels()[PB];
     let mut dev16 = dev16;
@@ -1213,7 +1222,10 @@ unsafe fn sums2<const V: u8>(
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         for t in 0..2 {
             let count = groups * LOCK;
+            if P { stats.transforms += count as u64; }
             for i in 0..count {
+                let stamp = (P && (i + e / CHUNK + t) % profile::PERIOD == 0)
+                    .then(|| stats.begin());
                 // The input words [`PF_T`] transforms on: later in this sweep, or the start of
                 // the sweep that follows it (the other batch's, over the same elements for
                 // the first batch and over the next ones for the second). A counter profile
@@ -1232,11 +1244,25 @@ unsafe fn sums2<const V: u8>(
                 }
                 let at = pass_words(words[t], a.elements, e, i);
                 indices_asm(&at, nib);
+                let stamp = stats.split(profile::INDEX, stamp);
                 let x = &mut xs[i];
                 lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
+                let stamp = stats.split(profile::LOOKUP, stamp);
+                if P {
+                    let clipped = pass_tail_guarded(sc, x, kern) & (1 << 27) != 0;
+                    stats.split(profile::GUARDED, stamp);
+                    if clipped {
+                        let replay = stats.begin();
+                        replay_tail(sc, x, kern);
+                        stats.split(profile::REPLAY, Some(replay));
+                    }
+                } else {
+                    tail::<V>(sc, x, kern);
+                }
             }
+            let stamp = P.then(|| stats.begin());
             sink_terminal::<true>(xs, keys, accs[t], groups, &mut narrowed[t]);
+            stats.split(profile::SINK, stamp);
         }
         e = end;
         let c = (end - 1) / CHUNK;
@@ -1245,21 +1271,25 @@ unsafe fn sums2<const V: u8>(
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             for d in (0..DIGITS).step_by(2) {
-                chunk_row2([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                chunk_row2::<P>([&narrowed[t][d], &narrowed[t][d + 1]], d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
-                    [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t]);
+                    [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t], stats);
             }
         }
         if (c + 1) % FLUSH == 0 || end == a.elements {
+            let stamp = P.then(|| stats.begin());
             for t in 0..2 {
                 flush16(devs[t], dev16[t]);
             }
+            stats.split(profile::FLUSH, stamp);
         }
     }
+    let stamp = P.then(|| stats.begin());
     for t in 0..2 {
         narrow(accs[t], 0, ys[t]);
         super::inverse_folded::<PB>(ys[t]);
     }
+    stats.split(profile::BASE, stamp);
     let _ = (&mut accs, &mut ys, &mut devs);
 }
 
@@ -1374,6 +1404,29 @@ pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] between batch pairs.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_impl::<V, false>(values, a, workers, q, out, hook, None);
+}
+
+/// Run the timed copy on the normal paired route with the same certified image.
+pub(crate) fn commitment_profile(values: &[B128], a: &SmsMatrix, bytes: usize) -> Vec<u8> {
+    assert!(a.certified && a.phase.is_some());
+    let mut out = vec![0u8; bytes];
+    for page in out.chunks_mut(4096) {
+        page[0] = 1;
+    }
+    std::hint::black_box(&mut out);
+    let workers = Mutex::new(Vec::with_capacity(8));
+    let dispatch = Instant::now();
+    commit_impl::<17, true>(values, a, 8, MODULUS, &mut out, false, Some((&workers, dispatch)));
+    let wall = dispatch.elapsed().as_nanos() as u64;
+    profile::report(workers.into_inner().unwrap(), 8, wall);
+    out
+}
+
+fn commit_impl<const V: u8, const P: bool>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+    profile: Option<(&Mutex<Vec<Worker>>, Instant)>,
+) {
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
     let columns = values.len() / len;
@@ -1387,10 +1440,11 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     let base_seed = core::array::from_fn(|s| i64::from(a.mean_residues[seed_at + s]));
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         pin_worker(first * workers / columns);
+        let count = block.len() / (N * width);
+        let mut stats = profile.map_or_else(Worker::default, |(_, dispatch)| Worker::new(first, count, dispatch));
         let arena = Arena::new();
         let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, nib, y, tail } = &mut *arena.0;
         let p = P1 as i16;
-        let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
             let col0 = first + LANES * b;
             let here = (count - LANES * b).min(LANES);
@@ -1414,14 +1468,16 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     seed_base(acc2, &base_seed);
                     let (w0, w1) = (batch_words(b), batch_words(b + 1));
                     let [d16a, d16b] = dev16;
-                    sums2::<V>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
+                    sums2::<V, P>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]], &mut stats);
                 } else {
+                    assert!(!P, "profiling requires paired batches");
                     sums::<V>(&batch_words(b), a, nib, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
                 }
             } else {
                 core::mem::swap(dev, dev2);
                 core::mem::swap(y, y2);
             }
+            let stamp = P.then(|| stats.begin());
             let target = &mut *targets[b];
             // The base row's centered residues (`|x| <= (p - 1) / 2`, [`super::inverse`]) to
             // `[0, p)` lane-wise, eight columns per vector: `+ p` where negative, as `rem_euclid`.
@@ -1471,11 +1527,16 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     slot[4] = (v >> 32) as u8;
                 }
             }
+            stats.split(profile::FINISH, stamp);
             if b % 2 == 1 && hook {
                 if let Some(between) = BETWEEN.get() {
                     between(first * workers / columns, (b + 1) / 2);
                 }
             }
+        }
+        if let Some((workers, dispatch)) = profile {
+            stats.finish(dispatch);
+            workers.lock().unwrap().push(stats);
         }
     });
 }

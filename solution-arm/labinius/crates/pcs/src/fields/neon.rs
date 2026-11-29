@@ -143,21 +143,15 @@ impl ByteTables {
         assert_eq!(batch.len(), 128);
         let mut lo = vec![0u128; 16 * 256];
         let mut top = vec![0u64; 16 * 256];
-        // Entry `s` is the sum of `batch[8 b + i]` over the set bits `i` of `s`: each doubling
-        // step XORs one more batch element into a copy of the entries built so far.
         for b in 0..16 {
-            let l = &mut lo[256 * b..256 * b + 256];
-            let t = &mut top[256 * b..256 * b + 256];
-            for i in 0..8 {
-                let x = batch[8 * b + i];
-                let (xl, xt) = (x.0[0] as u128 | (x.0[1] as u128) << 64, x.0[2]);
-                let n = 1usize << i;
-                let (dl, sl) = l.split_at_mut(n);
-                let (dt, st) = t.split_at_mut(n);
-                for s in 0..n {
-                    sl[s] = dl[s] ^ xl;
-                    st[s] = dt[s] ^ xt;
-                }
+            let mut t = [F162::ZERO; 256];
+            for s in 1..256usize {
+                let i = s.trailing_zeros() as usize;
+                t[s] = t[s & (s - 1)] + batch[8 * b + i];
+            }
+            for (s, x) in t.iter().enumerate() {
+                lo[256 * b + s] = x.0[0] as u128 | (x.0[1] as u128) << 64;
+                top[256 * b + s] = x.0[2];
             }
         }
         Self { lo, top }
@@ -537,8 +531,8 @@ unsafe fn lookup_one<const KK: u32>(t: &[*const uint8x16_t; PASS], idx: &[u64; P
     // instead of eight `EOR`s: fewer instructions in a loop that is issue-bound.
     let a = eor3(v(0), v(1), v(2));
     let b = eor3(v(3), v(4), v(5));
-    let w = eor3(eor_plain(a, b), v(6), v(7));
-    *s = eor_plain(*s, w);
+    let c = eor_plain(v(6), v(7));
+    *s = eor_plain(*s, eor_plain(eor_plain(a, b), c));
 }
 
 /// `a ^ b ^ c` as one `EOR3`.
@@ -578,102 +572,23 @@ pub(super) fn partial_evals_sets(words: &[B128], eq: &[B128], start: usize, end:
     })
 }
 
-/// The first 64-byte boundary at or after `p` (the buffers carry one spare 64-byte line).
-fn align64(p: *mut [uint8x16_t; 4]) -> *mut [uint8x16_t; 4] {
-    p.wrapping_byte_add((64 - (p as usize & 63)) & 63)
-}
-
-#[cfg(target_os = "linux")]
-core::arch::global_asm!(include_str!("partials_blocks.S"));
-#[cfg(target_os = "linux")]
-extern "C" {
-    /// `partials_blocks.c`: for every block, the L2 prefetch two blocks ahead, the eight byte
-    /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
-    fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
-        end: usize, blocks: usize, sums: *mut uint8x16_t);
-}
-
 pub(super) fn partial_evals_sets_tiled(
     words: &[B128], stride: usize, start: usize, end: usize,
-    fill: impl FnMut(usize, &mut [B128]),
-) -> Vec<Vec<B128>> {
-    assert!(start <= end && start % GROUP == 0);
-    let mut at = start;
-    let sums = partial_evals_sums(words, stride, end, || {
-        let base = at;
-        at += GROUP * PASS;
-        (base < end).then_some(base)
-    }, fill);
-    (0..sums.blocks).map(|g| reduce_sums(core::slice::from_ref(&sums), g)).collect()
-}
-
-/// One worker's partial sums of every block: `blocks` runs of 128 vectors, in the byte-column
-/// order the lookup pass leaves them (vector `q` holds sum `8 (q % 16) + q / 16`).
-pub(super) struct Sums {
-    buf: Vec<[uint8x16_t; 4]>,
-    at: usize,
-    blocks: usize,
-}
-
-unsafe impl Send for Sums {}
-unsafe impl Sync for Sums {}
-
-impl Sums {
-    fn block(&self, g: usize) -> *const uint8x16_t {
-        (self.buf.as_ptr() as *const uint8x16_t).wrapping_add(self.at + 128 * g)
-    }
-}
-
-/// Block `g`'s set: the sum over `parts`, in bit order.
-pub(super) fn reduce_sums(parts: &[Sums], g: usize) -> Vec<B128> {
-    let mut out = vec![B128::ZERO; 128];
-    unsafe {
-        let ps: Vec<*const uint8x16_t> = parts.iter().map(|p| p.block(g)).collect();
-        for q in 0..128 {
-            let mut x = vdupq_n_u8(0);
-            for p in &ps {
-                x = veorq_u8(x, *p.add(q));
-            }
-            vst1q_u8(&mut out[8 * (q % 16) + q / 16].0 as *mut u128 as *mut u8, x);
-        }
-    }
-    out
-}
-
-/// The partial sums of the tiles that `next` hands out (the first row of each, a multiple of
-/// [`GROUP`]; a tile covers `GROUP * PASS` rows or up to `end`), for every block.
-pub(super) fn partial_evals_sums(
-    words: &[B128], stride: usize, end: usize,
-    mut next: impl FnMut() -> Option<usize>,
     mut fill: impl FnMut(usize, &mut [B128]),
-) -> Sums {
+) -> Vec<Vec<B128>> {
     assert_eq!(words.len() % stride, 0);
-    assert!(end <= stride && end % GROUP == 0);
+    assert!(start <= end && end <= stride && start % GROUP == 0 && end % GROUP == 0);
     let blocks = words.len() / stride;
     unsafe {
-        // Both on 64-byte boundaries (a few tenths of a millisecond per pass on Neoverse V2 against
-        // the allocator's 16-byte alignment).
-        let mut sums_buf = vec![[vdupq_n_u8(0); 4]; 32 * blocks + 1];
-        let sums_at = (align64(sums_buf.as_mut_ptr()) as usize - sums_buf.as_ptr() as usize) / 16;
-        let mut tabs_buf = vec![[vdupq_n_u8(0); 4]; 64 * PASS + 1];
-        let sums: &mut [[uint8x16_t; 128]] = core::slice::from_raw_parts_mut(align64(sums_buf.as_mut_ptr()) as *mut [uint8x16_t; 128], blocks);
-        let tabs: &mut [[uint8x16_t; 256]] = core::slice::from_raw_parts_mut(align64(tabs_buf.as_mut_ptr()) as *mut [uint8x16_t; 256], PASS);
+        let mut sums = vec![[vdupq_n_u8(0); 128]; blocks];
+        let mut tabs = vec![[vdupq_n_u8(0); 256]; PASS];
         let mut pats = [[0u8; 128]; PASS];
         let mut tile = [B128::ZERO; GROUP * PASS];
-        while let Some(base) = next() {
-            debug_assert!(base % GROUP == 0 && base < end);
+        for base in (start..end).step_by(GROUP * PASS) {
             let count = ((end - base) / GROUP).min(PASS);
             fill(base, &mut tile[..GROUP * count]);
             for x in 0..count {
                 combinations(tile.as_ptr().add(GROUP * x), &mut tabs[x]);
-            }
-            #[cfg(target_os = "linux")]
-            if count == PASS {
-                // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
-                // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
-                continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
                 // Block `q + 2`'s current tile into L2 (past the last block, the next tile of block
@@ -702,8 +617,13 @@ pub(super) fn partial_evals_sums(
                 }
             }
         }
-        let _ = sums;
-        Sums { buf: sums_buf, at: sums_at, blocks }
+        sums.into_iter().map(|sum| {
+            let mut out = vec![B128::ZERO; 128];
+            for (q, s) in sum.into_iter().enumerate() {
+                vst1q_u8(&mut out[8 * (q % 16) + q / 16].0 as *mut u128 as *mut u8, s);
+            }
+            out
+        }).collect()
     }
 }
 
@@ -765,7 +685,7 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                     let q = 8 * group + g;
                     let row = words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64;
                     if i + 2 * 8 + 2 <= pairs {
-                        core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * 8), options(nostack, preserves_flags, readonly));
+                        core::arch::asm!("prfm pldl1keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * 8), options(nostack, preserves_flags, readonly));
                     }
                     mat_step(&mut a, w, vld2q_u64(row));
                     mat_step(&mut b, w, vld2q_u64(row.add(4)));

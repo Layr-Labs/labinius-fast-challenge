@@ -511,9 +511,12 @@ pub fn for_blocks<T: Send>(
         })
         .collect();
     let blocks = labinius::par::split_mut(out, &edges);
-    // On the prover's persistent pool (made before the commit): no thread spawns here, and no pool
-    // to make after the commit.
-    labinius::par::for_each(blocks.into_iter().zip(edges.iter().copied()), |(block, (s, _))| f(s / unit, block));
+    let f = &f;
+    std::thread::scope(|scope| {
+        for (block, &(s, _)) in blocks.into_iter().zip(&edges) {
+            scope.spawn(move || f(s / unit, block));
+        }
+    });
 }
 
 /// The transform of every element of `matrix` (`rq::ajtai_matrix` layout, residues below

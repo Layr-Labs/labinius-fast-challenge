@@ -1134,6 +1134,7 @@ pub mod neon {
     pub struct Group {
         first: usize,
         columns: usize,
+        leaves: Vec<[u16; 3]>,
         /// Per sign (0 positive, 1 negative), the group's entries sorted by position: byte
         /// offsets of the even slot's plane relative to the pair's base pointer.
         list: [Vec<u16>; 2],
@@ -1259,22 +1260,38 @@ pub mod neon {
                     })
                 })
                 .collect();
-            Group { first, columns: cs.len(), list, win, tail }
+            let leaves = (0..SLOTS).map(|s| {
+                // Exactly one edge may reach this pair but miss this slot.
+                let edge = if s % 2 == 0 { s as i32 + 1 } else { s as i32 - 128 };
+                let at = (edge + KEY0) as usize;
+                let guard = |sign: usize| {
+                    if at < KEYS { start[sign][at + 1] - start[sign][at] } else { 0 }
+                };
+                let [p0,p1,n0,n1] = win[s / 2];
+                [p1-p0-guard(0), n1-n0-guard(1), guard(1)]
+            }).collect();
+            Group { first, columns: cs.len(), leaves, list, win, tail }
         }
     }
 
-    /// Per slot, the number of negative entries over the groups (each adds one to both slots
-    /// of its pair).
-    fn bias<'a>(groups: impl Iterator<Item = &'a Group>) -> [i32; SLOTS + 1] {
-        let mut bias = [0i32; SLOTS + 1];
-        for g in groups {
-            for (i, w) in g.win.iter().enumerate() {
-                let n = (w[3] - w[2]) as i32;
-                bias[2 * i] += n;
-                bias[2 * i + 1] += n;
+    /// Per-slot bias and whether the pair-list lengths bound every final coefficient.
+    fn schedule_bounds(groups: &[&Group]) -> ([i32; SLOTS + 1], bool) {
+        let mut pos = [0i32; PAIRS];
+        let mut neg = [0i32; PAIRS];
+        for group in groups {
+            for (i, &[p0, p1, n0, n1]) in group.win.iter().enumerate() {
+                pos[i] += i32::from(p1 - p0);
+                neg[i] += i32::from(n1 - n0);
             }
         }
-        bias
+        let safe = (0..81).all(|s| {
+            let (a, b, c) = (s / 2, (s + 81) / 2, (s + 162) / 2);
+            -neg[a] - pos[c] >= i32::from(i16::MIN)
+                && -neg[b] - neg[c] >= i32::from(i16::MIN)
+                && pos[a] + neg[c] <= i32::from(i16::MAX)
+                && pos[b] + pos[c] <= i32::from(i16::MAX)
+        });
+        (core::array::from_fn(|i| neg[i / 2]), safe)
     }
 
     /// A worker's buffers.
@@ -1287,7 +1304,9 @@ pub mod neon {
     }
 
     impl Workspace {
-        pub fn new() -> Workspace {
+        pub fn new() -> Workspace { Self::width(HI) }
+
+        fn width(h: usize) -> Workspace {
             unsafe {
                 let mut planes = vec![vdupq_n_u8(0); PLANES];
                 planes[PAD_ONES] = vdupq_n_u8(0xFF);
@@ -1295,9 +1314,9 @@ pub mod neon {
                 Workspace {
                     planes,
                     lo: vec![vdupq_n_u8(0); PAIRS * 2 * LO],
-                    hi: vec![vdupq_n_u8(0); PAIRS * 2 * HI],
+                    hi: vec![vdupq_n_u8(0); PAIRS * 2 * h],
                     tmp: vec![vdupq_n_u8(0); WORD_BITS],
-                    counts: vec![[vdupq_n_u16(0); 16]; SLOTS + 1],
+                    counts: Vec::new(),
                 }
             }
         }
@@ -1460,7 +1479,7 @@ pub mod neon {
     /// `hi += h`: the three-bit counter `h` (weights `2^6 .. 2^8`) into the nine upper counter
     /// bits at `p`.
     #[inline(always)]
-    unsafe fn flush(p: *mut V, h: &[V; HB]) {
+    unsafe fn flush<const HIGH: usize>(p: *mut V, h: &[V; HB]) {
         let m = *p;
         *p = veorq_u8(m, h[0]);
         let mut c = vandq_u8(m, h[0]);
@@ -1470,7 +1489,7 @@ pub mod neon {
             *p.add(b) = veorq_u8(t, c);
             c = vbslq_u8(t, c, m);
         }
-        for b in HB..HI {
+        for b in HB..HIGH {
             let m = *p.add(b);
             *p.add(b) = veorq_u8(m, c);
             c = vandq_u8(m, c);
@@ -1488,7 +1507,7 @@ pub mod neon {
     /// tails; `lo` and `hi` address the pair's `2 LO` and `2 HI` counter planes.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn pass(
+    unsafe fn pass<const HIGH: usize>(
         be: *const u8,
         pos: *const u16,
         pos8: usize,
@@ -1603,8 +1622,8 @@ pub mod neon {
                     () => {{
                         hn += 1;
                         if hn >= H_MAX - 1 {
-                            flush(hi, &h0);
-                            flush(hi.add(HI), &h1);
+                            flush::<HIGH>(hi, &h0);
+                            flush::<HIGH>(hi.add(HIGH), &h1);
                             h0 = [z; HB];
                             h1 = [z; HB];
                             hn = 0;
@@ -1678,8 +1697,8 @@ pub mod neon {
             (c0, c1) = (u0, u1);
         }
         if hn >= H_MAX {
-            flush(hi, &h0);
-            flush(hi.add(HI), &h1);
+            flush::<HIGH>(hi, &h0);
+            flush::<HIGH>(hi.add(HIGH), &h1);
             h0 = [z; HB];
             h1 = [z; HB];
             hn = 0;
@@ -1687,11 +1706,216 @@ pub mod neon {
         add_h!(c0, c1);
         hn += 1;
         debug_assert!(hn <= H_MAX);
-        flush(hi, &h0);
-        flush(hi.add(HI), &h1);
+        flush::<HIGH>(hi, &h0);
+        flush::<HIGH>(hi.add(HIGH), &h1);
         for b in 0..LO {
             *lo.add(b) = s0[b];
             *lo.add(LO + b) = s1[b];
+        }
+    }
+
+    struct Checkpoint {
+        group: usize,
+        lower: [u16; SLOTS],
+        buckets: Buckets,
+    }
+
+    fn plan<const H: usize, const WIDTH: i32, const STEP: usize>(groups: &[&Group]) -> Option<Vec<Checkpoint>> {
+        let modulus = 1i32 << H;
+        let mut previous_low = [0i32; SLOTS];
+        let mut previous_high = [0i32; SLOTS];
+        let (mut genuine, mut fixed, mut total) = ([0i32; SLOTS], [0i32; SLOTS], [0i32; SLOTS]);
+        let mut checkpoints = Vec::new();
+        for (j, g) in groups.iter().enumerate() {
+            for (s, &[pos, neg, guard]) in g.leaves.iter().enumerate() {
+                let (var, guard) = (i32::from(pos) + i32::from(neg), i32::from(guard));
+                genuine[s] += var;
+                fixed[s] += guard;
+                total[s] += var + 2 * guard;
+            }
+            let group = j + 1;
+            if group % STEP != 0 && group != groups.len() { continue; }
+            let mut lower = [0u16; SLOTS];
+            for s in 0..SLOTS {
+                let reachable_lo = previous_low[s] + fixed[s] / 64;
+                let reachable_hi = previous_high[s] + (genuine[s] + fixed[s] + 63) / 64;
+                let first = 0.max(reachable_hi - modulus + 1);
+                let last = reachable_lo + modulus - WIDTH;
+                if first > last { return None; }
+                let center = total[s] / 128 - (WIDTH - 1) / 2;
+                let left = center.clamp(first, last);
+                lower[s] = left as u16;
+                previous_low[s] = left;
+                previous_high[s] = left + WIDTH - 1;
+            }
+            checkpoints.push(Checkpoint { group, lower, buckets: Buckets::new(&lower) });
+            genuine.fill(0);
+            fixed.fill(0);
+        }
+        Some(checkpoints)
+    }
+
+    #[inline(always)]
+    unsafe fn less(planes: *const V, count: usize, limit: u16) -> V {
+        let mut borrow = vdupq_n_u8(0);
+        for i in 0..count {
+            let bit = *planes.add(i);
+            borrow = if (limit >> i) & 1 != 0 {
+                vornq_u8(borrow, bit)
+            } else {
+                vbicq_u8(borrow, bit)
+            };
+        }
+        borrow
+    }
+
+    struct Buckets {
+        cuts: [u8; 33],
+        slots: [u8; SLOTS],
+    }
+
+    impl Buckets {
+        fn new(lower: &[u16; SLOTS]) -> Self {
+            let mut cuts = [0u8; 33];
+            for &value in lower { cuts[((value & 31) + 1) as usize] += 1; }
+            for k in 1..33 { cuts[k] += cuts[k - 1]; }
+            let mut next = cuts;
+            let mut slots = [0u8; SLOTS];
+            for (s, &value) in lower.iter().enumerate() {
+                let at = &mut next[(value & 31) as usize];
+                slots[*at as usize] = s as u8;
+                *at += 1;
+            }
+            Self { cuts, slots }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn bucket<const L: u16>(hi: *const V, cp: &Buckets, mut bad: V) -> V {
+        let (a, b) = (cp.cuts[L as usize], cp.cuts[L as usize + 1]);
+        for &slot in &cp.slots[a as usize..b as usize] {
+            let ptr = hi.add(slot as usize * 5);
+            let borrow = less(ptr, 4, L & 15);
+            let bit = veorq_u8(*ptr.add(4), borrow);
+            let failure = if L < 16 { bit } else { vmvnq_u8(bit) };
+            bad = vorrq_u8(bad, failure);
+        }
+        bad
+    }
+
+    #[inline(never)]
+    unsafe fn check<const H: usize, const WIDTH: i32>(hi: *const V, cp: &Checkpoint) -> V {
+        debug_assert_eq!((H, WIDTH), (5, 16));
+        let mut bad = vdupq_n_u8(0);
+        macro_rules! buckets { ($($lo:literal),*) => {
+            $(bad = bucket::<$lo>(hi, &cp.buckets, bad);)*
+        }; }
+        buckets!(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+                 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31);
+        bad
+    }
+
+    // Append the count's high bits from the certified window. Its stored high count
+    // wraps at 2^HIGH. A residue below the window's start is in the next interval.
+    #[inline(always)]
+    unsafe fn window_upper<const HIGH: usize>(hi: *const V, lower: u16) -> [V; HI - 5] {
+        let wrapped = less(hi, HIGH, lower & ((1 << HIGH) - 1));
+        let quotient = lower >> HIGH;
+        let changed = quotient ^ (quotient + 1);
+        core::array::from_fn(|i| {
+            let bit = vdupq_n_u8(0u8.wrapping_sub(((quotient >> i) & 1) as u8));
+            if changed & (1 << i) == 0 { bit } else { veorq_u8(bit, wrapped) }
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn fold_counter_pair<const HIGH: usize>(
+        lo: *const V, hi: *const V, lower: &[u16; SLOTS], s: usize,
+    ) -> ([V; 16], [V; 16]) {
+        let (la, lb, lc) = (lo.add(LO * s), lo.add(LO * (s + 81)), lo.add(LO * (s + 162)));
+        let (ha, hb, hc) = (hi.add(HIGH * s), hi.add(HIGH * (s + 81)), hi.add(HIGH * (s + 162)));
+        let upper = if HIGH == HI {
+            [[vdupq_n_u8(0); HI - 5]; 3]
+        } else {
+            [
+                window_upper::<HIGH>(ha, lower[s]),
+                window_upper::<HIGH>(hb, lower[s + 81]),
+                window_upper::<HIGH>(hc, lower[s + 162]),
+            ]
+        };
+        let z = vdupq_n_u8(0);
+        let mut diff = [z; 16];
+        let mut sum = [z; 16];
+        let (a, b, c) = (*la, *lb, *lc);
+        let mut borrow = vbicq_u8(c, a);
+        let mut carry = vandq_u8(c, b);
+        diff[0] = veorq_u8(a, c);
+        sum[0] = veorq_u8(b, c);
+
+        macro_rules! next {
+            ($i:literal) => {{
+                let (a, b, c) = if $i < LO {
+                    (*la.add($i), *lb.add($i), *lc.add($i))
+                } else if $i < LO + HIGH {
+                    let k = ($i as usize).wrapping_sub(LO);
+                    (*ha.add(k), *hb.add(k), *hc.add(k))
+                } else {
+                    let k = ($i as usize).wrapping_sub(LO + HIGH);
+                    (upper[0][k], upper[1][k], upper[2][k])
+                };
+                let (d, v, next_carry);
+                // Keep C for both operations. Reuse the subtract propagate register for add.
+                core::arch::asm!(
+                    "eor {a:v}.16b, {a:v}.16b, {c:v}.16b",
+                    "eor {d:v}.16b, {a:v}.16b, {borrow:v}.16b",
+                    "bit {borrow:v}.16b, {c:v}.16b, {a:v}.16b",
+                    "eor {a:v}.16b, {b:v}.16b, {c:v}.16b",
+                    "bit {b:v}.16b, {carry:v}.16b, {a:v}.16b",
+                    "eor {carry:v}.16b, {carry:v}.16b, {a:v}.16b",
+                    a = inout(vreg) a => _, b = inout(vreg) b => next_carry, c = in(vreg) c,
+                    d = out(vreg) d, borrow = inout(vreg) borrow, carry = inout(vreg) carry => v,
+                    options(pure, nomem, nostack, preserves_flags)
+                );
+                diff[$i] = d;
+                sum[$i] = v;
+                carry = next_carry;
+            }};
+        }
+        next!(1); next!(2); next!(3); next!(4); next!(5);
+        next!(6); next!(7); next!(8); next!(9); next!(10);
+        next!(11); next!(12); next!(13); next!(14);
+        diff[15] = borrow;
+        sum[15] = carry;
+        (diff, sum)
+    }
+
+    #[inline(always)]
+    unsafe fn write_bounded(p: [V; 16], adjustment: i32, s: usize, out: *mut RingElement) {
+        let values = unslice(p);
+        let adjustment = vdupq_n_u16(adjustment as u16);
+        for (r, raw) in values.into_iter().enumerate() {
+            let value = vreinterpretq_s16_u16(vaddq_u16(raw, adjustment));
+            let a = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s);
+            let b = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s);
+            vst1_s16(a, vget_low_s16(value));
+            vst1_s16(b, vget_high_s16(value));
+        }
+    }
+
+    // The caller certifies the signed range of all final coefficients before selecting this leaf.
+    #[inline(never)]
+    unsafe fn fold_finish_two<const HIGH: usize>(
+        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
+        lower: &[u16; SLOTS], out: *mut RingElement,
+    ) {
+        for e in 0..BLOCK_ELEMENTS {
+            core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
+        }
+        for s in 0..81 {
+            let (diff, sum) = fold_counter_pair::<HIGH>(lo, hi, lower, s);
+            let c = bias[s + 162];
+            write_bounded(diff, c - bias[s], s, out);
+            write_bounded(sum, -c - bias[s + 81], s + 81, out);
         }
     }
 
@@ -1704,23 +1928,28 @@ pub mod neon {
     /// `128 block + 128 <= column_words`, and so for any block `claim` returns; `out` addresses
     /// 32 writable (possibly uninitialized) ring elements.
     #[allow(clippy::too_many_arguments)]
-    pub unsafe fn fold_block(
+    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32>(
         words: *const u128,
         column_words: usize,
         groups: &[&Group],
         bias: &[i32; SLOTS + 1],
+        checkpoints: &[Checkpoint],
+        bounded: bool,
         block: usize,
         claim: &mut dyn FnMut() -> Option<usize>,
         ws: &mut Workspace,
         out: *mut RingElement,
-    ) -> Option<usize> {
+    ) -> (Option<usize>, bool) {
         let z = vdupq_n_u8(0);
         ws.lo.fill(z);
-        ws.hi.fill(z);
+        if ws.hi.len() < PAIRS * 2 * HIGH { ws.hi.resize(PAIRS * 2 * HIGH, z); }
+        ws.hi[..PAIRS * 2 * HIGH].fill(z);
         let planes = ws.planes.as_mut_ptr();
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut claimed = None;
+        let mut failed = z;
+        let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
             for jl in 0..g.columns {
                 slice(src(g.first + jl, block), planes.add(GUARD + jl * STRIDE), tmp);
@@ -1735,7 +1964,7 @@ pub mod neon {
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
-                pass(
+                pass::<HIGH>(
                     be,
                     g.list[0].as_ptr().add(w[0] as usize),
                     (w[1] - w[0]) as usize / SUB,
@@ -1743,25 +1972,44 @@ pub mod neon {
                     (w[3] - w[2]) as usize / SUB,
                     g.tail.get_unchecked(i),
                     lo.add(2 * LO * i),
-                    hi.add(2 * HI * i),
+                    hi.add(2 * HIGH * i),
                 );
             }
+            if HIGH != HI && checkpoints[check_at].group == gi + 1 {
+                failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
+                check_at += 1;
+            }
         }
+        if HIGH != HI && vmaxvq_u8(failed) != 0 { return (claimed, false); }
+        if bounded {
+            let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
+            fold_finish_two::<HIGH>(lo, hi, bias, lower, out);
+            return (claimed, true);
+        }
+        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 16]);
         // The counters as integers.
         for s in 0..SLOTS {
             let (i, odd) = (s / 2, s % 2);
             let l = lo.add(2 * LO * i + LO * odd);
-            let h = hi.add(2 * HI * i + HI * odd);
+            let h = hi.add(2 * HIGH * i + HIGH * odd);
             let p: [V; 16] = core::array::from_fn(|b| {
                 if b < LO {
                     *l.add(b)
-                } else if b < LO + HI {
+                } else if b < LO + HIGH {
                     *h.add(b - LO)
                 } else {
                     z
                 }
             });
-            ws.counts[s] = unslice(p);
+            let values = &mut ws.counts[s];
+            *values = unslice(p);
+            if HIGH != HI {
+                let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
+                let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+                for x in values {
+                    *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask));
+                }
+            }
         }
         // Reduction modulo `Y^162 - Y^81 + 1`, the bias, and the elements.
         for e in 0..BLOCK_ELEMENTS {
@@ -1794,7 +2042,23 @@ pub mod neon {
             "a fold coefficient does not fit the wire codec"
         );
         let _ = N;
-        claimed
+        (claimed, true)
+    }
+
+    /// Exact block fold, also used when a window does not certify all counts.
+    ///
+    /// # Safety
+    /// The original fold block input, workspace, and output bounds apply.
+    #[inline(never)]
+    pub unsafe fn fold_block(
+        words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
+        block: usize, claim: &mut dyn FnMut() -> Option<usize>, ws: &mut Workspace,
+        out: *mut RingElement,
+    ) -> Option<usize> {
+        let (next, exact) = fold_block_width::<HI, 1>(words, column_words, groups, bias,
+            &[], false, block, claim, ws, out);
+        debug_assert!(exact);
+        next
     }
 
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
@@ -1813,13 +2077,18 @@ pub mod neon {
             let _ = built[g].set(Group::of(challenges, g));
         });
         let groups: Vec<&Group> = built.iter().map(|g| g.get().expect("every group is built")).collect();
-        let bias = bias(groups.iter().copied());
+        let (bias, bounded) = schedule_bounds(&groups);
+        let plan = if threads == 8 && blocks == 128 && challenges.len() == 1024 {
+            plan::<5, 16, 3>(&groups)
+        } else { None };
+        let checkpoints = plan.as_deref();
+
         let mut out: Vec<RingElement> = Vec::with_capacity(elements);
         let out_addr = out.as_mut_ptr() as usize;
         let words_addr = words.as_ptr() as usize;
         let (groups, bias) = (&groups, &bias);
         pool.run(workers, |w| {
-            let mut ws = Workspace::new();
+            let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
             // Each worker folds one contiguous run of blocks, so its table reads stay sequential.
             let mut n = w * blocks / workers;
             let end = (w + 1) * blocks / workers;
@@ -1835,18 +2104,23 @@ pub mod neon {
             let mut block = claim();
             while let Some(b) = block {
                 // SAFETY: blocks are disjoint runs of 32 elements of `out`'s capacity.
-                block = unsafe {
-                    fold_block(
-                        words_addr as *const u128,
-                        column_words,
-                        groups,
-                        bias,
-                        b,
-                        &mut claim,
-                        &mut ws,
-                        (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS),
-                    )
-                };
+                unsafe {
+                    let w = words_addr as *const u128;
+                    let out = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
+                    block = if let Some(checkpoints) = checkpoints {
+                        let (next, ok) = fold_block_width::<5, 16>(w, column_words, groups, bias,
+                            checkpoints, bounded, b, &mut claim, &mut ws, out);
+                        if !ok {
+                            // The last group already claimed the next block. Preserve that claim.
+                            fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                                &[], bounded, b, &mut || None, &mut ws, out);
+                        }
+                        next
+                    } else {
+                        fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                            &[], bounded, b, &mut claim, &mut ws, out).0
+                    };
+                }
             }
         });
         // SAFETY: every block wrote all fields of its 32 elements.

@@ -104,18 +104,17 @@ impl Prepared {
         let scale = r[..prefix].iter().fold(B128::ONE, |a, &x| a * (B128::ONE + x));
         let eq = EqFactors::new(&r[prefix..], scale);
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
-        // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
-        // sums are added up per block afterwards, on the workers.
         let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
-            let mut at = start;
-            neon::partial_evals_sums(words, eq.len(), end, || {
-                let base = at;
-                at += 64;
-                (base < end).then_some(base)
-            }, |base, tile| eq.fill(base, tile))
+            neon::partial_evals_sets_tiled(words, eq.len(), start, end, |base, tile| eq.fill(base, tile))
         });
-        let parts = &parts;
-        let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
+        let mut sets = vec![vec![B128::ZERO; PACK]; 1 << prefix];
+        for part in parts {
+            for (dst, src) in sets.iter_mut().zip(part) {
+                for (d, s) in dst.iter_mut().zip(src) {
+                    *d = *d + s;
+                }
+            }
+        }
         Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
@@ -241,7 +240,7 @@ impl<'a> Switch<'a> {
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
         let p = &self.planes;
-        let parts = par::workers(half, 1 << 9);
+        let parts = par::workers(half, 1 << 10);
         let sums = par::map_blocks(half, parts, 64.min(half), |_, start, end| unsafe {
             let mut out = [F162::ZERO; 2];
             let mut eq = [B128::ZERO; 64];
@@ -305,7 +304,7 @@ impl<'a> Switch<'a> {
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
         let eq = &self.prepared.eq;
-        let parts = par::workers(hh, 1 << 9);
+        let parts = par::workers(hh, 1 << 10);
         let edges: Vec<_> = (0..parts).map(|t| par::block(hh, parts, t, 64.min(hh))).collect();
         let [p0, p1, p2] = &mut self.planes;
         fn split(p: &mut [u64], hh: usize) -> (&mut [u64], &mut [u64], &[u64], &[u64]) {

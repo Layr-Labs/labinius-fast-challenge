@@ -1222,6 +1222,11 @@ impl LazyInverse {
             }
         }
         assert!(r3.len() == 216 + 72 + 24 + 8 && r2.len() == 4 + 2);
+        // Extra twiddles for the phase-only even output pair. Keep the
+        // ordinary level-1 twiddle in lanes 0 and 1.
+        if p == 9721 {
+            r2[4][2..6].copy_from_slice(&[-4724, -7962, -4406, -7426]);
+        }
         let mut u = [0i16; 8];
         u[..2].copy_from_slice(&twiddle(p, plan.inv_split as u64));
         let w = plan.root(super::HALF);
@@ -1514,6 +1519,52 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     // The phase endpoint requires |raw| <= 16384. This equivalent
     // digit multiplier bounds the two unsplit outputs by 13006 and 13538.
     let uv = if DIGIT && phase { vsetq_lane_s16::<5>(2162, uv) } else { uv };
+    if DIGIT && phase {
+        // The level-3 bounds make the two doubled products exact signed
+        // halfwords. Their difference is even, so SHSUB needs no parity fix.
+        for j in 0..81 {
+            let mut v: [[int16x8_t; 8]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| *xs[h].add(j + 81 * i)));
+            for w in v.iter_mut() {
+                // level 2: node n pairs slots 162 n + j and 162 n + j + 81
+                for n in 0..4 {
+                    (w[2 * n], w[2 * n + 1]) = ib2(w[2 * n], w[2 * n + 1], t2[n], k);
+                }
+            }
+            for w in v.iter_mut() {
+                // Exact ordinary odd route and the halving sum pair.
+                for n in 0..2 {
+                    (w[4*n+1],w[4*n+3])=ib2(w[4*n+1],w[4*n+3],t1[n],k);
+                }
+                let u = r13(vaddq_s16(w[0], w[2]), k);
+                let z = r13(vaddq_s16(w[4], w[6]), k);
+                let f = vsubq_s16(w[0], w[2]);
+                let g = vsubq_s16(w[4], w[6]);
+                let difference = vsubq_s16(f, g);
+                let sum = vaddq_s16(f, g);
+                let h = vqrdmulhq_laneq_s16::<3>(difference, t1[0]);
+                let i = vqrdmulhq_laneq_s16::<5>(sum, t1[0]);
+                let mut m = vmulq_laneq_s16::<2>(difference, t1[0]);
+                let mut n = vmulq_laneq_s16::<4>(sum, t1[0]);
+                core::arch::asm!(
+                    "mls {m:v}.8h, {h:v}.8h, {u:v}.h[6]",
+                    "mls {n:v}.8h, {i:v}.8h, {u:v}.h[6]",
+                    m = inout(vreg) m, n = inout(vreg) n,
+                    h = in(vreg) h, i = in(vreg) i, u = in(vreg_low16) uv,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                (w[0],w[4])=lazy_unsplit::<true>(u,z,uv,k);
+                w[2] = m;
+                w[6] = vhsubq_s16(n,m);
+                for i in [1,3] {
+                    (w[i],w[i+4])=lazy_unsplit::<true>(w[i],w[i+4],uv,k);
+                }
+            }
+            for (h, w) in v.into_iter().enumerate() {
+                output(h, j, w, xs[h]);
+            }
+        }
+        return;
+    }
     for j in 0..81 {
         let mut v: [[int16x8_t; 8]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| *xs[h].add(j + 81 * i)));
         for w in v.iter_mut() {

@@ -177,6 +177,12 @@ fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
         .map(|&(_, at, len)| unsafe { core::slice::from_raw_parts(at as *const u8, len) })
 }
 
+/// Address and length of [`map_key`]'s file mapping, for deferred `MADV_DONTNEED` release.
+#[cfg(target_os = "linux")]
+pub fn key_mapped_range() -> Option<(usize, usize)> {
+    KEY.get().map(|&(_, at, len)| (at, len))
+}
+
 /// Work a commit thread does between two of its batch pairs: called with the thread's index and
 /// the number of pairs it has finished. The prover's output uses it to pre-fault the proof file a
 /// piece at a time ([`commit`] keeps every core busy from its first microsecond to its last, so

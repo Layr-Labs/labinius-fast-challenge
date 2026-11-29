@@ -354,7 +354,7 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
     let blocks = n / 8;
     let last = blocks.saturating_sub(1);
     for t in 0..blocks {
-        let at = 8 * (t + 8).min(last);
+        let at = 8 * (t + 5).min(last);
         let ahead0 = b0.wrapping_add(at) as *const i8;
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead0);
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead0.wrapping_add(64));

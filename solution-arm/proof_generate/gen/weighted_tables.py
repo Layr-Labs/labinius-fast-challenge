@@ -1,73 +1,25 @@
-"""Generate the public signed representatives of the 9721 weighted nibble front."""
+"""Generate the public signed representatives of the 9721 3-band weighted nibble front."""
 P = 9721
 ZETA = 7086  # ntt::primitive_root(9721)
 
+# Quarter scales chosen to minimize band-0 output sigma (~5,100) while keeping all
+# three bands strictly within i16 (< 32,200) without ±P table shifts.
+QUARTER_SCALE = (864, 4463, 1605, 3848)
+# Level-4 twiddle exponent of node 6*q + 0 in each quarter. Pre-multiplying band b
+# (j in 9*b .. 9*b + 8) by zeta^(BAND_EXPS[q] * b) turns nodes 6*q + 0 (t4_eff = +1)
+# and 6*q + 4 (t4_eff = zeta^324 = -eps^2) into unit-twiddle level-4 butterflies.
+BAND_EXPS = (9, 63, 45, 99)
+
 
 def root(exponent):
-    return pow(ZETA, exponent, P)
+    return pow(ZETA, exponent % 1944, P)
 
 
 def centered(value):
     return (value + P // 2) % P - P // 2
 
 
-# Bit masks for subtracting and adding one P from each centered table entry.
-# Order: X0 (16 entries), Y0, X1, Y1, X2, Y2, eps*X1, eps*Y1, eps²*X2, eps²*Y2.
-# Choose the representatives so the original tail's sparse reduction schedule stays in range.
-QUARTER_SCALE = (2381, 148, 2201, 2736)
-SHIFTS = (
-    (
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0020, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0004),
-        (0x0020, 0x0000),
-        (0x0000, 0x0000),
-    ),
-    (
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x00c8, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0040),
-        (0x0000, 0x0000),
-        (0x0088, 0x0000),
-        (0x00c8, 0x0000),
-    ),
-    (
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0080, 0x0000),
-        (0x0000, 0x0000),
-    ),
-    (
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0004),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-        (0x0000, 0x0000),
-    ),
-)
-
-
-def tables(node):
+def tables(node, band):
     exponents = (162, 1134, 810, 1782)
     tau = root(exponents[node] // 2)
     rho = root(exponents[node] // 6)
@@ -82,19 +34,16 @@ def tables(node):
         + sign * (t * ((pattern >> 1) & 1) + root(486) * ((pattern >> 3) & 1))
         for pattern in range(16)
     ]
+    bscale = (QUARTER_SCALE[node] * root(BAND_EXPS[node] * band)) % P
     rows = []
-    for i, (factor, (negative, positive)) in enumerate(zip(coefficients, SHIFTS[node])):
-        table = [centered(x * factor * QUARTER_SCALE[node]) + P * (((positive >> j) & 1) - ((negative >> j) & 1))
-                 for j, x in enumerate(inputs[:16 if i == 0 else 8])]
+    for i, factor in enumerate(coefficients):
+        table = [centered(x * factor * bscale) for x in inputs[:16 if i == 0 else 8]]
         rows.extend(table[j:j + 8] for j in range(0, len(table), 8))
-    # Adjacent halves of X0 form one 16-entry table. Use one offset
-    # for both halves and for the shorter eight-tag case at j = 26.
     combined = [rows[0] + rows[1], *rows[2:]]
-    def shift(row):
-        if node == 2:
-            return (min(row) + max(row)) // 2
-        return (2 * sum(row) + len(row)) // (2 * len(row))
-    values = [[x - shift(row) for x in row] for row in combined]
+    if band == 0:
+        values = [[x - (2 * sum(row) + len(row)) // (2 * len(row)) for x in row] for row in combined]
+    else:
+        values = [[x - (min(row) + max(row)) // 2 for x in row] for row in combined]
     return [values[0][:8], values[0][8:], *values[1:]]
 
 
@@ -102,19 +51,23 @@ def forward_bias():
     exponents = (324, 1620)
     for r in (2, 2, 3):
         exponents = tuple(e // r + k * 1944 // r for e in exponents for k in range(r))
-    bias = []
+    bias = [0] * 648
     for q in range(4):
-        x, _, y, x1, y1, x2, y2, u1, v1, u2, v2 = (row[0] for row in tables(q))
-        a, b = x + y, x - y
-        s, t = x1 + y1 + x2 + y2, u1 + v1 + u2 + v2
-        d, e = y1 + x2 - x1 - y2, v1 + u2 - u1 - v2
-        for v in (a + s, a + t, a - s - t, b - d - e, b + d, b + e):
-            bias.extend([v] * 27)
-    for width in (9, 3, 1):
+        for band in range(3):
+            x, _, y, x1, y1, x2, y2, u1, v1, u2, v2 = (row[0] for row in tables(q, band))
+            a, b = x + y, x - y
+            s, t = x1 + y1 + x2 + y2, u1 + v1 + u2 + v2
+            d, e = y1 + x2 - x1 - y2, v1 + u2 - u1 - v2
+            for k, v in enumerate((a + s, a + t, a - s - t, b - d - e, b + d, b + e)):
+                base = (6 * q + k) * 27 + 9 * band
+                for j in range(9):
+                    bias[base + j] = v
+    for level, width in enumerate((9, 3, 1)):
         new = []
         for n, exponent in enumerate(exponents):
             ex = exponent // 3
-            tau = root(ex)
+            eff_ex = (ex - BAND_EXPS[n // 6]) % 1944 if level == 0 else ex
+            tau = root(eff_ex)
             new.extend(ex + k * 648 for k in range(3))
             for j in range(width):
                 s = n * 3 * width + j
@@ -134,13 +87,17 @@ def emit():
         "#[cfg(test)]",
         f"pub(in super::super) const QUARTER_SCALE: [i32; 4] = {list(QUARTER_SCALE)};",
         f"pub(in super::super) const QUARTER_INVERSE: [i64; 4] = {[pow(s, -1, P) for s in QUARTER_SCALE]};",
+        f"pub(in super::super) const BAND_EXPS: [usize; 4] = {list(BAND_EXPS)};",
         f"pub(in super::super) static FORWARD_BIAS: [i16; 648] = {forward_bias()};",
-        "pub(in super::super) static LUT: [[[i16; 8]; 11]; 4] = [",
+        "pub(in super::super) static LUT: [[[[i16; 8]; 11]; 3]; 4] = [",
     ]
     for node in range(4):
         lines.append("    [")
-        for table in tables(node):
-            lines.append(f"        {table},")
+        for band in range(3):
+            lines.append("        [")
+            for table in tables(node, band):
+                lines.append(f"            {table},")
+            lines.append("        ],")
         lines.append("    ],")
     lines.append("];")
     return "\n".join(lines) + "\n"

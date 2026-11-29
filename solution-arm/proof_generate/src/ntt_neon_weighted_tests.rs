@@ -1,4 +1,4 @@
-use super::{super::*, FORWARD_BIAS, LUT, QUARTER_SCALE};
+use super::{super::*, BAND_EXPS, FORWARD_BIAS, LUT, QUARTER_SCALE};
 
 const P: i32 = 9721;
 const OFFSETS: [usize; 6] = [0, 81, 27, 108, 54, 135];
@@ -55,8 +55,6 @@ fn sub((a, b): Range, (c, d): Range) -> Range {
     (checked(a - d), checked(b - c))
 }
 
-// The full product and the correction wrap in the machine instructions. The product's
-// signed remainder is representable, so those wraps cancel in the low 16 bits.
 fn mul((lo, hi): Range, t: &[i16]) -> Range {
     (lo..=hi)
         .map(|a| {
@@ -79,111 +77,126 @@ fn radix3(a: Range, b: Range, c: Range, t: &[i16], k: &Kernel) -> [Range; 3] {
     [add(a, add(b, c)), add(sub(a, c), e), sub(sub(a, b), e)]
 }
 
+fn radix3_unit(a: Range, b: Range, c: Range, mode: usize, k: &Kernel) -> [Range; 3] {
+    let b1 = red13(b);
+    let c1 = red13(c);
+    if mode == 1 {
+        let e = mul(sub(b1, c1), &k.k[2..]);
+        [add(a, add(b1, c1)), add(sub(a, c1), e), sub(sub(a, b1), e)]
+    } else {
+        let e = mul(add(b1, c1), &k.k[2..]);
+        [add(add(a, b1), e), add(a, sub(c1, b1)), sub(sub(a, c1), e)]
+    }
+}
+
 #[test]
 fn weighted_lut_signed_intervals() {
+    let plan = &primes()[1];
     let kern = &kernels()[1];
     let eps = kern.k[2] as i32;
     let mut x = [EMPTY; N];
     let mut seen = [false; GROUPS];
-    for (n, table) in LUT.iter().enumerate() {
-        let scale = QUARTER_SCALE[n];
-        for t in 0..6 {
-            for pat in 0..if t == 0 { 16 } else { 8 } {
-                assert_eq!(
-                    (table[(t + usize::from(t != 0)) + pat / 8][pat % 8] as i32
-                        - table[t + usize::from(t != 0)][0] as i32
-                        - scale * kern.lut[n][t][pat] as i32)
-                        .rem_euclid(P),
-                    0
-                );
-            }
-            if t >= 2 {
-                let root = if t < 4 {
-                    eps
-                } else {
-                    (eps * eps).rem_euclid(P)
-                };
-                for pat in 0..8 {
+    for (n, bands) in LUT.iter().enumerate() {
+        let qscale = QUARTER_SCALE[n];
+        for (band, table) in bands.iter().enumerate() {
+            let bscale = (qscale as i64 * plan.root(BAND_EXPS[n] * band) as i64 % P as i64) as i32;
+            for t in 0..6 {
+                for pat in 0..if t == 0 { 16 } else { 8 } {
                     assert_eq!(
-                        (table[t + 5][pat] as i32 - table[t + 5][0] as i32 - scale * (root * kern.lut[n][t][pat] as i32).rem_euclid(P))
+                        (table[(t + usize::from(t != 0)) + pat / 8][pat % 8] as i32
+                            - table[t + usize::from(t != 0)][0] as i32
+                            - bscale * kern.lut[n][t][pat] as i32)
                             .rem_euclid(P),
                         0
                     );
                 }
-            }
-        }
-        // The six indices are independent. Each is a disjoint group of witness bits.
-        // X0 reaches bit 486 plus j, so X0 has 16 entries until j = 26.
-        let offset = butterfly(table, [0; 6], checked);
-        let mut range = [[EMPTY; 6]; 2];
-        for pattern in 0..16 * 8usize.pow(5) {
-            let indices = core::array::from_fn(|t| {
-                if t == 0 {
-                    pattern & 15
-                } else {
-                    (pattern >> (4 + 3 * (t - 1))) & 7
-                }
-            });
-            let out = butterfly(table, indices, checked);
-            let n0 = kern.lut[n][0][indices[0]] as i32;
-            let n1 = kern.lut[n][1][indices[1]] as i32;
-            let x1 = kern.lut[n][2][indices[2]] as i32;
-            let y1 = kern.lut[n][3][indices[3]] as i32;
-            let x2 = kern.lut[n][4][indices[4]] as i32;
-            let y2 = kern.lut[n][5][indices[5]] as i32;
-            let a0 = n0 + n1;
-            let b0 = n0 - n1;
-            let a1 = x1 + y1;
-            let a2 = x2 + y2;
-            let b1 = x1 - y1;
-            let b2 = x2 - y2;
-            let even = eps * (a1 - a2);
-            let odd = eps * (b1 + b2);
-            let want = [
-                a0 + a1 + a2,
-                a0 - a2 + even,
-                a0 - a1 - even,
-                b0 + b1 + odd,
-                b0 - b1 + b2,
-                b0 - b2 - odd,
-            ];
-            for i in 0..6 {
-                assert_eq!((out[i] - offset[i] - scale * want[i].rem_euclid(P)).rem_euclid(P), 0);
-                range[0][i] = include(range[0][i], out[i]);
-                if indices[0] < 8 {
-                    range[1][i] = include(range[1][i], out[i]);
+                if t >= 2 {
+                    let root = if t < 4 {
+                        eps
+                    } else {
+                        (eps * eps).rem_euclid(P)
+                    };
+                    for pat in 0..8 {
+                        assert_eq!(
+                            (table[t + 5][pat] as i32
+                                - table[t + 5][0] as i32
+                                - bscale * (root * kern.lut[n][t][pat] as i32).rem_euclid(P))
+                                .rem_euclid(P),
+                            0
+                        );
+                    }
                 }
             }
-        }
-        for j in 0..27 {
-            if n == 0 {
-                for (t, offset) in OFFSETS.into_iter().enumerate() {
-                    let slot = j + offset;
-                    assert!(!core::mem::replace(&mut seen[slot], true));
-                    assert_eq!(slot + 486 < BITS, t == 0 && j < 26);
-                    assert!(slot + 324 < BITS);
+            let offset = butterfly(table, [0; 6], checked);
+            let mut range = [[EMPTY; 6]; 2];
+            for pattern in 0..16 * 8usize.pow(5) {
+                let indices = core::array::from_fn(|t| {
+                    if t == 0 {
+                        pattern & 15
+                    } else {
+                        (pattern >> (4 + 3 * (t - 1))) & 7
+                    }
+                });
+                let out = butterfly(table, indices, checked);
+                let n0 = kern.lut[n][0][indices[0]] as i32;
+                let n1 = kern.lut[n][1][indices[1]] as i32;
+                let x1 = kern.lut[n][2][indices[2]] as i32;
+                let y1 = kern.lut[n][3][indices[3]] as i32;
+                let x2 = kern.lut[n][4][indices[4]] as i32;
+                let y2 = kern.lut[n][5][indices[5]] as i32;
+                let a0 = n0 + n1;
+                let b0 = n0 - n1;
+                let a1 = x1 + y1;
+                let a2 = x2 + y2;
+                let b1 = x1 - y1;
+                let b2 = x2 - y2;
+                let even = eps * (a1 - a2);
+                let odd = eps * (b1 + b2);
+                let want = [
+                    a0 + a1 + a2,
+                    a0 - a2 + even,
+                    a0 - a1 - even,
+                    b0 + b1 + odd,
+                    b0 - b1 + b2,
+                    b0 - b2 - odd,
+                ];
+                for i in 0..6 {
+                    assert_eq!((out[i] - offset[i] - bscale * want[i].rem_euclid(P)).rem_euclid(P), 0);
+                    range[0][i] = include(range[0][i], out[i]);
+                    if indices[0] < 8 {
+                        range[1][i] = include(range[1][i], out[i]);
+                    }
                 }
             }
-            for (i, bounds) in range[usize::from(j == 26)].into_iter().enumerate() {
-                x[162 * n + j + 27 * i] = bounds;
+            for j in 9 * band..9 * band + 9 {
+                if n == 0 {
+                    for (t, offset) in OFFSETS.into_iter().enumerate() {
+                        let slot = j + offset;
+                        assert!(!core::mem::replace(&mut seen[slot], true));
+                        assert_eq!(slot + 486 < BITS, t == 0 && j < 26);
+                        assert!(slot + 324 < BITS);
+                    }
+                }
+                for (i, bounds) in range[usize::from(j == 26)].into_iter().enumerate() {
+                    x[162 * n + j + 27 * i] = bounds;
+                }
             }
         }
     }
     assert!(seen.into_iter().all(|found| found));
 
-    // Production tail levels 4 to 6, with its original sparse reductions.
+    // Exact band-scaled fallback tail (`pass_tail_band_exact`): every first input reduced.
     for n in 0..24 {
+        let mode = if n % 6 == 0 { 1 } else if n % 6 == 4 { 2 } else { 0 };
         for j in 0..9 {
             let at = 27 * n + j;
-            let a = if n == 10 {
-                red13(x[at])
+            let a = red13(x[at]);
+            let ys = if mode == 0 {
+                radix3(a, x[at + 9], x[at + 18], &kern.kc_band[n][4..], kern)
             } else {
-                x[at]
+                radix3_unit(a, x[at + 9], x[at + 18], mode, kern)
             };
-            for (i, bounds) in radix3(a, x[at + 9], x[at + 18], &kern.c[n], kern)
-                .into_iter()
-                .enumerate()
-            {
+            for (i, bounds) in ys.into_iter().enumerate() {
                 x[at + 9 * i] = bounds;
             }
         }
@@ -191,7 +204,7 @@ fn weighted_lut_signed_intervals() {
     for n in 0..72 {
         for j in 0..3 {
             let at = 9 * n + j;
-            let a = if n / 3 == 10 { x[at] } else { red13(x[at]) };
+            let a = red13(x[at]);
             let t = &kern.c[n / 3][4 + 4 * (n % 3)..];
             for (i, bounds) in radix3(a, x[at + 3], x[at + 6], t, kern)
                 .into_iter()
@@ -210,7 +223,7 @@ fn weighted_lut_signed_intervals() {
         }
     }
     assert!(final_bound <= bound, "{final_bound} > {bound}");
-    println!("Weighted tail bound {final_bound}; contract {bound}");
+    println!("Weighted 3-band exact tail bound {final_bound}; contract {bound}");
 }
 
 #[test]
@@ -244,12 +257,12 @@ fn weighted_lut_matches_scalar() {
             super::super::indices(&ptrs, &mut indices);
             let bytes: &[u8; 16 * GROUPS] = core::mem::transmute(&indices);
             let mut expected = [[0i16; LANES]; N];
-            for (n, table) in LUT.iter().enumerate() {
+            for (n, bands) in LUT.iter().enumerate() {
                 for j in 0..27 {
+                    let table = &bands[j / 9];
                     for lane in 0..LANES {
                         let select = OFFSETS.map(|o| bytes[packed_slot(j + o) + lane] as usize);
-                        for (k, value) in butterfly(table, select, checked).into_iter().enumerate()
-                        {
+                        for (k, value) in butterfly(table, select, checked).into_iter().enumerate() {
                             expected[162 * n + j + 27 * k][lane] = value as i16;
                         }
                     }
@@ -266,7 +279,10 @@ fn weighted_lut_matches_scalar() {
                 x
             };
             let mut y = [vdupq_n_s16(0); N];
-            pass_tail_calls_c(&x, &mut y, kern);
+            let status = pass_tail_guarded(&x, &mut y, kern);
+            if status & (1 << 27) != 0 {
+                pass_tail_band_exact(&x, &mut y, kern);
+            }
             let got: &[[i16; LANES]; N] = core::mem::transmute(&y);
             for (lane, w) in words.iter().enumerate() {
                 let mut want = [0u32; N];

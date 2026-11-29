@@ -1,4 +1,4 @@
-"""Generate the SVE2 weighted nibble front. Run from any directory."""
+"""Generate the SVE2 3-band weighted nibble front. Run from any directory."""
 from pathlib import Path
 
 import gen_lut
@@ -10,9 +10,9 @@ RAW = [16, 18, 19, 20, 21, 22]
 WEIGHTED = [23, 24, 25, 26]
 
 
-def build():
+def build_band(band):
     ins = []
-    for j in range(27):
+    for j in range(9 * band, 9 * band + 9):
         first = len(ins)
 
         def lookup(register, index, pair=False):
@@ -52,21 +52,22 @@ def build():
         for k, value in enumerate(out):
             ins.append(Ins("T", [], [value], f"str q{{s0}}, [XPTR, #{16 * (j + 27 * k)}]"))
         for step in ins[first:]:
-            step.g = j
+            step.g = j - 9 * band
     return ins
 
 
 def emit():
-    # Keep all 11 nibble tables in registers. No twiddle register.
+    # Keep all 11 nibble tables in registers; reload once per 9-slot band (3 bands/quarter).
     reserved = tuple(range(16, 27))
-    # Live budget 20 (was 21): measured 0.1 ms faster per commit on Neoverse V2.
-    seq, _ = schedule(build(), skew=6, budget=20, reserve=0, cap=20, width=6, ls=1)
-    asm, _ = allocate(seq, {}, set(), reserved=reserved)
     instructions = ["ptrue p7.h", "mov {n}, #4", "3:"]
-    instructions += [f"ldp q{r}, q{r + 1}, [{{lut}}, #{16 * (r - 16)}]" for r in range(16, 26, 2)]
-    instructions += ["ldr q26, [{lut}, #160]"]
-    instructions += [gen_lut.base_names(a).replace("XPTR", "{x}").replace("LB", "{{").replace("RB", "}}") for a in asm]
-    instructions += ["add {x}, {x}, #2592", "add {lut}, {lut}, #176", "subs {n}, {n}, #1", "b.ne 3b"]
+    for band in range(3):
+        base = 176 * band
+        instructions += [f"ldp q{r}, q{r + 1}, [{{lut}}, #{base + 16 * (r - 16)}]" for r in range(16, 26, 2)]
+        instructions += [f"ldr q26, [{{lut}}, #{base + 160}]"]
+        seq, _ = schedule(build_band(band), skew=6, budget=20, reserve=0, cap=20, width=6, ls=1)
+        asm, _ = allocate(seq, {}, set(), reserved=reserved)
+        instructions += [gen_lut.base_names(a).replace("XPTR", "{x}").replace("LB", "{{").replace("RB", "}}") for a in asm]
+    instructions += ["add {x}, {x}, #2592", "add {lut}, {lut}, #528", "subs {n}, {n}, #1", "b.ne 3b"]
     body = "\n".join(f'        "{a}",' for a in instructions)
     bases = "\n".join(
         f"        i{m} = in(reg) (idx.as_ptr() as *const u8).add({64 + 128 * m}),"
@@ -77,8 +78,9 @@ def emit():
 #[cfg(target_feature = "sve")]
 use super::*;
 
-/// Levels 0 to 3 for prime 9721. The table contains the cube-root products of
-/// X1, Y1, X2 and Y2. Each extra lookup reuses its existing nibble index.
+/// Levels 0 to 3 for prime 9721 with three row-band scales per quarter.
+/// Band `b` (`j in 9*b .. 9*b + 8`) is pre-scaled by `s_q^b`, turning level-4
+/// butterflies of nodes `6*q + 0` (`+1`) and `6*q + 4` (`-eps^2`) into unit-twiddle form.
 #[cfg(target_feature = "sve")]
 #[inline(never)]
 pub(super) unsafe fn pass_lut_weighted(idx: &[uint8x16_t; GROUPS], x: &mut [int16x8_t; N]) {{
@@ -96,7 +98,7 @@ pub(super) unsafe fn pass_lut_weighted(idx: &[uint8x16_t; GROUPS], x: &mut [int1
 
 #[path = "ntt_neon_weighted_tables.rs"]
 mod tables;
-pub(super) use tables::{{FORWARD_BIAS, LUT, QUARTER_INVERSE}};
+pub(super) use tables::{{BAND_EXPS, FORWARD_BIAS, LUT, QUARTER_INVERSE}};
 
 #[cfg(test)]
 use tables::QUARTER_SCALE;

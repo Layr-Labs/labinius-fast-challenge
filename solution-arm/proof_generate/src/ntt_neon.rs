@@ -48,6 +48,8 @@ pub struct Kernel {
     /// [`pass_tail`]'s per-node constant vector: `k` with node `n`'s level-4 pair (`c[n][..4]`)
     /// in lanes 4..8.
     kc: [[i16; 8]; 24],
+    /// Band-scaled level-4 per-node constant vector: `k` with `t4(n) / s_{n/6}` in lanes 4..8.
+    kc_band: [[i16; 8]; 24],
     /// [`pass_tail`]'s level-6 pairs per level-3 node: those of its nine level-5 children
     /// `9 n + m` at `t6[n][m / 2]`, lanes `4 (m % 2)..`, the pairs of `d` laid out per node.
     t6: [[[i16; 8]; 5]; 24],
@@ -109,10 +111,15 @@ impl Kernel {
             slot[4..].copy_from_slice(&r3(plan.exps[5][2 * q + 1]));
         }
         let mut kc = [[0i16; 8]; 24];
+        let mut kc_band = [[0i16; 8]; 24];
         let mut t6 = [[[0i16; 8]; 5]; 24];
         for n in 0..24 {
             kc[n][..4].copy_from_slice(&k[..4]);
             kc[n][4..].copy_from_slice(&cc[n][..4]);
+            kc_band[n][..4].copy_from_slice(&k[..4]);
+            let t4e = (plan.exps[3][n] as usize / 3 + 1944 - weighted::BAND_EXPS[n / 6]) % 1944;
+            let (bx, by) = (tw(t4e), tw((2 * t4e) % 1944));
+            kc_band[n][4..].copy_from_slice(&[bx[0], bx[1], by[0], by[1]]);
             for m in 0..9 {
                 let q = 9 * n + m;
                 t6[n][m / 2][4 * (m % 2)..4 * (m % 2) + 4].copy_from_slice(&d[q / 2][4 * (q % 2)..4 * (q % 2) + 4]);
@@ -152,6 +159,7 @@ impl Kernel {
             c: cc,
             d,
             kc,
+            kc_band,
             t6,
             v32: ((1u64 << 32) / p as u64).div_ceil(2) as i32,
             lut,
@@ -828,7 +836,7 @@ mod asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
 pub use idx::indices_asm;
-pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_calls_c, pass_tail_guarded};
+pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_calls_c, pass_tail_band_exact, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within
 /// [`super::transform_bound`].

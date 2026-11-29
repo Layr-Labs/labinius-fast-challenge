@@ -1038,9 +1038,10 @@ unsafe fn chunk_row(acc: &[int64x2_t], r: usize, mr: &[i16], dev: &mut [int32x4_
 const FLUSH: usize = 5;
 const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
-/// Run two digit inverses together, then normalize and scan each row by class.
-#[inline(always)]
-unsafe fn chunk_row2(
+/// Out-of-line fallback for uncertified/non-phase chunk_row2 when using zero-spill `INV_MODE > 0`.
+#[cold]
+#[inline(never)]
+unsafe fn chunk_row2_fallback<const ZERO_OPT: bool>(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
@@ -1048,7 +1049,6 @@ unsafe fn chunk_row2(
     super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
         |h, s| *narrowed[h].get_unchecked(s),
         |_, j, vals, dst| {
-            // The inverse has already loaded these eight slots. Other j use disjoint slots.
             for (i, value) in vals.into_iter().enumerate() {
                 dst.add(j + 81 * i).write(value);
             }
@@ -1057,7 +1057,57 @@ unsafe fn chunk_row2(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+        zero::linear_row_cfg::<ZERO_OPT>(raw, means, dev16[h], side, row, ctx, dev[h]);
+    }
+}
+
+/// Run two digit inverses together, then normalize and scan each row by class.
+#[inline(always)]
+unsafe fn chunk_row2_cfg<const INV_MODE: u8, const ZERO_OPT: bool>(
+    narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
+    dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+    inv: &super::LazyInverse,
+) {
+    if INV_MODE == 0 {
+        let [y0, y1] = y;
+        super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
+            |h, s| *narrowed[h].get_unchecked(s),
+            |_, j, vals, dst| {
+                // The inverse has already loaded these eight slots. Other j use disjoint slots.
+                for (i, value) in vals.into_iter().enumerate() {
+                    dst.add(j + 81 * i).write(value);
+                }
+            });
+        for (h, raw) in [y0, y1].into_iter().enumerate() {
+            let row = d + h;
+            let means = ctx.a.mean_residues(ctx.c, row);
+            let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
+            zero::linear_row_cfg::<ZERO_OPT>(raw, means, dev16[h], side, row, ctx, dev[h]);
+        }
+        return;
+    }
+    if ctx.a.phase.is_some() {
+        let [y0, y1] = y;
+        if INV_MODE == 3 {
+            // Single-buffer sequential row mode: y0 stays L1-hot across inv_l654 -> inv_l3210 -> linear_row.
+            for h in 0..2 {
+                let row = d + h;
+                super::inverse_lazy_digit_phase_single(narrowed[h], &mut *y0, inv);
+                let means = ctx.a.mean_residues(ctx.c, row);
+                let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
+                zero::linear_row_cfg::<ZERO_OPT>(&mut *y0, means, dev16[h], side, row, ctx, dev[h]);
+            }
+        } else {
+            super::inverse_lazy_digit_phase_pair::<INV_MODE>(narrowed, [&mut *y0, &mut *y1], inv);
+            for (h, raw) in [y0, y1].into_iter().enumerate() {
+                let row = d + h;
+                let means = ctx.a.mean_residues(ctx.c, row);
+                let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
+                zero::linear_row_cfg::<ZERO_OPT>(raw, means, dev16[h], side, row, ctx, dev[h]);
+            }
+        }
+    } else {
+        chunk_row2_fallback::<ZERO_OPT>(narrowed, d, dev, dev16, y, ctx);
     }
 }
 
@@ -1243,11 +1293,59 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
 /// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
 const K: usize = 16;
 
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_inline(nib, x);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
+    lut_pass(nib, x, kern);
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal(
+    words: &[[(*const u8, usize); LANES]; K],
+    wt: &[(*const u8, usize); LANES],
+    elements: usize,
+    e: usize,
+    count: usize,
+    next_t: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words(wt, e, ahead);
+        } else {
+            prefetch_words(&words[next_t], next_e, ahead - count);
+        }
+        let at = pass_words(wt, elements, e, i);
+        indices_asm_inline(&at, nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 /// Single-sweep commitment over `k <= K` batches using compact 64-byte-stride base accumulators
 /// and immediate L1-hot per-batch chunk-end inversion.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sums_k<const V: u8>(
+unsafe fn sums_k_cfg<const V: u8, const FWD_FUSED: bool, const INV_MODE: u8, const ZERO_OPT: bool>(
     words: &[[(*const u8, usize); LANES]; K],
     k: usize,
     a: &SmsMatrix,
@@ -1262,6 +1360,7 @@ unsafe fn sums_k<const V: u8>(
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
 ) {
     let kern = kernel(PB);
+    let inv = lazy_inverse(PB);
     for sums in &mut dev16[..k] {
         sums.fill(vdupq_n_s16(0));
     }
@@ -1278,37 +1377,42 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
-            if V == 18 {
-                core::arch::asm!("msr fpsr, xzr", options(nostack));
-            }
-            for i in 0..count {
-                if i + PF_L1 < count {
-                    prefetch_words_l1(wt, e, i + PF_L1);
+            if FWD_FUSED && V == 18 {
+                forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+            } else {
+                if V == 18 {
+                    core::arch::asm!("msr fpsr, xzr", options(nostack));
                 }
-                let ahead = i + PF_T;
-                if ahead < count {
-                    prefetch_words(wt, e, ahead);
-                } else {
-                    prefetch_words(&words[next_t], next_e, ahead - count);
+                for i in 0..count {
+                    if i + PF_L1 < count {
+                        prefetch_words_l1(wt, e, i + PF_L1);
+                    }
+                    let ahead = i + PF_T;
+                    if ahead < count {
+                        prefetch_words(wt, e, ahead);
+                    } else {
+                        prefetch_words(&words[next_t], next_e, ahead - count);
+                    }
+                    let at = pass_words(wt, a.elements, e, i);
+                    indices_asm(&at, nib);
+                    let x = &mut xs[i];
+                    lut_pass2(nib, sc, kern);
+                    tail::<V>(sc, x, kern);
                 }
-                let at = pass_words(wt, a.elements, e, i);
-                indices_asm(&at, nib);
-                let x = &mut xs[i];
-                lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
             }
             sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             for d in (0..DIGITS).step_by(2) {
-                chunk_row2(
+                chunk_row2_cfg::<INV_MODE, ZERO_OPT>(
                     [&narrowed[d], &narrowed[d + 1]],
                     d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                     [dv16.add(d * N), dv16.add((d + 1) * N)],
                     [&mut *sc, &mut xs[0]],
                     &ctx,
+                    inv,
                 );
             }
             if do_flush {
@@ -1429,15 +1533,38 @@ unsafe fn seed_base_compact(base_acc: &mut [int64x2_t; 4 * N], seed: &[i64; N]) 
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     if a.gauged {
-        commit_v::<18>(values, a, workers, q, out, true)
+        commit_v_cfg::<18, false, 0, false>(values, a, workers, q, out, true)
     } else {
-        commit_v::<17>(values, a, workers, q, out, true)
+        commit_v_cfg::<17, false, 0, false>(values, a, workers, q, out, true)
+    }
+}
+
+/// Round 9 diagnostic route dispatcher (monomorphized per route, zero runtime overhead in sums_k).
+pub fn commit_diag(route: usize, values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
+    if !a.gauged {
+        return commit_v_cfg::<17, false, 0, false>(values, a, workers, q, out, true);
+    }
+    match route {
+        1 => commit_v_cfg::<18, false, 1, false>(values, a, workers, q, out, true),
+        2 => commit_v_cfg::<18, false, 2, false>(values, a, workers, q, out, true),
+        3 => commit_v_cfg::<18, false, 3, false>(values, a, workers, q, out, true),
+        4 => commit_v_cfg::<18, false, 0, true>(values, a, workers, q, out, true),
+        6 => commit_v_cfg::<18, true, 2, true>(values, a, workers, q, out, true),
+        7 => commit_v_cfg::<18, true, 3, true>(values, a, workers, q, out, true),
+        _ => commit_v_cfg::<18, false, 0, false>(values, a, workers, q, out, true),
     }
 }
 
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
+#[allow(dead_code)]
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_v_cfg::<V, false, 0, false>(values, a, workers, q, out, hook)
+}
+
+pub fn commit_v_cfg<const V: u8, const FWD_FUSED: bool, const INV_MODE: u8, const ZERO_OPT: bool>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
@@ -1487,7 +1614,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 devs[t].fill(vdupq_n_s32(0));
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
-            sums_k::<V>(
+            sums_k_cfg::<V, FWD_FUSED, INV_MODE, ZERO_OPT>(
                 &words, k, a, worker, hook && b0 == 0,
                 nib, xs, sc, base_accs, narrowed, devs, dev16,
             );

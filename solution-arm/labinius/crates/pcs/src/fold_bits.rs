@@ -1579,7 +1579,7 @@ pub mod neon {
     /// tails; `lo` and `hi` address the pair's `2 LO` and `2 HI` counter planes.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn pass<const HIGH: usize>(
+    unsafe fn pass<const HIGH: usize, const FA3_HALF: bool>(
         be: *const u8,
         pos: *const u16,
         pos8: usize,
@@ -1631,6 +1631,8 @@ pub mod neon {
                 // Alternate leaf pairs go to a second bit-0 counter, halving that chain.
                 if ($off / 2) % 2 == 0 {
                     (fa(&mut s0[0], a0, b0), fa(&mut s1[0], a1, b1))
+                } else if FA3_HALF {
+                    (fa3(&mut r0, a0, b0), fa3(&mut r1, a1, b1))
                 } else {
                     (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1))
                 }
@@ -2007,7 +2009,8 @@ pub mod neon {
     /// `128 block + 128 <= column_words`, and so for any block `claim` returns; `out` addresses
     /// 32 writable (possibly uninitialized) ring elements.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32>(
+    #[inline(never)]
+    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32, const FA3_HALF: bool>(
         words: *const u128,
         column_words: usize,
         groups: &[&Group],
@@ -2060,7 +2063,7 @@ pub mod neon {
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
-                pass::<HIGH>(
+                pass::<HIGH, FA3_HALF>(
                     be,
                     g.list[0].as_ptr().add(w[0] as usize),
                     (w[1] - w[0]) as usize / SUB,
@@ -2151,7 +2154,7 @@ pub mod neon {
         block: usize, claim: &mut dyn FnMut() -> Option<usize>, ws: &mut Workspace,
         out: *mut RingElement,
     ) -> Option<usize> {
-        let (next, exact) = fold_block_width::<HI, 1>(words, column_words, groups, bias,
+        let (next, exact) = fold_block_width::<HI, 1, false>(words, column_words, groups, bias,
             &[], false, block, claim, ws, out);
         debug_assert!(exact);
         next
@@ -2159,6 +2162,15 @@ pub mod neon {
 
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
+        match std::env::var("LABINIUS_DIAG_FOLD").as_deref() {
+            Ok("fa3half") => fold_with::<true>(words, column_words, challenges, threads),
+            _ => fold_with::<false>(words, column_words, challenges, threads),
+        }
+    }
+
+    fn fold_with<const FA3_HALF: bool>(
+        words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize,
+    ) -> Vec<RingElement> {
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
@@ -2204,16 +2216,16 @@ pub mod neon {
                     let w = words_addr as *const u128;
                     let out = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
                     block = if let Some(checkpoints) = checkpoints {
-                        let (next, ok) = fold_block_width::<5, 16>(w, column_words, groups, bias,
+                        let (next, ok) = fold_block_width::<5, 16, FA3_HALF>(w, column_words, groups, bias,
                             checkpoints, bounded, b, &mut claim, &mut ws, out);
                         if !ok {
                             // The last group already claimed the next block. Preserve that claim.
-                            fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                            fold_block_width::<HI, 1, FA3_HALF>(w, column_words, groups, bias,
                                 &[], bounded, b, &mut || None, &mut ws, out);
                         }
                         next
                     } else {
-                        fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                        fold_block_width::<HI, 1, FA3_HALF>(w, column_words, groups, bias,
                             &[], bounded, b, &mut claim, &mut ws, out).0
                     };
                 }

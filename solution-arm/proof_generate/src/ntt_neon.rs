@@ -876,12 +876,12 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
-pub use idx::indices_asm;
+pub use idx::{indices_asm, indices_asm_inline};
 pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_band_exact, pass_tail_calls_c, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within
@@ -1253,6 +1253,10 @@ pub struct LazyInverse {
     l654_c: [[i16; 48]; 24],
     /// Per-node `v15` vector `[p, 0, eps^-1, L4_tau^-1, L4_tau^-2]` for `inv_l654`.
     l654_kc: [[i16; 8]; 24],
+    /// Packed L3 twiddles (4 vectors = 8 half-vectors) for zero-spill `inv_l3210`.
+    l3210_t3: [[i16; 8]; 4],
+    /// Packed `[v_t1, v_t2, v_kuv]` constants (48 bytes) for zero-spill `inv_l3210`.
+    l3210_c: [[i16; 8]; 3],
 }
 
 impl LazyInverse {
@@ -1307,7 +1311,16 @@ impl LazyInverse {
                 l654_c[n][at..at + 4].copy_from_slice(&r3[216 + 3 * n + m_sub][..4]);
             }
         }
-        LazyInverse { r3, r2, u, l654_c, l654_kc }
+        let mut l3210_t3 = [[0i16; 8]; 4];
+        for n in 0..8 {
+            l3210_t3[n / 2][4 * (n % 2)..4 * (n % 2) + 4].copy_from_slice(&r3[312 + n][..4]);
+        }
+        let l3210_c = [
+            [r2[4][0], r2[4][1], -4724, -7962, -4406, -7426, r2[5][0], r2[5][1]],
+            [r2[0][0], r2[0][1], r2[1][0], r2[1][1], r2[2][0], r2[2][1], r2[3][0], r2[3][1]],
+            [p as i16, u[0], 2162, (2 * p) as i16, eps_inv[0], eps_inv[1], 0, 0],
+        ];
+        LazyInverse { r3, r2, u, l654_c, l654_kc, l3210_t3, l3210_c }
     }
 }
 
@@ -1633,6 +1646,43 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
             output(h, j + 81 * i, value);
         }
     });
+}
+
+/// Zero-spill fused inverse pair for `DIGIT && phase` (`MODE=1` bit-exact, `MODE=2` odd-quad fused).
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_digit_phase_pair<const MODE: u8>(
+    narrowed: [&[int16x8_t; N]; 2],
+    x: [&mut [int16x8_t; N]; 2],
+    inv: &LazyInverse,
+) {
+    let [x0, x1] = x;
+    let xs = [x0.as_mut_ptr(), x1.as_mut_ptr()];
+    let (lc, lkc) = (inv.l654_c.as_ptr(), inv.l654_kc.as_ptr());
+    for h in 0..2 {
+        if inv_asm::inv_l654_guarded(narrowed[h].as_ptr(), xs[h], lc, lkc) {
+            inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
+        }
+    }
+    if MODE == 2 {
+        inv_asm::inv_l3210_odd_pair(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    } else {
+        inv_asm::inv_l3210_digit_phase_pair(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    }
+}
+
+/// Zero-spill single-row inverse for `DIGIT && phase` (odd-quad fused, L1-local single buffer).
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_digit_phase_single(
+    narrowed: &[int16x8_t; N],
+    x: &mut [int16x8_t; N],
+    inv: &LazyInverse,
+) {
+    let xp = x.as_mut_ptr();
+    let (lc, lkc) = (inv.l654_c.as_ptr(), inv.l654_kc.as_ptr());
+    if inv_asm::inv_l654_guarded(narrowed.as_ptr(), xp, lc, lkc) {
+        inv_asm::inv_l654_exact(narrowed.as_ptr(), xp, lc, lkc);
+    }
+    inv_asm::inv_l3210_odd_single(xp, inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
 }
 
 /// The last inverse outputs reach the callback as four degree-324 pairs.
@@ -2096,6 +2146,84 @@ mod tests {
 
     /// Scalar forward then vector inverse is the identity, centered; the transform values enter
     /// as `[0, p)`, centered, or shifted by `-p`, by lane.
+    #[test]
+    fn inv_l3210_digit_phase_matches_reference() {
+        let p = PRIMES[1] as i64;
+        let inv = lazy_inverse(1);
+        let mut state = 0x517cc1b727220a95u64;
+        for case in 0..32 {
+            let lanes0: [[i16; 8]; N] = core::array::from_fn(|j| core::array::from_fn(|l| {
+                match case {
+                    0 => p as i16,
+                    1 => -(p as i16),
+                    2 => if (j + l) % 2 == 0 { p as i16 } else { -(p as i16) },
+                    _ => ((super::super::tests::xorshift(&mut state) % (2 * p as u64 + 1)) as i64 - p) as i16,
+                }
+            }));
+            let lanes1: [[i16; 8]; N] = core::array::from_fn(|j| core::array::from_fn(|l| {
+                match case {
+                    0 => -(p as i16),
+                    1 => p as i16,
+                    2 => if (j + l) % 3 == 0 { p as i16 } else { -(p as i16) },
+                    _ => ((super::super::tests::xorshift(&mut state) % (2 * p as u64 + 1)) as i64 - p) as i16,
+                }
+            }));
+            let in0: [int16x8_t; N] = unsafe { core::array::from_fn(|j| vld1q_s16(lanes0[j].as_ptr())) };
+            let in1: [int16x8_t; N] = unsafe { core::array::from_fn(|j| vld1q_s16(lanes1[j].as_ptr())) };
+            let mut ref0 = [unsafe { vdupq_n_s16(0) }; N];
+            let mut ref1 = [unsafe { vdupq_n_s16(0) }; N];
+            unsafe {
+                inverse_lazy_io2_blocks::<true>(
+                    [&mut ref0, &mut ref1], true, Some([&in0, &in1]),
+                    |h, s| if h == 0 { in0[s] } else { in1[s] },
+                    |_, j, vals, dst| {
+                        for (i, v) in vals.into_iter().enumerate() {
+                            dst.add(j + 81 * i).write(v);
+                        }
+                    },
+                );
+            }
+            // Test 1: inv_l3210_digit_phase_pair must be 100% BIT-EXACT with reference!
+            let mut got0 = [unsafe { vdupq_n_s16(0) }; N];
+            let mut got1 = [unsafe { vdupq_n_s16(0) }; N];
+            unsafe { inverse_lazy_digit_phase_pair::<1>([&in0, &in1], [&mut got0, &mut got1], inv); }
+            for j in 0..N {
+                let r0: [i16; 8] = unsafe { core::mem::transmute(ref0[j]) };
+                let g0: [i16; 8] = unsafe { core::mem::transmute(got0[j]) };
+                let r1: [i16; 8] = unsafe { core::mem::transmute(ref1[j]) };
+                let g1: [i16; 8] = unsafe { core::mem::transmute(got1[j]) };
+                assert_eq!(g0, r0, "bit-exact row0 mismatch case={case} j={j}");
+                assert_eq!(g1, r1, "bit-exact row1 mismatch case={case} j={j}");
+            }
+            // Test 2: inv_l3210_odd_pair & single must be congruent mod 9721 and within [-16384, 16384]!
+            let mut odd0 = [unsafe { vdupq_n_s16(0) }; N];
+            let mut odd1 = [unsafe { vdupq_n_s16(0) }; N];
+            unsafe { inverse_lazy_digit_phase_pair::<2>([&in0, &in1], [&mut odd0, &mut odd1], inv); }
+            let mut sng0 = [unsafe { vdupq_n_s16(0) }; N];
+            let mut sng1 = [unsafe { vdupq_n_s16(0) }; N];
+            unsafe {
+                inverse_lazy_digit_phase_single(&in0, &mut sng0, inv);
+                inverse_lazy_digit_phase_single(&in1, &mut sng1, inv);
+            }
+            for j in 0..N {
+                let r0: [i16; 8] = unsafe { core::mem::transmute(ref0[j]) };
+                let o0: [i16; 8] = unsafe { core::mem::transmute(odd0[j]) };
+                let k0: [i16; 8] = unsafe { core::mem::transmute(sng0[j]) };
+                let r1: [i16; 8] = unsafe { core::mem::transmute(ref1[j]) };
+                let o1: [i16; 8] = unsafe { core::mem::transmute(odd1[j]) };
+                let k1: [i16; 8] = unsafe { core::mem::transmute(sng1[j]) };
+                assert_eq!(o0, k0, "odd pair vs single row0 case={case} j={j}");
+                assert_eq!(o1, k1, "odd pair vs single row1 case={case} j={j}");
+                for l in 0..8 {
+                    assert!(i32::from(o0[l]).abs() <= 16384, "odd0 bound case={case} j={j} l={l}: {}", o0[l]);
+                    assert!(i32::from(o1[l]).abs() <= 16384, "odd1 bound case={case} j={j} l={l}: {}", o1[l]);
+                    assert_eq!((i64::from(o0[l]) - i64::from(r0[l])).rem_euclid(p), 0, "odd0 mod p case={case} j={j} l={l}");
+                    assert_eq!((i64::from(o1[l]) - i64::from(r1[l])).rem_euclid(p), 0, "odd1 mod p case={case} j={j} l={l}");
+                }
+            }
+        }
+    }
+
     #[test]
     fn lazy_inverse_matches() {
         let p = PRIMES[1] as i64;

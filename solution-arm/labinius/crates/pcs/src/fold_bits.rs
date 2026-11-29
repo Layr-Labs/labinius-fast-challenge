@@ -1854,6 +1854,83 @@ pub mod neon {
         out
     }
 
+
+    /// Write the ordinary contiguous proof payload with one reusable block per worker.
+    #[cfg(target_endian = "little")]
+    #[inline(never)]
+    unsafe fn wire_store_block(block: *const RingElement, mut out: *mut u8) {
+        for e in 0..BLOCK_ELEMENTS {
+            let coeff = core::ptr::addr_of!((*block.add(e)).v).cast::<i16>();
+            for k in (0..N).step_by(8) {
+                let v = vld1q_s16(coeff.add(k));
+                let lo = vmovl_s16(vget_low_s16(v));
+                let hi = vmovl_high_s16(v);
+                vst1q_u8(out, vreinterpretq_u8_s32(lo));
+                vst1q_u8(out.add(16), vreinterpretq_u8_s32(hi));
+                out = out.add(32);
+            }
+        }
+    }
+
+    #[cfg(target_endian = "little")]
+        pub fn fold_wire(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize, out: &mut [u8]) {
+        use std::sync::OnceLock;
+        assert!(column_words % LANES == 0, "a column is whole blocks");
+        assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
+        assert!(fits(challenges), "the counters would overflow");
+        let elements = column_words / 4;
+        let blocks = column_words / LANES;
+        let ngroups = groups(challenges.len());
+        let built: Vec<OnceLock<Group>> = (0..ngroups).map(|_| OnceLock::new()).collect();
+        let workers = threads.clamp(1, blocks.max(1));
+        let pool = crate::par::pool();
+        pool.run(ngroups, |g| {
+            let _ = built[g].set(Group::of(challenges, g));
+        });
+        let groups: Vec<&Group> = built.iter().map(|g| g.get().expect("every group is built")).collect();
+        let bias = bias(groups.iter().copied());
+        assert_eq!(out.len(), elements * N * 4);
+        let out_addr = out.as_mut_ptr() as usize;
+        let words_addr = words.as_ptr() as usize;
+        let (groups, bias) = (&groups, &bias);
+        pool.run(workers, |w| {
+            let mut ws = Workspace::new();
+                let mut staging = [const { core::mem::MaybeUninit::<RingElement>::uninit() }; BLOCK_ELEMENTS];
+                let staging = staging.as_mut_ptr().cast::<RingElement>();
+            // Each worker folds one contiguous run of blocks, so its table reads stay sequential.
+            let mut n = w * blocks / workers;
+            let end = (w + 1) * blocks / workers;
+            let mut claim = || {
+                if n < end {
+                    let b = n;
+                    n += 1;
+                    Some(b)
+                } else {
+                    None
+                }
+            };
+            let mut block = claim();
+            while let Some(b) = block {
+                // SAFETY: blocks are disjoint runs of 32 elements of `out`'s capacity.
+                block = unsafe {
+                    fold_block(
+                        words_addr as *const u128,
+                        column_words,
+                        groups,
+                        bias,
+                        b,
+                        &mut claim,
+                        &mut ws,
+                        staging,
+                    )
+                };
+                    unsafe {
+                        wire_store_block(staging, (out_addr as *mut u8).add(b * BLOCK_ELEMENTS * N * 4));
+                    }
+                }
+        });
+    }
+
     #[cfg(test)]
     mod tests {
         use super::super::{reference_element, tests_support::*, Challenge, WORD_BITS};

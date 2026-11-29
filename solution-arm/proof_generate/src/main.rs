@@ -10,7 +10,7 @@
 //! product. The field switch, row evaluation, and fold follow the checker's reference prover.
 mod hugealloc;
 mod output;
-use output::{Output, ProofParts};
+use output::{FoldPayload, Output, ProofParts};
 mod ntt;
 
 #[global_allocator]
@@ -894,7 +894,7 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     (partials, rounds, coords, opened)
 }
 
-fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
+fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &mut Output) -> ProofParts {
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
     commit(values, modulus, &mut commitment);
@@ -913,7 +913,22 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
-    let folded = FoldedWitness::of(fold(values, &challenges));
+    let mut mapped = None;
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
+    if threads() == 8 && modulus == MODULUS && values.len() == COLUMNS * COLUMN_LEN
+        && challenges.len() == COLUMNS && COLUMN_LEN % labinius::fold_bits::neon::LANES == 0
+    {
+        use labinius::fold_bits as fb;
+        let cs = challenges.iter().map(|c| fb::Challenge {
+            positions: c.positions, signs: c.signs, weight: c.weight,
+        }).collect::<Vec<_>>();
+        if fb::neon::fits(&cs) {
+            // SAFETY: B128 is repr(transparent) over u128.
+            let words = unsafe { core::slice::from_raw_parts(values.as_ptr().cast::<u128>(), values.len()) };
+            mapped = output.try_fold_mapped(|dst| fb::neon::fold_wire(words, COLUMN_LEN, &cs, 8, dst));
+        }
+    }
+    let folded = mapped.unwrap_or_else(|| FoldPayload::Memory(FoldedWitness::of(fold(values, &challenges))));
     timer.lap("fold");
     ProofParts {
         modulus,
@@ -953,7 +968,7 @@ fn main() {
         MODULUS
     };
     // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
+    let mut output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
@@ -961,7 +976,7 @@ fn main() {
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
     timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    let proof = prove(&seed, modulus, &values, &mut timer, &mut output);
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));

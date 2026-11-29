@@ -12,7 +12,13 @@ pub(super) struct ProofParts {
     pub rounds: Vec<[[u64; 3]; 2]>,
     pub opened: [u64; 3],
     pub row: Vec<u8>,
-    pub folded: FoldedWitness,
+    pub folded: FoldPayload,
+}
+
+pub(super) enum FoldPayload {
+    Memory(FoldedWitness),
+    // The original fixed-layout output mapping is still bound to this proof.
+    Mapped(usize),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +47,10 @@ impl Layout {
             partials: p.partials.len(),
             rounds: p.rounds.len(),
             row: p.row.len(),
-            folded: 4 * rq::N * p.folded.elements().len(),
+            folded: match &p.folded {
+                FoldPayload::Memory(w) => 4 * rq::N * w.elements().len(),
+                FoldPayload::Mapped(_) => 4 * rq::N * RING_ELEMENTS,
+            },
         }
     }
     fn middle_at(self) -> usize { Self::HEAD + self.commitment }
@@ -77,7 +86,13 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
     put(&mut at, &(layout.folded as u64).to_le_bytes());
     assert_eq!(at, layout.folded_at());
 
-    let elements = p.folded.elements();
+    let elements = match &p.folded {
+        FoldPayload::Memory(w) => w.elements(),
+        FoldPayload::Mapped(base) => {
+            assert_eq!(*base, out as usize, "fold belongs to a different output mapping");
+            &[]
+        }
+    };
     assert!(elements.iter().all(|e| e.representation == Representation::Coefficients));
     let addr = out as usize;
     let ctasks = if p.commitment.is_empty() { 0 } else { 4 };
@@ -238,6 +253,20 @@ impl Output {
             if w == chunks && pairs == 1 { labinius::challenge::warm(); }
         })
     }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_endian = "little"))]
+    pub fn try_fold_mapped(&mut self, fill: impl FnOnce(&mut [u8])) -> Option<FoldPayload> {
+        self.quiesce();
+        let map = self.state.mapped()?;
+        let layout = self.state.layout;
+        // SAFETY: this Output is mutably borrowed, setup is quiesced, and only the
+        // fixed folded byte range is borrowed. The caller joins its workers.
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut((map.addr + layout.folded_at()) as *mut u8, layout.folded)
+        };
+        fill(bytes);
+        Some(FoldPayload::Mapped(map.addr))
+    }
+
     pub fn write(&self, p: &ProofParts) {
         self.quiesce();
         for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
@@ -260,6 +289,7 @@ impl Output {
 impl Drop for Output { fn drop(&mut self) { self.quiesce(); } }
 
 fn encode_vec(p: &ProofParts) -> Vec<u8> {
+    assert!(matches!(&p.folded, FoldPayload::Memory(_)), "missing mapped fold");
     let layout = Layout::parts(p);
     let mut bytes = vec![0; layout.len()];
     unsafe { encode_into(p, layout, bytes.as_mut_ptr()); }
@@ -334,12 +364,15 @@ mod tests {
             rounds: (0..n + 1).map(|_| [[next(), next(), next()], [next(), next(), next()]]).collect(),
             opened: [next(), next(), next()],
             row: (0..n * 13 + 1).map(|_| next() as u8).collect(),
-            folded: FoldedWitness::of(elements),
+            folded: FoldPayload::Memory(FoldedWitness::of(elements)),
         };
         let reference = Proof {
             version: 1, modulus: p.modulus, commitment: p.commitment.clone(),
             partials: p.partials.clone(), rounds: p.rounds.clone(), opened: p.opened,
-            row: p.row.clone(), folded: pack_folded(&p.folded),
+            row: p.row.clone(), folded: match &p.folded {
+                FoldPayload::Memory(w) => pack_folded(w),
+                FoldPayload::Mapped(_) => unreachable!(),
+            },
         };
         let bytes = codec().serialize(&reference).unwrap();
         (p, bytes)

@@ -205,16 +205,8 @@ mod huge {
         head: UnsafeCell<*mut u8>,
     }
 
-    /// The chunk medium blocks are carved from.
-    struct Carve {
-        lock: SpinLock,
-        at: UnsafeCell<usize>,
-        end: UnsafeCell<usize>,
-    }
-
-    // Guarded by their locks.
+    // Guarded by its lock.
     unsafe impl Sync for FreeList {}
-    unsafe impl Sync for Carve {}
 
     static FREE: [FreeList; LISTS] = [const {
         FreeList {
@@ -222,11 +214,50 @@ mod huge {
             head: UnsafeCell::new(core::ptr::null_mut()),
         }
     }; LISTS];
-    static CARVE: Carve = Carve {
-        lock: SpinLock(AtomicBool::new(false)),
-        at: UnsafeCell::new(0),
-        end: UnsafeCell::new(0),
-    };
+
+    std::thread_local! {
+        /// The calling thread's carving chunk: next free address and end. One chunk per thread:
+        /// a fresh 2 MB chunk costs its first toucher a huge-page fault (the kernel clears
+        /// 2 MB, most of a millisecond). With one shared chunk that fault ran under the carve
+        /// lock, and at the commitment's start, where every worker takes its buffers at once,
+        /// the workers spun behind three such faults in a row. Here each worker faults its own
+        /// chunk, all at the same time, and no lock is taken on this path.
+        static CARVE: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+    }
+
+    /// Carve chunks come from one address range reserved at start ([`reserve`]): a chunk is
+    /// then an atomic bump, no system call. Mapping each chunk on demand made the workers'
+    /// first allocations (all at the commitment's start) queue on the address-space lock:
+    /// every `mmap`/`munmap`/`madvise` there waits for the huge-page faults already running.
+    static ARENA_AT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    static ARENA_END: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    /// Chunks reserved: untouched ones cost address space only.
+    const ARENA_CHUNKS: usize = 32;
+
+    /// Reserve the carve chunks' range. Called once, before any other thread exists.
+    pub fn reserve() {
+        if ARENA_END.load(Ordering::Relaxed) != 0 {
+            return;
+        }
+        let base = unsafe { map(ARENA_CHUNKS * HUGE) } as usize;
+        if base != 0 {
+            ARENA_AT.store(base, Ordering::Relaxed);
+            ARENA_END.store(base + ARENA_CHUNKS * HUGE, Ordering::Release);
+        }
+    }
+
+    /// A fresh (zero, untouched) 2 MB chunk: the next of the reserved range, or a mapping
+    /// of its own once that is used up (or was never reserved); 0 on failure.
+    unsafe fn fresh_chunk() -> usize {
+        let end = ARENA_END.load(Ordering::Acquire);
+        if end != 0 {
+            let at = ARENA_AT.fetch_add(HUGE, Ordering::Relaxed);
+            if at + HUGE <= end {
+                return at;
+            }
+        }
+        map(HUGE) as usize
+    }
 
     /// A medium block for `size` bytes at `align`, and whether it is fresh (still zero).
     unsafe fn medium_alloc(size: usize, align: usize) -> (*mut u8, bool) {
@@ -241,22 +272,22 @@ mod huge {
         }
         list.lock.unlock();
         let align = align.max(GAP);
-        CARVE.lock.lock();
-        let mut at = (*CARVE.at.get() + align - 1) & !(align - 1);
-        if *CARVE.end.get() == 0 || at + bytes > *CARVE.end.get() {
-            let chunk = map(HUGE) as usize;
+        let (at0, end) = CARVE.get();
+        let mut at = (at0 + align - 1) & !(align - 1);
+        let mut end = end;
+        if end == 0 || at + bytes > end {
+            let chunk = fresh_chunk();
             if chunk == 0 {
-                CARVE.lock.unlock();
                 return (core::ptr::null_mut(), false);
             }
-            // Fault the fresh chunk before publishing blocks from it to several workers.
+            // Fault the fresh chunk here, before any block of it can reach another thread
+            // (two threads' first touches of one huge page would each clear 2 MB).
             // The zero store preserves alloc_zeroed's fresh-mapping contract.
             core::ptr::write_volatile(chunk as *mut u8, 0);
             at = chunk;
-            *CARVE.end.get() = chunk + HUGE;
+            end = chunk + HUGE;
         }
-        *CARVE.at.get() = at + bytes + GAP;
-        CARVE.lock.unlock();
+        CARVE.set((at + bytes + GAP, end));
         (at as *mut u8, true)
     }
 
@@ -2067,6 +2098,8 @@ fn yield_to_everything_else() {
 
 fn main() {
     let main_ns = monotonic_ns();
+    #[cfg(target_os = "linux")]
+    huge::reserve();
     #[cfg(target_os = "linux")]
     if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
         yield_to_everything_else();

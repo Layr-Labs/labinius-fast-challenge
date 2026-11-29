@@ -56,7 +56,7 @@ const _: () = assert!(2 * crate::RING_ELEMENTS as i64 * TERMS * (REPAIR_DIGIT_MA
 pub struct SmsMatrix {
     pub elements: usize,
     pub data: std::borrow::Cow<'static, [i16]>,
-    /// `mean_residues[(c DIGITS + d) N + coefficient]`.
+    /// The prime-domain digit means, followed by the base accumulator seed.
     pub mean_residues: std::borrow::Cow<'static, [i16]>,
     /// `sum_{d, c} W_d mean_{d,c} mod M`, by coefficient.
     pub mu: std::borrow::Cow<'static, [u32]>,
@@ -181,7 +181,7 @@ impl SmsMatrix {
         let chunks = elements.div_ceil(CHUNK);
         let data = key_copy(data).unwrap_or(data);
         let data = view::<i16>(data, ROWS * elements.div_ceil(LOCK) * LOCK * N)?;
-        let mean_residues = view::<i16>(means, chunks * DIGITS * N)?;
+        let mean_residues = view::<i16>(means, (chunks * DIGITS + 1) * N)?;
         let mu = view::<u32>(mu, N)?;
         let digits = view::<i8>(digits, elements * DIGITS * N)?;
         let mean_int = view::<i32>(mean_int, chunks * DIGITS * N)?;
@@ -295,7 +295,7 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
             }
         }
     });
-    let mut mean_residues = vec![0i16; chunks * DIGITS * N];
+    let mut mean_residues = vec![0i16; (chunks * DIGITS + 1) * N];
     let mut mean_int = vec![0i32; chunks * DIGITS * N];
     let mut mean_side = vec![[[0i16; 2]; 4]; chunks * DIGITS];
     let mut mu = vec![0i64; N];
@@ -347,8 +347,44 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
             }
         }
     });
+    compensate_forward(&data, &mut mean_residues);
     use std::borrow::Cow::Owned;
     SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), certified }
+}
+
+/// Correct only the prime-domain means and seed for the affine lookup.
+/// Integer means and the independent F487 reconstruction stay unchanged.
+fn compensate_forward(data: &[i16], means: &mut [i16]) {
+    let bias = &super::weighted::FORWARD_BIAS;
+    let (rows, seed) = means.split_at_mut(means.len() - N);
+    let tiles = N * ROWS * LOCK;
+    let mut base = [0i64; N];
+    for (chunk, means) in data.chunks(CHUNK / LOCK * tiles).zip(rows.chunks_exact_mut(DIGITS * N)) {
+        let mut sum = [[0i64; N]; ROWS];
+        for tile in chunk.chunks_exact(tiles) {
+            for (s, slot) in tile.chunks_exact(ROWS * LOCK).enumerate() {
+                for (r, keys) in slot.chunks_exact(LOCK).enumerate() {
+                    // The unused elements of the final key tile are zero.
+                    sum[r][s] += keys.iter().map(|&v| i64::from(v)).sum::<i64>();
+                }
+            }
+        }
+        for (out, &v) in base.iter_mut().zip(&sum[0]) {
+            *out += v;
+        }
+        for (row, slots) in means.chunks_exact_mut(N).zip(&sum[1..]) {
+            unsafe {
+                let mut x = core::array::from_fn(|s| vdupq_n_s16(centered(slots[s] * i64::from(bias[s]), P1)));
+                super::inverse_folded::<PB>(&mut x);
+                for (v, correction) in row.iter_mut().zip(x) {
+                    *v = centered(i64::from(*v) + i64::from(vgetq_lane_s16::<0>(correction)), P1);
+                }
+            }
+        }
+    }
+    for (s, v) in seed.iter_mut().enumerate() {
+        *v = centered(-base[s] * i64::from(bias[s]), P1);
+    }
 }
 
 /// `324^-1 mod p` (`324 = 2^2 3^4`, [`super::FOLD`], the product of the radices), carried by every
@@ -808,7 +844,7 @@ unsafe fn narrow(acc: &[int64x2_t], r: usize, out: &mut [int16x8_t; N]) {
 
 /// A key slot is centered. The guarded tail can return any signed halfword.
 const PRODUCT: u64 = (P1 as u64 - 1) / 2 * i16::MIN.unsigned_abs() as u64;
-const _: () = assert!(PRODUCT * (crate::RING_ELEMENTS as u64) < 1 << 42);
+const _: () = assert!(PRODUCT * (crate::RING_ELEMENTS as u64) + (P1 as u64 / 2) < 1 << 42);
 // Preserve the previous base reduction's certified element counts.
 const _: () = assert!(PRODUCT < (P1 as u64 - 1) * crate::ntt::lut_transform_bound(P1, SCHEDULES[PB]) as u64);
 /// `2^16 mod p`, centered.
@@ -1090,9 +1126,6 @@ unsafe fn sums<const V: u8>(
 ) {
     dev16.fill(vdupq_n_s16(0));
     let kern = &kernels()[PB];
-    for s in 0..N {
-        acc[idx(s, 0)..][..4].fill(vdupq_n_s64(0));
-    }
     let mut e = 0usize;
     while e < a.elements {
         let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
@@ -1154,11 +1187,6 @@ unsafe fn sums2<const V: u8>(
     let ys: [&mut [int16x8_t; N]; 2] = [y0, y1];
     let devs: [&mut [int32x4_t]; 2] = [dev0, dev1];
     let (mut accs, mut ys, mut devs) = (accs, ys, devs);
-    for t in 0..2 {
-        for s in 0..N {
-            accs[t][idx(s, 0)..][..4].fill(vdupq_n_s64(0));
-        }
-    }
     let mut e = 0usize;
     while e < a.elements {
         let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
@@ -1313,6 +1341,13 @@ fn pin_worker(w: usize) {
     let _ = w;
 }
 
+#[inline]
+unsafe fn seed_base(acc: &mut [int64x2_t], seed: &[i64; N]) {
+    for (s, &v) in seed.iter().enumerate() {
+        acc[idx(s, 0)..][..4].fill(vdupq_n_s64(v));
+    }
+}
+
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     commit_v::<17>(values, a, workers, q, out, true)
@@ -1330,6 +1365,8 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     assert_eq!(crate::rq::coefficient_bytes(q), W);
     let width = W;
     assert_eq!(out.len(), columns * N * width);
+    let seed_at = a.elements.div_ceil(CHUNK) * DIGITS * N;
+    let base_seed = core::array::from_fn(|s| i64::from(a.mean_residues[seed_at + s]));
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         pin_worker(first * workers / columns);
         let arena = Arena::new();
@@ -1353,8 +1390,10 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
             // pairs of batches share one key sweep; the second one's results wait in `*2`
             if b % 2 == 0 {
                 dev.fill(vdupq_n_s32(0));
+                seed_base(acc, &base_seed);
                 if b + 1 < batches {
                     dev2.fill(vdupq_n_s32(0));
+                    seed_base(acc2, &base_seed);
                     let (w0, w1) = (batch_words(b), batch_words(b + 1));
                     let [d16a, d16b] = dev16;
                     sums2::<V>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);

@@ -1,4 +1,4 @@
-use super::{super::*, LUT, QUARTER_SCALE};
+use super::{super::*, FORWARD_BIAS, LUT, QUARTER_SCALE};
 
 const P: i32 = 9721;
 const OFFSETS: [usize; 6] = [0, 81, 27, 108, 54, 135];
@@ -91,6 +91,7 @@ fn weighted_lut_signed_intervals() {
             for pat in 0..if t == 0 { 16 } else { 8 } {
                 assert_eq!(
                     (table[(t + usize::from(t != 0)) + pat / 8][pat % 8] as i32
+                        - table[t + usize::from(t != 0)][0] as i32
                         - scale * kern.lut[n][t][pat] as i32)
                         .rem_euclid(P),
                     0
@@ -104,7 +105,7 @@ fn weighted_lut_signed_intervals() {
                 };
                 for pat in 0..8 {
                     assert_eq!(
-                        (table[t + 5][pat] as i32 - scale * (root * kern.lut[n][t][pat] as i32).rem_euclid(P))
+                        (table[t + 5][pat] as i32 - table[t + 5][0] as i32 - scale * (root * kern.lut[n][t][pat] as i32).rem_euclid(P))
                             .rem_euclid(P),
                         0
                     );
@@ -113,6 +114,7 @@ fn weighted_lut_signed_intervals() {
         }
         // The six indices are independent. Each is a disjoint group of witness bits.
         // X0 reaches bit 486 plus j, so X0 has 16 entries until j = 26.
+        let offset = butterfly(table, [0; 6], checked);
         let mut range = [[EMPTY; 6]; 2];
         for pattern in 0..16 * 8usize.pow(5) {
             let indices = core::array::from_fn(|t| {
@@ -146,7 +148,7 @@ fn weighted_lut_signed_intervals() {
                 b0 - b2 - odd,
             ];
             for i in 0..6 {
-                assert_eq!((out[i] - scale * want[i].rem_euclid(P)).rem_euclid(P), 0);
+                assert_eq!((out[i] - offset[i] - scale * want[i].rem_euclid(P)).rem_euclid(P), 0);
                 range[0][i] = include(range[0][i], out[i]);
                 if indices[0] < 8 {
                     range[1][i] = include(range[1][i], out[i]);
@@ -272,7 +274,8 @@ fn weighted_lut_matches_scalar() {
                 plan.forward(&mut want);
                 for (slot, a) in got.iter().enumerate() {
                     assert_eq!(
-                        (a[lane] as i32 + QUARTER_SCALE[slot / 162] * want[slot] as i32).rem_euclid(P),
+                        (a[lane] as i32 - FORWARD_BIAS[slot] as i32
+                            + QUARTER_SCALE[slot / 162] * want[slot] as i32).rem_euclid(P),
                         0,
                         "case {case}, lane {lane}, slot {slot}"
                     );

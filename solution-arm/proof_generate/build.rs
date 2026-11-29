@@ -24,6 +24,26 @@ fn main() {
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
+    println!("cargo:rerun-if-changed=src/ntt_neon_weighted_bare.rs");
+    println!("cargo:rerun-if-changed=src/ntt_neon_weighted_bare_tables.rs");
+    println!("cargo:rerun-if-changed=src/ntt_neon_weighted_bare_tests.rs");
+    println!("cargo:rerun-if-changed=src/ntt_sms_bare.rs");
+    println!("cargo:rerun-if-changed=src/ntt_sms_refined.rs");
+    println!("cargo:rerun-if-changed=src/ntt_sms_saved.rs");
+    println!("cargo:rerun-if-changed=src/sms_key_shape_saved.rs");
+    println!("cargo:rerun-if-changed=src/sms_lattice4_saved.rs");
+    println!("cargo:rerun-if-changed=src/sms_zero_bare.rs");
+    println!("cargo:rerun-if-changed=src/sms_zero_refined.rs");
+    println!("cargo:rerun-if-changed=src/sms_zero_saved.rs");
+    for (name,bytes) in ["saved-data.bin", "saved-means.bin", "saved-mu.bin", "saved-meta.bin", "saved-digits.bin", "saved-mean-int.bin", "saved-side.bin"].into_iter().zip(comparison_images(0)) {
+        std::fs::write(dir.join(name),bytes).expect("exact comparison image");
+    }
+    for (name,bytes) in ["bare-data.bin", "bare-means.bin", "bare-mu.bin", "bare-meta.bin", "bare-digits.bin", "bare-mean-int.bin", "bare-side.bin"].into_iter().zip(comparison_images(1)) {
+        std::fs::write(dir.join(name),bytes).expect("exact comparison image");
+    }
+    for (name,bytes) in ["refined-data.bin", "refined-means.bin", "refined-mu.bin", "refined-meta.bin", "refined-digits.bin", "refined-mean-int.bin", "refined-side.bin"].into_iter().zip(comparison_images(2)) {
+        std::fs::write(dir.join(name),bytes).expect("exact comparison image");
+    }
     let [data, means, mu, meta, digits, mean_int, mean_side] = sms_images();
     for (name, bytes) in [
         ("sms-data.bin", data),
@@ -69,3 +89,17 @@ fn image() -> Vec<u8> {
 fn image() -> Vec<u8> {
     Vec::new()
 }
+
+#[cfg(target_arch = "aarch64")]
+fn comparison_images(route: usize) -> [Vec<u8>;7] {
+    if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") { return Default::default(); }
+    let workers=std::thread::available_parallelism().map_or(1,|n|n.get());
+    match route {
+        0=>ntt::neon::sms_saved::matrix(RING_ELEMENTS,workers).images(),
+        1=>ntt::neon::sms_bare::matrix(RING_ELEMENTS,workers).images(),
+        2=>ntt::neon::sms_refined::matrix(RING_ELEMENTS,workers).images(),
+        _=>unreachable!(),
+    }
+}
+#[cfg(not(target_arch = "aarch64"))]
+fn comparison_images(_: usize) -> [Vec<u8>;7] { Default::default() }

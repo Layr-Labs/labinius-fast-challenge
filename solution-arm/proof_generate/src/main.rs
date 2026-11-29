@@ -61,6 +61,27 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_SIDE, "sms-side.bin");
+image!(SAVED_DATA, "saved-data.bin");
+image!(SAVED_MEANS, "saved-means.bin");
+image!(SAVED_MU, "saved-mu.bin");
+image!(SAVED_META, "saved-meta.bin");
+image!(SAVED_DIGITS, "saved-digits.bin");
+image!(SAVED_MEAN_INT, "saved-mean-int.bin");
+image!(SAVED_SIDE, "saved-side.bin");
+image!(BARE_DATA, "bare-data.bin");
+image!(BARE_MEANS, "bare-means.bin");
+image!(BARE_MU, "bare-mu.bin");
+image!(BARE_META, "bare-meta.bin");
+image!(BARE_DIGITS, "bare-digits.bin");
+image!(BARE_MEAN_INT, "bare-mean-int.bin");
+image!(BARE_SIDE, "bare-side.bin");
+image!(REFINED_DATA, "refined-data.bin");
+image!(REFINED_MEANS, "refined-means.bin");
+image!(REFINED_MU, "refined-mu.bin");
+image!(REFINED_META, "refined-meta.bin");
+image!(REFINED_DIGITS, "refined-digits.bin");
+image!(REFINED_MEAN_INT, "refined-mean-int.bin");
+image!(REFINED_SIDE, "refined-side.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -371,6 +392,9 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+#[cfg(target_arch = "aarch64")]
+mod affine_width;
+
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
@@ -392,6 +416,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -868,8 +896,57 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
             coords.push(r);
             switch.fold(r);
         }
+        assert!(switch.comparison_used_dense(), "H4096 must enter the explicit equality tail");
         return (partials, rounds, coords, switch.final_eval());
     }
+    eprintln!("affwidth exceptional_fallback=dense");
+    let mut ws = cf::Workspace::new(LOG_PACKED, 1);
+    let partials = ws.partial_evals(0, values, hi);
+    let value = partials
+        .iter()
+        .zip(cf::eq_expand_b128(lo))
+        .fold(B128::ZERO, |a, (&v, e)| a + v * e);
+    t.absorb_b128(&[value]);
+    t.absorb_b128(&partials);
+    let batch = cf::eq_expand_f162(&t.sample_f162(b"switch-batch", 7));
+    let mut switch = cf::SwitchProver::from_workspace(ws, values, &[F162::ONE], &batch);
+    let mut rounds = Vec::with_capacity(LOG_PACKED);
+    let mut coords = Vec::with_capacity(LOG_PACKED);
+    for _ in 0..LOG_PACKED {
+        let msg = switch.msg();
+        t.absorb_f162(&msg);
+        let r = t.sample_f162(b"switch-round", 1)[0];
+        rounds.push(msg.map(|v| v.0));
+        coords.push(r);
+        switch.fold(r);
+    }
+    let opened = switch.final_eval();
+    (partials, rounds, coords, opened)
+}
+
+fn switch_proof_linear(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
+    #[cfg(target_arch = "aarch64")]
+    if let Some(prepared) = labinius::fields::lean_linear::Prepared::new(values, hi) {
+        let partials = prepared.partials();
+        let value = partials.iter().zip(cf::eq_expand_b128(lo))
+            .fold(B128::ZERO, |a, (&v, e)| a + v * e);
+        t.absorb_b128(&[value]);
+        t.absorb_b128(&partials);
+        let batch = cf::eq_expand_f162(&t.sample_f162(b"switch-batch", 7));
+        let mut switch = labinius::fields::lean_linear::Switch::new(values, prepared, &batch);
+        let mut rounds = Vec::with_capacity(LOG_PACKED);
+        let mut coords = Vec::with_capacity(LOG_PACKED);
+        for _ in 0..LOG_PACKED {
+            let msg = switch.msg();
+            t.absorb_f162(&msg);
+            let r = t.sample_f162(b"switch-round", 1)[0];
+            rounds.push(msg.map(|v| v.0));
+            coords.push(r);
+            switch.fold(r);
+        }
+        return (partials, rounds, coords, switch.final_eval());
+    }
+    eprintln!("affwidth exceptional_fallback=linear");
     let mut ws = cf::Workspace::new(LOG_PACKED, 1);
     let partials = ws.partial_evals(0, values, hi);
     let value = partials
@@ -900,22 +977,33 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     commit(values, modulus, &mut commitment);
     labinius::par::pool();
     timer.lap("commit");
+    prove_body(seed, modulus, values, timer, commitment, true).0
+}
+
+fn prove_body(seed: &[u8;32], modulus: u128, values: &[B128], timer: &mut Timer, commitment: Vec<u8>, dense: bool) -> (ProofParts, [u128; 3]) {
     // No output prefault here: the switch that follows runs on every core from its first
     // round, and idle population workers measurably slowed it. The final encode faults the
     // file pages itself, in parallel.
     let mut t = transcript(seed, modulus, &commitment);
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
-    let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
+    let (partials, rounds, coords, opened) = if dense {
+        switch_proof(values, &lo, &hi, &mut t)
+    } else {
+        switch_proof_linear(values, &lo, &hi, &mut t)
+    };
     t.absorb_f162(&[opened]);
+    let switch_ns = timer.0.elapsed().as_nanos();
     timer.lap("switch");
     let (p0, _) = split_point(&coords);
     let row = RowEvaluation::of(row_evaluate(values, &p0));
+    let row_ns = timer.0.elapsed().as_nanos();
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
     let folded = FoldedWitness::of(fold(values, &challenges));
+    let fold_ns = timer.0.elapsed().as_nanos();
     timer.lap("fold");
-    ProofParts {
+    (ProofParts {
         modulus,
         commitment,
         partials: partials.iter().map(|v| v.0).collect(),
@@ -923,7 +1011,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
         opened: opened.0,
         row: wire::pack_row_evaluation(&row),
         folded,
-    }
+    }, [switch_ns, row_ns, fold_ns])
 }
 
 /// Phase times on stderr, diagnostic only.
@@ -961,7 +1049,19 @@ fn main() {
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
     timer.lap("read");
+    #[cfg(target_arch = "aarch64")]
+    let wire = if modulus == ntt::neon::sms::MODULUS {
+        output.wait_setup();
+        let truth=affine_width::compare(&values,&seed,modulus);
+        timer.0=std::time::Instant::now();
+        Some(truth)
+    } else { None };
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(target_arch = "aarch64")]
+    if let Some(wire)=wire {
+        assert!(output::encode_vec(&proof)==wire);
+        eprintln!("affwidth closing=ordinary_c104_affine equal=true bytes={}",wire.len());
+    }
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));

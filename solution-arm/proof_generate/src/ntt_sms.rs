@@ -103,6 +103,8 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
 
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
+
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
 pub fn map_key(image: &'static [u8]) {
@@ -240,6 +242,8 @@ impl SmsMatrix {
         &self.mean_residues[(c * DIGITS + d) * N..][..N]
     }
 
+    #[inline]
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
     #[inline]
     fn phase_residues(&self, c: usize, d: usize) -> Option<&[i16]> {
         self.phase.map(|p| &p[(c * DIGITS + d) * N..][..N])
@@ -942,12 +946,12 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
 /// Run two digit inverses together, then normalize and scan each row by class.
 #[inline(always)]
-unsafe fn chunk_row2(
+unsafe fn chunk_row2<const V: u8>(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
     let [y0, y1] = y;
-    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(),
+    super::inverse_lazy_io2_blocks::<true, V>([&mut *y0, &mut *y1], ctx.a.phase.is_some(),
         |h, s| *narrowed[h].get_unchecked(s),
         |_, j, vals, dst| {
             // The inverse has already loaded these eight slots. Other j use disjoint slots.
@@ -1106,7 +1110,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         1 => pass_tail(sc, x, kern),
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
-        17 => { guarded_tail_once(sc, x, kern); }
+        17 | 18 => { guarded_tail_once(sc, x, kern); }
         _ => pass_tail_calls_c(sc, x, kern),
     }
 }
@@ -1165,7 +1169,7 @@ unsafe fn sums<const V: u8>(
         let dv = dev.as_mut_ptr();
         let dv16 = dev16.as_mut_ptr();
         for d in (0..DIGITS).step_by(2) {
-            chunk_row2([&narrowed[d], &narrowed[d + 1]], d,
+            chunk_row2::<V>([&narrowed[d], &narrowed[d + 1]], d,
                 [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                 [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *y, &mut xs[0]], ctx);
         }
@@ -1245,7 +1249,7 @@ unsafe fn sums2<const V: u8>(
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             for d in (0..DIGITS).step_by(2) {
-                chunk_row2([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                chunk_row2::<V>([&narrowed[t][d], &narrowed[t][d + 1]], d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                     [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t]);
             }

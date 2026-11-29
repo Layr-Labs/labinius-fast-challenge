@@ -357,6 +357,26 @@ unsafe fn linear_class<const CERTIFIED: bool>(
       vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
 }
 
+#[cold]
+#[inline(never)]
+unsafe fn materialize_phase_class(raw: *mut int16x8_t, phase: *const i16, class: usize) {
+    let pk = vdupq_n_s16(super::PHASE_EXACT_K as i16);
+    let neg_p = vdupq_n_s16(-(P as i16));
+    for i in 0..SITES {
+        let k = class + 4 * i;
+        let low = raw.add(k);
+        let high = low.add(MATE);
+        let a_raw = vmlaq_s16(vld1q_dup_s16(phase.add(k)), low.read(), pk);
+        let b_raw = vmlaq_s16(vld1q_dup_s16(phase.add(k + MATE)), high.read(), pk);
+        // -P != -32768, so sqdmulh(x, -P) >> 1 == smulh(x, -P) for every signed halfword.
+        let a = vshrq_n_s16::<1>(vqdmulhq_s16(a_raw, neg_p));
+        let b = vshrq_n_s16::<1>(vqdmulhq_s16(b_raw, neg_p));
+        let (a, b, _) = nearest(a, b);
+        low.write(a);
+        high.write(b);
+    }
+}
+
 #[inline(never)]
 pub(super) unsafe fn linear_row(
     raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
@@ -380,6 +400,9 @@ pub(super) unsafe fn linear_row(
             let dirty = vtstq_u16(either, either);
             let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
             if vmaxvq_u16(demand) != 0 {
+                if let Some(phase) = phase {
+                    materialize_phase_class(raw_ptr, phase.as_ptr(), class);
+                }
                 let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
                 recover(r, class, side, mass, demand, row, ctx, wide);
             }
@@ -854,8 +877,7 @@ unsafe fn predicate_exact<const SVE: bool>(
         "sub v8.8h, v8.8h, v25.8h",
         "sub v9.8h, v9.8h, v24.8h",
         "3:",
-        "add v21.8h, v21.8h, v17.8h",
-        "smax v21.8h, v21.8h, v4.8h",
+        "uqsub v21.8h, v21.8h, v17.8h",
         "usra v3.8h, v21.8h, #2",
         "ldr q21, [{carry}]",
         "ldr q23, [{carry}, #5184]",
@@ -863,8 +885,6 @@ unsafe fn predicate_exact<const SVE: bool>(
         "add v23.8h, v23.8h, v9.8h",
         "str q21, [{carry}]",
         "str q23, [{carry}, #5184]",
-        "str q8, [{raw}]",
-        "str q9, [{raw}, #5184]",
         "add {raw}, {raw}, #64",
         "add {carry}, {carry}, #64",
         "add {phase}, {phase}, #8",
@@ -919,17 +939,14 @@ unsafe fn predicate_exact<const SVE: bool>(
         "sub v19.8h, v19.8h, v25.8h",
         "sub v20.8h, v20.8h, v24.8h",
         "3:",
-        "add v21.8h, v21.8h, v17.8h",
-        "smax v21.8h, v21.8h, v4.8h",
-        "usra v3.8h, v21.8h, #2",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "usra v4.8h, v21.8h, #2",
         "ldr q21, [{carry}]",
         "ldr q23, [{carry}, #5184]",
         "add v21.8h, v21.8h, v19.8h",
         "add v23.8h, v23.8h, v20.8h",
         "str q21, [{carry}]",
         "str q23, [{carry}, #5184]",
-        "str q19, [{raw}]",
-        "str q20, [{raw}, #5184]",
         "add {raw}, {raw}, #64",
         "add {carry}, {carry}, #64",
         "add {phase}, {phase}, #8",
@@ -1001,9 +1018,9 @@ unsafe fn predicate_exact<const SVE: bool>(
         "sub v19.8h, v19.8h, v25.8h",
         "sub v20.8h, v20.8h, v24.8h",
         "3:",
-        "add v21.8h, v21.8h, v17.8h",
-        "smax v21.8h, v21.8h, v4.8h",
+        "uqsub v21.8h, v21.8h, v17.8h",
         "usra v3.8h, v21.8h, #2",
+        "add v3.8h, v3.8h, v4.8h",
         "ldr d2, [{tail_weights}]",
         "smlal v7.4s, v19.4h, v2.h[0]",
         "smlal2 v1.4s, v19.8h, v2.h[0]",
@@ -1019,20 +1036,15 @@ unsafe fn predicate_exact<const SVE: bool>(
         "add v23.8h, v23.8h, v20.8h",
         "str q21, [{carry}]",
         "str q23, [{carry}, #5184]",
-        "str q19, [{raw}]",
-        "str q20, [{raw}, #5184]",
-        "add {raw}, {raw}, #64",
-        "add {carry}, {carry}, #64",
-        "add {phase}, {phase}, #8",
         sve = const { SVE as u8 },
         raw = inout(reg) raw.add(class) => _,
         carry = inout(reg) carry.add(class) => _,
         phase = inout(reg) phase.add(class) => _,
         weights = inout(reg) PAIR_WEIGHTS.as_ptr() => _,
         left = inout(reg) 40_usize => _,
-        in("v4") vdupq_n_s16(0), in("v5") vdupq_n_s16(super::PHASE_EXACT_K as i16),
+        inout("v4") vdupq_n_u16(0) => _, in("v5") vdupq_n_s16(super::PHASE_EXACT_K as i16),
         in("v6") vdupq_n_s16(-(P as i16)), in("v16") vdupq_n_s16(P as i16),
-        in("v17") vdupq_n_s16(3 - PIVOT), in("v18") vdupq_n_s16(2 * P as i16),
+        in("v17") vdupq_n_u16((PIVOT - 3) as u16), in("v18") vdupq_n_s16(2 * P as i16),
         inout("v7") forward_lo, inout("v1") forward_hi,
         inout("v0") reverse_lo, inout("v28") reverse_hi, inout("v3") mass,
         out("x12") _, out("v2") _, out("v19") _, out("v20") _, out("v21") _,

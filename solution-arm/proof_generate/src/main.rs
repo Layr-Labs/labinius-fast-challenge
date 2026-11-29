@@ -1080,7 +1080,7 @@ mod tests {
             let built = sms::matrix(RING_ELEMENTS, 8);
             let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
                 .expect("the build embeds the SMS images");
-            let images = built.images(SMS_META.0 == [2]);
+            let images = built.images(matches!(SMS_META.0, [2] | [6]), matches!(SMS_META.0, [5] | [6]));
             assert!(images[0].as_slice() == &SMS_DATA.0 && images[7].as_slice() == &SMS_PHASE.0);
             assert!(built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
             assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.mean_side == embedded.mean_side);

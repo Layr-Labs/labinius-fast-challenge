@@ -49,9 +49,15 @@ pub struct Kernel {
     /// in lanes 4..8.
     kc: [[i16; 8]; 24],
     kc_band: [[i16; 8]; 24],
+    /// Per-node `v15` vector for rotated forward-diagonal: unit nodes pack L6 fixed constants
+    /// into unused lanes `[1, 4..8]`, regular nodes match `kc_band`.
+    kc_diagonal: [[i16; 8]; 24],
     /// [`pass_tail`]'s level-6 pairs per level-3 node: those of its nine level-5 children
     /// `9 n + m` at `t6[n][m / 2]`, lanes `4 (m % 2)..`, the pairs of `d` laid out per node.
     t6: [[[i16; 8]; 5]; 24],
+    /// Two vectors of level-five twiddle pairs per group of nine output slots.
+    forward_diagonal: [[i16; 48]; 24],
+    forward_diagonal_fixed: [i16; 8],
     /// `round(2^31 / p)` for the reduction of the `i32` sums.
     v32: i32,
     /// Levels 0 to 2 and the level-3 twiddles of the binary transform as nibble tables
@@ -73,7 +79,7 @@ fn twiddle(p: u32, w: u64) -> [i16; 2] {
 
 impl Kernel {
     fn new(index: usize) -> Kernel {
-        let plan = &primes()[index];
+        let plan = super::prime(index);
         let p = plan.p;
         let tw = |e: usize| twiddle(p, plan.root(e));
         // a radix-3 node of exponent e: (tau, tau^2), tau = zeta^(e / 3)
@@ -111,6 +117,7 @@ impl Kernel {
         }
         let mut kc = [[0i16; 8]; 24];
         let mut kc_band = [[0i16; 8]; 24];
+        let mut kc_diagonal = [[0i16; 8]; 24];
         let mut t6 = [[[0i16; 8]; 5]; 24];
         for n in 0..24 {
             kc[n][..4].copy_from_slice(&k[..4]);
@@ -119,9 +126,36 @@ impl Kernel {
             let eff = (plan.exps[3][n] as usize / 3 + 1944 - weighted::BAND_EXPS[n / 6]) % 1944;
             let (t1, t2) = (tw(eff), tw(2 * eff));
             kc_band[n][4..8].copy_from_slice(&[t1[0], t1[1], t2[0], t2[1]]);
+            kc_diagonal[n] = kc_band[n];
+            if p == 9721 && (n % 6 == 0 || n % 6 == 4) {
+                kc_diagonal[n][1] = -6487;
+                kc_diagonal[n][4..6].copy_from_slice(&tw(1512));
+                kc_diagonal[n][6..8].copy_from_slice(&tw(216));
+            }
             for m in 0..9 {
                 let q = 9 * n + m;
                 t6[n][m / 2][4 * (m % 2)..4 * (m % 2) + 4].copy_from_slice(&d[q / 2][4 * (q % 2)..4 * (q % 2) + 4]);
+            }
+        }
+        let mut forward_diagonal = [[0i16; 48]; 24];
+        let mut forward_diagonal_fixed = [0i16; 8];
+        if p == 9721 {
+            forward_diagonal_fixed[..2].copy_from_slice(&tw(1512));
+            forward_diagonal_fixed[2..4].copy_from_slice(&tw(216));
+            forward_diagonal_fixed[4] = -6487;
+            for (n, node) in forward_diagonal.iter_mut().enumerate() {
+                for m in 0..3 {
+                    let e = plan.exps[4][3 * n + m] as usize / 3;
+                    let mut out = 16 * m;
+                    for j in 0..3 {
+                        for kk in usize::from(j == 0)..3 {
+                            let exponent = (e * kk + (e / 3) * j + 432 * usize::from(j == 2)) % 1944;
+                            node[out..out + 2].copy_from_slice(&tw(exponent));
+                            out += 2;
+                        }
+                    }
+                    assert_eq!(out, 16 * (m + 1));
+                }
             }
         }
         let mut lut = [[[0i16; 16]; 6]; 4];
@@ -159,7 +193,10 @@ impl Kernel {
             d,
             kc,
             kc_band,
+            kc_diagonal,
             t6,
+            forward_diagonal,
+            forward_diagonal_fixed,
             v32: ((1u64 << 32) / p as u64).div_ceil(2) as i32,
             lut,
         }
@@ -178,6 +215,11 @@ fn lut_level1(a: &[i16; 8], n: usize, v: usize) -> i32 {
     let w = sel(1, ca) + sel(3, caw);
     let w2 = sel(1, cb) + sel(3, cbw);
     [u - w, u + w, v5 - w2, v5 + w2][n]
+}
+
+pub fn kernel(index: usize) -> &'static Kernel {
+    static K: [OnceLock<Kernel>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    K[index].get_or_init(|| Kernel::new(index))
 }
 
 pub fn kernels() -> &'static [Kernel; 3] {
@@ -832,6 +874,11 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 
 #[path = "ntt_neon_asm.rs"]
 mod asm;
+#[path = "ntt_neon_forward_diagonal.rs"]
+mod forward_diagonal;
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal};
+#[path = "ntt_neon_inv_asm.rs"]
+mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
 pub use idx::indices_asm;
@@ -915,7 +962,7 @@ pub struct InverseKernel {
 impl InverseKernel {
     fn new(index: usize) -> InverseKernel {
         use super::{ORDER, RADICES};
-        let plan = &primes()[index];
+        let plan = super::prime(index);
         let (p, pp) = (plan.p, plan.p as u64);
         // `scaled`: with `r^-1` folded in ([`inverse`]) or not ([`inverse_folded`])
         let rows = |scaled: bool| {
@@ -944,6 +991,11 @@ impl InverseKernel {
         u[2..4].copy_from_slice(&twiddle(p, plan.root(super::HALF)));
         InverseKernel { t: rows(true), u, f: rows(false) }
     }
+}
+
+fn inverse_kernel(index: usize) -> &'static InverseKernel {
+    static K: [OnceLock<InverseKernel>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    K[index].get_or_init(|| InverseKernel::new(index))
 }
 
 #[cfg_attr(not(test), allow(dead_code))]
@@ -1169,8 +1221,8 @@ unsafe fn inverse_radix2_folded(x: &mut [int16x8_t; N], t: &[[i16; 8]], len: usi
 #[inline(never)]
 pub unsafe fn inverse_folded<const P: usize>(x: &mut [int16x8_t; N]) {
     const { assert!(P < 3 && inverse_folded_fits(PRIMES[P])) };
-    let k = vld1q_s16(kernels()[P].k.as_ptr());
-    let inv = &inverse_kernels()[P];
+    let k = vld1q_s16(kernel(P).k.as_ptr());
+    let inv = inverse_kernel(P);
     let t = &inv.f[..];
     inverse_radix3_folded(x, &t[..216], 1, k);
     inverse_radix3_folded(x, &t[216..288], 3, k);
@@ -1197,12 +1249,16 @@ pub struct LazyInverse {
     r3: Vec<[i16; 8]>,
     r2: Vec<[i16; 8]>,
     u: [i16; 8],
+    /// Packed L6+L5 twiddle pairs (6 vectors = 12 half-vectors per 27-slot node) for `inv_l654`.
+    l654_c: [[i16; 48]; 24],
+    /// Per-node `v15` vector `[p, 0, eps^-1, L4_tau^-1, L4_tau^-2]` for `inv_l654`.
+    l654_kc: [[i16; 8]; 24],
 }
 
 impl LazyInverse {
     fn new(index: usize) -> LazyInverse {
         use super::{ORDER, RADICES};
-        let plan = &primes()[index];
+        let plan = super::prime(index);
         let p = plan.p;
         let (mut r3, mut r2) = (Vec::new(), Vec::new());
         for level in (0..RADICES.len()).rev() {
@@ -1236,10 +1292,31 @@ impl LazyInverse {
         if p == 9721 {
             u[6] = (2 * p) as i16;
         }
-        LazyInverse { r3, r2, u }
+        let eps_inv = twiddle(p, plan.root(ORDER - ORDER / 3));
+        let mut l654_c = [[0i16; 48]; 24];
+        let mut l654_kc = [[0i16; 8]; 24];
+        for n in 0..24 {
+            l654_kc[n][0] = p as i16;
+            l654_kc[n][2..4].copy_from_slice(&eps_inv);
+            l654_kc[n][4..8].copy_from_slice(&r3[288 + n][..4]);
+            for k in 0..9 {
+                l654_c[n][4 * k..4 * k + 4].copy_from_slice(&r3[9 * n + k][..4]);
+            }
+            for m_sub in 0..3 {
+                let at = 4 * (9 + m_sub);
+                l654_c[n][at..at + 4].copy_from_slice(&r3[216 + 3 * n + m_sub][..4]);
+            }
+        }
+        LazyInverse { r3, r2, u, l654_c, l654_kc }
     }
 }
 
+pub fn lazy_inverse(index: usize) -> &'static LazyInverse {
+    static K: [OnceLock<LazyInverse>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    K[index].get_or_init(|| LazyInverse::new(index))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn lazy_inverses() -> &'static [LazyInverse; 3] {
     static K: OnceLock<[LazyInverse; 3]> = OnceLock::new();
     K.get_or_init(|| [LazyInverse::new(0), LazyInverse::new(1), LazyInverse::new(2)])
@@ -1569,152 +1646,121 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     mut output: impl FnMut(usize, usize, [int16x8_t; 8], *mut int16x8_t),
 ) {
     const { assert!(PRIMES[1] == 9721) };
-    let k = vld1q_s16(kernels()[1].k.as_ptr());
-    let inv = &lazy_inverses()[1];
+    let k = vld1q_s16(kernel(1).k.as_ptr());
+    let inv = lazy_inverse(1);
     let (r3, r2) = (&inv.r3[..], &inv.r2[..]);
     let [x0, x1] = x;
     let xs: [*mut int16x8_t; 2] = [x0.as_mut_ptr(), x1.as_mut_ptr()];
     if let Some(narrowed) = early {
-        let clipped = early_stage::<EARLY_MASK>(xs, narrowed, r3, k);
-        if clipped {
-            early_stage::<0>(xs, narrowed, r3, k);
+        // Fused per-27-slot-node asm L6+L5+L4 (EARLY_MASK=3 guarded with exact per-row replay).
+        let (lc, lkc) = (inv.l654_c.as_ptr(), inv.l654_kc.as_ptr());
+        for h in 0..2 {
+            if inv_asm::inv_l654_guarded(narrowed[h].as_ptr(), xs[h], lc, lkc) {
+                inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
+            }
         }
     } else {
-    // levels 6 and 5, per level-4 node m (slots 9 m..9 m + 9)
-    for m in 0..72 {
-        let base = 9 * m;
-        let mut v: [[int16x8_t; 9]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| input(h, base + i)));
-        for g in 0..3 {
-            let t = vld1q_s16(r3.get_unchecked(3 * m + g).as_ptr());
-            for w in v.iter_mut() {
-                (w[3 * g], w[3 * g + 1], w[3 * g + 2]) = ib3(w[3 * g], w[3 * g + 1], w[3 * g + 2], t, k);
+        // levels 6 and 5, per level-4 node m (slots 9 m..9 m + 9)
+        for m in 0..72 {
+            let base = 9 * m;
+            let mut v: [[int16x8_t; 9]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| input(h, base + i)));
+            for g in 0..3 {
+                let t = vld1q_s16(r3.get_unchecked(3 * m + g).as_ptr());
+                for w in v.iter_mut() {
+                    (w[3 * g], w[3 * g + 1], w[3 * g + 2]) = ib3(w[3 * g], w[3 * g + 1], w[3 * g + 2], t, k);
+                }
+            }
+            let t = vld1q_s16(r3.get_unchecked(216 + m).as_ptr());
+            for j in 0..3 {
+                for w in v.iter_mut() {
+                    (w[j], w[j + 3], w[j + 6]) = ib3(w[j], w[j + 3], w[j + 6], t, k);
+                }
+            }
+            for (h, w) in v.iter().enumerate() {
+                for (i, &y) in w.iter().enumerate() {
+                    *xs[h].add(base + i) = y;
+                }
             }
         }
-        let t = vld1q_s16(r3.get_unchecked(216 + m).as_ptr());
-        for j in 0..3 {
-            for w in v.iter_mut() {
-                (w[j], w[j + 3], w[j + 6]) = ib3(w[j], w[j + 3], w[j + 6], t, k);
-            }
-        }
-        for (h, w) in v.iter().enumerate() {
-            for (i, &y) in w.iter().enumerate() {
-                *xs[h].add(base + i) = y;
-            }
-        }
-    }
-    }
-    // level 4, per level-3 node n (27 slots): (j, j + 9, j + 18)
-    for n in 0..24 {
-        let t = vld1q_s16(r3.get_unchecked(288 + n).as_ptr());
-        let base = 27 * n;
-        for j0 in (0..9).step_by(3) {
-            for h in 0..2 {
-                let p = xs[h];
-                let v: [[int16x8_t; 3]; 3] = core::array::from_fn(|q| core::array::from_fn(|i| *p.add(base + j0 + q + 9 * i)));
-                let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3(v[q][0], v[q][1], v[q][2], t, k));
-                for (q, &(a, b, c)) in y.iter().enumerate() {
-                    *p.add(base + j0 + q) = a;
-                    *p.add(base + j0 + q + 9) = b;
-                    *p.add(base + j0 + q + 18) = c;
+        // level 4, per level-3 node n (27 slots): (j, j + 9, j + 18)
+        for n in 0..24 {
+            let t = vld1q_s16(r3.get_unchecked(288 + n).as_ptr());
+            let base = 27 * n;
+            for j0 in (0..9).step_by(3) {
+                for h in 0..2 {
+                    let p = xs[h];
+                    let v: [[int16x8_t; 3]; 3] = core::array::from_fn(|q| core::array::from_fn(|i| *p.add(base + j0 + q + 9 * i)));
+                    let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3(v[q][0], v[q][1], v[q][2], t, k));
+                    for (q, &(a, b, c)) in y.iter().enumerate() {
+                        *p.add(base + j0 + q) = a;
+                        *p.add(base + j0 + q + 9) = b;
+                        *p.add(base + j0 + q + 18) = c;
+                    }
                 }
             }
         }
     }
-    // level 3, per level-2 node n (81 slots): (j, j + 27, j + 54)
-    for n in 0..8 {
-        let t = vld1q_s16(r3.get_unchecked(312 + n).as_ptr());
-        let base = 81 * n;
-        for j0 in (0..27).step_by(3) {
-            for h in 0..2 {
-                let p = xs[h];
-                let v: [[int16x8_t; 3]; 3] = core::array::from_fn(|q| core::array::from_fn(|i| *p.add(base + j0 + q + 27 * i)));
-                let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3(v[q][0], v[q][1], v[q][2], t, k));
-                for (q, &(a, b, c)) in y.iter().enumerate() {
-                    *p.add(base + j0 + q) = a;
-                    *p.add(base + j0 + q + 27) = b;
-                    *p.add(base + j0 + q + 54) = c;
-                }
-            }
-        }
-    }
-    // levels 2 and 1 and the unsplit, per j < 81: slots j + 81 i, i < 8
+    // Fused level 3 + level 2 + level 1 + lazy unsplit, per r < 27 (each r produces j = r, r+27, r+54).
+    let t3: [int16x8_t; 8] = core::array::from_fn(|n| vld1q_s16(r3.get_unchecked(312 + n).as_ptr()));
     let t2: [int16x8_t; 4] = core::array::from_fn(|n| vld1q_s16(r2.get_unchecked(n).as_ptr()));
     let t1: [int16x8_t; 2] = core::array::from_fn(|n| vld1q_s16(r2.get_unchecked(4 + n).as_ptr()));
     let uv = vld1q_s16(inv.u.as_ptr());
-    // The phase endpoint requires |raw| <= 16384. This equivalent
-    // digit multiplier bounds the two unsplit outputs by 13006 and 13538.
     let uv = if DIGIT && phase { vsetq_lane_s16::<5>(2162, uv) } else { uv };
-    if DIGIT && phase {
-        // The level-3 bounds make the two doubled products exact signed
-        // halfwords. Their difference is even, so SHSUB needs no parity fix.
-        for j in 0..81 {
-            let mut v: [[int16x8_t; 8]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| *xs[h].add(j + 81 * i)));
-            for w in v.iter_mut() {
-                // level 2: node n pairs slots 162 n + j and 162 n + j + 81
+    for h in 0..2 {
+        let p = xs[h];
+        for r in 0..27 {
+            let mut ws = [[vdupq_n_s16(0); 8]; 3];
+            for n in 0..8 {
+                let base = 81 * n + r;
+                let (a, b, c) = ib3(*p.add(base), *p.add(base + 27), *p.add(base + 54), t3[n], k);
+                ws[0][n] = a;
+                ws[1][n] = b;
+                ws[2][n] = c;
+            }
+            for (slot_k, mut w) in ws.into_iter().enumerate() {
                 for n in 0..4 {
                     (w[2 * n], w[2 * n + 1]) = ib2(w[2 * n], w[2 * n + 1], t2[n], k);
                 }
-            }
-            for w in v.iter_mut() {
-                // Exact ordinary odd route and the halving sum pair.
-                for n in 0..2 {
-                    (w[4*n+1],w[4*n+3])=ib2(w[4*n+1],w[4*n+3],t1[n],k);
+                if DIGIT && phase {
+                    for n in 0..2 {
+                        (w[4 * n + 1], w[4 * n + 3]) = ib2(w[4 * n + 1], w[4 * n + 3], t1[n], k);
+                    }
+                    let u = r13(vaddq_s16(w[0], w[2]), k);
+                    let z = r13(vaddq_s16(w[4], w[6]), k);
+                    let f = vsubq_s16(w[0], w[2]);
+                    let g = vsubq_s16(w[4], w[6]);
+                    let difference = vsubq_s16(f, g);
+                    let sum = vaddq_s16(f, g);
+                    let hh = vqrdmulhq_laneq_s16::<3>(difference, t1[0]);
+                    let ii = vqrdmulhq_laneq_s16::<5>(sum, t1[0]);
+                    let mut m = vmulq_laneq_s16::<2>(difference, t1[0]);
+                    let mut nn = vmulq_laneq_s16::<4>(sum, t1[0]);
+                    core::arch::asm!(
+                        "mls {m:v}.8h, {h:v}.8h, {u:v}.h[6]",
+                        "mls {n:v}.8h, {i:v}.8h, {u:v}.h[6]",
+                        m = inout(vreg) m, n = inout(vreg) nn,
+                        h = in(vreg) hh, i = in(vreg) ii, u = in(vreg_low16) uv,
+                        options(pure, nomem, nostack, preserves_flags),
+                    );
+                    (w[0], w[4]) = lazy_unsplit::<true>(u, z, uv, k);
+                    w[2] = m;
+                    w[6] = vhsubq_s16(nn, m);
+                    for i in [1, 3] {
+                        (w[i], w[i + 4]) = lazy_unsplit::<true>(w[i], w[i + 4], uv, k);
+                    }
+                } else {
+                    for n in 0..2 {
+                        for hh in 0..2 {
+                            (w[4 * n + hh], w[4 * n + hh + 2]) = ib2(w[4 * n + hh], w[4 * n + hh + 2], t1[n], k);
+                        }
+                    }
+                    for i in 0..4 {
+                        let (u, z) = (w[i], w[i + 4]);
+                        (w[i], w[i + 4]) = lazy_unsplit::<DIGIT>(u, z, uv, k);
+                    }
                 }
-                let u = r13(vaddq_s16(w[0], w[2]), k);
-                let z = r13(vaddq_s16(w[4], w[6]), k);
-                let f = vsubq_s16(w[0], w[2]);
-                let g = vsubq_s16(w[4], w[6]);
-                let difference = vsubq_s16(f, g);
-                let sum = vaddq_s16(f, g);
-                let h = vqrdmulhq_laneq_s16::<3>(difference, t1[0]);
-                let i = vqrdmulhq_laneq_s16::<5>(sum, t1[0]);
-                let mut m = vmulq_laneq_s16::<2>(difference, t1[0]);
-                let mut n = vmulq_laneq_s16::<4>(sum, t1[0]);
-                core::arch::asm!(
-                    "mls {m:v}.8h, {h:v}.8h, {u:v}.h[6]",
-                    "mls {n:v}.8h, {i:v}.8h, {u:v}.h[6]",
-                    m = inout(vreg) m, n = inout(vreg) n,
-                    h = in(vreg) h, i = in(vreg) i, u = in(vreg_low16) uv,
-                    options(pure, nomem, nostack, preserves_flags),
-                );
-                (w[0],w[4])=lazy_unsplit::<true>(u,z,uv,k);
-                w[2] = m;
-                w[6] = vhsubq_s16(n,m);
-                for i in [1,3] {
-                    (w[i],w[i+4])=lazy_unsplit::<true>(w[i],w[i+4],uv,k);
-                }
+                output(h, r + 27 * slot_k, w, p);
             }
-            for (h, w) in v.into_iter().enumerate() {
-                output(h, j, w, xs[h]);
-            }
-        }
-        return;
-    }
-    for j in 0..81 {
-        let mut v: [[int16x8_t; 8]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| *xs[h].add(j + 81 * i)));
-        for w in v.iter_mut() {
-            // level 2: node n pairs slots 162 n + j and 162 n + j + 81
-            for n in 0..4 {
-                (w[2 * n], w[2 * n + 1]) = ib2(w[2 * n], w[2 * n + 1], t2[n], k);
-            }
-        }
-        for w in v.iter_mut() {
-            // level 1: node n pairs 324 n + i and 324 n + i + 162, i = j, j + 81
-            for n in 0..2 {
-                for h in 0..2 {
-                    (w[4 * n + h], w[4 * n + h + 2]) = ib2(w[4 * n + h], w[4 * n + h + 2], t1[n], k);
-                }
-            }
-        }
-        for w in v.iter_mut() {
-            // the unsplit: b = (u - v) inv_split, a = u - zeta^324 b, pairs i and i + 324
-            for i in 0..4 {
-                let (u, z) = (w[i], w[i + 4]);
-                (w[i], w[i + 4]) = lazy_unsplit::<DIGIT>(u, z, uv, k);
-            }
-        }
-        for (h, w) in v.into_iter().enumerate() {
-            output(h, j, w, xs[h]);
         }
     }
 }

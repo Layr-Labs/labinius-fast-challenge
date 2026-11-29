@@ -109,7 +109,13 @@ pub struct Prime {
 impl Prime {
     fn new(p: u32) -> Prime {
         let zeta = primitive_root(p) as u64;
-        let pow: Vec<u32> = (0..ORDER as u64).map(|i| pow_mod(zeta, i, p as u64) as u32).collect();
+        let p64 = p as u64;
+        let mut pow = Vec::with_capacity(ORDER);
+        let mut cur = 1u64;
+        for _ in 0..ORDER {
+            pow.push(cur as u32);
+            cur = cur * zeta % p64;
+        }
         let mut exps = vec![vec![HALF as u32, (5 * HALF) as u32]];
         for &r in &RADICES {
             let next: Vec<u32> = exps
@@ -238,6 +244,12 @@ impl Prime {
             x[j + HALF] = b as u32;
         }
     }
+}
+
+/// Per-prime transform plan, built lazily so single-prime paths avoid initializing unused primes.
+pub fn prime(index: usize) -> &'static Prime {
+    static PLAN: [OnceLock<Prime>; 3] = [OnceLock::new(), OnceLock::new(), OnceLock::new()];
+    PLAN[index].get_or_init(|| Prime::new(PRIMES[index]))
 }
 
 /// The three primes' transforms, built once.

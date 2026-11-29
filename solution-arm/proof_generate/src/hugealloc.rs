@@ -24,7 +24,7 @@ mod imp {
 
     // Simple spin-locked cache of 2 MiB-aligned huge-page blocks (at most 32 entries).
     // Never unmaps back to the OS: the prover exits via process::exit(0) after writing proof.
-    const CAP: usize = 32;
+    const CAP: usize = 64;
     static LOCK: AtomicBool = AtomicBool::new(false);
     static mut COUNT: usize = 0;
     static mut FREE: [(*mut u8, usize); CAP] = [(core::ptr::null_mut(), 0); CAP];

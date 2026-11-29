@@ -812,7 +812,7 @@ const PAIR_WEIGHTS: [[i16; 4]; 40] = [
     [-90, -46, -29, -42],
 ];
 
-#[inline(never)]
+#[inline(always)]
 unsafe fn predicate_exact<const SVE: bool>(
     raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
 ) -> ([int16x8_t; 2], uint16x8_t) {
@@ -826,10 +826,9 @@ unsafe fn predicate_exact<const SVE: bool>(
         "ptrue p0.h, vl8",
         ".endif",
         "2:",
-        "ld1r {{v9.8h}}, [{phase}]",
+        "ld1r {{v9.8h}}, [{phase}], {step}",
         "ldr q8, [{raw}]",
-        "add x12, {phase}, #648",
-        "ld1r {{v21.8h}}, [x12]",
+        "ld1r {{v21.8h}}, [{phase_hi}], {step}",
         "mla v9.8h, v8.8h, v5.8h",
         ".if {sve}",
         "smulh z8.h, z9.h, z6.h",
@@ -885,13 +884,9 @@ unsafe fn predicate_exact<const SVE: bool>(
         "add v23.8h, v23.8h, v9.8h",
         "str q21, [{carry}]",
         "str q23, [{carry}, #5184]",
-        "add {raw}, {raw}, #64",
-        "add {carry}, {carry}, #64",
-        "add {phase}, {phase}, #8",
-        "ld1r {{v20.8h}}, [{phase}]",
-        "ldr q19, [{raw}]",
-        "add x12, {phase}, #648",
-        "ld1r {{v21.8h}}, [x12]",
+        "ld1r {{v20.8h}}, [{phase}], {step}",
+        "ldr q19, [{raw}, #64]",
+        "ld1r {{v21.8h}}, [{phase_hi}], {step}",
         "mla v20.8h, v19.8h, v5.8h",
         ".if {sve}",
         "smulh z19.h, z20.h, z6.h",
@@ -899,7 +894,7 @@ unsafe fn predicate_exact<const SVE: bool>(
         "sqdmulh v19.8h, v20.8h, v6.8h",
         "sshr v19.8h, v19.8h, #1",
         ".endif",
-        "ldr q20, [{raw}, #5184]",
+        "ldr q20, [{raw}, #5248]",
         "mla v21.8h, v20.8h, v5.8h",
         ".if {sve}",
         "smulh z20.h, z21.h, z6.h",
@@ -941,15 +936,14 @@ unsafe fn predicate_exact<const SVE: bool>(
         "3:",
         "uqsub v21.8h, v21.8h, v17.8h",
         "usra v4.8h, v21.8h, #2",
-        "ldr q21, [{carry}]",
-        "ldr q23, [{carry}, #5184]",
+        "ldr q21, [{carry}, #64]",
+        "ldr q23, [{carry}, #5248]",
         "add v21.8h, v21.8h, v19.8h",
         "add v23.8h, v23.8h, v20.8h",
-        "str q21, [{carry}]",
-        "str q23, [{carry}, #5184]",
-        "add {raw}, {raw}, #64",
-        "add {carry}, {carry}, #64",
-        "add {phase}, {phase}, #8",
+        "str q21, [{carry}, #64]",
+        "str q23, [{carry}, #5248]",
+        "add {raw}, {raw}, #128",
+        "add {carry}, {carry}, #128",
         "ldr d2, [{weights}], #8",
         "sub v21.8h, v8.8h, v19.8h",
         "sub v22.8h, v21.8h, v19.8h",
@@ -969,8 +963,7 @@ unsafe fn predicate_exact<const SVE: bool>(
         "b.ne 2b",
         "ld1r {{v20.8h}}, [{phase}]",
         "ldr q19, [{raw}]",
-        "add x12, {phase}, #648",
-        "ld1r {{v21.8h}}, [x12]",
+        "ld1r {{v21.8h}}, [{phase_hi}]",
         "mla v20.8h, v19.8h, v5.8h",
         ".if {sve}",
         "smulh z19.h, z20.h, z6.h",
@@ -1040,6 +1033,8 @@ unsafe fn predicate_exact<const SVE: bool>(
         raw = inout(reg) raw.add(class) => _,
         carry = inout(reg) carry.add(class) => _,
         phase = inout(reg) phase.add(class) => _,
+        phase_hi = inout(reg) phase.add(class + MATE) => _,
+        step = in(reg) 8_usize,
         weights = inout(reg) PAIR_WEIGHTS.as_ptr() => _,
         left = inout(reg) 40_usize => _,
         inout("v4") vdupq_n_u16(0) => _, in("v5") vdupq_n_s16(super::PHASE_EXACT_K as i16),
@@ -1185,6 +1180,37 @@ unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
     let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
     ([vuzp1q_s16(reduce(forward_lo), reduce(forward_hi)),
       vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
+}
+
+#[cfg(test)]
+#[test]
+fn predicate_exact_matches_predicate_body_phase() {
+    unsafe {
+        let mut raw0 = [vdupq_n_s16(0); N];
+        let mut raw1 = [vdupq_n_s16(0); N];
+        let mut carry0 = [vdupq_n_s16(0); N];
+        let mut carry1 = [vdupq_n_s16(0); N];
+        let mut phase = [0i16; N];
+        let mut state = 0x123456789abcdef0u64;
+        for class in 0..4 {
+            for i in 0..N {
+                let a: [i16; 8] = core::array::from_fn(|_| ((crate::ntt::tests::xorshift(&mut state) % 32769) as i32 - 16384) as i16);
+                let c: [i16; 8] = core::array::from_fn(|_| ((crate::ntt::tests::xorshift(&mut state) % 20001) as i32 - 10000) as i16);
+                raw0[i] = vld1q_s16(a.as_ptr());
+                raw1[i] = raw0[i];
+                carry0[i] = vld1q_s16(c.as_ptr());
+                carry1[i] = carry0[i];
+                phase[i] = ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16;
+            }
+            let r0 = predicate_body::<{ cfg!(target_feature = "sve") }, true>(raw0.as_mut_ptr(), phase.as_ptr(), carry0.as_mut_ptr(), class, [-117, 203]);
+            let r1 = predicate_exact::<{ cfg!(target_feature = "sve") }>(raw1.as_mut_ptr(), phase.as_ptr(), carry1.as_mut_ptr(), class, [-117, 203]);
+            assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(r0.0), core::mem::transmute::<_, [[i16; 8]; 2]>(r1.0));
+            assert_eq!(core::mem::transmute::<_, [u16; 8]>(r0.1), core::mem::transmute::<_, [u16; 8]>(r1.1));
+            for i in 0..N {
+                assert_eq!(core::mem::transmute::<_, [i16; 8]>(carry0[i]), core::mem::transmute::<_, [i16; 8]>(carry1[i]));
+            }
+        }
+    }
 }
 
 #[cfg(test)]

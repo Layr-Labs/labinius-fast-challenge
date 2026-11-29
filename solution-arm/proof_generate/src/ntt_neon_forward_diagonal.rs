@@ -1428,10 +1428,13 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
     status
 }
 
-#[inline(never)]
-pub unsafe fn pass_tail_guarded_diagonal_nomsr(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    let status: u64;
-    core::arch::asm!(
+macro_rules! forward_diagonal_nomsr_asm {
+    ($x:expr, $y:expr, $kern:expr) => {{
+        let x = $x;
+        let y = $y;
+        let kern = $kern;
+        let status: u64;
+        core::arch::asm!(
         "ldr q14, [{t}]",
         "ldr q15, [{kc}, #0]",
         "bl 20f",
@@ -2847,6 +2850,17 @@ pub unsafe fn pass_tail_guarded_diagonal_nomsr(x: &[int16x8_t; N], y: &mut [int1
         options(nostack)
     );
     status
+    }};
+}
+
+#[inline(never)]
+pub unsafe fn pass_tail_guarded_diagonal_nomsr(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
+    forward_diagonal_nomsr_asm!(x, y, kern)
+}
+
+#[inline(always)]
+pub unsafe fn pass_tail_guarded_diagonal_nomsr_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
+    forward_diagonal_nomsr_asm!(x, y, kern)
 }
 
 

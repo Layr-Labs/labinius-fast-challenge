@@ -1038,9 +1038,10 @@ unsafe fn chunk_row(acc: &[int64x2_t], r: usize, mr: &[i16], dev: &mut [int32x4_
 const FLUSH: usize = 5;
 const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
-/// Run two digit inverses together, then normalize and scan each row by class.
-#[inline(always)]
-unsafe fn chunk_row2(
+/// Out-of-line fallback for uncertified/non-phase chunk_row2 so `sums_k` keeps zero vector spills.
+#[cold]
+#[inline(never)]
+unsafe fn chunk_row2_fallback(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
@@ -1048,7 +1049,6 @@ unsafe fn chunk_row2(
     super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
         |h, s| *narrowed[h].get_unchecked(s),
         |_, j, vals, dst| {
-            // The inverse has already loaded these eight slots. Other j use disjoint slots.
             for (i, value) in vals.into_iter().enumerate() {
                 dst.add(j + 81 * i).write(value);
             }
@@ -1058,6 +1058,27 @@ unsafe fn chunk_row2(
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
         zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+    }
+}
+
+/// Run two digit inverses together, then normalize and scan each row by class.
+#[inline(always)]
+unsafe fn chunk_row2(
+    narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
+    dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+    inv: &super::LazyInverse,
+) {
+    if ctx.a.phase.is_some() {
+        let [y0, y1] = y;
+        super::inverse_lazy_digit_phase_pair(narrowed, [&mut *y0, &mut *y1], inv);
+        for (h, raw) in [y0, y1].into_iter().enumerate() {
+            let row = d + h;
+            let means = ctx.a.mean_residues(ctx.c, row);
+            let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+        }
+    } else {
+        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
     }
 }
 
@@ -1188,6 +1209,18 @@ unsafe fn lut_pass(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Ke
     super::weighted::pass_lut_weighted_neon(nib, x);
 }
 
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_inline(nib, x);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
+    lut_pass(nib, x, kern);
+}
+
 /// The batch's pass: each chunk's digit sums inverted to canonical coefficients, handed to
 /// `chunk(c, d, coefficients)`; on return `y` holds the base row's coefficients.
 /// Levels 4 to 6 of one transform, from the scratch `sc` into the sweep buffer slot `x`:
@@ -1245,6 +1278,46 @@ const K: usize = 16;
 
 /// Single-sweep commitment over `k <= K` batches using compact 64-byte-stride base accumulators
 /// and immediate L1-hot per-batch chunk-end inversion.
+/// Fused forward-transform batch loop for `V == 18`: inlines `indices_asm_inline`,
+/// `pass_lut_weighted_inline`, and `pass_tail_guarded_diagonal_nomsr_inline` into one
+/// ABI frame so callee-saved `d8..d15` and `x30` are preserved once per 104-transform
+/// batch instead of 312 times, while keeping exact per-transform FPSR.QC checking.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal(
+    words: &[[(*const u8, usize); LANES]; K],
+    wt: &[(*const u8, usize); LANES],
+    elements: usize,
+    e: usize,
+    count: usize,
+    next_t: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words(wt, e, ahead);
+        } else {
+            prefetch_words(&words[next_t], next_e, ahead - count);
+        }
+        let at = pass_words(wt, elements, e, i);
+        indices_asm_inline(&at, nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn sums_k<const V: u8>(
@@ -1262,6 +1335,7 @@ unsafe fn sums_k<const V: u8>(
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
 ) {
     let kern = kernel(PB);
+    let inv = lazy_inverse(PB);
     for sums in &mut dev16[..k] {
         sums.fill(vdupq_n_s16(0));
     }
@@ -1279,23 +1353,24 @@ unsafe fn sums_k<const V: u8>(
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
-                core::arch::asm!("msr fpsr, xzr", options(nostack));
-            }
-            for i in 0..count {
-                if i + PF_L1 < count {
-                    prefetch_words_l1(wt, e, i + PF_L1);
+                forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+            } else {
+                for i in 0..count {
+                    if i + PF_L1 < count {
+                        prefetch_words_l1(wt, e, i + PF_L1);
+                    }
+                    let ahead = i + PF_T;
+                    if ahead < count {
+                        prefetch_words(wt, e, ahead);
+                    } else {
+                        prefetch_words(&words[next_t], next_e, ahead - count);
+                    }
+                    let at = pass_words(wt, a.elements, e, i);
+                    indices_asm(&at, nib);
+                    let x = &mut xs[i];
+                    lut_pass2(nib, sc, kern);
+                    tail::<V>(sc, x, kern);
                 }
-                let ahead = i + PF_T;
-                if ahead < count {
-                    prefetch_words(wt, e, ahead);
-                } else {
-                    prefetch_words(&words[next_t], next_e, ahead - count);
-                }
-                let at = pass_words(wt, a.elements, e, i);
-                indices_asm(&at, nib);
-                let x = &mut xs[i];
-                lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
             }
             sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             let ctx = Repair { words: wt, a, c };
@@ -1309,6 +1384,7 @@ unsafe fn sums_k<const V: u8>(
                     [dv16.add(d * N), dv16.add((d + 1) * N)],
                     [&mut *sc, &mut xs[0]],
                     &ctx,
+                    inv,
                 );
             }
             if do_flush {

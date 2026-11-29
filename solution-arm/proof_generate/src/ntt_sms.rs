@@ -947,7 +947,7 @@ unsafe fn chunk_row2(
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
     let [y0, y1] = y;
-    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(),
+    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
         |h, s| *narrowed[h].get_unchecked(s),
         |_, j, vals, dst| {
             // The inverse has already loaded these eight slots. Other j use disjoint slots.

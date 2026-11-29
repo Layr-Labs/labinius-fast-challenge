@@ -1,5 +1,5 @@
 use super::crossfield::{eq_expand_b128, eq_expand_f162};
-use super::neon::{self, ByteTables};
+use super::neon::{self, ByteTables, PairedTables};
 use super::scalar::{B128, F162};
 use crate::par;
 
@@ -48,8 +48,27 @@ fn scales(ratios: &[B128]) -> Vec<B128> {
         .collect()
 }
 
-fn compose(map: &ByteTables, d: B128) -> Vec<F162> {
-    (0..PACK).map(|i| map.apply(B128(1u128 << i) * d)).collect()
+fn compose(apply: impl Fn(B128) -> F162, d: B128) -> Vec<F162> {
+    (0..PACK).map(|i| apply(B128(1u128 << i) * d)).collect()
+}
+
+enum Tables {
+    Prefix(ByteTables),
+    Linear(PairedTables),
+}
+
+impl Tables {
+    fn linear(&self) -> &PairedTables {
+        let Self::Linear(pair) = self else { unreachable!() };
+        pair
+    }
+}
+
+fn refill_pair(pair: &mut PairedTables, l: &[F162], d: B128) -> Vec<F162> {
+    pair.fill::<0>(l);
+    let lp = compose(|x| pair.apply_first(x), d);
+    pair.fill::<1>(&lp);
+    lp
 }
 
 struct EqFactors {
@@ -137,7 +156,7 @@ pub struct Switch<'a> {
     prepared: Prepared,
     l: Vec<F162>,
     lp: Vec<F162>,
-    lt: ByteTables,
+    lt: Tables,
     prefix_r: Vec<F162>,
     planes: [Vec<u64>; 3],
     /// Dense tail: once the live length is at most `dense_half`, the equality polynomial is kept as
@@ -160,8 +179,16 @@ impl<'a> Switch<'a> {
 
     #[doc(hidden)]
     pub fn with_dense_half(words: &'a [B128], prepared: Prepared, batch: &[F162], dense_half: usize) -> Self {
-        let lt = ByteTables::new(batch);
-        let lp = compose(&lt, prepared.inverses[0]);
+        let inverse = prepared.inverses[0];
+        let (lt, lp) = if prepared.prefix == 0 {
+            let mut pair = PairedTables::new();
+            let lp = refill_pair(&mut pair, batch, inverse);
+            (Tables::Linear(pair), lp)
+        } else {
+            let table = ByteTables::new(batch);
+            let lp = compose(|x| table.apply(x), inverse);
+            (Tables::Prefix(table), lp)
+        };
         let prefix_r = vec![F162::ZERO; prepared.prefix];
         let mut out = Self {
             words,
@@ -189,7 +216,7 @@ impl<'a> Switch<'a> {
         let suffix = prefix - k - 1;
         let scale = scales(&self.prepared.ratios[k + 1..prefix]);
         let weights = eq_expand_f162(&self.prefix_r[..k]);
-        let l = &self.lt;
+        let Tables::Prefix(l) = &self.lt else { unreachable!() };
         let lp = ByteTables::new(&self.lp);
         let tasks = weights.len() * PACK;
         let sums = par::map_blocks(tasks, par::workers(tasks, 16), 16, |_, start, end| {
@@ -238,8 +265,7 @@ impl<'a> Switch<'a> {
     }
 
     fn message(&self, half: usize) -> [F162; 2] {
-        let l = &self.lt;
-        let lp = ByteTables::new(&self.lp);
+        let pair = self.lt.linear();
         let p = &self.planes;
         let parts = par::workers(half, 1 << 9);
         let sums = par::map_blocks(half, parts, 64.min(half), |_, start, end| unsafe {
@@ -252,7 +278,7 @@ impl<'a> Switch<'a> {
                     &eq[..count],
                     core::array::from_fn(|k| &p[k][base..base + count]),
                     core::array::from_fn(|k| &p[k][half + base..half + base + count]),
-                    &l, &lp,
+                    pair,
                 );
                 out[0] += m[0];
                 out[1] += m[1];
@@ -267,8 +293,19 @@ impl<'a> Switch<'a> {
             for (l, &lp) in self.l.iter_mut().zip(&self.lp) {
                 *l += r * lp;
             }
-            self.lt = ByteTables::new(&self.l);
-            self.lp = compose(&self.lt, self.prepared.inverses[self.round + 1]);
+            let next = self.round + 1;
+            let inverse = self.prepared.inverses[next];
+            if let Tables::Linear(pair) = &mut self.lt {
+                self.lp = refill_pair(pair, &self.l, inverse);
+            } else if next == self.prepared.prefix {
+                let mut pair = PairedTables::new();
+                self.lp = refill_pair(&mut pair, &self.l, inverse);
+                self.lt = Tables::Linear(pair);
+            } else {
+                let table = ByteTables::new(&self.l);
+                self.lp = compose(|x| table.apply(x), inverse);
+                self.lt = Tables::Prefix(table);
+            }
         }
         if self.round < self.prepared.prefix {
             self.prefix_r[self.round] = r;
@@ -302,8 +339,7 @@ impl<'a> Switch<'a> {
 
     fn fold_message(&mut self, r: F162) -> [F162; 2] {
         let hh = self.half / 2;
-        let l = &self.lt;
-        let lp = ByteTables::new(&self.lp);
+        let pair = self.lt.linear();
         let eq = &self.prepared.eq;
         let parts = par::workers(hh, 1 << 9);
         let edges: Vec<_> = (0..parts).map(|t| par::block(hh, parts, t, 64.min(hh))).collect();
@@ -332,7 +368,7 @@ impl<'a> Switch<'a> {
                     [ &mut a1[offset..offset + count], &mut b1[offset..offset + count], &mut c1[offset..offset + count] ],
                     [&ah0[base..base + count], &bh0[base..base + count], &ch0[base..base + count]],
                     [&ah1[base..base + count], &bh1[base..base + count], &ch1[base..base + count]],
-                    r, &l, &lp,
+                    r, pair,
                 );
                 out[0] += m[0]; out[1] += m[1];
             }
@@ -419,7 +455,7 @@ impl<'a> Switch<'a> {
         if half == 0 {
             return;
         }
-        let (l, lp) = (&self.lt, &ByteTables::new(&self.lp));
+        let pair = self.lt.linear();
         let eq = &self.prepared.eq;
         let parts = par::workers(half, 1 << 12);
         let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
@@ -437,7 +473,7 @@ impl<'a> Switch<'a> {
                 eq.fill(base, &mut tile[..count]);
                 let o = base - start;
                 neon::dense_eq(
-                    &tile[..count], l, lp,
+                    &tile[..count], pair,
                     [&mut x0[o..o + count], &mut x1[o..o + count], &mut x2[o..o + count]],
                     [&mut y0[o..o + count], &mut y1[o..o + count], &mut y2[o..o + count]],
                 );

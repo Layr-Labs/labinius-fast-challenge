@@ -809,15 +809,93 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
 }
 
 
+#[derive(Clone, Copy)]
+#[repr(C, align(64))]
+struct PairedEntry {
+    low: [u128; 2],
+    high: [u64; 2],
+}
+
+pub(super) struct PairedTables(Vec<PairedEntry>);
+
+impl PairedTables {
+    pub(super) fn new() -> Self {
+        Self(vec![PairedEntry { low: [0; 2], high: [0; 2] }; 16 * 256])
+    }
+
+    pub(super) fn fill<const MAP: usize>(&mut self, batch: &[F162]) {
+        assert_eq!(batch.len(), 128);
+        for (bank, basis) in self.0.chunks_exact_mut(256).zip(batch.chunks_exact(8)) {
+            bank[0].low[MAP] = 0;
+            bank[0].high[MAP] = 0;
+            for (i, x) in basis.iter().enumerate() {
+                let low = x.0[0] as u128 | (x.0[1] as u128) << 64;
+                let n = 1 << i;
+                let (src, dst) = bank[..2 * n].split_at_mut(n);
+                for (src, dst) in src.iter().zip(dst) {
+                    dst.low[MAP] = src.low[MAP] ^ low;
+                    dst.high[MAP] = src.high[MAP] ^ x.0[2];
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn apply_first(&self, x: B128) -> F162 {
+        unsafe {
+            let mut low = vdupq_n_u64(0);
+            let mut high = 0;
+            for b in (0..16).step_by(2) {
+                let s0 = 256 * b + ((x.0 >> (8 * b)) & 255) as usize;
+                let s1 = 256 * (b + 1) + ((x.0 >> (8 * (b + 1))) & 255) as usize;
+                let (a, b) = (self.0.get_unchecked(s0), self.0.get_unchecked(s1));
+                low = veor3q_u64(low, vld1q_u64(a.low.as_ptr().cast()), vld1q_u64(b.low.as_ptr().cast()));
+                high ^= a.high[0] ^ b.high[0];
+            }
+            F162([vgetq_lane_u64::<0>(low), vgetq_lane_u64::<1>(low), high])
+        }
+    }
+
+    #[inline(always)]
+    pub(super) fn apply(&self, x: B128) -> [F162; 2] {
+        #[inline(always)]
+        unsafe fn load(entry: *const PairedEntry) -> (uint64x2_t, uint64x2_t, uint64x2_t) {
+            let (a, b, h): (uint64x2_t, uint64x2_t, uint64x2_t);
+            core::arch::asm!(
+                "ldp {a:q}, {b:q}, [{entry}]",
+                "ldr {h:q}, [{entry}, #32]",
+                a = out(vreg) a, b = out(vreg) b, h = out(vreg) h,
+                entry = in(reg) entry, options(readonly, nostack, preserves_flags),
+            );
+            (a, b, h)
+        }
+        unsafe {
+            let (mut a, mut b, mut h) = (vdupq_n_u64(0), vdupq_n_u64(0), vdupq_n_u64(0));
+            for k in (0..16).step_by(2) {
+                let s0 = 256 * k + ((x.0 >> (8 * k)) & 255) as usize;
+                let s1 = 256 * (k + 1) + ((x.0 >> (8 * (k + 1))) & 255) as usize;
+                let (a0, b0, h0) = load(self.0.as_ptr().add(s0));
+                let (a1, b1, h1) = load(self.0.as_ptr().add(s1));
+                a = veor3q_u64(a, a0, a1);
+                b = veor3q_u64(b, b0, b1);
+                h = veor3q_u64(h, h0, h1);
+            }
+            [F162([vgetq_lane_u64::<0>(a), vgetq_lane_u64::<1>(a), vgetq_lane_u64::<0>(h)]),
+             F162([vgetq_lane_u64::<0>(b), vgetq_lane_u64::<1>(b), vgetq_lane_u64::<1>(h)])]
+        }
+    }
+}
+
 #[target_feature(enable = "aes")]
-pub(super) unsafe fn linear_message(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3], l: &ByteTables, lp: &ByteTables) -> [F162; 2] {
+pub(super) unsafe fn linear_message(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3], pair: &PairedTables) -> [F162; 2] {
     let n = eq.len();
     assert!(lo.iter().chain(hi.iter()).all(|s| s.len() == n));
     let mut acc0 = [vdupq_n_u64(0); 6];
     let mut acci = acc0;
     for j in (0..n / 2 * 2).step_by(2) {
-        let a = [l.apply(eq[j]), l.apply(eq[j + 1])];
-        let d = [lp.apply(eq[j]), lp.apply(eq[j + 1])];
+        let [a0, d0] = pair.apply(eq[j]);
+        let [a1, d1] = pair.apply(eq[j + 1]);
+        let (a, d) = ([a0, a1], [d0, d1]);
         let pack = |a: [F162; 2]| core::array::from_fn(|k| vcombine_u64(vcreate_u64(a[0].0[k]), vcreate_u64(a[1].0[k])));
         let (p0, p1) = (load2(lo, j), load2(hi, j));
         mac2(&mut acc0, pack(a), p0);
@@ -828,8 +906,9 @@ pub(super) unsafe fn linear_message(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3
         let j = n - 1;
         let p0 = F162(core::array::from_fn(|k| lo[k][j]));
         let p1 = F162(core::array::from_fn(|k| hi[k][j]));
-        out[0] += l.apply(eq[j]) * p0;
-        out[1] += lp.apply(eq[j]) * (p0 + p1);
+        let [a, d] = pair.apply(eq[j]);
+        out[0] += a * p0;
+        out[1] += d * (p0 + p1);
     }
     out
 }
@@ -837,7 +916,7 @@ pub(super) unsafe fn linear_message(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3
 #[target_feature(enable = "aes")]
 pub(super) unsafe fn fold_linear_message(
     eq: &[B128], q0: [&mut [u64]; 3], q1: [&mut [u64]; 3],
-    h0: [&[u64]; 3], h1: [&[u64]; 3], r: F162, l: &ByteTables, lp: &ByteTables,
+    h0: [&[u64]; 3], h1: [&[u64]; 3], r: F162, pair: &PairedTables,
 ) -> [F162; 2] {
     let n = eq.len();
     assert!(q0.iter().chain(q1.iter()).all(|s| s.len() == n));
@@ -846,8 +925,9 @@ pub(super) unsafe fn fold_linear_message(
     let mut acc0 = [vdupq_n_u64(0); 6];
     let mut acci = acc0;
     for j in (0..n / 2 * 2).step_by(2) {
-        let a = [l.apply(eq[j]), l.apply(eq[j + 1])];
-        let d = [lp.apply(eq[j]), lp.apply(eq[j + 1])];
+        let [a0, d0] = pair.apply(eq[j]);
+        let [a1, d1] = pair.apply(eq[j + 1]);
+        let (a, d) = ([a0, a1], [d0, d1]);
         let pack = |a: [F162; 2]| core::array::from_fn(|k| vcombine_u64(vcreate_u64(a[0].0[k]), vcreate_u64(a[1].0[k])));
         let get = |q: &[&mut [u64]; 3]| core::array::from_fn(|k| vld1q_u64(q[k].as_ptr().add(j)));
         let p0 = fold2(get(&q0), load2(h0, j), rk);
@@ -867,8 +947,9 @@ pub(super) unsafe fn fold_linear_message(
         let p0 = a + r * (a + F162(core::array::from_fn(|k| h0[k][j])));
         let p1 = b + r * (b + F162(core::array::from_fn(|k| h1[k][j])));
         for k in 0..3 { q0[k][j] = p0.0[k]; q1[k][j] = p1.0[k]; }
-        out[0] += l.apply(eq[j]) * p0;
-        out[1] += lp.apply(eq[j]) * (p0 + p1);
+        let [a, d] = pair.apply(eq[j]);
+        out[0] += a * p0;
+        out[1] += d * (p0 + p1);
     }
     out
 }
@@ -928,12 +1009,12 @@ pub(super) unsafe fn fold_dense_message(
 }
 
 /// The explicit equality limbs of the current round: `lo[j] = l(eq[j])`, `hi[j] = l(eq[j]) + lp(eq[j])`.
-pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [u64]; 3], hi: [&mut [u64]; 3]) {
+pub(super) fn dense_eq(eq: &[B128], pair: &PairedTables, lo: [&mut [u64]; 3], hi: [&mut [u64]; 3]) {
     let [l0, l1, l2] = lo;
     let [h0, h1, h2] = hi;
     for (j, &x) in eq.iter().enumerate() {
-        let a = l.apply(x);
-        let b = a + lp.apply(x);
+        let [a, d] = pair.apply(x);
+        let b = a + d;
         l0[j] = a.0[0]; l1[j] = a.0[1]; l2[j] = a.0[2];
         h0[j] = b.0[0]; h1[j] = b.0[1]; h2[j] = b.0[2];
     }
@@ -1137,7 +1218,9 @@ mod tests {
         let mut rng = Rng(0xF053_DF01_D135_1A9E_6754_3210_ABCD_EF01);
         let batch: Vec<_> = (0..128).map(|_| rng.f162()).collect();
         let batch_p: Vec<_> = (0..128).map(|_| rng.f162()).collect();
-        let (l, lp) = (ByteTables::new(&batch), ByteTables::new(&batch_p));
+        let mut pair = PairedTables::new();
+        pair.fill::<0>(&batch);
+        pair.fill::<1>(&batch_p);
         for n in [0usize, 1, 2, 3, 8, 13, 64, 257] {
             let mut q0: [Vec<u64>; 3] = core::array::from_fn(|k| (0..n).map(|_| rng.f162().0[k]).collect());
             let mut q1: [Vec<u64>; 3] = core::array::from_fn(|k| (0..n).map(|_| rng.f162().0[k]).collect());
@@ -1153,11 +1236,11 @@ mod tests {
                 fold_share([a, b, c], view(&h1), r);
                 let [a, b, c] = &mut q0;
                 let [d, e, f] = &mut q1;
-                fold_linear_message(&eq, [a, b, c], [d, e, f], view(&h0), view(&h1), r, &l, &lp)
+                fold_linear_message(&eq, [a, b, c], [d, e, f], view(&h0), view(&h1), r, &pair)
             };
             assert_eq!(q0, want0, "lower n={n}");
             assert_eq!(q1, want1, "upper n={n}");
-            let want = unsafe { linear_message(&eq, view(&want0), view(&want1), &l, &lp) };
+            let want = unsafe { linear_message(&eq, view(&want0), view(&want1), &pair) };
             assert_eq!(got, want, "message n={n}");
         }
     }

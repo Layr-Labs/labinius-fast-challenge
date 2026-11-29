@@ -13,12 +13,56 @@ const WEIGHTS: [(i64, i64); ROWS] = [
 type Pair = [i32; 2 * ROWS];
 type Side = [i32; 2];
 
-// Short seed-914 kernel directions, ordered by decreasing squared norm.
-const BASIS: [Pair; ROWS] = [
-    [-17, 16, 27, -39, 7, 22, 28, -4],
-    [-15, 14, 11, 2, 2, -38, -14, -19],
-    [-39, 11, -33, 21, 17, -10, -5, 7],
-    [-35, 12, 3, -2, 10, 22, -12, -13],
+// The eight short kernel bases of the fixed refined key.
+const BASIS: [[Pair; ROWS]; 8] = [
+    [
+        [-17, 16, 27, -39, 7, 22, 28, -4],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-39, 11, -33, 21, 17, -10, -5, 7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
+    [
+        [-32, 30, 38, -37, 9, -16, 14, -23],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-39, 11, -33, 21, 17, -10, -5, 7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
+    [
+        [-17, 16, 27, -39, 7, 22, 28, -4],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-5, 4, -13, 36, -25, -7, 27, -7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
+    [
+        [-18, 8, -33, -14, -22, -9, 11, -19],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-39, 11, -33, 21, 17, -10, -5, 7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
+    [
+        [-21, 15, -9, -16, 14, -10, 35, 16],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-39, 11, -33, 21, 17, -10, -5, 7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
+    [
+        [-17, 16, 27, -39, 7, 22, 28, -4],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-5, 4, -13, 36, -25, -7, 27, -7],
+        [-39, 11, -33, 21, 17, -10, -5, 7],
+    ],
+    [
+        [-32, 30, 38, -37, 9, -16, 14, -23],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-5, 4, -13, 36, -25, -7, 27, -7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
+    [
+        [-18, 8, -33, -14, -22, -9, 11, -19],
+        [-15, 14, 11, 2, 2, -38, -14, -19],
+        [-5, 4, -13, 36, -25, -7, 27, -7],
+        [-35, 12, 3, -2, 10, 22, -12, -13],
+    ],
 ];
 
 fn reduce(x: i32) -> i32 {
@@ -49,12 +93,6 @@ fn rotate(v: Pair) -> Pair {
 
 fn add(v: Pair, w: Pair) -> Pair {
     std::array::from_fn(|j| v[j] + w[j])
-}
-
-fn energy(v: Pair) -> i32 {
-    v.chunks_exact(2)
-        .map(|c| c[0] * c[0] + c[0] * c[1] + c[1] * c[1])
-        .sum()
 }
 
 fn inverse(columns: [Pair; ROWS], root: i32, inv: &[i32; R as usize]) -> [[i32; ROWS]; ROWS] {
@@ -102,7 +140,7 @@ pub(crate) struct SideField {
 }
 
 impl SideField {
-    pub(crate) fn new() -> Self {
+    fn new(basis: [Pair; ROWS]) -> Self {
         let mut p = [1; R as usize - 1];
         for i in 1..p.len() {
             p[i] = reduce(-2 * p[i - 1]);
@@ -131,7 +169,7 @@ impl SideField {
             squares[reduce(x as i32 * x as i32) as usize] = x as i32;
         }
         squares[0] = 0;
-        let directions = BASIS.map(|mut v| {
+        let directions = basis.map(|mut v| {
             std::array::from_fn(|_| {
                 assert_eq!(public_value(v), [0, 0]);
                 let out = v;
@@ -139,7 +177,7 @@ impl SideField {
                 out
             })
         });
-        let inv_basis = root.map(|r| inverse(BASIS, r, &inv));
+        let inv_basis = root.map(|r| inverse(basis, r, &inv));
         Self {
             root,
             directions,
@@ -176,19 +214,6 @@ impl SideField {
                 )
             })
         })
-    }
-
-    fn candidates(&self, dir: usize, row: &[Pair; 81]) -> Vec<(i32, usize)> {
-        let mut out = Vec::new();
-        for (x, m) in self.locator.iter().enumerate().skip(1) {
-            let v = row[m.position];
-            let w = add(v, self.directions[dir][m.rotation]);
-            if w.iter().all(|y| y.abs() <= CAP) {
-                out.push((energy(w) - energy(v), x));
-            }
-        }
-        out.sort_unstable();
-        out
     }
 
     // For two nonopposing impulses, xy = s/t and x+y = s.
@@ -324,76 +349,152 @@ impl SideField {
         result
     }
 
-    /// Shape one natural-order [digit][coefficient] signed digit image.
-    /// Check every digit cap, exact coefficient-pair residue, and zero syndrome.
-    pub(crate) fn shape_element(&self, digits: &mut [i16], refine: bool) -> [usize; 6] {
-        assert_eq!(digits.len(), ROWS * N);
-        self.shape_element_with(digits, 4, if refine { 6 } else { 5 })
-    }
 
-    fn shape_element_with(
-        &self,
-        digits: &mut [i16],
-        attempts: usize,
-        max_changes: usize,
-    ) -> [usize; 6] {
-        let mut counts = [0; 6];
-        for j in 0..4 {
-            let original = std::array::from_fn(|i| coefficient_pair(digits, 4 * i + j));
-            let (values, c) = self.shape(original, attempts, max_changes);
-            assert_eq!(self.syndrome(&values), [[0; ROWS]; 2]);
-            for (i, (v, w)) in original.into_iter().zip(values).enumerate() {
-                assert_eq!(public_value(v), public_value(w));
-                assert!(w.iter().all(|x| x.abs() <= CAP));
-                for (d, x) in w.into_iter().enumerate() {
-                    digits[d / 2 * N + 4 * i + j + d % 2 * HALF] = x as i16;
-                }
-            }
-            for (count, add) in counts.iter_mut().zip(c) {
-                *count += add;
-            }
-        }
-        counts
-    }
-
-    fn shape(
-        &self,
-        original: [Pair; 81],
-        attempts: usize,
-        max_changes: usize,
-    ) -> ([Pair; 81], [usize; 6]) {
-        let targets = self.targets(self.syndrome(&original));
-        let mut result = None;
-        let mut best = i32::MAX;
-        for first in 0..attempts {
-            let mut values = original;
-            let mut counts = [0; 6];
-            let mut total = 0;
-            let mut complete = true;
-            for offset in 0..ROWS {
-                let dir = (first + offset) % ROWS;
-                let candidates = self.candidates(dir, &values);
-                let Some((cost, changes)) = self.choose(targets[dir], &candidates, max_changes)
-                else {
-                    complete = false;
-                    break;
-                };
-                total += cost;
-                counts[changes.into_iter().filter(|&x| x != 0).count()] += 1;
-                for x in changes.into_iter().filter(|&x| x != 0) {
-                    let m = self.locator[x];
-                    values[m.position] = add(values[m.position], self.directions[dir][m.rotation]);
-                }
-            }
-            if complete && total < best {
-                best = total;
-                result = Some((values, counts));
-            }
-        }
-        result.expect("no bounded schedule")
-    }
 }
 
 fn coefficient_pair(row: &[i16], j: usize) -> Pair {
     std::array::from_fn(|d| row[d / 2 * N + j + d % 2 * HALF] as i32)
+}
+
+const DIGIT_COST: RowCost = [20, 20, 21, 22];
+
+pub(crate) struct Refined {
+    fields: [SideField; 8],
+}
+
+impl Refined {
+    pub(crate) fn new() -> Self {
+        Self { fields: BASIS.map(SideField::new) }
+    }
+
+    /// Shape one natural-order digit row, with the fixed refined schedule.
+    pub(crate) fn shape_element(&self, row: &mut [i16]) {
+        assert_eq!(row.len(), ROWS * N);
+        let orders = [[0, 1, 2, 3], [1, 2, 3, 0], [2, 3, 0, 1], [3, 0, 1, 2]];
+        for j in 0..4 {
+            let original = std::array::from_fn(|i| coefficient_pair(row, 4 * i + j));
+            let result = self.fields.iter()
+                .filter_map(|field| field.schedule(original, &orders, 1, DIGIT_COST))
+                .min_by_key(|result| result.energy)
+                .expect("no legal shape");
+            assert_eq!(self.fields[0].syndrome(&result.row), [[0; ROWS]; 2]);
+            for (i, (a, b)) in original.into_iter().zip(result.row).enumerate() {
+                assert_eq!(public_value(a), public_value(b));
+                assert!(b.iter().all(|x| x.abs() <= CAP));
+                for (d, x) in b.into_iter().enumerate() {
+                    row[d / 2 * N + 4 * i + j + d % 2 * HALF] = x as i16;
+                }
+            }
+        }
+    }
+}
+
+type RowCost = [i32; ROWS];
+
+fn score(v: Pair, cost: RowCost) -> i32 {
+    v.chunks_exact(2)
+        .zip(cost)
+        .map(|(q, w)| w * (q[0] * q[0] + q[0] * q[1] + q[1] * q[1]))
+        .sum()
+}
+
+impl SideField {
+    fn weighted_candidates(
+        &self,
+        dir: usize,
+        row: &[Pair; 81],
+        cost: RowCost,
+    ) -> Vec<(i32, usize)> {
+        let mut out = Vec::new();
+        for (x, m) in self.locator.iter().enumerate().skip(1) {
+            let v = row[m.position];
+            let w = add(v, self.directions[dir][m.rotation]);
+            if w.iter().all(|y| y.abs() <= CAP) {
+                out.push((score(w, cost) - score(v, cost), x));
+            }
+        }
+        out.sort_unstable();
+        out
+    }
+}
+
+#[derive(Clone)]
+struct Schedule {
+    row: [Pair; 81],
+    moves: [[usize; 5]; ROWS],
+    energy: i32,
+    order: [usize; ROWS],
+}
+
+impl SideField {
+    fn apply_direction(&self, base: &mut [Pair; 81], dir: usize, moves: [usize; 5], undo: bool) {
+        for key in moves.into_iter().filter(|&k| k != 0) {
+            let m = self.locator[key];
+            let rotation = (m.rotation + 3 * usize::from(undo)) % 6;
+            base[m.position] = add(base[m.position], self.directions[dir][rotation]);
+        }
+    }
+
+    fn schedule(
+        &self,
+        original: [Pair; 81],
+        orders: &[[usize; ROWS]],
+        revisits: usize,
+        cost: RowCost,
+    ) -> Option<Schedule> {
+        let targets = self.targets(self.syndrome(&original));
+        let mut best: Option<Schedule> = None;
+        let base = original.into_iter().map(|x| score(x, cost)).sum::<i32>();
+        for &order in orders {
+            let mut result = Schedule {
+                row: original,
+                moves: [[0; 5]; ROWS],
+                energy: base,
+                order,
+            };
+            let mut complete = true;
+            for dir in order {
+                let available = self.weighted_candidates(dir, &result.row, cost);
+                let Some((delta, moves)) = self.choose(targets[dir], &available, 6) else {
+                    complete = false;
+                    break;
+                };
+                result.energy += delta;
+                result.moves[dir] = moves;
+                self.apply_direction(&mut result.row, dir, moves, false);
+            }
+            if complete && best.as_ref().is_none_or(|x| result.energy < x.energy) {
+                best = Some(result);
+            }
+        }
+        let mut best = best?;
+        for _ in 0..revisits {
+            let mut changed = false;
+            for dir in best.order.into_iter().rev() {
+                let mut base = best.row;
+                self.apply_direction(&mut base, dir, best.moves[dir], true);
+                if base.iter().flatten().any(|x| x.abs() > CAP) {
+                    continue;
+                }
+                let base_energy = base.into_iter().map(|x| score(x, cost)).sum::<i32>();
+                let available = self.weighted_candidates(dir, &base, cost);
+                let (delta, moves) = self.choose(targets[dir], &available, 6).unwrap();
+                if base_energy + delta < best.energy {
+                    self.apply_direction(&mut base, dir, moves, false);
+                    best.row = base;
+                    best.moves[dir] = moves;
+                    best.energy = base_energy + delta;
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        assert_eq!(
+            best.energy,
+            best.row.into_iter().map(|x| score(x, cost)).sum()
+        );
+        Some(best)
+    }
 }

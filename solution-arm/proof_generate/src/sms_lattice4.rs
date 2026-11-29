@@ -6,7 +6,7 @@ mod zero_key;
 
 use encoder::{Basis, DIM, encode};
 pub(super) use encoder::{DIGITS, MAX_DIGIT_ABS, M};
-use zero_key::SideField;
+use zero_key::Refined;
 
 const N: usize = 648;
 const HALF: usize = N / 2;
@@ -73,14 +73,14 @@ fn seed_914_basis() -> Basis {
 
 pub(crate) struct Encoder {
     original: Basis,
-    side: SideField,
+    side: Refined,
 }
 
 impl Encoder {
     pub(crate) fn new() -> Self {
         Self {
             original: seed_914_basis(),
-            side: SideField::new(),
+            side: Refined::new(),
         }
     }
 
@@ -102,7 +102,7 @@ impl Encoder {
             }
         }
         if shape {
-            self.side.shape_element(digits, true);
+            self.side.shape_element(digits);
         }
         for j in 0..HALF {
             let (mut a, mut b) = (0, 0);

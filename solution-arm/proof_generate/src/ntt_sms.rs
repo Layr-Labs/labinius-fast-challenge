@@ -103,6 +103,8 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
 
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
+
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
 pub fn map_key(image: &'static [u8]) {
@@ -240,6 +242,8 @@ impl SmsMatrix {
         &self.mean_residues[(c * DIGITS + d) * N..][..N]
     }
 
+    #[inline]
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
     #[inline]
     fn phase_residues(&self, c: usize, d: usize) -> Option<&[i16]> {
         self.phase.map(|p| &p[(c * DIGITS + d) * N..][..N])
@@ -963,6 +967,40 @@ unsafe fn chunk_row2(
     }
 }
 
+#[inline(always)]
+unsafe fn chunk_row2_guarded(
+    narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
+    dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+) {
+    let [y0, y1] = y;
+    super::inverse_lazy_io2_blocks_guarded::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
+        |h, s| *narrowed[h].get_unchecked(s),
+        |_, j, vals, dst| {
+            // The inverse has already loaded these eight slots. Other j use disjoint slots.
+            for (i, value) in vals.into_iter().enumerate() {
+                dst.add(j + 81 * i).write(value);
+            }
+        });
+    for (h, raw) in [y0, y1].into_iter().enumerate() {
+        let row = d + h;
+        let means = ctx.a.mean_residues(ctx.c, row);
+        let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+    }
+}
+
+#[inline(always)]
+unsafe fn chunk_row2_route<const V: u8>(
+    narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
+    dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+) {
+    if V == 18 {
+        chunk_row2_guarded(narrowed, d, dev, dev16, y, ctx);
+    } else {
+        chunk_row2(narrowed, d, dev, dev16, y, ctx);
+    }
+}
+
 /// `dev += dev16` lane by lane (two 32-bit vectors per 16-bit one), and `dev16 = 0`.
 #[inline(never)]
 unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
@@ -1106,7 +1144,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         1 => pass_tail(sc, x, kern),
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
-        17 => { guarded_tail_once(sc, x, kern); }
+        17 | 18 => { guarded_tail_once(sc, x, kern); }
         _ => pass_tail_band_exact(sc, x, kern),
     }
 }
@@ -1165,7 +1203,7 @@ unsafe fn sums<const V: u8>(
         let dv = dev.as_mut_ptr();
         let dv16 = dev16.as_mut_ptr();
         for d in (0..DIGITS).step_by(2) {
-            chunk_row2([&narrowed[d], &narrowed[d + 1]], d,
+            chunk_row2_route::<V>([&narrowed[d], &narrowed[d + 1]], d,
                 [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                 [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *y, &mut xs[0]], ctx);
         }
@@ -1245,7 +1283,7 @@ unsafe fn sums2<const V: u8>(
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             for d in (0..DIGITS).step_by(2) {
-                chunk_row2([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                chunk_row2_route::<V>([&narrowed[t][d], &narrowed[t][d + 1]], d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                     [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t]);
             }

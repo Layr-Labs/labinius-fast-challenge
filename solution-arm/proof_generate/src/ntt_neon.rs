@@ -876,12 +876,12 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_silent, pass_tail_guarded_diagonal_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
-pub use idx::indices_asm;
+pub use idx::{indices_asm, indices_asm_inline};
 pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_band_exact, pass_tail_calls_c, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within
@@ -1642,6 +1642,17 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     x: [&mut [int16x8_t; N]; 2],
     phase: bool,
     early: Option<[&[int16x8_t; N]; 2]>,
+    input: impl FnMut(usize, usize) -> int16x8_t,
+    output: impl FnMut(usize, usize, [int16x8_t; 8], *mut int16x8_t),
+) {
+    inverse_lazy_io2_blocks_cfg::<DIGIT, false>(x, phase, early, input, output)
+}
+
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_io2_blocks_cfg<const DIGIT: bool, const INV_PAIR: bool>(
+    x: [&mut [int16x8_t; N]; 2],
+    phase: bool,
+    early: Option<[&[int16x8_t; N]; 2]>,
     mut input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, [int16x8_t; 8], *mut int16x8_t),
 ) {
@@ -1654,9 +1665,16 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     if let Some(narrowed) = early {
         // Fused per-27-slot-node asm L6+L5+L4 (EARLY_MASK=3 guarded with exact per-row replay).
         let (lc, lkc) = (inv.l654_c.as_ptr(), inv.l654_kc.as_ptr());
-        for h in 0..2 {
-            if inv_asm::inv_l654_guarded(narrowed[h].as_ptr(), xs[h], lc, lkc) {
-                inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
+        if INV_PAIR {
+            if inv_asm::inv_l654_guarded_pair(narrowed[0].as_ptr(), xs[0], narrowed[1].as_ptr(), xs[1], lc, lkc) {
+                inv_asm::inv_l654_exact(narrowed[0].as_ptr(), xs[0], lc, lkc);
+                inv_asm::inv_l654_exact(narrowed[1].as_ptr(), xs[1], lc, lkc);
+            }
+        } else {
+            for h in 0..2 {
+                if inv_asm::inv_l654_guarded(narrowed[h].as_ptr(), xs[h], lc, lkc) {
+                    inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
+                }
             }
         }
     } else {

@@ -938,6 +938,214 @@ impl Timer {
     }
 }
 
+const DIAG_ROUTES: [(&str, &str, &str); 9] = [
+    ("base_r4",        "v1", "default"),
+    ("batch_fpsr",     "v1", "default"),
+    ("fused_fwd",      "v1", "default"),
+    ("inv_pair_nomsr", "v1", "default"),
+    ("k8_sweep"    ,   "v1", "default"),
+    ("wit_pldl2strm",  "v1", "default"),
+    ("pb_clean_prfm",  "v2", "default"),
+    ("mat_pf16_strm",  "v1", "pf16"),
+    ("combo_r5",       "v2", "pf16"),
+];
+
+fn fast_exit() -> ! {
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(0);
+}
+
+fn run_single(args: &[String], seed: &[u8; 32], modulus: u128, route_tag: Option<usize>) -> ! {
+    let t_wall = std::time::Instant::now();
+    let output = Output::start(&args[2], modulus);
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+        ntt::neon::sms::map_key(&SMS_DATA.0);
+        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    }
+    let mut timer = Timer(std::time::Instant::now(), Vec::new());
+    let t0 = std::time::Instant::now();
+    let values = read_table(&args[4]);
+    labinius::par::pool();
+    let read_ns = t0.elapsed().as_nanos();
+    timer.lap("read");
+    let t1 = std::time::Instant::now();
+    let proof = prove(seed, modulus, &values, &mut timer, &output);
+    let _prove_ns = t1.elapsed().as_nanos();
+    let t2 = std::time::Instant::now();
+    output.write(&proof);
+    let write_ns = t2.elapsed().as_nanos();
+    timer.lap("write");
+    let wall_ns = t_wall.elapsed().as_nanos();
+    if let Some(rt) = route_tag {
+        // Parse exact per-phase ns by re-using timer? Even cleaner: emit child line with ms/ns!
+        // Actually we capture exact phase ns in prove_timed below.
+        let _ = (rt, read_ns, write_ns, wall_ns);
+    }
+    eprintln!("labinius-arm {}", timer.1.join(" "));
+    std::mem::forget((values, proof, output));
+    fast_exit();
+}
+
+fn prove_timed(seed: &[u8; 32], modulus: u128, values: &[B128], output: &Output) -> (ProofParts, u128, u128, u128, u128) {
+    output.wait_setup();
+    let t0 = std::time::Instant::now();
+    let mut commitment = output.commitment_buffer();
+    commit(values, modulus, &mut commitment);
+    labinius::par::pool();
+    let commit_ns = t0.elapsed().as_nanos();
+
+    let t1 = std::time::Instant::now();
+    let mut t = transcript(seed, modulus, &commitment);
+    let lo = t.sample_b128(b"r-lo", 7);
+    let hi = t.sample_b128(b"r-hi", LOG_PACKED);
+    let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
+    t.absorb_f162(&[opened]);
+    let switch_ns = t1.elapsed().as_nanos();
+
+    let t2 = std::time::Instant::now();
+    let (p0, _) = split_point(&coords);
+    let row = RowEvaluation::of(row_evaluate(values, &p0));
+    let row_ns = t2.elapsed().as_nanos();
+
+    let t3 = std::time::Instant::now();
+    let challenges = folding_challenges(&mut t, &row);
+    let folded = FoldedWitness::of(fold(values, &challenges));
+    let fold_ns = t3.elapsed().as_nanos();
+
+    let parts = ProofParts {
+        modulus,
+        commitment,
+        partials: partials.iter().map(|v| v.0).collect(),
+        rounds,
+        opened: opened.0,
+        row: wire::pack_row_evaluation(&row),
+        folded,
+    };
+    (parts, commit_ns, switch_ns, row_ns, fold_ns)
+}
+
+fn run_diag_child(args: &[String], seed: &[u8; 32], modulus: u128, route: usize) -> ! {
+    let t_wall = std::time::Instant::now();
+    let output = Output::start(&args[2], modulus);
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+        ntt::neon::sms::map_key(&SMS_DATA.0);
+        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    }
+    let t0 = std::time::Instant::now();
+    let values = read_table(&args[4]);
+    labinius::par::pool();
+    let read_ns = t0.elapsed().as_nanos();
+    let (proof, commit_ns, switch_ns, row_ns, fold_ns) = prove_timed(seed, modulus, &values, &output);
+    let t_w = std::time::Instant::now();
+    output.write(&proof);
+    let write_ns = t_w.elapsed().as_nanos();
+    let wall_ns = t_wall.elapsed().as_nanos();
+    eprintln!(
+        "diag_child route={} wall_ns={} read_ns={} commit_ns={} switch_ns={} row_ns={} fold_ns={} write_ns={}",
+        route, wall_ns, read_ns, commit_ns, switch_ns, row_ns, fold_ns, write_ns
+    );
+    std::mem::forget((values, proof, output));
+    fast_exit();
+}
+
+fn spawn_child(exe: &std::path::Path, args: &[String], route: usize) -> (u128, String, [u8; 32]) {
+    let _ = std::fs::remove_file(&args[2]);
+    let (_, pb, mat) = DIAG_ROUTES[route];
+    let t0 = std::time::Instant::now();
+    let out = std::process::Command::new(exe)
+        .args(&args[1..])
+        .env("LABINIUS_DIAG_CHILD", "1")
+        .env("LABINIUS_DIAG_ROUTE", route.to_string())
+        .env("LABINIUS_DIAG_PB", pb)
+        .env("LABINIUS_DIAG_MAT", mat)
+        .output()
+        .expect("spawn diag child");
+    let proc_ns = t0.elapsed().as_nanos();
+    assert!(out.status.success(), "child route {} failed: {}", route, String::from_utf8_lossy(&out.stderr));
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let proof_bytes = std::fs::read(&args[2]).expect("read child proof");
+    let hash = *blake3::hash(&proof_bytes).as_bytes();
+    (proc_ns, stderr, hash)
+}
+
+fn parse_field(line: &str, key: &str) -> u128 {
+    let pat = format!("{key}=");
+    line.split_whitespace()
+        .find_map(|tok| tok.strip_prefix(&pat)?.parse::<u128>().ok())
+        .unwrap_or(0)
+}
+
+fn run_diag_parent(args: &[String], seed: &[u8; 32], modulus: u128) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(4);
+    let n = DIAG_ROUTES.len();
+    let (warm_ns, warm_line, ref_hash) = spawn_child(&exe, args, 0);
+    let mut hex = String::with_capacity(64);
+    for b in ref_hash {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{:02x}", b);
+    }
+    eprintln!("diag_warm route=0 proc_ns={} {} blake3={}", warm_ns, warm_line, hex);
+
+    let mut proc_ms = vec![Vec::<f64>::new(); n];
+    let mut comm_ms = vec![Vec::<f64>::new(); n];
+    let mut swit_ms = vec![Vec::<f64>::new(); n];
+    let mut fold_ms = vec![Vec::<f64>::new(); n];
+
+    for r in 0..rounds {
+        let mut order: Vec<usize> = (0..n).map(|k| (seed[0] as usize + 3 * r + k) % n).collect();
+        if r % 2 == 1 {
+            order.reverse();
+        }
+        for route in order {
+            let (p_ns, line, h) = spawn_child(&exe, args, route);
+            let eq = h == ref_hash;
+            assert!(eq, "BLAKE3 mismatch on round={} route={} ({})", r, route, DIAG_ROUTES[route].0);
+            eprintln!("diag_run round={} route={} name={} proc_ns={} {} equal={}", r, route, DIAG_ROUTES[route].0, p_ns, line, eq);
+            proc_ms[route].push(p_ns as f64 / 1e6);
+            comm_ms[route].push(parse_field(&line, "commit_ns") as f64 / 1e6);
+            swit_ms[route].push(parse_field(&line, "switch_ns") as f64 / 1e6);
+            fold_ms[route].push(parse_field(&line, "fold_ns") as f64 / 1e6);
+        }
+    }
+
+    let med = |v: &mut Vec<f64>| -> f64 {
+        v.sort_by(|a, b| a.total_cmp(b));
+        let m = v.len();
+        if m == 0 { 0.0 } else if m % 2 == 1 { v[m / 2] } else { 0.5 * (v[m / 2 - 1] + v[m / 2]) }
+    };
+    let b_p = med(&mut proc_ms[0]);
+    let b_c = med(&mut comm_ms[0]);
+    let b_s = med(&mut swit_ms[0]);
+    let b_f = med(&mut fold_ms[0]);
+    for rt in 0..n {
+        let p = if rt == 0 { b_p } else { med(&mut proc_ms[rt]) };
+        let c = if rt == 0 { b_c } else { med(&mut comm_ms[rt]) };
+        let sw = if rt == 0 { b_s } else { med(&mut swit_ms[rt]) };
+        let f = if rt == 0 { b_f } else { med(&mut fold_ms[rt]) };
+        eprintln!(
+            "diag_summary route={} name={} proc_ms={:.3} ({:+.3}) commit_ms={:.3} ({:+.3}) switch_ms={:.3} ({:+.3}) fold_ms={:.3} ({:+.3})",
+            rt, DIAG_ROUTES[rt].0, p, p - b_p, c, c - b_c, sw, sw - b_s, f, f - b_f
+        );
+    }
+
+    // Closing clean Route 0 proof for the pinned verifier.
+    let _ = std::fs::remove_file(&args[2]);
+    run_single(args, seed, modulus, None);
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
@@ -953,33 +1161,17 @@ fn main() {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_some() {
+        let route = std::env::var("LABINIUS_DIAG_ROUTE").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        run_diag_child(&args, &seed, modulus, route);
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
-    let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
-    labinius::par::pool();
-    timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
-    output.write(&proof);
-    timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
-    std::mem::forget((values, proof, output));
-    #[cfg(target_os = "linux")]
-    unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
-        }
-        _exit(0);
+    if std::env::var_os("LABINIUS_DIAG_SINGLE").is_some() {
+        run_single(&args, &seed, modulus, None);
     }
-    #[cfg(not(target_os = "linux"))]
-    std::process::exit(0);
+    if modulus == ntt::neon::sms::MODULUS {
+        run_diag_parent(&args, &seed, modulus);
+    }
+    run_single(&args, &seed, modulus, None);
 }
 
 #[cfg(test)]

@@ -48,7 +48,8 @@ pub(super) fn mean_side(mean: &[i64]) -> MeanSide {
 
 const MATE: usize = N / 2;
 const SITES: usize = MATE / 4;
-pub(super) const PIVOT: i16 = 7200;
+pub(super) const PIVOT: i16 = 7199;
+const _: () = assert!((PIVOT - 3) % 4 == 0);
 // A class with zero syndrome may skip ranking only if its mass proves this gap.
 const MARGIN: i64 = 7 * P_SQUARE;
 const MASS_LIMIT: i32 = ((160 * P_SQUARE - MARGIN - 1 - 160 * P as i64 * PIVOT as i64) /
@@ -740,7 +741,8 @@ unsafe fn predicate_class<const SVE: bool>(
     let mut forward_hi = forward_lo;
     let mut reverse_lo = vdupq_n_s32(i32::from(side[1]));
     let mut reverse_hi = reverse_lo;
-    let mut mass = vdupq_n_u16(0);
+    // Subtract the constant part of the 81 truncated terms modulo 2^16.
+    let mut mass = vdupq_n_u16(0_u16.wrapping_sub((SITES * ((PIVOT - 3) as usize / 4)) as u16));
     core::arch::asm!(
         ".if {sve}",
         "ptrue p0.h, vl8",
@@ -791,9 +793,8 @@ unsafe fn predicate_class<const SVE: bool>(
         "sub v19.8h, v19.8h, v25.8h",
         "sub v20.8h, v20.8h, v24.8h",
         "3:",
-        "add v21.8h, v21.8h, v17.8h",
         "ldr d2, [{weights}], #8",
-        "smax v21.8h, v21.8h, v4.8h",
+        "smax v21.8h, v21.8h, v17.8h",
         "usra v3.8h, v21.8h, #2",
         "smlal v7.4s, v19.4h, v2.h[0]",
         "smlal2 v1.4s, v19.8h, v2.h[0]",
@@ -822,9 +823,9 @@ unsafe fn predicate_class<const SVE: bool>(
         means = inout(reg) means.add(class) => _,
         weights = inout(reg) MATE_WEIGHTS.as_ptr() => _,
         left = inout(reg) SITES => _,
-        in("v4") vdupq_n_s16(0), in("v5") vdupq_n_s16(13807),
+        in("v5") vdupq_n_s16(13807),
         in("v6") vdupq_n_s16(-(P as i16)), in("v16") vdupq_n_s16(P as i16),
-        in("v17") vdupq_n_s16(3 - PIVOT), in("v18") vdupq_n_s16(2 * P as i16),
+        in("v17") vdupq_n_s16(PIVOT - 3), in("v18") vdupq_n_s16(2 * P as i16),
         inout("v7") forward_lo, inout("v1") forward_hi,
         inout("v0") reverse_lo, inout("v28") reverse_hi, inout("v3") mass,
         out("x12") _, out("v2") _, out("v19") _, out("v20") _, out("v21") _,

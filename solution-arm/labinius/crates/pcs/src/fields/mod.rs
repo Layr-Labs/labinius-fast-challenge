@@ -18,3 +18,8 @@ pub mod sumcheck;
 
 #[cfg(target_arch = "aarch64")]
 pub mod lean;
+
+#[cfg(target_arch = "aarch64")]
+mod neon_peer;
+#[cfg(target_arch = "aarch64")]
+pub mod lean_peer;

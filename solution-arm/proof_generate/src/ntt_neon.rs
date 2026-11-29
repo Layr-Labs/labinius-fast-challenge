@@ -1604,6 +1604,15 @@ pub fn commit(values: &[B128], a: &Matrix, workers: usize) -> Vec<u128> {
 #[path = "ntt_hybrid.rs"]
 pub mod hybrid;
 
+#[path = "ntt_sms_interleaved.rs"]
+pub mod sms_interleaved;
+
+#[path = "ntt_sms_candidate.rs"]
+pub mod sms_candidate;
+
+#[path = "ntt_sms_borrow.rs"]
+pub mod sms_borrow;
+
 #[path = "ntt_sms.rs"]
 pub mod sms;
 

@@ -1215,7 +1215,7 @@ unsafe fn partials_blocks<const G: usize>(
 /// Blocks ahead that [`partials_row`] prefetches. Measured on the judge with a same-run A/B
 /// (rows alternating between variants, four warm runs): two blocks ahead was about 2% faster
 /// per row than one; three blocks ahead, and `prefetcht0` instead of `prefetcht1`, tied two.
-const PARTIALS_AHEAD: usize = 2;
+const PARTIALS_AHEAD: usize = 3;
 
 /// One partial set's accumulator in the layout of [`PartialAcc`]: `acc[h][k].qword[i].byte[t]
 /// .bit[k']` sums `V[8k + 7 - k'][8(8h + i) + t]`.
@@ -1937,7 +1937,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 25;
+const MATERIALIZE_AHEAD: usize = 20;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {
@@ -2033,7 +2033,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass.
-const BIND_STRETCH: usize = 4096;
+const BIND_STRETCH: usize = 8192;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so

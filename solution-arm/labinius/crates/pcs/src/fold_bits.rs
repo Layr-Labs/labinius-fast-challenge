@@ -2075,6 +2075,7 @@ pub mod neon {
             plan::<5, 16, 3>(&groups)
         } else { None };
         let checkpoints = plan.as_deref();
+        crate::FOLD_COMPARISON_WINDOW.store(checkpoints.is_some(), std::sync::atomic::Ordering::Relaxed);
 
         let mut out: Vec<RingElement> = Vec::with_capacity(elements);
         let out_addr = out.as_mut_ptr() as usize;

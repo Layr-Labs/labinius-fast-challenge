@@ -1124,7 +1124,7 @@ pub(super) unsafe fn pass_lut_weighted(idx: &[uint8x16_t; GROUPS], x: &mut [int1
 
 #[path = "ntt_neon_weighted_tables.rs"]
 mod tables;
-pub(super) use tables::{LUT, QUARTER_INVERSE};
+pub(super) use tables::{FORWARD_BIAS, LUT, QUARTER_INVERSE};
 
 #[cfg(test)]
 use tables::QUARTER_SCALE;

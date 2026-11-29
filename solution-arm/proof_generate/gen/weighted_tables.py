@@ -87,7 +87,45 @@ def tables(node):
         table = [centered(x * factor * QUARTER_SCALE[node]) + P * (((positive >> j) & 1) - ((negative >> j) & 1))
                  for j, x in enumerate(inputs[:16 if i == 0 else 8])]
         rows.extend(table[j:j + 8] for j in range(0, len(table), 8))
-    return rows
+    # Adjacent halves of X0 form one 16-entry table. Use one offset
+    # for both halves and for the shorter eight-tag case at j = 26.
+    combined = [rows[0] + rows[1], *rows[2:]]
+    def shift(row):
+        if node == 2:
+            return (min(row) + max(row)) // 2
+        return (2 * sum(row) + len(row)) // (2 * len(row))
+    values = [[x - shift(row) for x in row] for row in combined]
+    return [values[0][:8], values[0][8:], *values[1:]]
+
+
+def forward_bias():
+    exponents = (324, 1620)
+    for r in (2, 2, 3):
+        exponents = tuple(e // r + k * 1944 // r for e in exponents for k in range(r))
+    bias = []
+    for q in range(4):
+        x, _, y, x1, y1, x2, y2, u1, v1, u2, v2 = (row[0] for row in tables(q))
+        a, b = x + y, x - y
+        s, t = x1 + y1 + x2 + y2, u1 + v1 + u2 + v2
+        d, e = y1 + x2 - x1 - y2, v1 + u2 - u1 - v2
+        for v in (a + s, a + t, a - s - t, b - d - e, b + d, b + e):
+            bias.extend([v] * 27)
+    for width in (9, 3, 1):
+        new = []
+        for n, exponent in enumerate(exponents):
+            ex = exponent // 3
+            tau = root(ex)
+            new.extend(ex + k * 648 for k in range(3))
+            for j in range(width):
+                s = n * 3 * width + j
+                a = bias[s]
+                b = bias[s + width] * tau % P
+                c = bias[s + 2 * width] * tau * tau % P
+                epsilon = (b - c) * root(648) % P
+                bias[s], bias[s + width], bias[s + 2 * width] = (
+                    (a + b + c) % P, (a - c + epsilon) % P, (a - b - epsilon) % P)
+        exponents = tuple(new)
+    return [centered(x) for x in bias]
 
 
 def emit():
@@ -96,6 +134,7 @@ def emit():
         "#[cfg(test)]",
         f"pub(in super::super) const QUARTER_SCALE: [i32; 4] = {list(QUARTER_SCALE)};",
         f"pub(in super::super) const QUARTER_INVERSE: [i64; 4] = {[pow(s, -1, P) for s in QUARTER_SCALE]};",
+        f"pub(in super::super) static FORWARD_BIAS: [i16; 648] = {forward_bias()};",
         "pub(in super::super) static LUT: [[[i16; 8]; 11]; 4] = [",
     ]
     for node in range(4):

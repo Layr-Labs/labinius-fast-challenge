@@ -121,7 +121,7 @@ fn run<const LIMIT: usize>(r: &[[i16; 8]; N], class: usize, lane: usize, locked:
 #[inline(never)]
 pub(super) fn excludes(r: &[[i16; 8]; N], class: usize, lane: usize, locked: &[Move; 2],
                        cost: i64, weight: usize, side: [i32; 2]) -> bool {
-    let budget = (32 * cost + super::MARGIN) / (32 * i64::from(P));
+    let budget = (256 * cost + super::MARGIN) / (256 * i64::from(P));
     budget < i64::from(P) && run::<CAP>(r, class, lane, locked, budget as i32, 5 - weight, side) == Some(false)
 }
 

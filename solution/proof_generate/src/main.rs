@@ -1556,15 +1556,13 @@ impl Output {
         let mut commitment = vec![0u8; layout.commitment_bytes];
         let (addr, bytes) = (commitment.as_mut_ptr() as usize, commitment.len());
         let pages = bytes.div_ceil(POPULATE_CHUNK);
-        let worker_state = state.clone();
-        let job = labinius::par::pool().idle(3 + pages, move |i| match i {
-            0 => worker_state.chunk(0),
+        let job = labinius::par::pool().idle(2 + pages, move |i| match i {
+            0 => labinius::par::warm_topology(),
             1 => labinius::challenge::warm(),
-            2 => labinius::par::warm_topology(),
             // The buffer is not touched by anyone else before `write` or `commitment_buffer`
             // quiesces this job; writing a zero where the fresh mapping already reads zero.
             _ => unsafe {
-                let at = (i - 3) * POPULATE_CHUNK;
+                let at = (i - 2) * POPULATE_CHUNK;
                 core::ptr::write_volatile((addr + at) as *mut u8, 0);
                 core::ptr::write_volatile((addr + (at + POPULATE_CHUNK).min(bytes) - 1) as *mut u8, 0);
             },
@@ -1605,6 +1603,7 @@ impl Output {
         // key image's release.
         let job = labinius::par::pool().idle(1 + nf + 1 + nr, move |i| {
             if i == 0 {
+                worker_state.chunk(0);
                 for k in 1..=chunks {
                     worker_state.chunk(k);
                 }

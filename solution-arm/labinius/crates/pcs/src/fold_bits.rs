@@ -1815,34 +1815,12 @@ pub mod neon {
         bad
     }
 
-    // Append the count's high bits from the certified window. Its stored high count
-    // wraps at 2^HIGH. A residue below the window's start is in the next interval.
-    #[inline(always)]
-    unsafe fn window_upper<const HIGH: usize>(hi: *const V, lower: u16) -> [V; HI - 5] {
-        let wrapped = less(hi, HIGH, lower & ((1 << HIGH) - 1));
-        let quotient = lower >> HIGH;
-        let changed = quotient ^ (quotient + 1);
-        core::array::from_fn(|i| {
-            let bit = vdupq_n_u8(0u8.wrapping_sub(((quotient >> i) & 1) as u8));
-            if changed & (1 << i) == 0 { bit } else { veorq_u8(bit, wrapped) }
-        })
-    }
-
     #[inline(always)]
     unsafe fn fold_counter_pair<const HIGH: usize>(
-        lo: *const V, hi: *const V, lower: &[u16; SLOTS], s: usize,
+        lo: *const V, hi: *const V, s: usize,
     ) -> ([V; 16], [V; 16]) {
         let (la, lb, lc) = (lo.add(LO * s), lo.add(LO * (s + 81)), lo.add(LO * (s + 162)));
         let (ha, hb, hc) = (hi.add(HIGH * s), hi.add(HIGH * (s + 81)), hi.add(HIGH * (s + 162)));
-        let upper = if HIGH == HI {
-            [[vdupq_n_u8(0); HI - 5]; 3]
-        } else {
-            [
-                window_upper::<HIGH>(ha, lower[s]),
-                window_upper::<HIGH>(hb, lower[s + 81]),
-                window_upper::<HIGH>(hc, lower[s + 162]),
-            ]
-        };
         let z = vdupq_n_u8(0);
         let mut diff = [z; 16];
         let mut sum = [z; 16];
@@ -1856,12 +1834,9 @@ pub mod neon {
             ($i:literal) => {{
                 let (a, b, c) = if $i < LO {
                     (*la.add($i), *lb.add($i), *lc.add($i))
-                } else if $i < LO + HIGH {
+                } else {
                     let k = ($i as usize).wrapping_sub(LO);
                     (*ha.add(k), *hb.add(k), *hc.add(k))
-                } else {
-                    let k = ($i as usize).wrapping_sub(LO + HIGH);
-                    (upper[0][k], upper[1][k], upper[2][k])
                 };
                 let (d, v, next_carry);
                 // Keep C for both operations. Reuse the subtract propagate register for add.
@@ -1882,19 +1857,29 @@ pub mod neon {
             }};
         }
         next!(1); next!(2); next!(3); next!(4); next!(5);
-        next!(6); next!(7); next!(8); next!(9); next!(10);
-        next!(11); next!(12); next!(13); next!(14);
-        diff[15] = borrow;
-        sum[15] = carry;
+        next!(6); next!(7); next!(8); next!(9);
+        if HIGH == HI {
+            next!(10); next!(11); next!(12); next!(13); next!(14);
+            diff[15] = borrow;
+            sum[15] = carry;
+        } else {
+            diff[10] = veorq_u8(veorq_u8(*ha.add(4), *hc.add(4)), borrow);
+            sum[10] = veorq_u8(veorq_u8(*hb.add(4), *hc.add(4)), carry);
+        }
         (diff, sum)
     }
 
     #[inline(always)]
-    unsafe fn write_bounded(p: [V; 16], adjustment: i32, s: usize, out: *mut RingElement) {
+    unsafe fn write_bounded<const HIGH: usize>(
+        p: [V; 16], lower: i32, adjustment: i32, s: usize, out: *mut RingElement,
+    ) {
         let values = unslice(p);
-        let adjustment = vdupq_n_u16(adjustment as u16);
+        let base = vdupq_n_u16(lower as u16);
+        let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+        let adjustment = vdupq_n_u16((lower + adjustment) as u16);
         for (r, raw) in values.into_iter().enumerate() {
-            let value = vreinterpretq_s16_u16(vaddq_u16(raw, adjustment));
+            let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base), mask) };
+            let value = vreinterpretq_s16_u16(vaddq_u16(offset, adjustment));
             let a = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s);
             let b = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s);
             vst1_s16(a, vget_low_s16(value));
@@ -1912,10 +1897,18 @@ pub mod neon {
             core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
         }
         for s in 0..81 {
-            let (diff, sum) = fold_counter_pair::<HIGH>(lo, hi, lower, s);
+            let (diff, sum) = fold_counter_pair::<HIGH>(lo, hi, s);
+            let (diff_lower, sum_lower) = if HIGH == HI {
+                (0, 0)
+            } else {
+                // Each window holds 16 high counts and all 64 low counts. The
+                // resulting sum and difference each fit in an 11-bit interval.
+                let [a, b, c] = [s, s + 81, s + 162].map(|slot| i32::from(lower[slot]) << LO);
+                (a - c - 1024, b + c)
+            };
             let c = bias[s + 162];
-            write_bounded(diff, c - bias[s], s, out);
-            write_bounded(sum, -c - bias[s + 81], s + 81, out);
+            write_bounded::<HIGH>(diff, diff_lower, c - bias[s], s, out);
+            write_bounded::<HIGH>(sum, sum_lower, -c - bias[s + 81], s + 81, out);
         }
     }
 

@@ -647,11 +647,39 @@ fn align64(p: *mut [uint8x16_t; 4]) -> *mut [uint8x16_t; 4] {
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(include_str!("partials_blocks.S"));
 #[cfg(target_os = "linux")]
+core::arch::global_asm!(include_str!("partials_blocks_r11.S"));
+#[cfg(target_os = "linux")]
 extern "C" {
     /// `partials_blocks.c`: for every block, the L2 prefetch two blocks ahead, the eight byte
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_v8m(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p10(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p12(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p12s(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+}
+
+pub(super) fn pb_diag_mode() -> u8 {
+    match std::env::var("LABINIUS_DIAG_PB").as_deref() {
+        Ok("v8m") => 1,
+        Ok("p10") => 2,
+        Ok("p12") => 3,
+        Ok("p12s") => 4,
+        _ => 0,
+    }
+}
+
+pub(super) fn pb_pass_for_mode(mode: u8) -> usize {
+    match mode {
+        2 => 10,
+        3 | 4 => 12,
+        _ => PASS,
+    }
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -705,53 +733,62 @@ pub(super) fn reduce_sums(parts: &[Sums], g: usize) -> Vec<B128> {
 /// [`GROUP`]; a tile covers `GROUP * PASS` rows or up to `end`), for every block.
 pub(super) fn partial_evals_sums(
     words: &[B128], stride: usize, end: usize,
+    next: impl FnMut() -> Option<usize>,
+    fill: impl FnMut(usize, &mut [B128]),
+) -> Sums {
+    partial_evals_sums_mode(words, stride, end, 0, next, fill)
+}
+
+pub(super) fn partial_evals_sums_mode(
+    words: &[B128], stride: usize, end: usize, mode: u8,
     mut next: impl FnMut() -> Option<usize>,
     mut fill: impl FnMut(usize, &mut [B128]),
 ) -> Sums {
+    const PASS_MAX: usize = 12;
+    let pass = pb_pass_for_mode(mode);
     assert_eq!(words.len() % stride, 0);
     assert!(end <= stride && end % GROUP == 0);
     let blocks = words.len() / stride;
     unsafe {
-        // Both on 64-byte boundaries (a few tenths of a millisecond per pass on Neoverse V2 against
-        // the allocator's 16-byte alignment).
         let mut sums_buf = vec![[vdupq_n_u8(0); 4]; 32 * blocks + 1];
         let sums_at = (align64(sums_buf.as_mut_ptr()) as usize - sums_buf.as_ptr() as usize) / 16;
-        let mut tabs_buf = vec![[vdupq_n_u8(0); 4]; 64 * PASS + 1];
+        let mut tabs_buf = vec![[vdupq_n_u8(0); 4]; 64 * PASS_MAX + 1];
         let sums: &mut [[uint8x16_t; 128]] = core::slice::from_raw_parts_mut(align64(sums_buf.as_mut_ptr()) as *mut [uint8x16_t; 128], blocks);
-        let tabs: &mut [[uint8x16_t; 256]] = core::slice::from_raw_parts_mut(align64(tabs_buf.as_mut_ptr()) as *mut [uint8x16_t; 256], PASS);
-        let mut pats = [[0u8; 128]; PASS];
-        let mut tile = [B128::ZERO; GROUP * PASS];
+        let tabs: &mut [[uint8x16_t; 256]] = core::slice::from_raw_parts_mut(align64(tabs_buf.as_mut_ptr()) as *mut [uint8x16_t; 256], pass);
+        let mut pats = [[0u8; 128]; PASS_MAX];
+        let mut tile = [B128::ZERO; GROUP * PASS_MAX];
         while let Some(base) = next() {
             debug_assert!(base % GROUP == 0 && base < end);
-            let count = ((end - base) / GROUP).min(PASS);
+            let count = ((end - base) / GROUP).min(pass);
             fill(base, &mut tile[..GROUP * count]);
             for x in 0..count {
                 combinations(tile.as_ptr().add(GROUP * x), &mut tabs[x]);
             }
             #[cfg(target_os = "linux")]
-            if count == PASS {
-                // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
-                // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+            if count == pass {
+                let tp = tabs.as_ptr() as *const uint8x16_t;
+                let wp = words.as_ptr() as *const u8;
+                let sp = sums.as_mut_ptr() as *mut uint8x16_t;
+                match mode {
+                    1 => labinius_partials_blocks_v8m(tp, wp, stride, base, end, blocks, sp),
+                    2 => labinius_partials_blocks_p10(tp, wp, stride, base, end, blocks, sp),
+                    3 => labinius_partials_blocks_p12(tp, wp, stride, base, end, blocks, sp),
+                    4 => labinius_partials_blocks_p12s(tp, wp, stride, base, end, blocks, sp),
+                    _ => labinius_partials_blocks_v1(tp, wp, stride, base, end, blocks, sp),
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
-                // Block `q + 2`'s current tile into L2 (past the last block, the next tile of block
-                // `q + 2 - blocks`). The blocks sit a power of two apart, and on 2 MiB pages each
-                // tile offset of every block maps to the same L2 sets: a whole next tile of every
-                // block cannot stay in their eight ways until it is used, two blocks ahead can.
-                // Measured on the grader in one process (diagnostic 99d228aa): 13.7-13.9 ms per
-                // pass against 14.1-15.2 for the next-tile prefetch and 15.6 for none.
-                let (ahead, at) = if q + 2 < blocks { (q + 2, base) } else { (q + 2 - blocks, base + GROUP * PASS) };
-                if ahead < blocks && ahead != q && at + GROUP * PASS <= end {
-                    prefetch_l2(words.as_ptr().wrapping_add(ahead * stride + at) as *const u8, 16 * GROUP * PASS);
+                let (ahead, at) = if q + 2 < blocks { (q + 2, base) } else { (q + 2 - blocks, base + GROUP * pass) };
+                if ahead < blocks && ahead != q && at + GROUP * pass <= end {
+                    prefetch_l2(words.as_ptr().wrapping_add(ahead * stride + at) as *const u8, 16 * GROUP * pass);
                 }
                 for x in 0..count {
                     patterns(words.as_ptr().add(q * stride + base + GROUP * x), &mut pats[x]);
                 }
-                if count == PASS {
-                    lookup_pass(&tabs, &pats, sum);
+                if count == PASS && pass == PASS {
+                    let pats8: &[[u8; 128]; PASS] = &*(pats.as_ptr() as *const [[u8; 128]; PASS]);
+                    lookup_pass(&tabs[..PASS], pats8, sum);
                     continue;
                 }
                 for k in 0..128 {
@@ -1136,6 +1173,34 @@ mod tests {
             }
             for k in 0..128 {
                 assert_eq!(eq_bytes(got[k]), eq_bytes(want[k]), "round {round} k {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn partial_sets_r11_modes_match_reference() {
+        let mut rng = Rng(0x9e37_79b9_7f4a_7c15_1357_9bdf_2468_ace0);
+        for &(blocks, stride, start, end) in &[
+            (1usize, 128usize, 0usize, 128usize),
+            (2, 128, 0, 128),
+            (3, 192, 0, 192),
+            (5, 256, 0, 256),
+            (7, 256, 64, 256),
+            (16, 512, 0, 512),
+        ] {
+            let words: Vec<B128> = (0..blocks * stride).map(|_| B128(rng.next())).collect();
+            let eq: Vec<B128> = (0..stride).map(|_| B128(rng.next())).collect();
+            let want = partial_evals_sets(&words, &eq, start, end);
+            for mode in 0..=4u8 {
+                let step = GROUP * pb_pass_for_mode(mode);
+                let mut at = start;
+                let sums = partial_evals_sums_mode(&words, stride, end, mode, || {
+                    let base = at;
+                    at += step;
+                    (base < end).then_some(base)
+                }, |base, tile| tile.copy_from_slice(&eq[base..base + tile.len()]));
+                let got: Vec<Vec<B128>> = (0..sums.blocks).map(|g| reduce_sums(core::slice::from_ref(&sums), g)).collect();
+                assert_eq!(got, want, "mode={mode} blocks={blocks} stride={stride} start={start} end={end}");
             }
         }
     }

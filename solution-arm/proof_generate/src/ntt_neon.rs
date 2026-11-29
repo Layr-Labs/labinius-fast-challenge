@@ -876,12 +876,12 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_ldp_nomsr_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
-pub use idx::{indices_asm, indices_asm_inline};
+pub use idx::{indices_asm, indices_asm_inline, indices_contiguous_inline};
 pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_band_exact, pass_tail_calls_c, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within
@@ -2128,6 +2128,54 @@ mod tests {
 
     /// Scalar forward then vector inverse is the identity, centered; the transform values enter
     /// as `[0, p)`, centered, or shifted by `-p`, by lane.
+    #[test]
+    fn forward_diagonal_ldp_matches_baseline() {
+        let kern = kernel(1);
+        let mut state = 0x123456789abcdef0u64;
+        for case in 0..16 {
+            let lanes: [[i16; 8]; N] = core::array::from_fn(|_| core::array::from_fn(|_| {
+                let r = super::super::tests::xorshift(&mut state);
+                if case == 0 { ((r % 9721) as i16) - 4860 } else { ((r % 16001) as i16) - 8000 }
+            }));
+            let x: [int16x8_t; N] = unsafe { core::array::from_fn(|j| vld1q_s16(lanes[j].as_ptr())) };
+            let mut y0 = [unsafe { vdupq_n_s16(0) }; N];
+            let mut y1 = [unsafe { vdupq_n_s16(0) }; N];
+            let (s0, s1) = unsafe {
+                core::arch::asm!("msr fpsr, xzr", options(nostack));
+                let a = pass_tail_guarded_diagonal_nomsr_inline(&x, &mut y0, kern);
+                core::arch::asm!("msr fpsr, xzr", options(nostack));
+                let b = pass_tail_guarded_diagonal_ldp_nomsr_inline(&x, &mut y1, kern);
+                (a, b)
+            };
+            assert_eq!(s0 & (1 << 27), s1 & (1 << 27), "QC mismatch case={case}");
+            for j in 0..N {
+                let a: [i16; 8] = unsafe { core::mem::transmute(y0[j]) };
+                let b: [i16; 8] = unsafe { core::mem::transmute(y1[j]) };
+                assert_eq!(a, b, "forward_diagonal_ldp mismatch case={case} j={j}");
+            }
+        }
+    }
+
+    #[test]
+    fn indices_contiguous_inline_matches_asm() {
+        let mut state = 0xfeedfacecafebeefu64;
+        let raw: Vec<u64> = (0..2 * 4 * 8).map(|_| super::super::tests::xorshift(&mut state)).collect();
+        let b0 = raw.as_ptr() as *const u8;
+        let b1 = unsafe { b0.add(4 * 64) };
+        let ptrs: [*const u8; LANES] = unsafe {
+            [b0, b0.add(64), b0.add(128), b0.add(192), b1, b1.add(64), b1.add(128), b1.add(192)]
+        };
+        let mut want = [unsafe { vdupq_n_u8(0) }; GROUPS];
+        let mut got = [unsafe { vdupq_n_u8(0) }; GROUPS];
+        unsafe {
+            indices_asm(&ptrs, &mut want);
+            indices_contiguous_inline(b0, b1, &mut got);
+            let wb = core::slice::from_raw_parts(want.as_ptr() as *const u8, GROUPS * 16);
+            let gb = core::slice::from_raw_parts(got.as_ptr() as *const u8, GROUPS * 16);
+            assert_eq!(gb, wb);
+        }
+    }
+
     #[test]
     fn inv_l3210_odd_pair_matches_reference() {
         let p = PRIMES[1] as i64;

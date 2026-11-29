@@ -1284,7 +1284,7 @@ const K: usize = 16;
 /// batch instead of 312 times, while keeping exact per-transform FPSR.QC checking.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn forward_batch_diagonal(
+unsafe fn forward_batch_diagonal<const IDX_2BASE: bool, const FWD_LDP: bool>(
     words: &[[(*const u8, usize); LANES]; K],
     wt: &[(*const u8, usize); LANES],
     elements: usize,
@@ -1298,6 +1298,7 @@ unsafe fn forward_batch_diagonal(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
+    let full = IDX_2BASE && e + count <= elements && wt.iter().all(|&(_, stride)| stride == 64);
     for i in 0..count {
         if i + PF_L1 < count {
             prefetch_words_l1(wt, e, i + PF_L1);
@@ -1308,11 +1309,22 @@ unsafe fn forward_batch_diagonal(
         } else {
             prefetch_words(&words[next_t], next_e, ahead - count);
         }
-        let at = pass_words(wt, elements, e, i);
-        indices_asm_inline(&at, nib);
+        if full {
+            let off = (e + 4 * (i / 4)) * 64;
+            let q = 2 * (i % 4);
+            indices_contiguous_inline(wt[q].0.add(off), wt[q + 1].0.add(off), nib);
+        } else {
+            let at = pass_words(wt, elements, e, i);
+            indices_asm_inline(&at, nib);
+        }
         let x = &mut xs[i];
         lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+        let status = if FWD_LDP {
+            pass_tail_guarded_diagonal_ldp_nomsr_inline(sc, x, kern)
+        } else {
+            pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern)
+        };
+        if status & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }
     }
@@ -1320,7 +1332,7 @@ unsafe fn forward_batch_diagonal(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sums_k<const V: u8>(
+unsafe fn sums_k<const V: u8, const IDX_2BASE: bool, const FWD_LDP: bool>(
     words: &[[(*const u8, usize); LANES]; K],
     k: usize,
     a: &SmsMatrix,
@@ -1353,7 +1365,7 @@ unsafe fn sums_k<const V: u8>(
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
-                forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                forward_batch_diagonal::<IDX_2BASE, FWD_LDP>(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
             } else {
                 for i in 0..count {
                     if i + PF_L1 < count {
@@ -1505,15 +1517,35 @@ unsafe fn seed_base_compact(base_acc: &mut [int64x2_t; 4 * N], seed: &[i64; N]) 
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     if a.gauged {
-        commit_v::<18>(values, a, workers, q, out, true)
+        commit_v_cfg::<18, false, false>(values, a, workers, q, out, true)
     } else {
-        commit_v::<17>(values, a, workers, q, out, true)
+        commit_v_cfg::<17, false, false>(values, a, workers, q, out, true)
+    }
+}
+
+/// Round 11 diagnostic router for matched Graviton4 A/B comparison.
+pub fn commit_diag(route: usize, values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
+    if !a.gauged {
+        return commit_v_cfg::<17, false, false>(values, a, workers, q, out, true);
+    }
+    match route {
+        5 => commit_v_cfg::<18, true, false>(values, a, workers, q, out, true),
+        6 => commit_v_cfg::<18, false, true>(values, a, workers, q, out, true),
+        7 => commit_v_cfg::<18, true, true>(values, a, workers, q, out, true),
+        _ => commit_v_cfg::<18, false, false>(values, a, workers, q, out, true),
     }
 }
 
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
+#[allow(dead_code)]
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_v_cfg::<V, false, false>(values, a, workers, q, out, hook)
+}
+
+pub fn commit_v_cfg<const V: u8, const IDX_2BASE: bool, const FWD_LDP: bool>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
@@ -1563,7 +1595,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 devs[t].fill(vdupq_n_s32(0));
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
-            sums_k::<V>(
+            sums_k::<V, IDX_2BASE, FWD_LDP>(
                 &words, k, a, worker, hook && b0 == 0,
                 nib, xs, sc, base_accs, narrowed, devs, dev16,
             );

@@ -1207,7 +1207,7 @@ fn bench_mode() -> u32 {
 /// A batch counter on a cache line of its own.
 #[repr(align(128))]
 struct Progress(std::sync::atomic::AtomicUsize);
-const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(6000);
+const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(10000);
 /// Maximum lead (in pair batches) between two hyperthread siblings on one physical core.
 const PAIR_LEAD: usize = 2 * PP;
 /// Longest single `umwait` of a waiting sibling, in TSC cycles (a few microseconds): the wait
@@ -1660,6 +1660,13 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     let groups = columns.len().div_ceil(g);
     let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
     let dst = rows.as_mut_ptr() as usize;
+    // Pre-fault each 2 MiB huge page once so 8 workers in write_rows do not race on do_huge_pmd_anonymous_page.
+    let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
+    let mut off = 0usize;
+    while off < total_bytes {
+        unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+        off += 2 << 20;
+    }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };
     if let Some(placement) = paired {
         commit_paired(keys, columns, np, workers, Some(&placement), dst);

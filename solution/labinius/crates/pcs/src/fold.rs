@@ -1451,13 +1451,17 @@ mod bitsliced {
             touch(v.as_mut_ptr() as *mut u8, cap * 2);
             terms.push(v);
         }
-        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(2 * workers);
+        let teams = (workers / 2).max(1);
+        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(teams + workers);
+        for _ in 0..teams {
+            let mut v: Vec<__m512i> = Vec::with_capacity(GUARD + COL_GROUP * STRIDE);
+            touch(v.as_mut_ptr() as *mut u8, (GUARD + COL_GROUP * STRIDE) * 64);
+            vectors.push(v);
+        }
         for _ in 0..workers {
-            for n in [GUARD + COL_GROUP * STRIDE, 2 * PAIRS * BITS] {
-                let mut v: Vec<__m512i> = Vec::with_capacity(n);
-                touch(v.as_mut_ptr() as *mut u8, n * 64);
-                vectors.push(v);
-            }
+            let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
+            touch(v.as_mut_ptr() as *mut u8, (2 * PAIRS * BITS) * 64);
+            vectors.push(v);
         }
         drop(terms);
         drop(vectors);
@@ -1786,7 +1790,7 @@ mod bitsliced {
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
             for i in 0..16 {
-                _mm_prefetch::<{ _MM_HINT_T1 }>((next as *const i8).add(1024 * t + 64 * i));
+                _mm_prefetch::<{ _MM_HINT_T0 }>((next as *const i8).add(1024 * t + 64 * i));
             }
             transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
         }
@@ -2675,7 +2679,7 @@ mod bitsliced {
                             break;
                         }
                         spins += 1;
-                        if spins % 64 == 0 {
+                        if spins % 1024 == 0 {
                             let start = *since.get_or_insert_with(std::time::Instant::now);
                             if start.elapsed() > TEAM_WAIT {
                                 return (ran, true);
@@ -2724,13 +2728,15 @@ mod bitsliced {
                         slice(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
                 } else {
-                    for q in pairs {
+                    let mut q = h;
+                    while q < PAIRS {
                         accumulate_pair(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
                             acc.add(2 * q * BITS),
                         );
+                        q += 2;
                     }
                 }
             } else if part && p == 2 * n {

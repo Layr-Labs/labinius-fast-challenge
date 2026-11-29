@@ -1395,7 +1395,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     // Per pair: the unit its last pair claim left for the other sibling.
     let pending: Vec<std::sync::Mutex<Option<usize>>> = (0..pairs).map(|_| std::sync::Mutex::new(None)).collect();
     let done: Vec<Progress> = (0..2 * pairs).map(|_| Progress(AtomicUsize::new(0))).collect();
-    let coupled: Vec<AtomicBool> = (0..pairs).map(|_| AtomicBool::new(true)).collect();
+    let coupled: Vec<AtomicBool> = (0..pairs).map(|_| AtomicBool::new(false)).collect();
     let diag = sms_diag();
     let sys0 = if diag { Some(sys_snapshot()) } else { None };
     let t0 = std::time::Instant::now();

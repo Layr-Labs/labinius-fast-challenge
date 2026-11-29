@@ -104,8 +104,8 @@ pub struct Tables {
     /// `vpmulhrsw` Barrett constant of level 6, `wcorr` the 32-entry i16 `-k q` table of the
     /// level-4 lookup Barrett (`vpsrlw` + `vpermw`, see `barrett_lut_i16`); `ms`, `corr`, `and`
     /// and `or` belong to the older byte-split `vpmultishiftqb`/`vpermb` form of that lookup and
-    /// are no longer read by the kernel.
-    cv: [[i16; 32]; 9],
+    /// are no longer read by the kernel. Rows 9 and 10 (offsets 576, 640) are `-om`, `-omp`.
+    cv: [[i16; 32]; 11],
     /// `[w, w', w2, w2']` (Montgomery twiddle and companion for zeta and zeta^2), each i16
     /// duplicated into a u32 so `vpbroadcastd` is a pure load.
     tw4: [[u32; 4]; 24],
@@ -182,7 +182,7 @@ const fn build_tables<const Q: u16>() -> Tables {
     let tw5 = r3_twiddles!(72, r3_pair::<Q>, Params::<Q>::ZETA_L5);
     let tw6 = r3_twiddles!(216, r3_pair::<Q>, Params::<Q>::ZETA_L6);
     let (oa, ob) = mont_pair::<Q>(Params::<Q>::OMEGA);
-    let mut cv = [[0i16; 32]; 9];
+    let mut cv = [[0i16; 32]; 11];
     let mut i = 0;
     while i < 32 {
         // the level-4 lookup Barrett's `vpermw` table: word s is -k(s) q for the window
@@ -203,6 +203,9 @@ const fn build_tables<const Q: u16>() -> Tables {
         cv[5][i] = (b0 as u16 | ((b1 as u16) << 8)) as i16;
         cv[6][i] = 0x1f1f;
         cv[7][i] = 0x2000;
+        // -omega and its Montgomery low factor: band 4's folded first-level rotation.
+        cv[9][i] = (cv[1][i] as i32).wrapping_neg() as i16;
+        cv[10][i] = (cv[2][i] as i32).wrapping_neg() as i16;
         i += 1;
     }
     Tables {

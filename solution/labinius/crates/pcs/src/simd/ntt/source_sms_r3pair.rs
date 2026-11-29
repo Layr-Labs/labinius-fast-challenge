@@ -204,8 +204,21 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                     for h in 0..core::hint::black_box(H) {
                         let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
                         let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
+                        let (nh, nbase) = if h + 1 < H {
+                            (h + 1, 9 * band)
+                        } else if band + 1 < 3 {
+                            (0, 9 * (band + 1))
+                        } else {
+                            (0, 0)
+                        };
+                        let np0 = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
+                        let np12 = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
                         let bp = wbuf.add(32 * 27 * h);
-                        for i in 9 * band..9 * band + 9 {
+                        for off in 0..9usize {
+                            let i = 9 * band + off;
+                            let ni = nbase + off;
+                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * ni));
+                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * ni));
                             let nx = ldb(ip0, i);
                             let ny = _mm512_srli_epi16::<4>(nx);
                             let raw = _mm512_load_si512(ip12.add(64 * i) as *const __m512i);

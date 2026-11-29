@@ -919,8 +919,8 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 }
 
 /// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
-/// [`PF_T`] ahead (in-process A/B on the grader, diagnostic 422a97c9: about 0.5 ms per commitment).
-const PF_L1: usize = 4;
+/// [`PF_T`] ahead; 1 transform (~4,000 cyc) keeps `wt` hot in 64 KiB L1D without `xs` writeback eviction.
+const PF_L1: usize = 1;
 
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
@@ -1333,6 +1333,9 @@ unsafe fn forward_batch_diagonal_full(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 {
+        prefetch_words_l1_s64(wt, e, 0);
+    }
     for i in 0..count {
         if i + PF_L1 < count {
             prefetch_words_l1_s64(wt, e, i + PF_L1);
@@ -1370,6 +1373,9 @@ unsafe fn forward_batch_diagonal(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 {
+        prefetch_words_l1(wt, e, 0);
+    }
     for i in 0..count {
         if i + PF_L1 < count {
             prefetch_words_l1(wt, e, i + PF_L1);

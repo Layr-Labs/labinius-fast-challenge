@@ -1251,6 +1251,36 @@ unsafe fn ib3(y0: int16x8_t, y1: int16x8_t, y2: int16x8_t, t: int16x8_t, k: int1
     (a, b, c)
 }
 
+#[inline(always)]
+unsafe fn ib3_c(y0: int16x8_t, y1: int16x8_t, y2: int16x8_t, t: int16x8_t, k: int16x8_t) -> (int16x8_t, int16x8_t, int16x8_t) {
+    let s = vaddq_s16(y1, y2);
+    let d = vsubq_s16(y1, y2);
+    let h = vqrdmulhq_laneq_s16::<5>(d, t);
+    let mut z = y2;
+    core::arch::asm!(
+        "mls {r:v}.8h, {d:v}.8h, {t:v}.h[4]",
+        "mla {r:v}.8h, {h:v}.8h, {k:v}.h[0]",
+        r = inout(vreg) z,
+        d = in(vreg) d, t = in(vreg_low16) t,
+        h = in(vreg) h, k = in(vreg_low16) k,
+        options(pure, nomem, nostack, preserves_flags),
+    );
+    let v = vsubq_s16(s, z);
+    let a = r13(vaddq_s16(y0, s), k);
+    let b = mulc::<0, 1>(vsubq_s16(y0, z), t, k);
+    let c = mulc::<2, 3>(vsubq_s16(y0, v), t, k);
+    (a, b, c)
+}
+
+#[inline(always)]
+unsafe fn ib3_route<const V: u8>(y0: int16x8_t, y1: int16x8_t, y2: int16x8_t, t: int16x8_t, k: int16x8_t) -> (int16x8_t, int16x8_t, int16x8_t) {
+    match V {
+        18 => ib3_c(y0,y1,y2,t,k),
+        _ => ib3(y0,y1,y2,t,k),
+    }
+}
+
+
 /// The radix-2 step: `a = y0 + y1` (cheaply reduced), `b = tau^-1 (y0 - y1)`: twice the inverse.
 #[inline(always)]
 unsafe fn ib2(y0: int16x8_t, y1: int16x8_t, t: int16x8_t, k: int16x8_t) -> (int16x8_t, int16x8_t) {
@@ -1398,7 +1428,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
 ) {
-    inverse_lazy_io2_blocks::<DIGIT>(x, false, input, |h, j, w, _| {
+    inverse_lazy_io2_blocks::<DIGIT, 17>(x, false, input, |h, j, w, _| {
         for (i, value) in w.into_iter().enumerate() {
             output(h, j + 81 * i, value);
         }
@@ -1408,7 +1438,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
 /// The last inverse outputs reach the callback as four degree-324 pairs.
 /// The pointer identifies the same row's scratch array.
 #[inline(always)]
-pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
+pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool, const V: u8>(
     x: [&mut [int16x8_t; N]; 2],
     phase: bool,
     mut input: impl FnMut(usize, usize) -> int16x8_t,
@@ -1427,13 +1457,13 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
         for g in 0..3 {
             let t = vld1q_s16(r3.get_unchecked(3 * m + g).as_ptr());
             for w in v.iter_mut() {
-                (w[3 * g], w[3 * g + 1], w[3 * g + 2]) = ib3(w[3 * g], w[3 * g + 1], w[3 * g + 2], t, k);
+                (w[3 * g], w[3 * g + 1], w[3 * g + 2]) = ib3_route::<V>(w[3 * g], w[3 * g + 1], w[3 * g + 2], t, k);
             }
         }
         let t = vld1q_s16(r3.get_unchecked(216 + m).as_ptr());
         for j in 0..3 {
             for w in v.iter_mut() {
-                (w[j], w[j + 3], w[j + 6]) = ib3(w[j], w[j + 3], w[j + 6], t, k);
+                (w[j], w[j + 3], w[j + 6]) = ib3_route::<V>(w[j], w[j + 3], w[j + 6], t, k);
             }
         }
         for (h, w) in v.iter().enumerate() {
@@ -1450,7 +1480,7 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
             for h in 0..2 {
                 let p = xs[h];
                 let v: [[int16x8_t; 3]; 3] = core::array::from_fn(|q| core::array::from_fn(|i| *p.add(base + j0 + q + 9 * i)));
-                let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3(v[q][0], v[q][1], v[q][2], t, k));
+                let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3_route::<V>(v[q][0], v[q][1], v[q][2], t, k));
                 for (q, &(a, b, c)) in y.iter().enumerate() {
                     *p.add(base + j0 + q) = a;
                     *p.add(base + j0 + q + 9) = b;
@@ -1467,7 +1497,7 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
             for h in 0..2 {
                 let p = xs[h];
                 let v: [[int16x8_t; 3]; 3] = core::array::from_fn(|q| core::array::from_fn(|i| *p.add(base + j0 + q + 27 * i)));
-                let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3(v[q][0], v[q][1], v[q][2], t, k));
+                let y: [(int16x8_t, int16x8_t, int16x8_t); 3] = core::array::from_fn(|q| ib3_route::<V>(v[q][0], v[q][1], v[q][2], t, k));
                 for (q, &(a, b, c)) in y.iter().enumerate() {
                     *p.add(base + j0 + q) = a;
                     *p.add(base + j0 + q + 27) = b;

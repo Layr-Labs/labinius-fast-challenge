@@ -1525,6 +1525,15 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                         return;
                     }
                 }
+                if sleep {
+                    // Stagger the released leader by ~16 us (~half a quarter) in one C0.1 sleep
+                    // so SMT siblings execute p5 prefix and p0 tail27/VNNI out of phase.
+                    unsafe {
+                        core::arch::asm!(".byte 0xf3, 0x0f, 0xae, 0xf0", in("rax") mine as *const AtomicUsize as *const u8, options(nostack, preserves_flags));
+                        let deadline = core::arch::x86_64::_rdtsc().wrapping_add(6 * SIBLING_UMWAIT_TSC);
+                        core::arch::asm!(".byte 0xf2, 0x0f, 0xae, 0xf1", in("ecx") 1u32, in("eax") deadline as u32, in("edx") (deadline >> 32) as u32, options(nostack));
+                    }
+                }
             });
             progressed += end - from;
             mine.store(progressed, Ordering::Release);

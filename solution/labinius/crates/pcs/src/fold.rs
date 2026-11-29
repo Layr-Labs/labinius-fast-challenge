@@ -2616,8 +2616,8 @@ mod bitsliced {
         let planes = team.planes as *mut __m512i;
         let (words, column_words, groups) = (sh.words, sh.column_words, sh.groups);
         let tasks = sh.tasks();
-        // The write's two halves: whole 8-slot rows, about half the output each.
-        let slot_split = (OUT_SLOTS / 2).next_multiple_of(8);
+        // The write's two halves: whole 8-slot rows, balanced 80 / 82 instead of 88 / 74.
+        let slot_split = (OUT_SLOTS / 2) & !7;
         let state = &team.state;
         let mut ran = 0u32;
         let mut last_task = TEAM_IDLE;

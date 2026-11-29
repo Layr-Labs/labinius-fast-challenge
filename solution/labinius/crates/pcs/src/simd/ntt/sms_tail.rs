@@ -517,31 +517,43 @@ unsafe fn tail27_sms_band0_leaf(
         options(nostack)
     );
 }
+macro_rules! bfly_negb {
+    ($a:literal, $b:literal, $c:literal, $t:literal) => {
+        concat!(
+            "vpsubw zmm30, zmm", $c, ", zmm", $b, "\n",
+            "vpsubw zmm", $c, ", zmm", $a, ", zmm", $c, "\n",
+            "vpaddw zmm", $c, ", zmm", $c, ", zmm", $t, "\n",
+            "vpaddw zmm", $b, ", zmm", $a, ", zmm", $b, "\n",
+            "vpsubw zmm", $b, ", zmm", $b, ", zmm", $t, "\n",
+            "vpaddw zmm", $a, ", zmm", $a, ", zmm30\n",
+        )
+    };
+}
+
 macro_rules! tail27_sms_band4 {
     () => {
         concat!(
             "vmovdqa64 zmm27, [{c}]\n",
-            "vpxord zmm31, zmm31, zmm31\n",
-            tail27_sms_band4!(body "", "zmm31", "[{c}+128]"),
+            tail27_sms_band4!(body "[{c}+320]", "[{c}+128]", ""),
         )
     };
     // The leaf body. Each first-level negation subtracts from the zero in `$z`, after `$zi`
     // (empty when `$z` already holds zero for the whole leaf); `$rot` is the source of the
     // rotation's Montgomery low factor.
-    (body $zi:literal, $z:literal, $rot:literal) => {
+    (body $nrot:literal, $rot:literal, $reload:literal) => {
         concat!(
+            $reload,
 "vmovdqa64 zmm0, [{i}+0]\n",
 "vmovdqa64 zmm9, [{i}+576]\n",
 "vmovdqa64 zmm18, [{i}+1152]\n",
 
 
-$zi, "vpsubw zmm9, ", $z, ", zmm9\n",
-"vpsubw zmm28, zmm9, zmm18\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm9, zmm18\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(0,9,18,28),
+bfly_negb!(0,9,18,28),
 "vmovdqa64 zmm1, [{i}+64]\n",
 "vmovdqa64 zmm10, [{i}+640]\n",
 "vmovdqa64 zmm19, [{i}+1216]\n",
@@ -550,13 +562,12 @@ bfly!(0,9,18,28),
 "vpaddw zmm1, zmm1, zmm30\n",
 
 
-$zi, "vpsubw zmm10, ", $z, ", zmm10\n",
-"vpsubw zmm28, zmm10, zmm19\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm10, zmm19\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(1,10,19,28),
+bfly_negb!(1,10,19,28),
 "vmovdqa64 zmm2, [{i}+128]\n",
 "vmovdqa64 zmm11, [{i}+704]\n",
 "vmovdqa64 zmm20, [{i}+1280]\n",
@@ -565,85 +576,79 @@ bfly!(1,10,19,28),
 "vpaddw zmm2, zmm2, zmm30\n",
 
 
-$zi, "vpsubw zmm11, ", $z, ", zmm11\n",
-"vpsubw zmm28, zmm11, zmm20\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm11, zmm20\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(2,11,20,28),
+bfly_negb!(2,11,20,28),
 "vmovdqa64 zmm3, [{i}+192]\n",
 "vmovdqa64 zmm12, [{i}+768]\n",
 "vmovdqa64 zmm21, [{i}+1344]\n",
 
 
-$zi, "vpsubw zmm12, ", $z, ", zmm12\n",
-"vpsubw zmm28, zmm12, zmm21\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm12, zmm21\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(3,12,21,28),
+bfly_negb!(3,12,21,28),
 "vmovdqa64 zmm4, [{i}+256]\n",
 "vmovdqa64 zmm13, [{i}+832]\n",
 "vmovdqa64 zmm22, [{i}+1408]\n",
 
 
-$zi, "vpsubw zmm13, ", $z, ", zmm13\n",
-"vpsubw zmm28, zmm13, zmm22\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm13, zmm22\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(4,13,22,28),
+bfly_negb!(4,13,22,28),
 "vmovdqa64 zmm5, [{i}+320]\n",
 "vmovdqa64 zmm14, [{i}+896]\n",
 "vmovdqa64 zmm23, [{i}+1472]\n",
 
 
-$zi, "vpsubw zmm14, ", $z, ", zmm14\n",
-"vpsubw zmm28, zmm14, zmm23\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm14, zmm23\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(5,14,23,28),
+bfly_negb!(5,14,23,28),
 "vmovdqa64 zmm6, [{i}+384]\n",
 "vmovdqa64 zmm15, [{i}+960]\n",
 "vmovdqa64 zmm24, [{i}+1536]\n",
 
 
-$zi, "vpsubw zmm15, ", $z, ", zmm15\n",
-"vpsubw zmm28, zmm15, zmm24\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm15, zmm24\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(6,15,24,28),
+bfly_negb!(6,15,24,28),
 "vmovdqa64 zmm7, [{i}+448]\n",
 "vmovdqa64 zmm16, [{i}+1024]\n",
 "vmovdqa64 zmm25, [{i}+1600]\n",
 
 
-$zi, "vpsubw zmm16, ", $z, ", zmm16\n",
-"vpsubw zmm28, zmm16, zmm25\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm16, zmm25\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(7,16,25,28),
+bfly_negb!(7,16,25,28),
 "vmovdqa64 zmm8, [{i}+512]\n",
 "vmovdqa64 zmm17, [{i}+1088]\n",
 "vmovdqa64 zmm26, [{i}+1664]\n",
 
 
-$zi, "vpsubw zmm17, ", $z, ", zmm17\n",
-"vpsubw zmm28, zmm17, zmm26\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
+"vpaddw zmm28, zmm17, zmm26\n",
+"vpmullw zmm30, zmm28, ", $nrot, "\n",
+"vpmulhw zmm28, zmm28, [{c}+256]\n",
 "vpmulhw zmm30, zmm30, zmm27\n",
 "vpsubw zmm28, zmm28, zmm30\n",
-bfly!(8,17,26,28),
+bfly_negb!(8,17,26,28),
+            "vmovdqa64 zmm31, [{c}+128]\n",
             "vpsrlw zmm28, zmm9, 11\n",
             "vpermw zmm28, zmm28, zmmword ptr [{c}+512]\n",
             "vpaddw zmm9, zmm9, zmm28\n",
@@ -775,7 +780,7 @@ macro_rules! tail27_sms_band0_held {
 }
 macro_rules! tail27_sms_band4_held {
     () => {
-        tail27_sms_band4!(body "vpxord zmm28, zmm28, zmm28\n", "zmm28", "zmm31")
+        tail27_sms_band4!(body "zmm31", "zmm31", "vmovdqa64 zmm31, [{c}+320]\n")
     };
 }
 

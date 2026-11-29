@@ -2410,3 +2410,10 @@ mod indices_asm_tests {
 
 #[path = "ntt_neon_weighted.rs"]
 mod weighted;
+
+pub use asm::pass_tail_sticky;
+
+#[path = "ntt_sms_count.rs"]
+pub mod sms_count;
+#[path = "ntt_sms_qc.rs"]
+pub mod sms_qc;

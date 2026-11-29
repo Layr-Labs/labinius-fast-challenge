@@ -2410,3 +2410,6 @@ mod indices_asm_tests {
 
 #[path = "ntt_neon_weighted.rs"]
 mod weighted;
+
+pub use asm::{pass_tail_guarded_half, pass_tail_calls_c_half};
+pub use idx::indices_panel;

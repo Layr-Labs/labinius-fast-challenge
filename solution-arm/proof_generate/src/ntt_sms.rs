@@ -1074,7 +1074,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         1 => pass_tail(sc, x, kern),
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
-        17 => { guarded_tail_once(sc, x, kern); }
+        17 | 24 | 25 => { guarded_tail_once(sc, x, kern); }
         _ => pass_tail_calls_c(sc, x, kern),
     }
 }
@@ -1180,6 +1180,10 @@ unsafe fn sums2<const V: u8>(
         let groups = l.div_ceil(LOCK);
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         for t in 0..2 {
+            if (V == 24 || (cfg!(test) && V == 25)) && a.certified && a.elements == crate::RING_ELEMENTS {
+                half_sweep::<V>(words, t, a.elements, e, l, groups, keys, xs, sc, accs[t], &mut narrowed[t], kern);
+                continue;
+            }
             let count = groups * LOCK;
             for i in 0..count {
                 // The input words [`PF_T`] transforms on: later in this sweep, or the start of
@@ -1336,7 +1340,7 @@ unsafe fn seed_base(acc: &mut [int64x2_t], seed: &[i64; N]) {
 
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
-    commit_v::<17>(values, a, workers, q, out, true)
+    commit_v::<24>(values, a, workers, q, out, true)
 }
 
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
@@ -1967,6 +1971,328 @@ mod leap_bench {
             let la = t.elapsed().as_nanos() as f64 / reps as f64;
             println!("pass_d_asm {pda:.0} ns vs pass_d {pd:.0} ns; pass_c_asm {pca:.0} ns vs pass_c {pc:.0} ns; pass_lut_asm {la:.0} vs {lut:.0} ns");
             println!("per transform (648 vectors): L1 {l1:.0} ns ({:.2} cyc/vec), cycling xs {l2:.0} ns; indices {ix:.0}, lut {lut:.0}, pass_c {pc:.0}, pass_d {pd:.0} ns", l1 * 2.99 / N as f64);
+        }
+    }
+}
+
+#[cfg(target_feature="sve")]
+#[inline(never)]
+unsafe fn sink_sve_half<const REPLAY: bool>(
+    xs: &[[int16x8_t; N/2]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    compact: *mut int16x8_t, half: usize,
+) -> bool {
+    const { assert!(!REPLAY || (FRESH && TERMINAL)) };
+    const FRESH: bool = true;
+    const TERMINAL: bool = true;
+    const XS: usize = (N/2) * 16;
+    const KS: usize = N * ROWS * LOCK * 2;
+    const _: () = assert!(ROWS == 5 && LOCK == 8);
+    debug_assert!(acc.len() == ROWS * 4 * N && (1..=SINK).contains(&groups));
+    macro_rules! run {
+        ([$($init:literal),* $(,)?], [$($post:expr),* $(,)?], [$($before:literal),*], [$($after:literal),*], $($extra:tt)*) => {
+            core::arch::asm!(
+                $($before,)*
+                "2:",
+                ".if {keep_base}",
+                "ldp q8, q9, [{a}, #0]",
+                "ldp q10, q11, [{a}, #32]",
+                ".endif",
+                $( $init, )*
+                "mov {zp}, {z}",
+                "mov {kp}, {k}",
+                "mov {n}, {groups}",
+                "3:",
+                "ldp q0, q1, [{kp}]",
+                "ldp q2, q3, [{kp}, #32]",
+                "ldr q4, [{kp}, #64]",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[0]",
+                "sdot z9.d, z7.h, z0.h[0]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[0]",
+                "sdot z13.d, z7.h, z1.h[0]",
+                "sdot z16.d, z6.h, z2.h[0]",
+                "sdot z17.d, z7.h, z2.h[0]",
+                "sdot z20.d, z6.h, z3.h[0]",
+                "sdot z21.d, z7.h, z3.h[0]",
+                "sdot z24.d, z6.h, z4.h[0]",
+                "sdot z25.d, z7.h, z4.h[0]",
+                "ldr q6, [{zp}, #{xs2}]",
+                "ldr q7, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                ".if {keep_base}",
+                "sdot z10.d, z6.h, z0.h[0]",
+                "sdot z11.d, z7.h, z0.h[0]",
+                ".endif",
+                "sdot z14.d, z6.h, z1.h[0]",
+                "sdot z15.d, z7.h, z1.h[0]",
+                "sdot z18.d, z6.h, z2.h[0]",
+                "sdot z19.d, z7.h, z2.h[0]",
+                "sdot z22.d, z6.h, z3.h[0]",
+                "sdot z23.d, z7.h, z3.h[0]",
+                "sdot z26.d, z6.h, z4.h[0]",
+                "sdot z27.d, z7.h, z4.h[0]",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[1]",
+                "sdot z9.d, z7.h, z0.h[1]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[1]",
+                "sdot z13.d, z7.h, z1.h[1]",
+                "sdot z16.d, z6.h, z2.h[1]",
+                "sdot z17.d, z7.h, z2.h[1]",
+                "sdot z20.d, z6.h, z3.h[1]",
+                "sdot z21.d, z7.h, z3.h[1]",
+                "sdot z24.d, z6.h, z4.h[1]",
+                "sdot z25.d, z7.h, z4.h[1]",
+                "ldr q6, [{zp}, #{xs2}]",
+                "ldr q7, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                "add {kp}, {kp}, {ks}",
+                ".if {keep_base}",
+                "sdot z10.d, z6.h, z0.h[1]",
+                "sdot z11.d, z7.h, z0.h[1]",
+                ".endif",
+                "sdot z14.d, z6.h, z1.h[1]",
+                "sdot z15.d, z7.h, z1.h[1]",
+                "sdot z18.d, z6.h, z2.h[1]",
+                "sdot z19.d, z7.h, z2.h[1]",
+                "sdot z22.d, z6.h, z3.h[1]",
+                "sdot z23.d, z7.h, z3.h[1]",
+                "sdot z26.d, z6.h, z4.h[1]",
+                "sdot z27.d, z7.h, z4.h[1]",
+                "subs {n}, {n}, #1",
+                "b.ne 3b",
+                ".if {keep_base}",
+                "stp q8, q9, [{a}, #0]",
+                "stp q10, q11, [{a}, #32]",
+                ".endif",
+                $($post,)*
+                "add {a}, {a}, #320",
+                "add {z}, {z}, #16",
+                "add {k}, {k}, #80",
+                "subs {slots}, {slots}, #1",
+                "b.ne 2b",
+                $($after,)*
+                keep_base = const !REPLAY as usize,
+                a = inout(reg) acc.as_mut_ptr().add(half * 10 * N) => _,
+                z = inout(reg) xs.as_ptr() => _,
+                k = inout(reg) keys => _,
+                slots = inout(reg) N/2 => _,
+                groups = in(reg) groups,
+                xs4 = in(reg) 4 * XS,
+                ks = in(reg) KS,
+                xs1 = const XS,
+                xs2 = const 2 * XS,
+                xs3 = const 3 * XS,
+                zp = out(reg) _,
+                kp = out(reg) _,
+                n = out(reg) _,
+                $($extra)*
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                options(nostack)
+            )
+        };
+    }
+    macro_rules! run_with_init {
+        ([$($post:expr),* $(,)?], [$($before:literal),*], [$($after:literal),*], $($extra:tt)*) => {{
+            if FRESH {
+                run!([
+                    "movi v12.16b, #0", "movi v13.16b, #0",
+                    "movi v14.16b, #0", "movi v15.16b, #0",
+                    "movi v16.16b, #0", "movi v17.16b, #0",
+                    "movi v18.16b, #0", "movi v19.16b, #0",
+                    "movi v20.16b, #0", "movi v21.16b, #0",
+                    "movi v22.16b, #0", "movi v23.16b, #0",
+                    "movi v24.16b, #0", "movi v25.16b, #0",
+                    "movi v26.16b, #0", "movi v27.16b, #0",
+                ], [$($post),*], [$($before),*], [$($after),*], $($extra)*);
+            } else {
+                run!([
+                    "ldp q12, q13, [{a}, #64]", "ldp q14, q15, [{a}, #96]",
+                    "ldp q16, q17, [{a}, #128]", "ldp q18, q19, [{a}, #160]",
+                    "ldp q20, q21, [{a}, #192]", "ldp q22, q23, [{a}, #224]",
+                    "ldp q24, q25, [{a}, #256]", "ldp q26, q27, [{a}, #288]",
+                ], [$($post),*], [$($before),*], [$($after),*], $($extra)*);
+            }
+        }};
+    }
+    if TERMINAL && FRESH && !REPLAY {
+        // V31 * P1 - 2^31 bounds the reciprocal error after multiplying by any i32.
+        // The inverse accepts |x| <= P1, and the remainder below has |x| <= 6764.
+        const { assert!((P1 as i64 / 2) + (V31 as i64 * P1 as i64 - (1i64 << 31)).abs() <= P1 as i64) };
+        let status: u64;
+        run_with_init!([
+            "ldr q0, [{coefficients}]",
+            narrow_saturated_row!(12, 13, 14, 15, "0"),
+            narrow_saturated_row!(16, 17, 18, 19, "{row1}"),
+            narrow_saturated_row!(20, 21, 22, 23, "{row2}"),
+            narrow_saturated_row!(24, 25, 26, 27, "{row3}"),
+            "add {compact}, {compact}, #16",
+        ], ["mrs {saved}, fpsr", "msr fpsr, xzr"], ["mrs {status}, fpsr", "msr fpsr, {saved}"],
+            saved = out(reg) _,
+            status = lateout(reg) status,
+            coefficients = in(reg) NARROW_COEFFICIENTS.as_ptr(),
+            compact = inout(reg) compact => _,
+            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+        );
+        return status & (1 << 27) != 0;
+    } else if TERMINAL {
+        run_with_init!([
+            "ldr q0, [{coefficients}]",
+            narrow_terminal_row!(12, 13, 14, 15, "0"),
+            narrow_terminal_row!(16, 17, 18, 19, "{row1}"),
+            narrow_terminal_row!(20, 21, 22, 23, "{row2}"),
+            narrow_terminal_row!(24, 25, 26, 27, "{row3}"),
+            "add {compact}, {compact}, #16",
+        ], [], [],
+            coefficients = in(reg) NARROW_COEFFICIENTS.as_ptr(),
+            compact = inout(reg) compact => _,
+            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+        );
+    } else {
+        run_with_init!([
+            "stp q12, q13, [{a}, #64]",
+            "stp q14, q15, [{a}, #96]",
+            "stp q16, q17, [{a}, #128]",
+            "stp q18, q19, [{a}, #160]",
+            "stp q20, q21, [{a}, #192]",
+            "stp q22, q23, [{a}, #224]",
+            "stp q24, q25, [{a}, #256]",
+            "stp q26, q27, [{a}, #288]",
+        ], [], [],);
+    }
+    false
+}
+
+type IndexPanel = [[u8; 1536]; SWEEP];
+type HalfSweep = [[int16x8_t; N / 2]; SWEEP];
+#[cfg(test)]
+static FORCED_HALF: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Pack once, then store and consume one half of the transformed slots at a time.
+#[inline(never)]
+unsafe fn half_sweep<const V: u8>(
+    words: [&[(*const u8, usize); LANES]; 2], batch: usize, elements: usize, start: usize,
+    len: usize, groups: usize, keys: *const i16, scratch: &mut [[int16x8_t; N]; SWEEP],
+    front: &mut [int16x8_t; N], acc: &mut [int64x2_t], digits: &mut NarrowedDigits, kern: &Kernel,
+) {
+    const {
+        assert!(SWEEP % 2 == 0 && SWEEP % LOCK == 0);
+        assert!(size_of::<HalfSweep>() == size_of::<[int16x8_t; N]>() * (SWEEP / 2));
+        assert!(size_of::<IndexPanel>() <= size_of::<HalfSweep>());
+    }
+    // The panel and active sweep have disjoint storage. The inverse may reuse
+    // the original first transform after this function returns.
+    let (live, inactive) = scratch.split_at_mut(SWEEP / 2);
+    let output = &mut *live.as_mut_ptr().cast::<HalfSweep>();
+    let indices = &mut *inactive.as_mut_ptr().cast::<IndexPanel>();
+    let sc = front.first_chunk_mut::<{N / 2}>().unwrap();
+    let count = groups * LOCK;
+    for (i, idx) in indices[..count].iter_mut().enumerate() {
+        if i + PF_L1 < count {
+            prefetch_words_l1(words[batch], start, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words(words[batch], start, ahead);
+        } else if batch == 0 {
+            prefetch_words(words[1], start, ahead - count);
+        } else {
+            prefetch_words(words[0], start + len, ahead - count);
+        }
+        super::indices_panel(&pass_words(words[batch], elements, start, i), idx);
+    }
+    for half in 0..2 {
+        for (g, tile) in output[..count].chunks_exact_mut(LOCK).enumerate() {
+            let first = g * LOCK;
+            let packed = &indices[first..first + LOCK];
+            let saved: u64;
+            core::arch::asm!("mrs {saved}, fpsr", "msr fpsr, xzr",
+                             saved = out(reg) saved, options(nostack));
+            // Both leaf functions are integer kernels. The tail sets sticky QC
+            // on clipping and neither leaf clears it.
+            for (idx, dst) in packed.iter().zip(tile.iter_mut()) {
+                super::weighted::pass_lut_half(idx, sc, half);
+                super::pass_tail_guarded_half(sc, dst, kern, half);
+            }
+            let status: u64;
+            core::arch::asm!("mrs {status}, fpsr", "msr fpsr, {saved}",
+                             status = out(reg) status, saved = in(reg) saved, options(nostack));
+            let clipped = status & (1 << 27) != 0;
+            #[cfg(test)]
+            let clipped = if V == 25 && half == 0 && g == 0 && start == 0 {
+                FORCED_HALF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                true
+            } else { clipped };
+            if clipped {
+                replay_half_tile(packed, tile, sc, kern, half);
+            }
+        }
+        sink_half(output, keys, acc, groups, digits, half);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn replay_half_tile(
+    packed: &[[u8; 1536]], output: &mut [[int16x8_t; N / 2]], sc: &mut [int16x8_t; N / 2],
+    kern: &Kernel, half: usize,
+) {
+    for (idx, dst) in packed.iter().zip(output) {
+        super::weighted::pass_lut_half(idx, sc, half);
+        super::pass_tail_calls_c_half(sc, dst, kern, half);
+    }
+}
+
+#[cfg(target_feature="sve")]
+#[inline(always)]
+unsafe fn sink_half(
+    xs: &HalfSweep, keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    compact: &mut NarrowedDigits, half: usize,
+) {
+    let ks = keys.add(half * (N / 2) * ROWS * LOCK);
+    let out = compact.as_mut_ptr().cast::<int16x8_t>().add(half * (N / 2));
+    if sink_sve_half::<false>(xs, ks, acc, groups, out, half) {
+        sink_sve_half::<true>(xs, ks, acc, groups, out, half);
+    }
+}
+
+#[cfg(not(target_feature="sve"))]
+#[inline(never)]
+unsafe fn sink_half(
+    xs: &HalfSweep, keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    compact: &mut NarrowedDigits, half: usize,
+) {
+    let first = half * (N / 2);
+    for g in 0..groups {
+        let tile = keys.add(g * N * ROWS * LOCK);
+        for s in first..first + N / 2 {
+            let v: [int16x8_t; LOCK] = core::array::from_fn(|i| xs[g * LOCK + i][s - first]);
+            let (lo, hi) = v.split_at(4);
+            for r in 0..ROWS {
+                let dst = acc.as_mut_ptr().add(idx(s, r));
+                if g == 0 && r != 0 {
+                    for k in 0..4 {
+                        dst.add(k).write(vdupq_n_s64(0));
+                    }
+                }
+                dot(dst, lo.try_into().unwrap(), hi.try_into().unwrap(), vld1q_s16(tile.add((s * ROWS + r) * LOCK)));
+            }
+        }
+    }
+    for (d, out) in compact.iter_mut().enumerate() {
+        for s in first..first + N / 2 {
+            out[s] = narrow_digit(acc, s, d + 1);
         }
     }
 }

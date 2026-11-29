@@ -1238,7 +1238,7 @@ unsafe fn lift_sms_column(_: &[i16], _: &[u32; N], _: &mut [u8]) {
 /// and the switch's binding pass then binds that many coordinates at once.
 const PREFIX_SETS: usize = 64;
 const COMMIT_GROUP: usize = 8;
-const COMMIT_WORKERS: usize = 4;
+const COMMIT_WORKERS: usize = 3;
 /// Columns per worker of the hybrid commitment (12 KB of accumulators per column and prime). On
 /// a host of two-thread cores the two threads of a core take the halves of each 32-column group,
 /// so each batch of the arranged keys, 168 KB, is read from L3 once per 32 columns; 32 per

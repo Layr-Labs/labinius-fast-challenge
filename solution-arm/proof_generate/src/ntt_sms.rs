@@ -17,6 +17,9 @@ use crate::ntt::{centered, for_blocks};
 mod lattice;
 #[path = "sms_zero.rs"]
 mod zero;
+#[cfg(all(target_os = "linux", target_feature = "sve"))]
+#[path = "sms_cold_group.rs"]
+mod cold_group;
 
 /// The transform prime, by index into [`PRIMES`].
 const PB: usize = 1;
@@ -1194,6 +1197,9 @@ unsafe fn sums2<const V: u8>(
     dev16: [&mut [int16x8_t]; 2],
 ) {
     let kern = &kernels()[PB];
+    #[cfg(all(target_os = "linux", target_feature = "sve"))]
+    let sealed = V == 17 && a.certified && a.elements == crate::RING_ELEMENTS
+        && words.iter().flat_map(|batch| batch.iter()).all(|&(_, stride)| stride == 64);
     let mut dev16 = dev16;
     for sums in dev16.iter_mut() {
         sums.fill(vdupq_n_s16(0));
@@ -1213,7 +1219,14 @@ unsafe fn sums2<const V: u8>(
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         for t in 0..2 {
             let count = groups * LOCK;
-            for i in 0..count {
+            #[cfg(all(target_os = "linux", target_feature = "sve"))]
+            let first = if sealed && l == CHUNK {
+                cold_group::full_sweep(words, t, e, nib, sc, xs, kern);
+                count
+            } else { 0 };
+            #[cfg(not(all(target_os = "linux", target_feature = "sve")))]
+            let first = 0;
+            for i in first..count {
                 // The input words [`PF_T`] transforms on: later in this sweep, or the start of
                 // the sweep that follows it (the other batch's, over the same elements for
                 // the first batch and over the next ones for the second). A counter profile

@@ -1397,7 +1397,7 @@ pub mod neon {
             }
             for i in [0, 2, 4, 6] {
                 let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
             for (i, &x) in a.iter().enumerate() {
@@ -1438,7 +1438,7 @@ pub mod neon {
             }
             for i in [0, 2, 4, 6] {
                 let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
             // Register `i`, byte `k`, bit `j`: bit `8k + i` of word `8g + j`.
@@ -2157,12 +2157,240 @@ pub mod neon {
         next
     }
 
+
+    /// Parameterized variant of `fold` testing smaller GROUP sizes that fit `planes` inside 64 KiB L1D
+    /// (zero u16 offset wraparound, zero halo mirror copy, and BIAS=241 for 100% lag81_pairs on col 0!).
+    fn fold_small_group<const G: usize, const BIAS: usize, const STEP: usize>(
+        words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize,
+    ) -> Vec<RingElement> {
+        use std::sync::OnceLock;
+        const {
+            assert!(G <= 28);
+            assert!(GUARD + BIAS >= 81 + Q162);
+            assert!(GUARD + (G - 1) * STRIDE + BIAS + WORD_BITS < OFFSET_PERIOD);
+            assert!(BIAS + GUARD + G * STRIDE + 4 < OFFSET_PERIOD);
+        };
+        let g_count = challenges.len().div_ceil(G);
+        let g_first = |g: usize| g * challenges.len() / g_count;
+        let elements = column_words / 4;
+        let blocks = column_words / LANES;
+        let built: Vec<OnceLock<Group>> = (0..g_count).map(|_| OnceLock::new()).collect();
+        let workers = threads.clamp(1, blocks.max(1));
+        let pool = crate::par::pool();
+        pool.run(g_count, |g| {
+            let first = g_first(g);
+            let cs = &challenges[first..g_first(g + 1)];
+            let mut start = [[0u16; KEYS + 1]; 2];
+            let mut paired = [(0, 0); G];
+            for (jl, c) in cs.iter().enumerate() {
+                paired[jl] = lag81_pairs(c, GUARD + jl * STRIDE + BIAS);
+            }
+            let each = |f: &mut dyn FnMut(usize, usize, u16)| {
+                for (jl, c) in cs.iter().enumerate() {
+                    let col = (GUARD + jl * STRIDE + BIAS) as i32;
+                    let (moved, removed) = paired[jl];
+                    for t in 0..c.weight {
+                        if (removed >> t) & 1 == 1 { continue; }
+                        let moved = (moved >> t) & 1 == 1;
+                        let p = c.positions[t] as usize + usize::from(moved) * Q162;
+                        let negative = ((c.signs >> t) & 1 == 1) ^ (p % 2 == 1) ^ moved;
+                        let m = p as i32;
+                        f(negative as usize, (m + KEY0) as usize, (16 * (col - m)) as u16);
+                        if p + WORD_BITS > SLOTS {
+                            let m = m - SLOTS as i32;
+                            f(!negative as usize, (m + KEY0) as usize, (16 * (col - m)) as u16);
+                        }
+                    }
+                }
+            };
+            each(&mut |sign, key, _| start[sign][key + 1] += 1);
+            for st in start.iter_mut() {
+                for k in 0..KEYS { st[k + 1] += st[k]; }
+            }
+            let mut at = start;
+            let mut list = [vec![0u16; start[0][KEYS] as usize], vec![0u16; start[1][KEYS] as usize]];
+            each(&mut |sign, key, off| {
+                list[sign][at[sign][key] as usize] = off;
+                at[sign][key] += 1;
+            });
+            let win: Vec<[u16; 4]> = (0..PAIRS).map(|i| {
+                let lo = 2 * i;
+                let hi = (2 * i + 1 + KEY0 as usize + 1).min(KEYS);
+                [start[0][lo], start[0][hi], start[1][lo], start[1][hi]]
+            }).collect();
+            let tail = win.iter().enumerate().map(|(i, w)| {
+                core::array::from_fn(|sign| {
+                    let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
+                    let full = lo + (hi - lo) / SUB * SUB;
+                    let pad = pad_zero(cs.len()) + 2 * sign;
+                    let pad = (16 * (BIAS + pad) - 32 * i) as u16;
+                    core::array::from_fn(|k| if full + k < hi { list[sign][full + k] } else { pad })
+                })
+            }).collect();
+            let leaves = (0..SLOTS).map(|s| {
+                let edge = if s % 2 == 0 { s as i32 + 1 } else { s as i32 - 128 };
+                let at = (edge + KEY0) as usize;
+                let guard = |sign: usize| if at < KEYS { start[sign][at + 1] - start[sign][at] } else { 0 };
+                let [p0,p1,n0,n1] = win[s / 2];
+                [p1-p0-guard(0), n1-n0-guard(1), guard(1)]
+            }).collect();
+            let _ = built[g].set(Group { first, columns: cs.len(), leaves, list, win, tail });
+        });
+        let groups: Vec<&Group> = built.iter().map(|g| g.get().expect("group")).collect();
+        let (bias, bounded) = schedule_bounds(&groups);
+        let plan = if threads == 8 && blocks == 128 && challenges.len() == 1024 {
+            plan::<5, 16, STEP>(&groups)
+                .or_else(|| plan::<5, 16, 4>(&groups))
+                .or_else(|| plan::<5, 16, 3>(&groups))
+        } else { None };
+        let checkpoints = plan.as_deref();
+        let mut out: Vec<RingElement> = Vec::with_capacity(elements);
+        let out_addr = out.as_mut_ptr() as usize;
+        let words_addr = words.as_ptr() as usize;
+        let (groups, bias) = (&groups, &bias);
+        let planes_len = BIAS + GUARD + G * STRIDE + 4;
+        pool.run(workers, |w| {
+            let z = unsafe { vdupq_n_u8(0) };
+            let h_w = if checkpoints.is_some() { 5 } else { HI };
+            let mut planes_buf = vec![z; planes_len];
+            let mut lo_buf = vec![z; PAIRS * 2 * LO];
+            let mut hi_buf = vec![z; PAIRS * 2 * h_w];
+            let mut tmp_buf = vec![z; WORD_BITS];
+            let mut counts_buf: Vec<[uint16x8_t; 16]> = Vec::new();
+            let mut n = w * blocks / workers;
+            let end = (w + 1) * blocks / workers;
+            while n < end {
+                let b = n;
+                n += 1;
+                unsafe {
+                    let wp = words_addr as *const u128;
+                    let outp = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
+                    let src = |column: usize, block: usize| wp.add(column * column_words + block * LANES) as *const u8;
+                    let mut run_one = |hi_w: usize, cps: &[Checkpoint], bnd: bool, hi_v: &mut Vec<V>| -> bool {
+                        lo_buf.fill(z);
+                        if hi_v.len() < PAIRS * 2 * hi_w { hi_v.resize(PAIRS * 2 * hi_w, z); }
+                        hi_v[..PAIRS * 2 * hi_w].fill(z);
+                        let halo = planes_buf.as_mut_ptr();
+                        let planes = halo.add(BIAS);
+                        let (lo, hi, tmp) = (lo_buf.as_mut_ptr(), hi_v.as_mut_ptr(), tmp_buf.as_mut_ptr());
+                        let mut failed = z;
+                        let mut check_at = 0;
+                        for (gi, g) in groups.iter().enumerate() {
+                            if g.columns > 0 {
+                                pf_slice_l2strm(src(g.first, b));
+                                for jl in 0..g.columns {
+                                    let dst = planes.add(GUARD + jl * STRIDE);
+                                    if jl + 1 < g.columns {
+                                        slice_pf(src(g.first + jl, b), src(g.first + jl + 1, b), dst, tmp);
+                                    } else {
+                                        slice(src(g.first + jl, b), dst, tmp);
+                                    }
+                                }
+                            }
+                            let padding = planes.add(pad_zero(g.columns));
+                            padding.write(z);
+                            padding.add(1).write(z);
+                            padding.add(2).write(vdupq_n_u8(0xFF));
+                            padding.add(3).write(vdupq_n_u8(0xFF));
+                            let base = halo.cast::<u8>();
+                            for i in 0..PAIRS {
+                                let w = *g.win.get_unchecked(i);
+                                let be = base.wrapping_add(32 * i);
+                                if hi_w == 5 {
+                                    pass::<5>(be, g.list[0].as_ptr().add(w[0] as usize), (w[1] - w[0]) as usize / SUB,
+                                        g.list[1].as_ptr().add(w[2] as usize), (w[3] - w[2]) as usize / SUB,
+                                        g.tail.get_unchecked(i), lo.add(2 * LO * i), hi.add(2 * 5 * i));
+                                } else {
+                                    pass::<HI>(be, g.list[0].as_ptr().add(w[0] as usize), (w[1] - w[0]) as usize / SUB,
+                                        g.list[1].as_ptr().add(w[2] as usize), (w[3] - w[2]) as usize / SUB,
+                                        g.tail.get_unchecked(i), lo.add(2 * LO * i), hi.add(2 * HI * i));
+                                }
+                            }
+                            if hi_w == 5 && cps[check_at].group == gi + 1 {
+                                failed = vorrq_u8(failed, check::<5, 16>(hi, &cps[check_at]));
+                                check_at += 1;
+                            }
+                        }
+                        if hi_w == 5 && vmaxvq_u8(failed) != 0 { return false; }
+                        if bnd {
+                            let lower = if hi_w == HI { &[0; SLOTS] } else { &cps.last().unwrap().lower };
+                            if hi_w == 5 {
+                                fold_finish_two::<5>(lo, hi, bias, lower, outp);
+                            } else {
+                                fold_finish_two::<HI>(lo, hi, bias, lower, outp);
+                            }
+                            return true;
+                        }
+                        counts_buf.resize(SLOTS, [vdupq_n_u16(0); 16]);
+                        for s in 0..SLOTS {
+                            let (i, odd) = (s / 2, s % 2);
+                            let l = lo.add(2 * LO * i + LO * odd);
+                            let h = hi.add(2 * hi_w * i + hi_w * odd);
+                            let p: [V; 16] = core::array::from_fn(|bit| {
+                                if bit < LO { *l.add(bit) }
+                                else if bit < LO + hi_w { *h.add(bit - LO) }
+                                else { z }
+                            });
+                            let values = &mut counts_buf[s];
+                            *values = unslice(p);
+                            if hi_w != HI {
+                                let base = vdupq_n_u16(cps.last().unwrap().lower[s] * 64);
+                                let mask = vdupq_n_u16((1 << (LO + hi_w)) - 1);
+                                for x in values { *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask)); }
+                            }
+                        }
+                        for e in 0..BLOCK_ELEMENTS {
+                            core::ptr::addr_of_mut!((*outp.add(e)).representation).write(Representation::Coefficients);
+                        }
+                        let mut overflow = vdupq_n_s16(0);
+                        for s in 0..Q162 {
+                            let below = s < 81;
+                            let t = if below { s + 162 } else { s + 81 };
+                            let bs = vdupq_n_s16(bias[s] as i16);
+                            let bt = vdupq_n_s16(bias[t] as i16);
+                            let (cs, ct) = (&counts_buf[s], &counts_buf[t]);
+                            for r in 0..16 {
+                                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
+                                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
+                                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
+                                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
+                                let d0 = (core::ptr::addr_of_mut!((*outp.add(2 * r)).v) as *mut i16).add(4 * s);
+                                let d1 = (core::ptr::addr_of_mut!((*outp.add(2 * r + 1)).v) as *mut i16).add(4 * s);
+                                vst1_s16(d0, vget_low_s16(v));
+                                vst1_s16(d1, vget_high_s16(v));
+                            }
+                        }
+                        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "fold overflow");
+                        true
+                    };
+                    let ok = if let Some(cps) = checkpoints {
+                        run_one(5, cps, bounded, &mut hi_buf)
+                    } else {
+                        run_one(HI, &[], bounded, &mut hi_buf)
+                    };
+                    if !ok {
+                        let ok2 = run_one(HI, &[], bounded, &mut hi_buf);
+                        debug_assert!(ok2);
+                    }
+                }
+            }
+        });
+        unsafe { out.set_len(elements) };
+        out
+    }
+
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
         assert!(fits(challenges), "the counters would overflow");
+        match std::env::var("LABINIUS_DIAG_FOLD").ok().as_deref() {
+            Some("g28") => return fold_small_group::<28, 241, 3>(words, column_words, challenges, threads),
+            Some("g24") => return fold_small_group::<24, 241, 4>(words, column_words, challenges, threads),
+            Some("g18") => return fold_small_group::<18, 241, 5>(words, column_words, challenges, threads),
+            _ => {}
+        }
         let elements = column_words / 4;
         let blocks = column_words / LANES;
         let ngroups = groups(challenges.len());

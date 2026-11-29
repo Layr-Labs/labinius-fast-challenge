@@ -1,5 +1,6 @@
 // Neoverse-V2 PASS=10 (40 KiB LUT) partial-evaluations block loop:
-// pure EOR3 (5/vec), ubfiz + unscaled ldr q, interleaved ldr x, immediate prfm pldl2keep.
+// pure EOR3 (5/vec), ubfiz + unscaled ldr q, interleaved ldr x, immediate prfm pldl2strm,
+// and 4x add v,x,x in .pat (replacing V13-only shl #1 with 4-pipe V0123 add).
 	.arch_extension sha3
 	.text
 	.align	2
@@ -59,26 +60,26 @@ labinius_partials_blocks_v1:
 	ldp	x1, x6, [sp, #96]
 	madd	x2, x2, x6, x3
 	add	x2, x1, x2, lsl #4
-	prfm	pldl2keep, [x2]
-	prfm	pldl2keep, [x2, #64]
-	prfm	pldl2keep, [x2, #128]
-	prfm	pldl2keep, [x2, #192]
-	prfm	pldl2keep, [x2, #256]
-	prfm	pldl2keep, [x2, #320]
-	prfm	pldl2keep, [x2, #384]
-	prfm	pldl2keep, [x2, #448]
-	prfm	pldl2keep, [x2, #512]
-	prfm	pldl2keep, [x2, #576]
-	prfm	pldl2keep, [x2, #640]
-	prfm	pldl2keep, [x2, #704]
-	prfm	pldl2keep, [x2, #768]
-	prfm	pldl2keep, [x2, #832]
-	prfm	pldl2keep, [x2, #896]
-	prfm	pldl2keep, [x2, #960]
-	prfm	pldl2keep, [x2, #1024]
-	prfm	pldl2keep, [x2, #1088]
-	prfm	pldl2keep, [x2, #1152]
-	prfm	pldl2keep, [x2, #1216]
+	prfm	pldl2strm, [x2]
+	prfm	pldl2strm, [x2, #64]
+	prfm	pldl2strm, [x2, #128]
+	prfm	pldl2strm, [x2, #192]
+	prfm	pldl2strm, [x2, #256]
+	prfm	pldl2strm, [x2, #320]
+	prfm	pldl2strm, [x2, #384]
+	prfm	pldl2strm, [x2, #448]
+	prfm	pldl2strm, [x2, #512]
+	prfm	pldl2strm, [x2, #576]
+	prfm	pldl2strm, [x2, #640]
+	prfm	pldl2strm, [x2, #704]
+	prfm	pldl2strm, [x2, #768]
+	prfm	pldl2strm, [x2, #832]
+	prfm	pldl2strm, [x2, #896]
+	prfm	pldl2strm, [x2, #960]
+	prfm	pldl2strm, [x2, #1024]
+	prfm	pldl2strm, [x2, #1088]
+	prfm	pldl2strm, [x2, #1152]
+	prfm	pldl2strm, [x2, #1216]
 .Lp10_nopf:
 	ldr	x1, [sp, #144]
 	ldr	x2, [sp, #168]
@@ -89,13 +90,13 @@ labinius_partials_blocks_v1:
 	ldp	q16, q18, [x1, #32]
 	ldp	q0, q6, [x1, #64]
 	ushr	v7.16b, v4.16b, #1
-	shl	v5.16b, v1.16b, #1
-	shl	v21.16b, v18.16b, #1
+	add	v5.16b, v1.16b, v1.16b
+	add	v21.16b, v18.16b, v18.16b
 	ushr	v19.16b, v16.16b, #1
 	bit	v1.16b, v7.16b, v3.16b
 	bif	v4.16b, v5.16b, v3.16b
 	ldp	q7, q5, [x1, #96]
-	shl	v20.16b, v6.16b, #1
+	add	v20.16b, v6.16b, v6.16b
 	add	x1, x1, #128
 	bif	v16.16b, v21.16b, v3.16b
 	mov	v17.16b, v1.16b
@@ -106,7 +107,7 @@ labinius_partials_blocks_v1:
 	bif	v1.16b, v6.16b, v3.16b
 	shl	v23.16b, v19.16b, #2
 	ushr	v21.16b, v4.16b, #2
-	shl	v6.16b, v5.16b, #1
+	add	v6.16b, v5.16b, v5.16b
 	ushr	v18.16b, v7.16b, #1
 	bif	v4.16b, v25.16b, v2.16b
 	bif	v21.16b, v16.16b, v2.16b

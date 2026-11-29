@@ -750,11 +750,31 @@ fn align64(p: *mut [uint8x16_t; 4]) -> *mut [uint8x16_t; 4] {
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(include_str!("partials_blocks.S"));
 #[cfg(target_os = "linux")]
+core::arch::global_asm!(include_str!("partials_blocks_r16.S"));
+#[cfg(target_os = "linux")]
 extern "C" {
-    /// `partials_blocks.c`: for every block, the L2 prefetch two blocks ahead, the eight byte
-    /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p10_34e3(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p10_36e3(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p12_40e3(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+}
+
+pub(super) fn diag_pb_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LABINIUS_DIAG_PB").ok().as_deref() {
+        Some("34e3") => 1,
+        Some("36e3") => 2,
+        Some("p12_40e3") => 3,
+        _ => 0,
+    })
+}
+
+pub(super) fn diag_pass_n() -> usize {
+    if diag_pb_mode() == 3 { 12 } else { PASS }
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -763,9 +783,10 @@ pub(super) fn partial_evals_sets_tiled(
 ) -> Vec<Vec<B128>> {
     assert!(start <= end && start % GROUP == 0);
     let mut at = start;
+    let step = GROUP * diag_pass_n();
     let sums = partial_evals_sums(words, stride, end, || {
         let base = at;
-        at += GROUP * PASS;
+        at += step;
         (base < end).then_some(base)
     }, fill);
     (0..sums.blocks).map(|g| reduce_sums(core::slice::from_ref(&sums), g)).collect()
@@ -819,24 +840,32 @@ pub(super) fn partial_evals_sums(
         // the allocator's 16-byte alignment).
         let mut sums_buf = vec![[vdupq_n_u8(0); 4]; 32 * blocks + 1];
         let sums_at = (align64(sums_buf.as_mut_ptr()) as usize - sums_buf.as_ptr() as usize) / 16;
-        let mut tabs_buf = vec![[vdupq_n_u8(0); 4]; 64 * PASS + 1];
+        let pass_n = diag_pass_n();
+        let pb_mode = diag_pb_mode();
+        let mut tabs_buf = vec![[vdupq_n_u8(0); 4]; 64 * pass_n + 1];
         let sums: &mut [[uint8x16_t; 128]] = core::slice::from_raw_parts_mut(align64(sums_buf.as_mut_ptr()) as *mut [uint8x16_t; 128], blocks);
-        let tabs: &mut [[uint8x16_t; 256]] = core::slice::from_raw_parts_mut(align64(tabs_buf.as_mut_ptr()) as *mut [uint8x16_t; 256], PASS);
-        let mut pats = [[0u8; 128]; PASS];
-        let mut tile = [B128::ZERO; GROUP * PASS];
+        let tabs: &mut [[uint8x16_t; 256]] = core::slice::from_raw_parts_mut(align64(tabs_buf.as_mut_ptr()) as *mut [uint8x16_t; 256], pass_n);
+        let mut pats = vec![[0u8; 128]; pass_n];
+        let mut tile = vec![B128::ZERO; GROUP * pass_n];
         while let Some(base) = next() {
             debug_assert!(base % GROUP == 0 && base < end);
-            let count = ((end - base) / GROUP).min(PASS);
+            let count = ((end - base) / GROUP).min(pass_n);
             fill(base, &mut tile[..GROUP * count]);
             for x in 0..count {
                 combinations(tile.as_ptr().add(GROUP * x), &mut tabs[x]);
             }
             #[cfg(target_os = "linux")]
-            if count == PASS {
-                // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
-                // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+            if count == pass_n {
+                match pb_mode {
+                    1 => labinius_partials_blocks_p10_34e3(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    2 => labinius_partials_blocks_p10_36e3(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    3 => labinius_partials_blocks_p12_40e3(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    _ => labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
@@ -846,15 +875,15 @@ pub(super) fn partial_evals_sums(
                 // block cannot stay in their eight ways until it is used, two blocks ahead can.
                 // Measured on the grader in one process (diagnostic 99d228aa): 13.7-13.9 ms per
                 // pass against 14.1-15.2 for the next-tile prefetch and 15.6 for none.
-                let (ahead, at) = if q + 2 < blocks { (q + 2, base) } else { (q + 2 - blocks, base + GROUP * PASS) };
-                if ahead < blocks && ahead != q && at + GROUP * PASS <= end {
-                    prefetch_l2(words.as_ptr().wrapping_add(ahead * stride + at) as *const u8, 16 * GROUP * PASS);
+                let (ahead, at) = if q + 2 < blocks { (q + 2, base) } else { (q + 2 - blocks, base + GROUP * pass_n) };
+                if ahead < blocks && ahead != q && at + GROUP * pass_n <= end {
+                    prefetch_l2(words.as_ptr().wrapping_add(ahead * stride + at) as *const u8, 16 * GROUP * pass_n);
                 }
                 for x in 0..count {
                     patterns(words.as_ptr().add(q * stride + base + GROUP * x), &mut pats[x]);
                 }
-                if count == PASS {
-                    lookup_pass(&tabs, &pats, sum);
+                if count == PASS && pass_n == PASS {
+                    lookup_pass(&tabs, (&pats[..PASS]).try_into().unwrap(), sum);
                     continue;
                 }
                 for k in 0..128 {
@@ -945,8 +974,16 @@ const MAT_GROUP: usize = 32;
 /// L2 prefetch distance, in 64-byte lines along each row of the group.
 const MAT_AHEAD: usize = 6;
 
+#[inline(always)]
+unsafe fn prefetch_l2_strm(p: *const u8, bytes: usize) {
+    for off in (0..bytes).step_by(64) {
+        core::arch::asm!("prfm pldl2strm, [{p}]", p = in(reg) p.wrapping_add(off), options(nostack, preserves_flags, readonly));
+    }
+}
+
 #[target_feature(enable = "aes,sha3")]
 pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    let mat_strm = std::env::var("LABINIUS_DIAG_MAT").ok().as_deref() == Some("strm");
     let stride = words.len() / weights.len();
     let [o0, o1, o2] = out;
     let len = o0.len();
@@ -960,7 +997,11 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
         for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
             for g in 0..ws.len() {
                 let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
-                prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
+                if mat_strm {
+                    prefetch_l2_strm(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
+                } else {
+                    prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
+                }
             }
             // Two pairs (one 64-byte line of each row) per step: the rows of a group sit a power of
             // two apart, so their lines share one L1 set; reading a line once instead of once per
@@ -978,8 +1019,13 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                         let row = base.add(2 * g * stride);
                         let next = row.add(2 * stride);
                         if i + 2 * MAT_AHEAD + 2 <= pairs {
-                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
-                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            if mat_strm {
+                                core::arch::asm!("prfm pldl2strm, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                                core::arch::asm!("prfm pldl2strm, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            } else {
+                                core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                                core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            }
                         }
                         mat_step2(&mut a, &w, vld2q_u64(row), &v, vld2q_u64(next));
                         mat_step2(&mut b, &w, vld2q_u64(row.add(4)), &v, vld2q_u64(next.add(4)));

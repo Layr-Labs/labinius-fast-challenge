@@ -1178,22 +1178,41 @@ unsafe fn partials_blocks<const G: usize>(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runners = threads.max(1).min(chunks);
     let pi0_addr = pi0.as_ptr() as usize;
-    let parts: Vec<Vec<RawAcc>> = crate::par::pool().map(runners, |_| {
+    let parts: Vec<Vec<RawAcc>> = crate::par::pool().map(runners, |runner| {
         let pi0 = pi0_addr as *const B128;
         let mut acc: Vec<RawAcc> = vec![[[_mm512_setzero_si512(); 16]; 2]; G];
         let mut scratch = RowScratch::new(groups);
         let mut row = vec![B128::ZERO; low.len()];
+        // In-run look-ahead comparison ([`AB_PARTIALS`]): each runner's claims alternate.
+        let mut claims = runner;
+        let (mut ab_claims, mut ab_rows, mut ab_ns) = ([0u64; 2], [0u64; 2], [0u64; 2]);
         loop {
             let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if c >= chunks {
                 break;
             }
             let end = ((c + 1) * chunk).min(rows);
+            let ab = claims % AB_PARTIALS.len();
+            claims += 1;
+            let ab_t0 = std::time::Instant::now();
             for jh in c * chunk..end {
                 scale_b128_row(&low, high[jh], row.as_mut_ptr());
                 let next_row = if jh + 1 < end { pi0.add((jh + 1) << h) } else { core::ptr::null() };
-                partials_row::<PARTIALS_AHEAD>(&mut acc, pi0.add(jh << h), block_len, row.as_ptr(), groups, &mut scratch, next_row);
+                if AB_PARTIALS[ab] == 3 {
+                    partials_row::<3>(&mut acc, pi0.add(jh << h), block_len, row.as_ptr(), groups, &mut scratch, next_row);
+                } else {
+                    partials_row::<PARTIALS_AHEAD>(&mut acc, pi0.add(jh << h), block_len, row.as_ptr(), groups, &mut scratch, next_row);
+                }
             }
+            ab_ns[ab] += ab_t0.elapsed().as_nanos() as u64;
+            ab_claims[ab] += 1;
+            ab_rows[ab] += (end - c * chunk) as u64;
+        }
+        for v in 0..AB_PARTIALS.len() {
+            use std::sync::atomic::Ordering::Relaxed;
+            AB_PARTIALS_CLAIMS[v].fetch_add(ab_claims[v], Relaxed);
+            AB_PARTIALS_ROWS[v].fetch_add(ab_rows[v], Relaxed);
+            AB_PARTIALS_NS[v].fetch_add(ab_ns[v], Relaxed);
         }
         acc
     });
@@ -1215,6 +1234,36 @@ unsafe fn partials_blocks<const G: usize>(
 /// (rows alternating between variants, four warm runs): two blocks ahead was about 2% faster
 /// per row than one; three blocks ahead, and `prefetcht0` instead of `prefetcht1`, tied two.
 const PARTIALS_AHEAD: usize = 2;
+
+/// Look-ahead distances measured side by side in one run, entry 0 being this tree's own: for
+/// [`partials_row`] (blocks; whole claims of rows alternate per runner, so a claim's rows hand
+/// their look-ahead to each other exactly as with one distance) and for
+/// [`materialize_prefix_range`] (words; claimed chunks alternate per runner). The runner's index
+/// offsets its alternation, so the distances run side by side at every moment, and every runner
+/// splits its claims evenly over them. Only prefetch addresses differ, so every value computed is
+/// the same for every distance.
+const AB_PARTIALS: [usize; 2] = [PARTIALS_AHEAD, 3];
+const AB_BIND: [usize; 3] = [MATERIALIZE_AHEAD, 24, 48];
+/// Per distance: claims, rows and nanoseconds of [`partials_row`] (with the row's `eq` expansion).
+static AB_PARTIALS_CLAIMS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static AB_PARTIALS_ROWS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+static AB_PARTIALS_NS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+/// Per distance: chunks, outputs and nanoseconds of [`materialize_prefix_range`].
+static AB_BIND_CHUNKS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static AB_BIND_OUTPUTS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static AB_BIND_NS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// ` ab_partials=D:claims:rows:ns/.. ab_bind=D:chunks:outputs:ns/..` for the profile line.
+pub fn ab_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let p: Vec<String> = (0..AB_PARTIALS.len())
+        .map(|i| format!("{}:{}:{}:{}", AB_PARTIALS[i], AB_PARTIALS_CLAIMS[i].load(Relaxed), AB_PARTIALS_ROWS[i].load(Relaxed), AB_PARTIALS_NS[i].load(Relaxed)))
+        .collect();
+    let b: Vec<String> = (0..AB_BIND.len())
+        .map(|i| format!("{}:{}:{}:{}", AB_BIND[i], AB_BIND_CHUNKS[i].load(Relaxed), AB_BIND_OUTPUTS[i].load(Relaxed), AB_BIND_NS[i].load(Relaxed)))
+        .collect();
+    format!(" ab_partials={} ab_bind={}", p.join("/"), b.join("/"))
+}
 
 /// One partial set's accumulator in the layout of [`PartialAcc`]: `acc[h][k].qword[i].byte[t]
 /// .bit[k']` sums `V[8k + 7 - k'][8(8h + i) + t]`.
@@ -1911,9 +1960,10 @@ unsafe fn reduce_word10(acc: [__m512i; 10]) -> [__m512i; 3] {
     ])
 }
 
+/// `ahead_words`: the look-ahead, [`MATERIALIZE_AHEAD`] or another distance of [`AB_BIND`].
 unsafe fn materialize_prefix_range(
     words: *const B128, len: usize, weights: &[[__m512i; 4]],
-    dst: [*mut u64; 3], range: core::ops::Range<usize>,
+    dst: [*mut u64; 3], range: core::ops::Range<usize>, ahead_words: usize,
 ) {
     let mut j0 = range.start;
     while j0 < range.end {
@@ -1925,7 +1975,7 @@ unsafe fn materialize_prefix_range(
         for (s, ws) in weights.chunks(BIND_WAYS).enumerate() {
             let q0 = s * BIND_WAYS;
             for j in (j0..j1).step_by(8) {
-                let ahead = (j + MATERIALIZE_AHEAD).min(last);
+                let ahead = (j + ahead_words).min(last);
                 let a0 = words.wrapping_add(ahead + q0 * len) as *const i8;
                 _mm_prefetch::<_MM_HINT_T0>(a0);
                 _mm_prefetch::<_MM_HINT_T0>(a0.wrapping_add(64));
@@ -2502,15 +2552,33 @@ impl<'a> LeanSwitch<'a> {
             // to different huge pages and a page's first-touch fault holds up one or two of
             // them, not all.
             let ways = if chunks % 4 == 0 { 4 } else { 1 };
-            crate::par::pool().run(self.threads.min(chunks), |_| loop {
-                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if k >= chunks {
-                    break;
+            crate::par::pool().run(self.threads.min(chunks), |runner| {
+                // In-run look-ahead comparison ([`AB_BIND`]): each runner's chunks alternate.
+                let mut claims = runner;
+                let (mut ab_chunks, mut ab_outputs, mut ab_ns) = ([0u64; 3], [0u64; 3], [0u64; 3]);
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= chunks {
+                        break;
+                    }
+                    let c = (k % ways) * (chunks / ways) + k / ways;
+                    let ab = claims % AB_BIND.len();
+                    claims += 1;
+                    let r = c * chunk..((c + 1) * chunk).min(half);
+                    ab_outputs[ab] += r.len() as u64;
+                    let ab_t0 = std::time::Instant::now();
+                    unsafe {
+                        materialize_prefix_range(words as *const B128, half, &weights,
+                            dst.map(|p| p as *mut u64), r, AB_BIND[ab]);
+                    }
+                    ab_ns[ab] += ab_t0.elapsed().as_nanos() as u64;
+                    ab_chunks[ab] += 1;
                 }
-                let c = (k % ways) * (chunks / ways) + k / ways;
-                unsafe {
-                    materialize_prefix_range(words as *const B128, half, &weights,
-                        dst.map(|p| p as *mut u64), c * chunk..((c + 1) * chunk).min(half));
+                for v in 0..AB_BIND.len() {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    AB_BIND_CHUNKS[v].fetch_add(ab_chunks[v], Relaxed);
+                    AB_BIND_OUTPUTS[v].fetch_add(ab_outputs[v], Relaxed);
+                    AB_BIND_NS[v].fetch_add(ab_ns[v], Relaxed);
                 }
             });
             self.pending = Some(self.message(Src::Planes(dst.map(|p| p as *const u64)), hh));

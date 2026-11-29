@@ -428,6 +428,40 @@ const INPUT_PREFETCH: bool = false;
 
 const PREFETCH_SLOTS: usize = 2;
 
+/// Key look-ahead distances (slots) measured side by side in one run; entry 0 is this tree's
+/// [`PREFETCH_SLOTS`]. In a unit claimed in [`commit_paired`]'s queue, the 16-batch step at pair
+/// batch `b` of pair claim `c` looks ahead `AB_PF[(b / 16 + c) % 3]` slots: the two siblings of a
+/// claim read the same key lines at the same distance, and the rotation by `c` spreads every step
+/// position (chunk starts, folds, chunk ends) evenly over the distances. Only the prefetch address
+/// changes, never a loaded or stored value. Every other path uses [`PREFETCH_SLOTS`].
+const AB_PF: [usize; 3] = [PREFETCH_SLOTS, 8, 17];
+/// [`AB_ROT`] outside a claimed unit: no comparison.
+const AB_OFF: usize = usize::MAX;
+std::thread_local! {
+    /// The pair claim of the unit this runner is in, or [`AB_OFF`].
+    static AB_ROT: core::cell::Cell<usize> = const { core::cell::Cell::new(AB_OFF) };
+}
+/// Per distance of [`AB_PF`] over the last [`commit_paired`]: 16-batch steps, pair batches, and
+/// TSC cycles of their transform and sink calls (sibling waits and chunk reconstruction excluded).
+static AB_PF_STEPS: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static AB_PF_BATCHES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+static AB_PF_CYCLES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+/// TSC cycles per millisecond over the last [`commit_paired`], to convert the cycles above.
+static AB_TSC_KHZ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[allow(unused_unsafe)]
+#[inline(always)]
+fn tsc() -> u64 {
+    unsafe { core::arch::x86_64::_rdtsc() }
+}
+/// ` ab_pf=D:steps:batches:cycles/.. ab_tsc_khz=K` for the profile line.
+pub fn ab_report() -> String {
+    use std::sync::atomic::Ordering::Relaxed;
+    let v: Vec<String> = (0..AB_PF.len())
+        .map(|i| format!("{}:{}:{}:{}", AB_PF[i], AB_PF_STEPS[i].load(Relaxed), AB_PF_BATCHES[i].load(Relaxed), AB_PF_CYCLES[i].load(Relaxed)))
+        .collect();
+    format!(" ab_pf={} ab_tsc_khz={}", v.join("/"), AB_TSC_KHZ.load(Relaxed))
+}
+
 // Quarter-scaled witnesses and reciprocal public keys preserve every product.
 // The64-pair window retains the baseline's statistical accumulation strategy;
 // reset it at each128-pair reconstruction chunk. The public-key check certifies
@@ -532,13 +566,15 @@ struct WideSink<const RED: bool, const FIRST: bool = false> {
     k: *const u32,
     acc: *mut i32,
     b: *const i32,
+    /// Key look-ahead in dwords: a distance of [`AB_PF`] times `STREAMS * LOCK`.
+    pf: usize,
 }
 impl<const RED: bool, const FIRST: bool> vb::SliceSink<16> for WideSink<RED, FIRST> {
     #[inline(always)]
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; 16], r0: usize, r1: usize) {
         // Every producer uses H contiguous 27-vector blocks in wbuf.
         debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
-        wide_sink_rows::<RED, FIRST>(self.k, self.acc, self.b, blk, w[0], r0, r1);
+        wide_sink_rows::<RED, FIRST>(self.k, self.acc, self.b, blk, w[0], r0, r1, self.pf);
     }
 }
 
@@ -546,8 +582,8 @@ impl<const RED: bool, const FIRST: bool> vb::SliceSink<16> for WideSink<RED, FIR
 /// then fit the half of the decoded-uop cache a hyperthread gets.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn wide_sink_rows<const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
-    let s = WideSink::<RED, FIRST> { k: kp, acc: accp, b: bias };
+unsafe fn wide_sink_rows<const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize, pf: usize) {
+    let s = WideSink::<RED, FIRST> { k: kp, acc: accp, b: bias, pf };
     s.rows_inline(blk, w0, r0, r1);
 }
 
@@ -560,7 +596,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             let k = self.k.add(j * STREAMS * LOCK);
             let a = self.acc.add(j * STREAMS * 16);
             if PREFETCH_SLOTS > 0 {
-                let lo = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as usize;
+                let lo = k.wrapping_add(self.pf) as usize;
                 let hi = lo + STREAMS * LOCK * 4;
                 let mut p = (lo + 63) & !63;
                 while p < hi {
@@ -922,12 +958,17 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     let mut bias = keys.mur.as_ptr().add(first_chunk * N * DIGITS);
     let acc = ws.acc[0].v.as_mut_ptr() as *mut i32;
     let w = ws.w.as_mut_ptr() as *mut i16;
+    // The in-run look-ahead comparison ([`AB_PF`]): this unit's pair claim, or AB_OFF.
+    let rot = AB_ROT.with(|c| c.get());
+    let (mut ab_steps, mut ab_batches, mut ab_cycles) = ([0u64; 3], [0u64; 3], [0u64; 3]);
     let mut b=range.start;
     let mut end=range.end;
     while b<end {
         let local=b%hl;let ic=local%CHUNK_PAIRS;
         let limit=(FOLD_PAIRS-ic%FOLD_PAIRS).min(CHUNK_PAIRS-ic).min(hl-local).min(end-b);
         let step=if bench_mode()==0 && limit>=16 {16}else{8};
+        let ab = if rot == AB_OFF { 0 } else { (b / 16 + rot) % AB_PF.len() };
+        let pf = AB_PF[ab] * STREAMS * LOCK;
         // The next step's witness words (16 columns x 1 KB, 256 KB apart): the hardware
         // prefetchers only follow some of the sixteen streams, and the table comes from DRAM.
         if INPUT_PREFETCH && b + LOCK < end {
@@ -968,6 +1009,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             for h in 0..LOCK { source(h, idx.add(h)); }
         }
         if mode == 4 { b+=step; continue; }
+        let ab_t0 = if rot == AB_OFF { 0 } else { tsc() };
         if mode == 1 {
             struct Nop;
             impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
@@ -977,16 +1019,16 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
         } else if step==16 {
             if first && fold_now {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<true,true>{k,acc,b:bias},&mut source);
+                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<true,true>{k,acc,b:bias,pf},&mut source);
             }
             else if first {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<false,true>{k,acc,b:bias},&mut source);
+                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<false,true>{k,acc,b:bias,pf},&mut source);
             }
             else if fold_now {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<true,false>{k,acc,b:bias},&mut source);
+                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<true,false>{k,acc,b:bias,pf},&mut source);
             }
             else if true {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<false,false>{k,acc,b:bias},&mut source);
+                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<false,false>{k,acc,b:bias,pf},&mut source);
             }
         } else if first && fold_now {
             vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
@@ -996,6 +1038,11 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
         } else {
             vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+        }
+        if rot != AB_OFF {
+            ab_cycles[ab] += tsc().wrapping_sub(ab_t0);
+            ab_steps[ab] += 1;
+            ab_batches[ab] += step as u64;
         }
         sync(b + step);
         // Chunk ends: every CHUNK_PAIRS pair batches into a half, and the half's end.
@@ -1018,6 +1065,14 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             }
         }
         b+=step;
+    }
+    if rot != AB_OFF {
+        use std::sync::atomic::Ordering::Relaxed;
+        for v in 0..AB_PF.len() {
+            AB_PF_STEPS[v].fetch_add(ab_steps[v], Relaxed);
+            AB_PF_BATCHES[v].fetch_add(ab_batches[v], Relaxed);
+            AB_PF_CYCLES[v].fetch_add(ab_cycles[v], Relaxed);
+        }
     }
     // Stream 0 started from the bias of the whole range's folds; a range cut short took fewer.
     let corr = (P as i32 - fold_bias(folds_in_range(np, end..range.end))) % P as i32;
@@ -1237,6 +1292,11 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let rescue = steal && std::env::var_os("LABINIUS_NO_RESCUE").is_none();
     STOLEN.store(0, Ordering::Relaxed);
     RESCUED.store(0, Ordering::Relaxed);
+    for v in 0..AB_PF.len() {
+        AB_PF_STEPS[v].store(0, Ordering::Relaxed);
+        AB_PF_BATCHES[v].store(0, Ordering::Relaxed);
+        AB_PF_CYCLES[v].store(0, Ordering::Relaxed);
+    }
     let next = AtomicUsize::new(0);
     // Per pair: the unit its last pair claim left for the other sibling.
     let pending: Vec<std::sync::Mutex<Option<usize>>> = (0..pairs).map(|_| std::sync::Mutex::new(None)).collect();
@@ -1245,6 +1305,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let diag = sms_diag();
     let sys0 = if diag { Some(sys_snapshot()) } else { None };
     let t0 = std::time::Instant::now();
+    let tsc0 = tsc();
     let taken: Vec<AtomicBool> = (0..2 * pairs).map(|_| AtomicBool::new(false)).collect();
     let started = AtomicUsize::new(0);
     let dispatched = crate::par::pool().try_run_parallel(2 * pairs, |task| {
@@ -1335,6 +1396,8 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
             let ws = ws.get_or_insert_with(SmsWorker::new);
             ran += 1;
             let (from, base) = (range.start, progressed);
+            // Units `2c` and `2c + 1` (one per sibling) share the rotation of [`AB_PF`].
+            AB_ROT.with(|c| c.set(u / 2));
             let end = run(gi, range.clone(), ws, &mut |b_done| {
                 #[cfg(test)]
                 if TEST_STALL_WORKER.load(Ordering::Relaxed) == worker + 1 && ran == 1 && b_done - from <= 16 {
@@ -1372,6 +1435,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                     }
                 }
             });
+            AB_ROT.with(|c| c.set(AB_OFF));
             progressed += end - from;
             mine.store(progressed, Ordering::Release);
         }
@@ -1460,6 +1524,8 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
             }
         }
     });
+    let (tsc1, span) = (tsc(), t0.elapsed());
+    AB_TSC_KHZ.store(tsc1.wrapping_sub(tsc0) * 1000 / (span.as_micros() as u64).max(1), Ordering::Relaxed);
     if !dispatched {
         // A busy or single-thread pool cannot run the coupled runner state machine.
         // The original independent full-group algorithm needs no sibling progress.
@@ -1940,7 +2006,7 @@ pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,
    let keys:Vec<u32>=(0..2*N*STREAMS*LOCK).map(|_|match case{0=>0,1=>4860u32|((-4860i16 as u16 as u32)<<16),2=>(-4860i16 as u16 as u32)|(4860u32<<16),3=>0x7fff7fff,4=>0x80008000,5=>0x80007fff,6=>0xffff0001,_=>rng(&mut state)as u32}).collect();let bias:Vec<i32>=(0..N*DIGITS).map(|_|match case{3=>i32::MAX,4=>i32::MIN,_=>rng(&mut state)as i32}).collect();
    for blk in[0usize,7,23]{for(r0,r1)in[(0usize,27usize),(1,27),(0,26),(3,25),(13,14),(4,4),(26,27)]{
     let init:Vec<Z>=(0..N*STREAMS+2).map(|_|Z(core::array::from_fn(|_|match case{3=>i32::MAX,4=>i32::MIN,_=>rng(&mut state)as i32}))).collect();let mut changed=init.clone();let mut scalar=init.clone();
-    super::wide_sink_rows::<RED,FIRST>(keys.as_ptr(),changed.as_mut_ptr().add(1).cast(),bias.as_ptr(),blk,w.as_ptr().add(1).cast(),r0,r1);
+    super::wide_sink_rows::<RED,FIRST>(keys.as_ptr(),changed.as_mut_ptr().add(1).cast(),bias.as_ptr(),blk,w.as_ptr().add(1).cast(),r0,r1,PREFETCH_SLOTS*STREAMS*LOCK);
     for i in r0..r1{let j=27*blk+i;for s in 0..7{for lane in 0..16{let initial=if FIRST&&s>0{bias[j*6+s-1]}else{init[1+j*7+s].0[lane]};let mut sum=initial as i64;for h in 0..16{let a=w[1+h*27+i].0[lane]as u32;let k=keys[(h/8)*LOCK_WORDS+j*7*8+s*8+h%8];let x0=a as u16 as i16 as i64;let x1=(a>>16)as u16 as i16 as i64;let k0=k as u16 as i16 as i64;let k1=(k>>16)as u16 as i16 as i64;sum+=x0*k0+x1*k1;}let value=sum as i32;scalar[1+j*7+s].0[lane]=if RED{let z=(value as u32)^0x8000;let lo=z as u16 as i16 as i64;let hi=(z>>16)as u16 as i16 as i64;(lo+r*hi)as i32}else{value};}}}
     let bad_new=changed.iter().zip(&scalar).position(|(a,b)|a.0!=b.0);assert!(bad_new.is_none(),"new/scalar red={RED} first={FIRST} case={case} blk={blk} rows={r0}..{r1} at={bad_new:?}");
    }}

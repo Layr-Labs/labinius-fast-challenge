@@ -2286,14 +2286,8 @@ mod bitsliced {
                 let end_c = (pf_c + 2).min(pf_cols);
                 while pf_c < end_c {
                     let base = pf_base.add(pf_c * pf_col_words) as *const i8;
-                    if pf_c < 2 {
-                        for k in 0..128 {
-                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                        }
-                    } else {
-                        for k in 0..128 {
-                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                        }
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
                     }
                     pf_c += 1;
                 }
@@ -3021,6 +3015,19 @@ mod bitsliced {
                 // The slot of the CPU this runner is on, so that pinning it moves nothing.
                 let worker = placement.claim(taken);
                 let _guard = placement.pin(worker);
+                let init_t = worker / 2;
+                if init_t < sh.blocks && !sh.groups.is_empty() {
+                    let iblk = sh.blocks - 1 - init_t;
+                    let g0 = &sh.groups[0];
+                    let nh = g0.columns / 2;
+                    let (c0, c1) = if worker & 1 == 0 { (0, nh) } else { (nh, g0.columns) };
+                    for j in c0..c1 {
+                        let base = sh.words.as_ptr().add((g0.first + j) * sh.column_words + iblk * LANES) as *const i8;
+                        for k in 0..128 {
+                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
+                        }
+                    }
+                }
                 let (mut ran, detached) = run_team::<GROUP, WIRE>(
                     &team[worker / 2],
                     sh,

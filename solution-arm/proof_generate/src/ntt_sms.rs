@@ -177,6 +177,12 @@ fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
         .map(|&(_, at, len)| unsafe { core::slice::from_raw_parts(at as *const u8, len) })
 }
 
+/// Address and length of [`map_key`]'s file mapping, for deferred `MADV_DONTNEED` release.
+#[cfg(target_os = "linux")]
+pub fn key_mapped_range() -> Option<(usize, usize)> {
+    KEY.get().map(|&(_, at, len)| (at, len))
+}
+
 /// Work a commit thread does between two of its batch pairs: called with the thread's index and
 /// the number of pairs it has finished. The prover's output uses it to pre-fault the proof file a
 /// piece at a time ([`commit`] keeps every core busy from its first microsecond to its last, so
@@ -1090,6 +1096,32 @@ unsafe fn lut_pass(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Ke
     super::weighted::pass_lut_weighted_neon(nib, x);
 }
 
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_q4(nib4: &[[uint8x16_t; N / 4]; 4], q: usize, qsc4: &mut [[int16x8_t; N / 4]; 4]) {
+    super::weighted::pass_lut_weighted_q4(nib4, q, qsc4);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_q4(nib4: &[[uint8x16_t; N / 4]; 4], q: usize, qsc4: &mut [[int16x8_t; N / 4]; 4]) {
+    super::weighted::pass_lut_weighted_q4_neon(nib4, q, qsc4);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn replay_quad(
+    nib4: &[[uint8x16_t; N / 4]; 4],
+    sc: &mut [int16x8_t; N],
+    xs: &mut [[int16x8_t; N]],
+    kern: &Kernel,
+) {
+    for u in 0..4 {
+        lut_pass(&nib4[u], sc, kern);
+        pass_tail_band_exact(sc, &mut xs[u], kern);
+    }
+}
+
 /// The batch's pass: each chunk's digit sums inverted to canonical coefficients, handed to
 /// `chunk(c, d, coefficients)`; on return `y` holds the base row's coefficients.
 /// Levels 4 to 6 of one transform, from the scratch `sc` into the sweep buffer slot `x`:
@@ -1107,7 +1139,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         2 => pass_tail_calls(sc, x, kern),
         3 => pass_tail_calls_b(sc, x, kern),
         17 => { guarded_tail_once(sc, x, kern); }
-        _ => pass_tail_calls_c(sc, x, kern),
+        _ => pass_tail_band_exact(sc, x, kern),
     }
 }
 
@@ -1126,14 +1158,15 @@ unsafe fn guarded_tail_once(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &
 #[cold]
 #[inline(never)]
 unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
-    pass_tail_calls_c(sc, x, kern);
+    pass_tail_band_exact(sc, x, kern);
 }
 
 #[inline(never)]
 unsafe fn sums<const V: u8>(
     words: &[(*const u8, usize); LANES],
     a: &SmsMatrix,
-    nib: &mut [uint8x16_t; N / 4],
+    nib4: &mut [[uint8x16_t; N / 4]; 4],
+    qsc4: &mut [[int16x8_t; N / 4]; 4],
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
     acc: &mut [int64x2_t],
@@ -1150,12 +1183,30 @@ unsafe fn sums<const V: u8>(
         // The last partial tile uses zero input words and padded key lanes.
         let l = end - e;
         let groups = l.div_ceil(LOCK);
-        for i in 0..groups * LOCK {
-            let at = pass_words(words, a.elements, e, i);
-            indices_asm(&at, nib);
-            let x = &mut xs[i];
-            lut_pass(nib, sc, kern);
-            tail::<V>(sc, x, kern);
+        let count = groups * LOCK;
+        if V == 17 {
+            for i in (0..count).step_by(4) {
+                for u in 0..4 {
+                    let at = pass_words(words, a.elements, e, i + u);
+                    indices_asm(&at, &mut nib4[u]);
+                }
+                let mut clipped = 0u64;
+                for q in 0..4 {
+                    lut_pass_q4(nib4, q, qsc4);
+                    clipped |= pass_tail_guarded_q4(qsc4, xs[i].as_mut_ptr().add(162 * q), kern, q);
+                }
+                if clipped & (1 << 27) != 0 {
+                    replay_quad(nib4, sc, &mut xs[i..i + 4], kern);
+                }
+            }
+        } else {
+            for i in 0..count {
+                let at = pass_words(words, a.elements, e, i);
+                indices_asm(&at, &mut nib4[0]);
+                let x = &mut xs[i];
+                lut_pass(&nib4[0], sc, kern);
+                tail::<V>(sc, x, kern);
+            }
         }
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         sink_terminal::<true>(xs, keys, acc, groups, narrowed);
@@ -1184,7 +1235,8 @@ unsafe fn sums<const V: u8>(
 unsafe fn sums2<const V: u8>(
     words: [&[(*const u8, usize); LANES]; 2],
     a: &SmsMatrix,
-    nib: &mut [uint8x16_t; N / 4],
+    nib4: &mut [[uint8x16_t; N / 4]; 4],
+    qsc4: &mut [[int16x8_t; N / 4]; 4],
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
     acc: [&mut [int64x2_t]; 2],
@@ -1213,28 +1265,52 @@ unsafe fn sums2<const V: u8>(
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         for t in 0..2 {
             let count = groups * LOCK;
-            for i in 0..count {
-                // The input words [`PF_T`] transforms on: later in this sweep, or the start of
-                // the sweep that follows it (the other batch's, over the same elements for
-                // the first batch and over the next ones for the second). A counter profile
-                // on Neoverse-V2 had 30% of the table's lines arriving late (L2 refills in
-                // the index packing, 41% of its cycles stalled).
-                if i + PF_L1 < count {
-                    prefetch_words_l1(words[t], e, i + PF_L1);
+            if V == 17 {
+                for i in (0..count).step_by(4) {
+                    for u in 0..4 {
+                        let ii = i + u;
+                        if ii + PF_L1 < count {
+                            prefetch_words_l1(words[t], e, ii + PF_L1);
+                        }
+                        let ahead = ii + PF_T;
+                        if ahead < count {
+                            prefetch_words(words[t], e, ahead);
+                        } else if t == 0 {
+                            prefetch_words(words[1], e, ahead - count);
+                        } else {
+                            prefetch_words(words[0], e + l, ahead - count);
+                        }
+                        let at = pass_words(words[t], a.elements, e, ii);
+                        indices_asm(&at, &mut nib4[u]);
+                    }
+                    let mut clipped = 0u64;
+                    for q in 0..4 {
+                        lut_pass_q4(nib4, q, qsc4);
+                        clipped |= pass_tail_guarded_q4(qsc4, xs[i].as_mut_ptr().add(162 * q), kern, q);
+                    }
+                    if clipped & (1 << 27) != 0 {
+                        replay_quad(nib4, sc, &mut xs[i..i + 4], kern);
+                    }
                 }
-                let ahead = i + PF_T;
-                if ahead < count {
-                    prefetch_words(words[t], e, ahead);
-                } else if t == 0 {
-                    prefetch_words(words[1], e, ahead - count);
-                } else {
-                    prefetch_words(words[0], e + l, ahead - count);
+            } else {
+                for i in 0..count {
+                    if i + PF_L1 < count {
+                        prefetch_words_l1(words[t], e, i + PF_L1);
+                    }
+                    let ahead = i + PF_T;
+                    if ahead < count {
+                        prefetch_words(words[t], e, ahead);
+                    } else if t == 0 {
+                        prefetch_words(words[1], e, ahead - count);
+                    } else {
+                        prefetch_words(words[0], e + l, ahead - count);
+                    }
+                    let at = pass_words(words[t], a.elements, e, i);
+                    indices_asm(&at, &mut nib4[0]);
+                    let x = &mut xs[i];
+                    lut_pass2(&nib4[0], sc, kern);
+                    tail::<V>(sc, x, kern);
                 }
-                let at = pass_words(words[t], a.elements, e, i);
-                indices_asm(&at, nib);
-                let x = &mut xs[i];
-                lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
             }
             sink_terminal::<true>(xs, keys, accs[t], groups, &mut narrowed[t]);
         }
@@ -1297,7 +1373,8 @@ struct Scratch {
     /// The 16-bit deviation sums of the two batches between [`flush16`]s.
     dev16: [[int16x8_t; DIGITS * N]; 2],
     y2: [int16x8_t; N],
-    nib: [uint8x16_t; N / 4],
+    nib4: [[uint8x16_t; N / 4]; 4],
+    qsc4: [[int16x8_t; N / 4]; 4],
     y: [int16x8_t; N],
     tail: [[i64; LANES]; N],
 }
@@ -1388,7 +1465,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         pin_worker(first * workers / columns);
         let arena = Arena::new();
-        let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, nib, y, tail } = &mut *arena.0;
+        let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, nib4, qsc4, y, tail } = &mut *arena.0;
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -1414,9 +1491,9 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     seed_base(acc2, &base_seed);
                     let (w0, w1) = (batch_words(b), batch_words(b + 1));
                     let [d16a, d16b] = dev16;
-                    sums2::<V>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
+                    sums2::<V>([&w0, &w1], a, nib4, qsc4, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
                 } else {
-                    sums::<V>(&batch_words(b), a, nib, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
+                    sums::<V>(&batch_words(b), a, nib4, qsc4, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
                 }
             } else {
                 core::mem::swap(dev, dev2);

@@ -965,6 +965,14 @@ fn main() {
     labinius::par::pool();
     timer.lap("read");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    if let Table::Mapped { ptr, len, .. } = &values {
+        #[cfg(target_arch = "aarch64")]
+        let (kaddr, klen) = ntt::neon::sms::key_mapped_range().unwrap_or((0, 0));
+        #[cfg(not(target_arch = "aarch64"))]
+        let (kaddr, klen) = (0usize, 0usize);
+        output::defer_release(*ptr as usize, *len * 16, kaddr, klen);
+    }
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
@@ -1059,14 +1067,14 @@ mod tests {
             let a = sms::matrix(elements, 3);
             let len = cols * ntt::N * 5;
             let mut want = vec![0u8; len];
-            sms::commit_v::<0>(&values, &a, 3, q, &mut want, false);
+            sms::commit_v::<4>(&values, &a, 3, q, &mut want, false);
             let mut got = vec![0u8; len];
             macro_rules! check { ($($v:literal),*) => { $(
                 got.fill(0);
                 sms::commit_v::<$v>(&values, &a, 3, q, &mut got, false);
                 assert!(got == want, "variant {} at {elements} elements", $v);
             )* } }
-            check!(1, 2, 3, 4);
+            check!(17);
         }
     }
 

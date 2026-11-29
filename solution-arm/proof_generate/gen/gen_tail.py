@@ -23,10 +23,11 @@ from sched import Ins, schedule, allocate
 import gen_pc
 
 
-def build(n, rel=False, omit6=False, omit5=0):
+def build(n, rel=False, omit6=False, omit5=0, l4_mode=0, guard4=False, force_r4=None):
     """Node n's instructions. `rel`: addresses relative to per-node base pointers (x, y = slot
     27 n, c = kern.c[n], t = kern.t6[n]) so that every node of one reduction kind runs the same
-    code; else absolute offsets from the transform's base pointers."""
+    code; else absolute offsets from the transform's base pointers.
+    `l4_mode`: 0 = regular twiddle in lanes 4..7 of k, 1 = unit +1, 2 = unit -eps^2 (zeta^324)."""
     ins = []; low = set(); cnt = [0]; grp = [0]
     def v(nm):
         cnt[0] += 1; return f'{nm}{cnt[0]}'
@@ -51,6 +52,19 @@ def build(n, rel=False, omit6=False, omit5=0):
         e = mulc(d, 'k', 2, 3)
         return [A('add', a, s, guard), A('add', A('sub', a, c1, guard), e, guard),
                 A('sub', A('sub', a, b1, guard), e, guard)]
+    def bfly_unit(a, b, c, mode, guard=False):
+        b1 = red13(b); c1 = red13(c)
+        if mode == 1:
+            s = A('add', b1, c1); d = A('sub', b1, c1)
+            e = mulc(d, 'k', 2, 3)
+            return [A('add', a, s, guard), A('add', A('sub', a, c1, guard), e, guard),
+                    A('sub', A('sub', a, b1, guard), e, guard)]
+        else:
+            s = A('sub', c1, b1); d = A('add', b1, c1)
+            e = mulc(d, 'k', 2, 3)
+            return [A('add', A('add', a, b1, guard), e, guard),
+                    A('add', a, s, guard),
+                    A('sub', A('sub', a, c1, guard), e, guard)]
     xb = 0 if rel else 16 * 27 * n
     cb = 0 if rel else 32 * n
     tb = 0 if rel else 80 * n
@@ -59,12 +73,17 @@ def build(n, rel=False, omit6=False, omit5=0):
     def tw(fmt):
         d = v('tw'); low.add(d); emit(Ins('L', [d], [], fmt)); return d
     r4, skip = gen_pc.kind(n)
+    if force_r4 is not None:
+        r4 = force_r4
     x = [None] * 27
-    # level 4 (twiddle in lanes 4..7 of k)
+    # level 4 (twiddle in lanes 4..7 of k, or unit-twiddle +1 / -eps^2)
     for p in range(9):
         a = load(p); b = load(p + 9); c = load(p + 18)
         if r4: a = red13(a)
-        x[p], x[p + 9], x[p + 18] = bfly(a, b, c, 'k', 4)
+        if l4_mode == 0:
+            x[p], x[p + 9], x[p + 18] = bfly(a, b, c, 'k', 4, guard=guard4)
+        else:
+            x[p], x[p + 9], x[p + 18] = bfly_unit(a, b, c, l4_mode, guard=guard4)
         grp[0] += 1
     # level 5
     t0 = t1 = None
@@ -128,13 +147,16 @@ def pair_memory(asm, op, base):
     return [a for a in asm if a is not None]
 
 
-def node_asm(n, rel, K, B, width=6, ls=2, cap=31, reserve=1, omit6=False, omit5=0):
-    ins, low = build(n, rel)
-    seq, cyc = schedule(ins, width=width, ls=ls, budget=B, skew=K, cap=cap, reserve=reserve)
-    if omit5 or omit6:
+def node_asm(n, rel, K, B, width=6, ls=2, cap=31, reserve=1, omit6=False, omit5=0, l4_mode=0, guard4=False, force_r4=None):
+    ins, low = build(n, rel, l4_mode=l4_mode, guard4=False, force_r4=force_r4)
+    try:
+        seq, cyc = schedule(ins, width=width, ls=ls, budget=B, skew=K, cap=cap, reserve=reserve)
+    except RuntimeError:
+        seq, cyc = schedule(ins, width=width, ls=ls, budget=B - 1, skew=K, cap=cap, reserve=reserve)
+    if omit5 or omit6 or guard4:
         # Keep the frozen order of every remaining operation. Each RED13 result
         # aliases its input. Guarded adds produce the same value when QC is clear.
-        guarded, low = build(n, rel, omit6=omit6, omit5=omit5)
+        guarded, low = build(n, rel, omit6=omit6, omit5=omit5, l4_mode=l4_mode, guard4=guard4, force_r4=force_r4)
         omitted = {9 + j for j in range(9) if (omit5 >> j) & 1}
         if omit6:
             omitted.update(range(18, 27))
@@ -181,23 +203,73 @@ def kinds():
     return order
 
 
-def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memory_pairs=None):
+def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memory_pairs=None, l4_mode=None, guard4=False, force_r4=None):
     """One body per node reduction kind, called per node with the node's base pointers."""
-    ks = kinds()
+    def g4(n):
+        return guard4(n) if callable(guard4) else guard4
+    def node_key(n):
+        return (gen_pc.kind(n), l4_mode(n) if l4_mode else 0, g4(n))
+    ks = []
+    for n in range(24):
+        k = node_key(n)
+        if k not in ks: ks.append(k)
     out = []
     for n in range(24):
         out.append(f'"ldr q15, [{{kc}}, #{16*n}]"')
-        out.append(f'"bl {20 + ks.index(gen_pc.kind(n))}f"')
+        out.append(f'"bl {20 + ks.index(node_key(n))}f"')
         out += ['"add {x}, {x}, #432"', '"add {y}, {y}, #432"', '"add {c}, {c}, #32"', '"add {t}, {t}, #80"']
     out.append('"b 9f"')
     for i, k in enumerate(ks):
-        n = next(m for m in range(24) if gen_pc.kind(m) == k)
+        n = next(m for m in range(24) if node_key(m) == k)
         asm, _, _ = node_asm(n, True, K, B, width=width, ls=ls, reserve=reserve,
-                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0)
+                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0,
+                              l4_mode=l4_mode(n) if l4_mode else 0, guard4=g4(n),
+                              force_r4=force_r4(n) if force_r4 else None)
         if memory_pairs == 'both':
             asm = pair_memory(asm, 'ldr', 'XPTR')
         if memory_pairs:
             asm = pair_memory(asm, 'str', 'YPTR')
+        out.append(f'"{20 + i}:"')
+        out += [f'"{subst(a)}"' for a in asm]
+        out.append('"ret"')
+    out.append('"9:"')
+    return out
+
+
+
+def emit_calls_q4(K=20, B=30, reserve=0, width=6, ls=1, omit6=None, omit5=None, memory_pairs="str", l4_mode=None, guard4=False, force_r4=None):
+    """Node-major 4-transform quarter dispatcher: runs 6 nodes of quarter q across 4 transforms
+    back-to-back per node (reusing q15, c, t6, and leaf code 4x)."""
+    def g4(n):
+        return guard4(n) if callable(guard4) else guard4
+    def node_key(n):
+        return (gen_pc.kind(n), l4_mode(n) if l4_mode else 0, g4(n))
+    ks = []
+    for n in range(6):
+        k = node_key(n)
+        if k not in ks: ks.append(k)
+    out = []
+    for k in range(6):
+        lbl = 20 + ks.index(node_key(k))
+        out.append(f'"ldr q15, [{{kc}}, #{16*k}]"')
+        for u in range(4):
+            out.append(f'"bl {lbl}f"')
+            if u < 3:
+                out += ['"add {x}, {x}, #2592"', '"add {y}, {y}, {ys}"']
+        if k < 5:
+            out += ['"sub {x}, {x}, {xback}"', '"sub {y}, {y}, {yback}"',
+                    '"add {c}, {c}, #32"', '"add {t}, {t}, #80"']
+    out.append('"b 9f"')
+    for i, key in enumerate(ks):
+        n = next(m for m in range(6) if node_key(m) == key)
+        asm, _, _ = node_asm(n, True, K, B, width=width, ls=ls, reserve=reserve,
+                              omit6=omit6(n) if omit6 else False, omit5=omit5(n) if omit5 else 0,
+                              l4_mode=l4_mode(n) if l4_mode else 0, guard4=g4(n),
+                              force_r4=force_r4(n) if force_r4 else None)
+        if memory_pairs == "both":
+            asm = pair_memory(asm, "ldr", "XPTR")
+        if memory_pairs:
+            asm = pair_memory(asm, "str", "YPTR")
         out.append(f'"{20 + i}:"')
         out += [f'"{subst(a)}"' for a in asm]
         out.append('"ret"')

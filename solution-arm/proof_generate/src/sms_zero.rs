@@ -364,12 +364,18 @@ pub(super) unsafe fn linear_row(
 ) {
     let wide = dev.cast::<i32>();
     let raw_ptr = raw.as_mut_ptr();
+    let phase = ctx.a.phase_residues(ctx.c, row);
+    debug_assert!(phase.is_none() || sides.is_some());
     if let Some(sides) = sides {
         for (class, &mean) in sides.iter().enumerate() {
-            #[cfg(target_feature = "sve")]
-            let (side, mass) = predicate_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean);
-            #[cfg(not(target_feature = "sve"))]
-            let (side, mass) = linear_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean);
+            let (side, mass) = if let Some(phase) = phase {
+                predicate_exact::<{ cfg!(target_feature = "sve") }>(raw_ptr, phase.as_ptr(), carry, class, mean)
+            } else {
+                #[cfg(target_feature = "sve")]
+                { predicate_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean) }
+                #[cfg(not(target_feature = "sve"))]
+                { linear_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean) }
+            };
             let either = vreinterpretq_u16_s16(vorrq_s16(side[0], side[1]));
             let dirty = vtstq_u16(either, either);
             let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
@@ -736,6 +742,20 @@ mod linear_tests {
 unsafe fn predicate_class<const SVE: bool>(
     raw: *mut int16x8_t, means: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
 ) -> ([int16x8_t; 2], uint16x8_t) {
+    predicate_body::<SVE, false>(raw, means, carry, class, side)
+}
+
+#[inline(never)]
+unsafe fn predicate_exact<const SVE: bool>(
+    raw: *mut int16x8_t, means: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
+) -> ([int16x8_t; 2], uint16x8_t) {
+    predicate_body::<SVE, true>(raw, means, carry, class, side)
+}
+
+#[inline(always)]
+unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
+    raw: *mut int16x8_t, means: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
+) -> ([int16x8_t; 2], uint16x8_t) {
     let mut forward_lo = vdupq_n_s32(i32::from(side[0]));
     let mut forward_hi = forward_lo;
     let mut reverse_lo = vdupq_n_s32(i32::from(side[1]));
@@ -746,6 +766,27 @@ unsafe fn predicate_class<const SVE: bool>(
         "ptrue p0.h, vl8",
         ".endif",
         "2:",
+        ".if {phase}",
+        "ld1r {{v20.8h}}, [{means}]",
+        "ldr q19, [{raw}]",
+        "add x12, {means}, #648",
+        "ld1r {{v21.8h}}, [x12]",
+        "mla v20.8h, v19.8h, v5.8h",
+        ".if {sve}",
+        "smulh z19.h, z20.h, z6.h",
+        ".else",
+        "sqdmulh v19.8h, v20.8h, v6.8h",
+        "sshr v19.8h, v19.8h, #1",
+        ".endif",
+        "ldr q20, [{raw}, #5184]",
+        "mla v21.8h, v20.8h, v5.8h",
+        ".if {sve}",
+        "smulh z20.h, z21.h, z6.h",
+        ".else",
+        "sqdmulh v20.8h, v21.8h, v6.8h",
+        "sshr v20.8h, v20.8h, #1",
+        ".endif",
+        ".else",
         "ld1r {{v20.8h}}, [{means}]",
         "ldr q19, [{raw}]",
         "add x12, {means}, #648",
@@ -759,6 +800,7 @@ unsafe fn predicate_class<const SVE: bool>(
         "sqdmulh v21.8h, v20.8h, v5.8h",
         "srshr v21.8h, v21.8h, #12",
         "mla v20.8h, v21.8h, v6.8h",
+        ".endif",
         "add v24.8h, v19.8h, v20.8h",
         "sabd v23.8h, v19.8h, v20.8h",
         "abs v21.8h, v24.8h",
@@ -816,13 +858,14 @@ unsafe fn predicate_class<const SVE: bool>(
         "add {means}, {means}, #8",
         "subs {left}, {left}, #1",
         "b.ne 2b",
+        phase = const { PHASE as u8 },
         sve = const { SVE as u8 },
         raw = inout(reg) raw.add(class) => _,
         carry = inout(reg) carry.add(class) => _,
         means = inout(reg) means.add(class) => _,
         weights = inout(reg) MATE_WEIGHTS.as_ptr() => _,
         left = inout(reg) SITES => _,
-        in("v4") vdupq_n_s16(0), in("v5") vdupq_n_s16(13807),
+        in("v4") vdupq_n_s16(0), in("v5") vdupq_n_s16(if PHASE { super::PHASE_EXACT_K as i16 } else { 13807 }),
         in("v6") vdupq_n_s16(-(P as i16)), in("v16") vdupq_n_s16(P as i16),
         in("v17") vdupq_n_s16(3 - PIVOT), in("v18") vdupq_n_s16(2 * P as i16),
         inout("v7") forward_lo, inout("v1") forward_hi,

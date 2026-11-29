@@ -1398,7 +1398,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
 ) {
-    inverse_lazy_io2_blocks::<DIGIT>(x, input, |h, j, w, _| {
+    inverse_lazy_io2_blocks::<DIGIT>(x, false, input, |h, j, w, _| {
         for (i, value) in w.into_iter().enumerate() {
             output(h, j + 81 * i, value);
         }
@@ -1410,6 +1410,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
 #[inline(always)]
 pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     x: [&mut [int16x8_t; N]; 2],
+    phase: bool,
     mut input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, [int16x8_t; 8], *mut int16x8_t),
 ) {
@@ -1479,6 +1480,9 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
     let t2: [int16x8_t; 4] = core::array::from_fn(|n| vld1q_s16(r2.get_unchecked(n).as_ptr()));
     let t1: [int16x8_t; 2] = core::array::from_fn(|n| vld1q_s16(r2.get_unchecked(4 + n).as_ptr()));
     let uv = vld1q_s16(inv.u.as_ptr());
+    // The phase endpoint requires |raw| <= 16384. This equivalent
+    // digit multiplier bounds the two unsplit outputs by 13006 and 13538.
+    let uv = if DIGIT && phase { vsetq_lane_s16::<5>(2162, uv) } else { uv };
     for j in 0..81 {
         let mut v: [[int16x8_t; 8]; 2] = core::array::from_fn(|h| core::array::from_fn(|i| *xs[h].add(j + 81 * i)));
         for w in v.iter_mut() {
@@ -1602,6 +1606,9 @@ pub mod hybrid;
 
 #[path = "ntt_sms.rs"]
 pub mod sms;
+
+#[path = "ntt_sms_paired.rs"]
+pub mod sms_paired;
 
 #[cfg(test)]
 mod tests {

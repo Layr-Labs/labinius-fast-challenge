@@ -21,6 +21,14 @@ mod zero;
 /// The transform prime, by index into [`PRIMES`].
 const PB: usize = 1;
 const P1: u32 = PRIMES[PB];
+const PHASE_EXACT_K: u16 = 29623;
+const _: () = assert!((PHASE_EXACT_K as u32 * P1) & 0xffff == 0xffff);
+
+/// For an input in [-16384, 16384], this phase makes signed high
+/// multiplication by -9721 return the exact centered residue.
+fn phase_word(mean: i16) -> i16 {
+    (65536 * i32::from(mean) - 16384).div_euclid(P1 as i32) as i16
+}
 /// The digit-encoded factor of the modulus.
 pub const TAIL: u32 = lattice::M as u32;
 /// The commitment modulus.
@@ -58,6 +66,8 @@ pub struct SmsMatrix {
     pub data: std::borrow::Cow<'static, [i16]>,
     /// The prime-domain digit means, followed by the base accumulator seed.
     pub mean_residues: std::borrow::Cow<'static, [i16]>,
+    /// Present only for the certified image whose digit rows carry -65536.
+    phase: Option<&'static [i16]>,
     /// `sum_{d, c} W_d mean_{d,c} mod M`, by coefficient.
     pub mu: std::borrow::Cow<'static, [u32]>,
     /// The digit rows in the coefficient domain, `digits[(m DIGITS + d) N + coefficient]`
@@ -92,6 +102,8 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// anonymous huge pages for this (eight threads, about 1.3 ms before the commit could start).
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
+
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
 
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
@@ -177,7 +189,7 @@ impl SmsMatrix {
     /// The matrix from build-time images of [`matrix`]`(elements)`: `data`, `mean_residues`
     /// (i16) and `mu` (u32), little-endian, and `meta` = margin and column failure bound (f64).
     /// All images must come from one call to `images` in the build script.
-    pub unsafe fn from_images(data: &'static [u8], means: &'static [u8], mu: &'static [u8], meta: &'static [u8], digits: &'static [u8], mean_int: &'static [u8], mean_side: &'static [u8], elements: usize) -> Option<SmsMatrix> {
+    pub unsafe fn from_images(data: &'static [u8], means: &'static [u8], mu: &'static [u8], meta: &'static [u8], digits: &'static [u8], mean_int: &'static [u8], mean_side: &'static [u8], phases: &'static [u8], elements: usize) -> Option<SmsMatrix> {
         let chunks = elements.div_ceil(CHUNK);
         let data = key_copy(data).unwrap_or(data);
         let data = view::<i16>(data, ROWS * elements.div_ceil(LOCK) * LOCK * N)?;
@@ -186,31 +198,55 @@ impl SmsMatrix {
         let digits = view::<i8>(digits, elements * DIGITS * N)?;
         let mean_int = view::<i32>(mean_int, chunks * DIGITS * N)?;
         let mean_side = view::<zero::MeanSide>(mean_side, chunks * DIGITS)?;
-        let certified = match meta {
-            [0] => false,
-            [1] if elements == crate::RING_ELEMENTS => true,
+        let (certified, phase) = match meta {
+            [0] if phases.is_empty() => (false, None),
+            [1] if phases.is_empty() && elements == crate::RING_ELEMENTS => (true, None),
+            [2] if elements == crate::RING_ELEMENTS => (true, Some(view::<i16>(phases, chunks * DIGITS * N)?)),
             _ => return None,
         };
         use std::borrow::Cow::Borrowed;
-        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), certified })
+        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), phase, certified })
     }
 
-    /// The seven images [`SmsMatrix::from_images`] reads.
-    pub fn images(&self) -> [Vec<u8>; 7] {
+    /// The images [`SmsMatrix::from_images`] reads. The phase image retains the
+    /// original means and scales only the transformed digit rows after compensation.
+    pub fn images(&self, use_phase: bool) -> [Vec<u8>; 8] {
+        let use_phase = use_phase && self.certified;
+        let data = self.data.iter().enumerate().flat_map(|(i, &v)| {
+            if use_phase && i / LOCK % ROWS != 0 {
+                centered(-65536 * i64::from(v), P1).to_le_bytes()
+            } else {
+                v.to_le_bytes()
+            }
+        }).collect();
+        let phase = if use_phase {
+            self.mean_residues[..self.mean_residues.len() - N].iter()
+                .flat_map(|&v| phase_word(v).to_le_bytes()).collect()
+        } else {
+            Vec::new()
+        };
         [
-            self.data.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            data,
             self.mean_residues.iter().flat_map(|v| v.to_le_bytes()).collect(),
             self.mu.iter().flat_map(|v| v.to_le_bytes()).collect(),
-            vec![u8::from(self.certified)],
+            vec![if use_phase { 2 } else { u8::from(self.certified) }],
             self.digits.iter().map(|&v| v as u8).collect(),
             self.mean_int.iter().flat_map(|v| v.to_le_bytes()).collect(),
             self.mean_side.iter().flatten().flatten().flat_map(|v| v.to_le_bytes()).collect(),
+            phase,
         ]
     }
 
     #[inline]
     fn mean_residues(&self, c: usize, d: usize) -> &[i16] {
         &self.mean_residues[(c * DIGITS + d) * N..][..N]
+    }
+
+    #[inline]
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
+    #[inline]
+    fn phase_residues(&self, c: usize, d: usize) -> Option<&[i16]> {
+        self.phase.map(|p| &p[(c * DIGITS + d) * N..][..N])
     }
 }
 
@@ -349,7 +385,7 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
     });
     compensate_forward(&data, &mut mean_residues);
     use std::borrow::Cow::Owned;
-    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), certified }
+    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), phase: None, certified }
 }
 
 /// Correct only the prime-domain means and seed for the affine lookup.
@@ -915,7 +951,7 @@ unsafe fn chunk_row2(
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
     let [y0, y1] = y;
-    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1],
+    super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(),
         |h, s| *narrowed[h].get_unchecked(s),
         |_, j, vals, dst| {
             // The inverse has already loaded these eight slots. Other j use disjoint slots.

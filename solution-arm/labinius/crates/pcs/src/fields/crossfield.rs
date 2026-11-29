@@ -327,6 +327,11 @@ pub fn dot_lifted4_pre(eq: &LiftedEq, xs: [&[B128]; 4]) -> [F162; 4] {
     super::neon::dot_lifted4_pre(eq, xs)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub fn dot_lifted4_pre_eor3(eq: &LiftedEq, xs: [&[B128]; 4]) -> [F162; 4] {
+    super::neon::dot_lifted4_pre_eor3(eq, xs)
+}
+
 /// `pi0` in the sumcheck's layout: the bits of a `B128` are the low coefficients of an `F162`.
 fn poly_from_b128(pi0: &[B128], out: &mut super::sumcheck::Poly) {
     let n = pi0.len();

@@ -1413,6 +1413,84 @@ pub mod neon {
         }
     }
 
+
+    #[inline(always)]
+    unsafe fn slice_pf_add(src: *const u8, pf: *const u8, dst: *mut V, tmp: *mut V) {
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        for g in 0..16 {
+            let pp = pf.wrapping_add(128 * g);
+            core::arch::asm!(
+                "prfm pldl2strm, [{p}]",
+                "prfm pldl2strm, [{p}, #64]",
+                p = in(reg) pp,
+                options(nostack, preserves_flags, readonly)
+            );
+            let p = src.add(128 * g);
+            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+            for i in 0..4 {
+                let (x, y) = (a[i], a[i + 4]);
+                a[i] = vsliq_n_u8::<4>(x, y);
+                a[i + 4] = vsriq_n_u8::<4>(y, x);
+            }
+            for i in [0, 1, 4, 5] {
+                let (x, y) = (a[i], a[i + 2]);
+                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
+                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
+            }
+            for i in [0, 2, 4, 6] {
+                let (x, y) = (a[i], a[i + 1]);
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
+                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
+            }
+            for (i, &x) in a.iter().enumerate() {
+                *tmp.add(16 * i + g) = x;
+            }
+        }
+        for i in 0..8 {
+            let r: [V; 16] = core::array::from_fn(|g| *tmp.add(16 * i + g));
+            let p = t16(r);
+            for (k, &x) in p.iter().enumerate() {
+                *dst.add(8 * k + i) = x;
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn slice_add(src: *const u8, dst: *mut V, tmp: *mut V) {
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        for g in 0..16 {
+            let p = src.add(128 * g);
+            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+            for i in 0..4 {
+                let (x, y) = (a[i], a[i + 4]);
+                a[i] = vsliq_n_u8::<4>(x, y);
+                a[i + 4] = vsriq_n_u8::<4>(y, x);
+            }
+            for i in [0, 1, 4, 5] {
+                let (x, y) = (a[i], a[i + 2]);
+                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
+                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
+            }
+            for i in [0, 2, 4, 6] {
+                let (x, y) = (a[i], a[i + 1]);
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
+                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
+            }
+            for (i, &x) in a.iter().enumerate() {
+                *tmp.add(16 * i + g) = x;
+            }
+        }
+        for i in 0..8 {
+            let r: [V; 16] = core::array::from_fn(|g| *tmp.add(16 * i + g));
+            let p = t16(r);
+            for (k, &x) in p.iter().enumerate() {
+                *dst.add(8 * k + i) = x;
+            }
+        }
+    }
+
     /// The 128 words at `src` as 128 bit planes at `dst`: plane `q` lane `l` is bit `q` of word
     /// `l`. Groups of eight words first exchange the word index with the bit-in-byte index
     /// (nibble, pair and bit swaps), then a byte transpose per bit-in-byte index finishes.
@@ -2007,7 +2085,7 @@ pub mod neon {
     /// `128 block + 128 <= column_words`, and so for any block `claim` returns; `out` addresses
     /// 32 writable (possibly uninitialized) ring elements.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32>(
+    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32, const SLICE_ADD: bool>(
         words: *const u128,
         column_words: usize,
         groups: &[&Group],
@@ -2036,7 +2114,13 @@ pub mod neon {
                 for jl in 0..g.columns {
                     let dst = planes.add(GUARD + jl * STRIDE);
                     if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        if SLICE_ADD {
+                            slice_pf_add(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        } else {
+                            slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        }
+                    } else if SLICE_ADD {
+                        slice_add(src(g.first + jl, block), dst, tmp);
                     } else {
                         slice(src(g.first + jl, block), dst, tmp);
                     }
@@ -2151,7 +2235,7 @@ pub mod neon {
         block: usize, claim: &mut dyn FnMut() -> Option<usize>, ws: &mut Workspace,
         out: *mut RingElement,
     ) -> Option<usize> {
-        let (next, exact) = fold_block_width::<HI, 1>(words, column_words, groups, bias,
+        let (next, exact) = fold_block_width::<HI, 1, false>(words, column_words, groups, bias,
             &[], false, block, claim, ws, out);
         debug_assert!(exact);
         next
@@ -2182,14 +2266,42 @@ pub mod neon {
         let mut out: Vec<RingElement> = Vec::with_capacity(elements);
         let out_addr = out.as_mut_ptr() as usize;
         let words_addr = words.as_ptr() as usize;
-        let (groups, bias) = (&groups, &bias);
+        let fold_mode = std::env::var("LABINIUS_DIAG_FOLD").ok();
+        let (use_steal, use_sadd) = match fold_mode.as_deref() {
+            Some("steal") => (true, false),
+            Some("sadd") => (false, true),
+            Some("both") => (true, true),
+            _ => (false, false),
+        };
+        #[repr(align(64))]
+        struct AlignedCursor(std::sync::atomic::AtomicUsize);
+        let cursors: Vec<AlignedCursor> = (0..workers)
+            .map(|w| AlignedCursor(std::sync::atomic::AtomicUsize::new(w * blocks / workers)))
+            .collect();
+        let ends: Vec<usize> = (0..workers).map(|w| (w + 1) * blocks / workers).collect();
+        let (groups, bias, cursors, ends) = (&groups, &bias, &cursors, &ends);
         pool.run(workers, |w| {
+            use std::sync::atomic::Ordering;
             let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
-            // Each worker folds one contiguous run of blocks, so its table reads stay sequential.
             let mut n = w * blocks / workers;
-            let end = (w + 1) * blocks / workers;
-            let mut claim = || {
-                if n < end {
+            let end = ends[w];
+            let mut claim = || -> Option<usize> {
+                if use_steal {
+                    let b = cursors[w].0.fetch_add(1, Ordering::Relaxed);
+                    if b < end {
+                        return Some(b);
+                    }
+                    for step in 1..workers {
+                        let v = (w + step) % workers;
+                        if cursors[v].0.load(Ordering::Relaxed) < ends[v] {
+                            let b = cursors[v].0.fetch_add(1, Ordering::Relaxed);
+                            if b < ends[v] {
+                                return Some(b);
+                            }
+                        }
+                    }
+                    None
+                } else if n < end {
                     let b = n;
                     n += 1;
                     Some(b)
@@ -2204,16 +2316,23 @@ pub mod neon {
                     let w = words_addr as *const u128;
                     let out = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
                     block = if let Some(checkpoints) = checkpoints {
-                        let (next, ok) = fold_block_width::<5, 16>(w, column_words, groups, bias,
-                            checkpoints, bounded, b, &mut claim, &mut ws, out);
+                        let (next, ok) = if use_sadd {
+                            fold_block_width::<5, 16, true>(w, column_words, groups, bias,
+                                checkpoints, bounded, b, &mut claim, &mut ws, out)
+                        } else {
+                            fold_block_width::<5, 16, false>(w, column_words, groups, bias,
+                                checkpoints, bounded, b, &mut claim, &mut ws, out)
+                        };
                         if !ok {
-                            // The last group already claimed the next block. Preserve that claim.
-                            fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                            fold_block_width::<HI, 1, false>(w, column_words, groups, bias,
                                 &[], bounded, b, &mut || None, &mut ws, out);
                         }
                         next
+                    } else if use_sadd {
+                        fold_block_width::<HI, 1, true>(w, column_words, groups, bias,
+                            &[], bounded, b, &mut claim, &mut ws, out).0
                     } else {
-                        fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                        fold_block_width::<HI, 1, false>(w, column_words, groups, bias,
                             &[], bounded, b, &mut claim, &mut ws, out).0
                     };
                 }

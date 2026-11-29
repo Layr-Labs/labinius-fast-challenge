@@ -455,6 +455,62 @@ pub(super) fn dot_lifted4_pre(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
     }
 }
 
+
+#[inline(never)]
+#[target_feature(enable = "aes,sha3")]
+unsafe fn dot_lifted4_pre_eor3_inner(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
+    let pairs = eq.pairs.len();
+    debug_assert!(b.iter().all(|c| c.len() == 2 * pairs + usize::from(eq.tail.is_some())));
+    let mut acc = [[vdupq_n_u64(0); 5]; 4];
+    let mut ep = eq.pairs.as_ptr() as *const u64;
+    let mut ps: [*const u64; 4] = b.map(|c| c.as_ptr() as *const u64);
+    let mut i = 0;
+    while i + 2 <= pairs {
+        for c in 0..4 {
+            core::arch::asm!(
+                "prfm pldl2strm, [{p}, #256]",
+                p = in(reg) ps[c],
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        for _ in 0..2 {
+            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| vld1q_u64(ep.add(2 * k)));
+            ep = ep.add(10);
+            for c in 0..4 {
+                let bb = vld2q_u64(ps[c]);
+                ps[c] = ps[c].add(4);
+                let kb = [bb.0, bb.1, x2(bb.0, bb.1), bb.0, bb.1];
+                for k in 0..5 {
+                    acc[c][k] = veor3q_u64(acc[c][k], pmul_lo(ka[k], kb[k]), pmul_hi(ka[k], kb[k]));
+                }
+            }
+        }
+        i += 2;
+    }
+    if i < pairs {
+        let ka: [uint64x2_t; 5] = core::array::from_fn(|k| vld1q_u64(ep.add(2 * k)));
+        for c in 0..4 {
+            let bb = vld2q_u64(ps[c]);
+            let kb = [bb.0, bb.1, x2(bb.0, bb.1), bb.0, bb.1];
+            for k in 0..5 {
+                acc[c][k] = veor3q_u64(acc[c][k], pmul_lo(ka[k], kb[k]), pmul_hi(ka[k], kb[k]));
+            }
+        }
+    }
+    core::array::from_fn(|c| {
+        let a = acc[c];
+        let mut out = reduce(assemble([to_u128(a[0]), to_u128(a[1]), 0, to_u128(a[2]), to_u128(a[3]), to_u128(a[4])]));
+        if let Some(t) = eq.tail {
+            out += t * F162::from_b128(b[c][2 * pairs]);
+        }
+        out
+    })
+}
+
+pub(super) fn dot_lifted4_pre_eor3(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
+    unsafe { dot_lifted4_pre_eor3_inner(eq, b) }
+}
+
 pub(super) fn dot_lifted4(a: &[F162], b: [&[B128]; 4]) -> [F162; 4] {
     assert!(b.iter().all(|c| c.len() == a.len()));
     unsafe {
@@ -750,11 +806,27 @@ fn align64(p: *mut [uint8x16_t; 4]) -> *mut [uint8x16_t; 4] {
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(include_str!("partials_blocks.S"));
 #[cfg(target_os = "linux")]
+core::arch::global_asm!(include_str!("partials_blocks_r14.S"));
+#[cfg(target_os = "linux")]
 extern "C" {
     /// `partials_blocks.c`: for every block, the L2 prefetch two blocks ahead, the eight byte
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p10_add_keep(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p10_add_strm(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+}
+
+#[cfg(target_os = "linux")]
+fn diag_pb_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| match std::env::var("LABINIUS_DIAG_PB").ok().as_deref() {
+        Some("keep") => 1,
+        Some("strm") => 2,
+        _ => 0,
+    })
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -833,10 +905,14 @@ pub(super) fn partial_evals_sums(
             }
             #[cfg(target_os = "linux")]
             if count == PASS {
-                // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
-                // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                match diag_pb_mode() {
+                    1 => labinius_partials_blocks_p10_add_keep(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    2 => labinius_partials_blocks_p10_add_strm(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    _ => labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
@@ -1253,6 +1329,7 @@ mod tests {
             let want: [F162; 4] = core::array::from_fn(|c| dot_lifted(&eq, &cols[c]));
             assert_eq!(dot_lifted2_pre(&pre, &cols[0], &cols[1]), [want[0], want[1]], "k2 n={n}");
             assert_eq!(dot_lifted4_pre(&pre, [&cols[0], &cols[1], &cols[2], &cols[3]]), want, "k4 n={n}");
+            assert_eq!(dot_lifted4_pre_eor3(&pre, [&cols[0], &cols[1], &cols[2], &cols[3]]), want, "k4_eor3 n={n}");
         }
     }
 

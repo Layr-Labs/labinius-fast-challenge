@@ -89,7 +89,11 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
-        Self::with_prefix(words, r, PREFIX)
+        let req = std::env::var("LABINIUS_DIAG_PREFIX")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(PREFIX);
+        Self::with_prefix(words, r, req)
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {

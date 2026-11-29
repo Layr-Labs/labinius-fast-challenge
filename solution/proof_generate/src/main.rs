@@ -246,6 +246,19 @@ mod huge {
         }
     }
 
+    /// Fault this thread's initial 2 MB carving chunk early (idle time before commit).
+    pub fn warm_carve() {
+        let (_, end) = CARVE.get();
+        if end != 0 {
+            return;
+        }
+        let chunk = unsafe { fresh_chunk() };
+        if chunk != 0 {
+            unsafe { core::ptr::write_volatile(chunk as *mut u8, 0) };
+            CARVE.set((chunk, chunk + HUGE));
+        }
+    }
+
     /// A fresh (zero, untouched) 2 MB chunk: the next of the reserved range, or a mapping
     /// of its own once that is used up (or was never reserved); 0 on failure.
     unsafe fn fresh_chunk() -> usize {
@@ -1587,16 +1600,19 @@ impl Output {
         let mut commitment = vec![0u8; layout.commitment_bytes];
         let (addr, bytes) = (commitment.as_mut_ptr() as usize, commitment.len());
         let pages = bytes.div_ceil(POPULATE_CHUNK);
-        let job = labinius::par::pool().idle(2 + pages, move |i| match i {
+        let warm_workers = threads().saturating_sub(1);
+        let job = labinius::par::pool().idle(2 + pages + warm_workers, move |i| match i {
             0 => labinius::par::warm_topology(),
             1 => labinius::challenge::warm(),
-            // The buffer is not touched by anyone else before `write` or `commitment_buffer`
-            // quiesces this job; writing a zero where the fresh mapping already reads zero.
-            _ => unsafe {
+            i if i < 2 + pages => unsafe {
                 let at = (i - 2) * POPULATE_CHUNK;
                 core::ptr::write_volatile((addr + at) as *mut u8, 0);
                 core::ptr::write_volatile((addr + (at + POPULATE_CHUNK).min(bytes) - 1) as *mut u8, 0);
             },
+            _ => {
+                #[cfg(target_os = "linux")]
+                huge::warm_carve();
+            }
         });
         Output {
             state,
@@ -1632,16 +1648,19 @@ impl Output {
         // absorb a runner's absence (~0.3 ms). Then the switch's pages, the fold's buffers
         // (`labinius::fold::prewarm`, so that its allocations find faulted blocks), and the
         // key image's release.
-        let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
+        let job = labinius::par::pool().idle(2 + nf + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
                 for k in 1..=chunks {
                     worker_state.chunk(k);
                 }
+                return;
+            }
+            if i == 1 {
                 labinius::fold::prewarm(COLUMNS, workers);
                 return;
             }
-            let j = i - 1;
+            let j = i - 2;
             if let Some(&(addr, len)) = first.get(j) {
                 #[cfg(target_os = "linux")]
                 unsafe {

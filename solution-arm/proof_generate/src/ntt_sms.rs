@@ -533,7 +533,7 @@ macro_rules! narrow_saturated_row {
 /// Keep the slot loop inside the assembler so the callee saves occur once per sweep.
 #[cfg(target_feature = "sve")]
 #[inline(never)]
-unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
+unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
@@ -541,7 +541,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
     const XS: usize = N * 16;
     const KS: usize = N * ROWS * LOCK * 2;
     const _: () = assert!(ROWS == 5 && LOCK == 8);
-    debug_assert!(acc.len() == ROWS * 4 * N && (1..=SINK).contains(&groups));
+    debug_assert!(acc.len() == (if COMPACT { 4 * N } else { ROWS * 4 * N }) && (1..=SINK).contains(&groups));
     macro_rules! run {
         ([$($init:literal),* $(,)?], [$($post:expr),* $(,)?], [$($before:literal),*], [$($after:literal),*], $($extra:tt)*) => {
             core::arch::asm!(
@@ -625,13 +625,14 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
                 "stp q10, q11, [{a}, #32]",
                 ".endif",
                 $($post,)*
-                "add {a}, {a}, #320",
+                "add {a}, {a}, #{acc_stride}",
                 "add {z}, {z}, #16",
                 "add {k}, {k}, #80",
                 "subs {slots}, {slots}, #1",
                 "b.ne 2b",
                 $($after,)*
                 keep_base = const !REPLAY as usize,
+                acc_stride = const (if COMPACT { 64usize } else { 320usize }),
                 a = inout(reg) acc.as_mut_ptr() => _,
                 z = inout(reg) xs.as_ptr() => _,
                 k = inout(reg) keys => _,
@@ -731,7 +732,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
-    sink_sve::<FRESH, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
+    sink_sve::<FRESH, false, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
 }
 
 #[cfg(target_feature = "sve")]
@@ -741,7 +742,7 @@ unsafe fn sink_terminal<const FRESH: bool>(
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve::<FRESH, true, false>(xs, keys, acc, groups, compact) {
+    if sink_sve::<FRESH, true, false, false>(xs, keys, acc, groups, compact) {
         replay_terminal(xs, keys, acc, groups, compact);
     }
 }
@@ -754,7 +755,7 @@ unsafe fn replay_terminal(
     compact: *mut int16x8_t,
 ) {
     // The first pass has committed the base row. Replace only the four digit outputs.
-    sink_sve::<true, true, true>(xs, keys, acc, groups, compact);
+    sink_sve::<true, true, true, false>(xs, keys, acc, groups, compact);
 }
 
 #[cfg(not(target_feature = "sve"))]
@@ -1123,10 +1124,16 @@ unsafe fn guarded_tail_once(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &
     clipped
 }
 
+#[inline(always)]
+unsafe fn clear_fpsr_qc() {
+    core::arch::asm!("msr fpsr, xzr", options(nostack, nomem, preserves_flags));
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
     pass_tail_band_exact(sc, x, kern);
+    clear_fpsr_qc();
 }
 
 #[inline(never)]
@@ -1213,13 +1220,14 @@ unsafe fn sums2<const V: u8>(
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         for t in 0..2 {
             let count = groups * LOCK;
+            if V == 17 { clear_fpsr_qc(); }
             for i in 0..count {
                 // The input words [`PF_T`] transforms on: later in this sweep, or the start of
                 // the sweep that follows it (the other batch's, over the same elements for
                 // the first batch and over the next ones for the second). A counter profile
                 // on Neoverse-V2 had 30% of the table's lines arriving late (L2 refills in
                 // the index packing, 41% of its cycles stalled).
-                if i + PF_L1 < count {
+                if false && i + PF_L1 < count {
                     prefetch_words_l1(words[t], e, i + PF_L1);
                 }
                 let ahead = i + PF_T;
@@ -1263,6 +1271,142 @@ unsafe fn sums2<const V: u8>(
     let _ = (&mut accs, &mut ys, &mut devs);
 }
 
+
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn sink_terminal_compact(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t; 4 * N], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
+    let compact = narrowed.as_mut_ptr().cast();
+    if sink_sve::<true, true, false, true>(xs, keys, acc, groups, compact) {
+        replay_terminal_compact(xs, keys, acc, groups, compact);
+    }
+}
+
+#[cfg(target_feature = "sve")]
+#[cold]
+#[inline(never)]
+unsafe fn replay_terminal_compact(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t; 4 * N], groups: usize,
+    compact: *mut int16x8_t,
+) {
+    sink_sve::<true, true, true, true>(xs, keys, acc, groups, compact);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(never)]
+unsafe fn sink_terminal_compact(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t; 4 * N], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
+    let mut full = vec![vdupq_n_s64(0); ROWS * 4 * N];
+    for s in 0..N {
+        for q in 0..4 { full[idx(s, 0) + q] = acc[4 * s + q]; }
+    }
+    sink_terminal::<true>(xs, keys, &mut full, groups, narrowed);
+    for s in 0..N {
+        for q in 0..4 { acc[4 * s + q] = full[idx(s, 0) + q]; }
+    }
+}
+
+#[inline]
+unsafe fn seed_base_compact(acc: &mut [int64x2_t; 4 * N], seed: &[i64; N]) {
+    for (s, &v) in seed.iter().enumerate() {
+        acc[4 * s..][..4].fill(vdupq_n_s64(v));
+    }
+}
+
+#[inline(never)]
+unsafe fn narrow_base_compact(acc: &[int64x2_t; 4 * N], out: &mut [int16x8_t; N]) {
+    for (s, o) in out.iter_mut().enumerate() {
+        let at = 4 * s;
+        let lo = vcombine_s32(narrow_sum(*acc.get_unchecked(at)), narrow_sum(*acc.get_unchecked(at + 1)));
+        let hi = vcombine_s32(narrow_sum(*acc.get_unchecked(at + 2)), narrow_sum(*acc.get_unchecked(at + 3)));
+        *o = vcombine_s16(vmovn_s32(lo), vmovn_s32(hi));
+    }
+}
+
+const K_SWEEP: usize = 4;
+
+#[inline(never)]
+unsafe fn sums_k<const V: u8>(
+    words: &[&[(*const u8, usize); LANES]],
+    a: &SmsMatrix,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    accs: &mut [[int64x2_t; 4 * N]],
+    narrowed: &mut [NarrowedDigits],
+    ys: &mut [[int16x8_t; N]],
+    devs: &mut [[int32x4_t; DIGITS * 2 * N]],
+    dev16: &mut [[int16x8_t; DIGITS * N]],
+    worker: usize,
+    pair_mid: usize,
+) {
+    let k = words.len();
+    let kern = &kernels()[PB];
+    for sums in dev16[..k].iter_mut() {
+        sums.fill(vdupq_n_s16(0));
+    }
+    let mut e = 0usize;
+    while e < a.elements {
+        let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
+        let l = end - e;
+        let groups = l.div_ceil(LOCK);
+        let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
+        for t in 0..k {
+            let count = groups * LOCK;
+            if V == 17 { clear_fpsr_qc(); }
+            for i in 0..count {
+                if false && i + PF_L1 < count {
+                    prefetch_words_l1(words[t], e, i + PF_L1);
+                }
+                let ahead = i + PF_T;
+                if ahead < count {
+                    prefetch_words(words[t], e, ahead);
+                } else if t + 1 < k {
+                    prefetch_words(words[t + 1], e, ahead - count);
+                } else {
+                    prefetch_words(words[0], e + l, ahead - count);
+                }
+                let at = pass_words(words[t], a.elements, e, i);
+                indices_asm(&at, nib);
+                let x = &mut xs[i];
+                lut_pass2(nib, sc, kern);
+                tail::<V>(sc, x, kern);
+            }
+            sink_terminal_compact(xs, keys, &mut accs[t], groups, &mut narrowed[t]);
+        }
+        e = end;
+        let c = (end - 1) / CHUNK;
+        for t in 0..k {
+            let ctx = Repair { words: words[t], a, c };
+            let dv = devs[t].as_mut_ptr();
+            let dv16 = dev16[t].as_mut_ptr();
+            for d in (0..DIGITS).step_by(2) {
+                chunk_row2([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                    [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
+                    [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut ys[t], &mut xs[0]], &ctx);
+            }
+        }
+        if (c + 1) % FLUSH == 0 || end == a.elements {
+            for t in 0..k {
+                flush16(&mut devs[t], &mut dev16[t]);
+            }
+        }
+        if pair_mid > 0 && c == 19 {
+            if let Some(between) = BETWEEN.get() {
+                between(worker, pair_mid);
+            }
+        }
+    }
+    for t in 0..k {
+        narrow_base_compact(&accs[t], &mut ys[t]);
+        super::inverse_folded::<PB>(&mut ys[t]);
+    }
+}
+
 #[inline]
 fn crt(r: u32, t: i64) -> u64 {
     const INV: u64 = {
@@ -1286,23 +1430,17 @@ fn crt(r: u32, t: i64) -> u64 {
 #[repr(C)]
 struct Scratch {
     xs: [[int16x8_t; N]; SWEEP],
-    /// The transform scratch: the table front and levels 4-5 run here (L1-resident, reused for every
-    /// transform) and level 6 writes the sweep buffer out of place ([`pass_d_out`]).
     sc: [int16x8_t; N],
-    acc: [int64x2_t; ROWS * 4 * N],
-    dev: [int32x4_t; DIGITS * 2 * N],
-    acc2: [int64x2_t; ROWS * 4 * N],
-    narrowed: [NarrowedDigits; 2],
-    dev2: [int32x4_t; DIGITS * 2 * N],
-    /// The 16-bit deviation sums of the two batches between [`flush16`]s.
-    dev16: [[int16x8_t; DIGITS * N]; 2],
-    y2: [int16x8_t; N],
+    accs: [[int64x2_t; 4 * N]; K_SWEEP],
+    devs: [[int32x4_t; DIGITS * 2 * N]; K_SWEEP],
+    narrowed: [NarrowedDigits; K_SWEEP],
+    dev16: [[int16x8_t; DIGITS * N]; K_SWEEP],
+    ys: [[int16x8_t; N]; K_SWEEP],
     nib: [uint8x16_t; N / 4],
-    y: [int16x8_t; N],
     tail: [[i64; LANES]; N],
 }
 
-const ARENA: usize = 4 << 20;
+const ARENA: usize = 2 << 20;
 const _: () = assert!(core::mem::size_of::<Scratch>() <= ARENA, "the scratch fits the arena");
 
 struct Arena(*mut Scratch);
@@ -1388,7 +1526,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         pin_worker(first * workers / columns);
         let arena = Arena::new();
-        let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, nib, y, tail } = &mut *arena.0;
+        let Scratch { xs, sc, accs, devs, narrowed, dev16, ys, nib, tail } = &mut *arena.0;
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -1405,23 +1543,20 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
         let batches = count.div_ceil(LANES);
         let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
         for b in 0..batches {
-            // pairs of batches share one key sweep; the second one's results wait in `*2`
-            if b % 2 == 0 {
-                dev.fill(vdupq_n_s32(0));
-                seed_base(acc, &base_seed);
-                if b + 1 < batches {
-                    dev2.fill(vdupq_n_s32(0));
-                    seed_base(acc2, &base_seed);
-                    let (w0, w1) = (batch_words(b), batch_words(b + 1));
-                    let [d16a, d16b] = dev16;
-                    sums2::<V>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
-                } else {
-                    sums::<V>(&batch_words(b), a, nib, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
+            let slot = b % K_SWEEP;
+            if slot == 0 {
+                let take = (batches - b).min(K_SWEEP);
+                for t in 0..take {
+                    devs[t].fill(vdupq_n_s32(0));
+                    seed_base_compact(&mut accs[t], &base_seed);
                 }
-            } else {
-                core::mem::swap(dev, dev2);
-                core::mem::swap(y, y2);
+                let ws: [[(*const u8, usize); LANES]; K_SWEEP] = core::array::from_fn(|t| batch_words(b + t.min(take - 1)));
+                let wrefs: [&[(*const u8, usize); LANES]; K_SWEEP] = core::array::from_fn(|t| &ws[t]);
+                let pair_mid = if hook && take >= 4 { b / 2 + 1 } else { 0 };
+                sums_k::<V>(&wrefs[..take], a, nib, xs, sc, accs, narrowed, ys, devs, dev16, first * workers / columns, pair_mid);
             }
+            let dev = &devs[slot];
+            let y = &ys[slot];
             let target = &mut *targets[b];
             // The base row's centered residues (`|x| <= (p - 1) / 2`, [`super::inverse`]) to
             // `[0, p)` lane-wise, eight columns per vector: `+ p` where negative, as `rem_euclid`.
@@ -1471,7 +1606,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     slot[4] = (v >> 32) as u8;
                 }
             }
-            if b % 2 == 1 && hook {
+            if hook && (b % 4 == 3 || (b % 2 == 1 && b + 2 >= batches)) {
                 if let Some(between) = BETWEEN.get() {
                     between(first * workers / columns, (b + 1) / 2);
                 }

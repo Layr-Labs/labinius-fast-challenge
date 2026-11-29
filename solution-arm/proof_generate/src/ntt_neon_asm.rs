@@ -39873,8 +39873,6 @@ pub unsafe fn pass_tail_band_exact(x: &[int16x8_t; N], y: &mut [int16x8_t; N], k
 pub unsafe fn pass_tail_guarded(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
     let status: u64;
     core::arch::asm!(
-        "mrs x11, fpsr",
-        "msr fpsr, xzr",
         "ldr q15, [{kc}, #0]",
         "bl 20f",
         "add {x}, {x}, #432",
@@ -41350,14 +41348,12 @@ pub unsafe fn pass_tail_guarded(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern
         "ret",
         "9:",
         "mrs {status}, fpsr",
-        "msr fpsr, x11",
         x = inout(reg) x.as_ptr() => _,
         y = inout(reg) y.as_mut_ptr() => _,
         c = inout(reg) kern.c.as_ptr() => _,
         t = inout(reg) kern.t6.as_ptr() => _,
         kc = in(reg) kern.kc_band.as_ptr(),
         out("x30") _,
-        out("x11") _,
         status = lateout(reg) status,
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         options(nostack)

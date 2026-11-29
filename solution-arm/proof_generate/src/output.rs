@@ -126,6 +126,8 @@ impl Drop for Mapped {
 const CHUNK: usize = 2 << 20;
 
 struct State {
+    /// The commitment buffer's pages are faulted in: the commit may write it.
+    buffer_ready: std::sync::atomic::AtomicBool,
     path: String,
     layout: Layout,
     map: OnceLock<Option<Mapped>>,
@@ -180,7 +182,7 @@ impl Output {
     pub fn start(path: &str, q: u128) -> Self {
         let layout = Layout::instance(q);
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        let state = Arc::new(State { path: path.to_owned(), layout, map: OnceLock::new(), claimed });
+        let state = Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(false), path: path.to_owned(), layout, map: OnceLock::new(), claimed });
         let mut commitment = vec![0u8; layout.commitment];
         let addr = commitment.as_mut_ptr() as usize;
         let bytes = commitment.len();
@@ -192,16 +194,25 @@ impl Output {
             // record also built the challenge tables and faulted the whole proof mapping here,
             // and the commit could not start until 2.5 to 3.4 ms after `main`; both now happen
             // between the commit threads' batch pairs ([`Output::between`]).
+            // The commitment buffer first: the commit waits only for it, and the proof file is
+            // created and mapped while the commit runs.
             let state = worker.upgrade();
-            if let Some(state) = &state { let _ = state.mapped(); }
             for offset in (0..bytes).step_by(4096) {
                 unsafe { core::ptr::write_volatile((addr + offset) as *mut u8, 0); }
+            }
+            if let Some(state) = &state {
+                state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+                let _ = state.mapped();
             }
         });
         Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
     }
+    /// Waits until the commitment buffer is faulted in; the proof file may still be in the works.
     pub fn wait_setup(&self) {
-        self.finish_setup();
+        while !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
+            if self.setup.lock().unwrap().as_ref().map_or(true, |t| t.is_finished()) { break; }
+            std::hint::spin_loop();
+        }
     }
     fn finish_setup(&self) {
         if let Some(thread) = self.setup.lock().unwrap().take() {
@@ -209,7 +220,7 @@ impl Output {
         }
     }
     pub fn commitment_buffer(&self) -> Vec<u8> {
-        self.finish_setup();
+        self.wait_setup();
         self.commitment.lock().unwrap().take().expect("commitment buffer used once")
     }
     /// Called before transcript absorb, while the caller is about to run alone. Avoid file
@@ -375,7 +386,7 @@ mod tests {
         let map = OnceLock::new();
         if force_write { assert!(map.set(None).is_ok()); }
         Output {
-            state: Arc::new(State { path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
+            state: Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(true), path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
             setup: Mutex::new(None),
             populate: OnceLock::new(),
             commitment: Mutex::new(None),

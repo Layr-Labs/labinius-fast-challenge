@@ -568,23 +568,88 @@ unsafe fn wide_sink_rows<const RED: bool, const FIRST: bool>(kp: *const u32, acc
 impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
     #[inline(always)]
     unsafe fn rows_inline(&self, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+        if LOCK == 8 {
+            const _: () = assert!(PREFETCH_SLOTS == 4 && STREAMS == 7 && LOCK == 8);
+            if r0 >= r1 {
+                return;
+            }
+            let j0 = 27 * blk + r0;
+            let cnt = r1 - r0;
+            let w_lo = w0.add(32 * r0 + 4 * 27 * 32);
+            let w_hi = w0.add(32 * r0 + 12 * 27 * 32);
+            let k = self.k.add(j0 * STREAMS * LOCK);
+            let k2 = k.add(N * STREAMS * LOCK);
+            let a = self.acc.add(j0 * STREAMS * 16);
+            if RED && FIRST {
+                let b = self.b.add(j0 * DIGITS);
+                core::arch::asm!(
+                    sms_wide16!(reduce_first),
+                    w_lo = inout(reg) w_lo => _,
+                    w_hi = inout(reg) w_hi => _,
+                    a = inout(reg) a => _,
+                    k = inout(reg) k => _,
+                    k2 = inout(reg) k2 => _,
+                    b = inout(reg) b => _,
+                    cnt = inout(reg) cnt => _,
+                    f = in(reg) FOLD.0.as_ptr(),
+                    out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                    out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                    out("zmm28") _, out("zmm30") _, out("zmm31") _,
+                    options(nostack)
+                );
+            } else if FIRST {
+                let b = self.b.add(j0 * DIGITS);
+                core::arch::asm!(
+                    sms_wide16!(plain_first),
+                    w_lo = inout(reg) w_lo => _,
+                    w_hi = inout(reg) w_hi => _,
+                    a = inout(reg) a => _,
+                    k = inout(reg) k => _,
+                    k2 = inout(reg) k2 => _,
+                    b = inout(reg) b => _,
+                    cnt = inout(reg) cnt => _,
+                    out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                    out("zmm24") _, out("zmm25") _, out("zmm26") _,
+                    out("zmm30") _, out("zmm31") _,
+                    options(nostack)
+                );
+            } else if RED {
+                core::arch::asm!(
+                    sms_wide16!(reduce),
+                    w_lo = inout(reg) w_lo => _,
+                    w_hi = inout(reg) w_hi => _,
+                    a = inout(reg) a => _,
+                    k = inout(reg) k => _,
+                    k2 = inout(reg) k2 => _,
+                    cnt = inout(reg) cnt => _,
+                    f = in(reg) FOLD.0.as_ptr(),
+                    out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                    out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                    out("zmm28") _, out("zmm30") _, out("zmm31") _,
+                    options(nostack)
+                );
+            } else {
+                core::arch::asm!(
+                    sms_wide16!(plain),
+                    w_lo = inout(reg) w_lo => _,
+                    w_hi = inout(reg) w_hi => _,
+                    a = inout(reg) a => _,
+                    k = inout(reg) k => _,
+                    k2 = inout(reg) k2 => _,
+                    cnt = inout(reg) cnt => _,
+                    out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                    out("zmm24") _, out("zmm25") _, out("zmm26") _,
+                    out("zmm30") _, out("zmm31") _,
+                    options(nostack)
+                );
+            }
+            return;
+        }
         for i in r0..r1 {
             let j = 27 * blk + i;
             let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
             let k = self.k.add(j * STREAMS * LOCK);
             let a = self.acc.add(j * STREAMS * 16);
-            if PREFETCH_SLOTS > 0 {
-                let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
-                let p2 = p.wrapping_add(N * STREAMS * LOCK * 4);
-                _mm_prefetch::<_MM_HINT_T1>(p);
-                _mm_prefetch::<_MM_HINT_T1>(p2);
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(192));
-            }
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
                     core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
@@ -593,21 +658,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
             }
-            macro_rules! call_first {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
-                        b = in(reg) self.b.add(j * DIGITS),
-                        $($xn = in(zmm_reg) x[$xi],)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            if LOCK == 8 {
-                if RED && FIRST { call_first!(sms_wide16, reduce_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if FIRST { call_first!(sms_wide16, plain_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if RED { call!(sms_wide16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else { call!(sms_wide16, plain, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-            } else if LOCK == 16 {
+            if LOCK == 16 {
                 call!(sms_slot16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK,
                     x8 = 8 % LOCK, x9 = 9 % LOCK, x10 = 10 % LOCK, x11 = 11 % LOCK, x12 = 12 % LOCK, x13 = 13 % LOCK, x14 = 14 % LOCK, x15 = 15 % LOCK)
             } else {
@@ -615,6 +666,60 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                 else { call!(sms_slot4, plain, x0 = 0, x1 = 1, x2 = 2, x3 = 3) }
             }
         }
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+    let pend = pendp as *mut Batch32;
+    let p0 = (*pend.add(0)).v.as_mut_ptr() as *mut __m512i;
+    let p1 = (*pend.add(1)).v.as_mut_ptr() as *mut __m512i;
+    let p2 = (*pend.add(2)).v.as_mut_ptr() as *mut __m512i;
+    let fold_w = _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i);
+    let fold_xor = _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i);
+    let perm = _mm512_loadu_si512(PAIR_INTERLEAVE_PERM.as_ptr() as *const __m512i);
+    for i in r0..r1 {
+        let j = 27 * blk + i;
+        let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
+        let k = kp.add(j * STREAMS * LOCK);
+        let a = accp.add(j * STREAMS * 16);
+        if PREFETCH_SLOTS > 0 {
+            let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
+            let pk2 = p.wrapping_add(N * STREAMS * LOCK * 4);
+            _mm_prefetch::<_MM_HINT_T1>(p);
+            _mm_prefetch::<_MM_HINT_T1>(pk2);
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(pk2.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
+            _mm_prefetch::<_MM_HINT_T1>(pk2.wrapping_add(128));
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
+            _mm_prefetch::<_MM_HINT_T1>(pk2.wrapping_add(192));
+        }
+        let (s0, s1, s2, s3, s4, s5, s6): (__m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i);
+        core::arch::asm!(
+            concat!(sms_wide16!(mac_drain), "/* {w} {k2} */"),
+            w = in(reg) w0.add(32*i + 10368),
+            a = in(reg) a,
+            k = in(reg) k,
+            k2 = in(reg) k.add(N * STREAMS * LOCK),
+            x0 = in(zmm_reg) x[0], x1 = in(zmm_reg) x[1], x2 = in(zmm_reg) x[2], x3 = in(zmm_reg) x[3],
+            x4 = in(zmm_reg) x[4], x5 = in(zmm_reg) x[5], x6 = in(zmm_reg) x[6], x7 = in(zmm_reg) x[7],
+            out("zmm20") s0, out("zmm21") s1, out("zmm22") s2, out("zmm23") s3,
+            out("zmm24") s4, out("zmm25") s5, out("zmm26") s6,
+            out("zmm29") _, out("zmm30") _, options(nostack, preserves_flags)
+        );
+        let f0 = _mm512_madd_epi16(_mm512_xor_si512(s0, fold_xor), fold_w);
+        _mm512_store_si512(a as *mut __m512i, f0);
+        let f1 = _mm512_madd_epi16(_mm512_xor_si512(s1, fold_xor), fold_w);
+        let f2 = _mm512_madd_epi16(_mm512_xor_si512(s2, fold_xor), fold_w);
+        _mm512_store_si512(p0.add(j), _mm512_permutexvar_epi16(perm, _mm512_packs_epi32(red_folded(f1), red_folded(f2))));
+        let f3 = _mm512_madd_epi16(_mm512_xor_si512(s3, fold_xor), fold_w);
+        let f4 = _mm512_madd_epi16(_mm512_xor_si512(s4, fold_xor), fold_w);
+        _mm512_store_si512(p1.add(j), _mm512_permutexvar_epi16(perm, _mm512_packs_epi32(red_folded(f3), red_folded(f4))));
+        let f5 = _mm512_madd_epi16(_mm512_xor_si512(s5, fold_xor), fold_w);
+        let f6 = _mm512_madd_epi16(_mm512_xor_si512(s6, fold_xor), fold_w);
+        _mm512_store_si512(p2.add(j), _mm512_permutexvar_epi16(perm, _mm512_packs_epi32(red_folded(f5), red_folded(f6))));
     }
 }
 
@@ -864,10 +969,11 @@ impl SmsWorker {
     fn new() -> Self {
         SmsWorker {
             acc: zeroed_slice(1),
-            pend: zeroed_slice(1),
+            pend: zeroed_slice(3),
             total: zeroed_slice(1),
-            idx: zeroed_slice(16),
-            w: zeroed_slice(6 * 16),
+            idx: zeroed_slice(19),
+            // Six padded tail blocks of 16 batches (`r3pair_blk_vecs`): 6 x (16 x 27 + 5) vectors.
+            w: zeroed_slice(6 * 16 + 2),
         }
     }
 }
@@ -921,48 +1027,59 @@ enum RowsMode {
 }
 
 /// The group's two rows per column: the base stream canonical in `[0, 9721)` (NTT domain) and the
-/// tail modulo TAIL_MODULUS (coefficients); all accumulator planes are cleared.
+/// tail modulo TAIL_MODULUS (coefficients); `total` planes are cleared (`acc` stream 0 is always
+/// overwritten by `fill_stream` at the start of the next `group` call).
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn write_rows(acc: &mut SAcc, total: &mut Total, keys: &SmsKeys, gc: usize, dst: *mut [u32; N], mode: RowsMode, corr: i32) {
     debug_assert!((0..P as i32).contains(&corr));
+    debug_assert!(keys.mu.len() >= N);
     let zero = _mm512_setzero_si512();
     let corr = _mm512_set1_epi32(corr);
     let mask = _mm512_set1_epi32(TAIL_MODULUS as i32);
     let q = _mm512_set1_epi32(P as i32);
-    let pa = acc.v.as_mut_ptr() as *mut __m512i;
+    let pa = acc.v.as_ptr() as *const __m512i;
+    let mu_ptr = keys.mu.as_ptr();
+    let add_prev = mode == RowsMode::Second || mode == RowsMode::Middle;
+    let add_mu = !(mode == RowsMode::First || mode == RowsMode::Middle);
+    let mut r0_buf = core::mem::MaybeUninit::<[__m512i; 16]>::uninit();
+    let mut rt_buf = core::mem::MaybeUninit::<[__m512i; 16]>::uninit();
+    let r0p = r0_buf.as_mut_ptr() as *mut __m512i;
+    let rtp = rt_buf.as_mut_ptr() as *mut __m512i;
     let mut j0 = 0;
     while j0 < N {
         let n = 16.min(N - j0);
-        let mut r0 = [zero; 16];
-        let mut rt = [zero; 16];
         for s in 0..n {
             let j = j0 + s;
             let v0 = _mm512_load_si512(pa.add(STREAMS * j));
-            _mm512_store_si512(pa.add(STREAMS * j), zero);
             let r = _mm512_add_epi32(canon_red16::<P>(v0), corr);
-            r0[s] = _mm512_mask_sub_epi32(r, _mm512_cmp_epi32_mask(r, q, _MM_CMPINT_NLT), r, q);
-            let p=total.t[j].as_mut_ptr().cast::<__m512i>();
-            let h=total.hi[j].as_mut_ptr().cast::<__m512i>();
-            let low=_mm512_load_si512(p);
-            let high=reduce_hi55(_mm512_load_si512(h));
-            _mm512_store_si512(p,zero);_mm512_store_si512(h,zero);
-            let mu=if mode==RowsMode::First||mode==RowsMode::Middle{0}else{keys.mu[j] as i32};
-            let value=_mm512_add_epi32(_mm512_or_si512(low,_mm512_slli_epi32::<16>(high)),_mm512_set1_epi32(mu));
-            rt[s]=_mm512_mask_sub_epi32(value,_mm512_cmp_epi32_mask(value,mask,_MM_CMPINT_NLT),value,mask);
+            r0p.add(s).write(_mm512_mask_sub_epi32(r, _mm512_cmp_epi32_mask(r, q, _MM_CMPINT_NLT), r, q));
+            let p = total.t[j].as_mut_ptr().cast::<__m512i>();
+            let h = total.hi[j].as_mut_ptr().cast::<__m512i>();
+            let low = _mm512_load_si512(p);
+            let high = reduce_hi55(_mm512_load_si512(h));
+            _mm512_store_si512(p, zero);
+            _mm512_store_si512(h, zero);
+            let mu = if add_mu { *mu_ptr.add(j) as i32 } else { 0 };
+            let value = _mm512_add_epi32(_mm512_or_si512(low, _mm512_slli_epi32::<16>(high)), _mm512_set1_epi32(mu));
+            rtp.add(s).write(_mm512_mask_sub_epi32(value, _mm512_cmp_epi32_mask(value, mask, _MM_CMPINT_NLT), value, mask));
         }
-        let c0 = transpose16x16_u32(&r0);
-        let ct = transpose16x16_u32(&rt);
+        if n < 16 {
+            for s in n..16 {
+                r0p.add(s).write(zero);
+                rtp.add(s).write(zero);
+            }
+        }
+        let c0 = transpose16x16_u32(&*r0_buf.as_ptr());
+        let ct = transpose16x16_u32(&*rt_buf.as_ptr());
         let m = if n == 16 { 0xFFFF } else { (1u16 << n) - 1 };
         for c in 0..gc {
             let (db, dt) = ((dst.add(2 * c) as *mut i32).add(j0), (dst.add(2 * c + 1) as *mut i32).add(j0));
             let (mut b, mut t) = (c0[c], ct[c]);
-            if mode == RowsMode::Second || mode == RowsMode::Middle {
+            if add_prev {
                 b = _mm512_add_epi32(b, _mm512_maskz_loadu_epi32(m, db));
                 b = _mm512_mask_sub_epi32(b, _mm512_cmp_epi32_mask(b, q, _MM_CMPINT_NLT), b, q);
                 t = _mm512_add_epi32(t, _mm512_maskz_loadu_epi32(m, dt));
-            }
-            if mode == RowsMode::Second || mode == RowsMode::Middle {
-                t = _mm512_mask_sub_epi32(t,_mm512_cmp_epu32_mask(t,mask,_MM_CMPINT_NLT),t,mask);
+                t = _mm512_mask_sub_epi32(t, _mm512_cmp_epu32_mask(t, mask, _MM_CMPINT_NLT), t, mask);
             }
             _mm512_mask_storeu_epi32(db, m, b);
             _mm512_mask_storeu_epi32(dt, m, t);
@@ -1131,13 +1248,22 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let mut sk = Sink::<false> { k, acc, b: bias };
             for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
         } else if step==16 {
-            let f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize) = match (fold_now, first) {
-                (true, true) => wide_sink_rows::<true, true>,
-                (false, true) => wide_sink_rows::<false, true>,
-                (true, false) => wide_sink_rows::<true, false>,
-                (false, false) => wide_sink_rows::<false, false>,
+            // A chunk's last step drains its MAC sums straight into the three packed rows of
+            // its digit pairs (dadon f6db96fd), instead of storing the streams and finishing them.
+            let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
+            let drain_step = !first && mode != 3 && (local_chk % CHUNK_PAIRS == 0 || local_chk == hl);
+            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize), *const i32) = if drain_step {
+                (wide_sink_rows_drain, ws.pend.as_mut_ptr() as *const i32)
+            } else {
+                let ff = match (fold_now, first) {
+                    (true, true) => wide_sink_rows::<true, true>,
+                    (false, true) => wide_sink_rows::<false, true>,
+                    (true, false) => wide_sink_rows::<true, false>,
+                    (false, false) => wide_sink_rows::<false, false>,
+                };
+                (ff, bias)
             };
-            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: b_arg, f }, &mut source);
         } else if first && fold_now {
             vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
         } else if first {
@@ -1152,12 +1278,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let (e, cph) = (b + step, chunks_per_half(np));
         let (eh, local) = ((e - 1) / hl, e - (e - 1) / hl * hl);
         if (local % CHUNK_PAIRS == 0 || local == hl) && mode != 3 {
+            let drained = step == 16 && !first;
             let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
             for d in (0..CHUNKED-1).step_by(2) {
-                let pd = &mut ws.pend[0];
+                let pd = if drained { &mut ws.pend[d / 2] } else { &mut ws.pend[0] };
                 for blk in 0..4 {
-                    finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + d, 2 + d, pd, blk);
+                    if !drained {
+                        finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + d, 2 + d, pd, blk);
+                    }
                     gen_small::intt_sms_scaled_blk_9721(pd, blk);
                 }
                 if d < 4 {

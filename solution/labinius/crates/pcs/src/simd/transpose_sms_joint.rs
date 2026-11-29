@@ -37,6 +37,17 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_rows_into(
     slice_b128_cols16_sms_body::<true>(cols, out);
 }
 
+/// Compact variant emitting paired rows `27..81` directly into `out.r12` (`[[u8; 32]; 54]`)
+/// using 256-bit YMM pairing, halving store/reload traffic for the 6-bit pair indices.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_body_compact(cols, out);
+}
+
 #[inline(always)]
 unsafe fn slice_b128_cols16_sms_body<const R3: bool>(
     cols: &[*const crate::fields::scalar::B128; 16],
@@ -266,6 +277,159 @@ unsafe fn uv_b128_to_sms_rows<const R3: bool>(u: *const u64, v: *const u64, out:
     uv_sms_step::<3, 0, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
     uv_sms_step::<3, 8, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
     uv_sms_step::<3, 16, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+}
+#[inline(always)]
+unsafe fn slice_b128_cols16_sms_body_compact(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+) {
+    let mut work: MaybeUninit<SmsWork> = MaybeUninit::uninit();
+    let wk = work.as_mut_ptr();
+    let u = core::ptr::addr_of_mut!((*wk).u).cast::<u64>();
+    let v = core::ptr::addr_of_mut!((*wk).v).cast::<u64>();
+    let mut g: MaybeUninit<[[__m512i; 16]; 2]> = MaybeUninit::uninit();
+    let gp = g.as_mut_ptr() as *mut [__m512i; 16];
+    for h in 0..2 {
+        let mut r: [__m512i; 16] = core::array::from_fn(|row| {
+            let lane = 16 * h + ROW_LANE[row];
+            _mm512_loadu_si512(cols[lane >> 1].add(4 * (lane & 1)) as *const __m512i)
+        });
+        macro_rules! stage {
+            ($lo:ident, $hi:ident) => {{
+                let n: [__m512i; 16] = core::array::from_fn(|j| {
+                    let (x, y) = (r[j / 2], r[j / 2 + 8]);
+                    if j % 2 == 0 { $lo(x, y) } else { $hi(x, y) }
+                });
+                r = n;
+            }};
+        }
+        stage!(_mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
+        stage!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
+        stage!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
+        stage!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
+        gp.add(h).write(r);
+    }
+    let g = g.assume_init_ref();
+    let ident = _mm512_set1_epi64(GF_IDENT);
+    let qt = _mm512_load_si512(BYTE_TR.0.as_ptr() as *const __m512i);
+    let iu = _mm512_load_si512(LANE_IU.0.as_ptr() as *const __m512i);
+    let iv = _mm512_load_si512(LANE_IV.0.as_ptr() as *const __m512i);
+    for b in 0..16 {
+        let tu = _mm512_permutex2var_epi64(g[0][b], iu, g[1][b]);
+        let tv = _mm512_permutex2var_epi64(g[0][b], iv, g[1][b]);
+        let mu = _mm512_permutexvar_epi8(qt, _mm512_gf2p8affine_epi64_epi8::<0>(ident, tu));
+        let mv = _mm512_permutexvar_epi8(qt, _mm512_gf2p8affine_epi64_epi8::<0>(ident, tv));
+        _mm512_store_si512(u.add(8 * b) as *mut __m512i, mu);
+        _mm512_store_si512(v.add(8 * b) as *mut __m512i, mv);
+    }
+    let zero = _mm512_setzero_si512();
+    let perm_even = _mm512_load_si512(SMS_JOINT_PERM_EVEN.0.as_ptr().cast());
+    let perm_odd = _mm512_load_si512(SMS_JOINT_PERM_ODD.0.as_ptr().cast());
+    let dup0 = _mm512_load_si512(SMS_JOINT_DUP0.0.as_ptr().cast());
+    let dup1 = _mm512_load_si512(SMS_JOINT_DUP1.0.as_ptr().cast());
+    let tag_or = _mm512_set1_epi16(0x8000u16 as i16);
+    let matrix = _mm512_set1_epi64(0x0104104080020820u64 as i64);
+    uv_sms_step_compact::<0, 0>(u, v, out, zero, ident, perm_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<0, 8>(u, v, out, zero, ident, perm_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<0, 16>(u, v, out, zero, ident, perm_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<1, 0>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<1, 8>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<1, 16>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<2, 0>(u, v, out, zero, ident, perm_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<2, 8>(u, v, out, zero, ident, perm_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<2, 16>(u, v, out, zero, ident, perm_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<3, 0>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<3, 8>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact::<3, 16>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
+}
+
+#[inline(always)]
+unsafe fn uv_sms_step_compact<const T: usize, const BASE: usize>(
+    u: *const u64,
+    v: *const u64,
+    out: &mut SmsR3PairIndex32,
+    zero: __m512i,
+    ident: __m512i,
+    perm: __m512i,
+    dup0: __m512i,
+    dup1: __m512i,
+    tag_or: __m512i,
+    matrix: __m512i,
+) {
+    macro_rules! load {
+        ($j:literal) => {{
+            if $j == 6 && BASE != 0 { zero } else {
+                let k = (T + $j) % 4;
+                let p = (if k < 2 { u } else { v }).add(BASE + 20 * $j + (T + $j) / 4).cast::<i64>();
+                if $j == 6 {
+                    let mask: __mmask8 = if T < 2 { 0x7f } else { 0x3f };
+                    _mm512_maskz_loadu_epi64(mask, p)
+                } else {
+                    _mm512_loadu_si512(p.cast())
+                }
+            }
+        }};
+    }
+    let (a0, a1, a2, a3, a4, a5, a6) = (load!(0), load!(1), load!(2), load!(3), load!(4), load!(5), load!(6));
+    let (a, b, c, d) = if T % 2 == 0 {
+        (_mm512_mask_blend_epi32(0xaaaa, a0, a1), _mm512_mask_blend_epi32(0xaaaa, a2, a3), _mm512_mask_blend_epi32(0xaaaa, a4, a5), _mm512_mask_blend_epi32(0xaaaa, a6, zero))
+    } else {
+        (_mm512_mask_blend_epi32(0xaaaa, a1, a0), _mm512_mask_blend_epi32(0xaaaa, a3, a2), _mm512_mask_blend_epi32(0xaaaa, a5, a4), _mm512_mask_blend_epi32(0xaaaa, zero, a6))
+    };
+    let l01 = _mm512_unpacklo_epi64(a, b);
+    let h01 = _mm512_unpackhi_epi64(a, b);
+    let l23 = _mm512_unpacklo_epi64(c, d);
+    let h23 = _mm512_unpackhi_epi64(c, d);
+    let s0 = _mm512_shuffle_i64x2::<0x44>(l01, l23);
+    let s1 = _mm512_shuffle_i64x2::<0xee>(l01, l23);
+    let s2 = _mm512_shuffle_i64x2::<0x44>(h01, h23);
+    let s3 = _mm512_shuffle_i64x2::<0xee>(h01, h23);
+    let r0 = _mm512_shuffle_i64x2::<0x88>(s0, s2);
+    let r1 = _mm512_shuffle_i64x2::<0xdd>(s0, s2);
+    let r2 = _mm512_shuffle_i64x2::<0x88>(s1, s3);
+    let r3 = _mm512_shuffle_i64x2::<0xdd>(s1, s3);
+    macro_rules! emit {
+        ($r:expr, $h:literal) => {{
+            let i = 4 * (BASE + $h) + T;
+            if i < 81 {
+                let n = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, $r));
+                macro_rules! store_one {
+                    ($row:expr, $high:literal) => {{
+                        let row = $row;
+                        if row < 81 {
+                            if row < 27 {
+                                let dup = if $high { dup1 } else { dup0 };
+                                let tagged = _mm512_or_si512(_mm512_permutexvar_epi8(dup, n), tag_or);
+                                _mm512_store_si512(out.r0[row].as_mut_ptr().cast(), _mm512_gf2p8affine_epi64_epi8::<0>(tagged, matrix));
+                            } else {
+                                let cur = if $high { _mm512_extracti64x4_epi64::<1>(n) } else { _mm512_castsi512_si256(n) };
+                                let partner = if row < 54 { row + 27 } else { row - 27 };
+                                if EMIT_ORDER[partner] < EMIT_ORDER[row] {
+                                    let other = _mm256_load_si256(out.r12[partner - 27].as_ptr().cast());
+                                    let (lo, a, b) = if row < 54 { (row - 27, cur, other) } else { (partner - 27, other, cur) };
+                                    let mask = _mm256_set1_epi8(0x15);
+                                    let swap = _mm256_set1_epi64x(0x0201080420108040u64 as i64);
+                                    let q = _mm256_ternarylogic_epi64::<0xe4>(a, b, mask);
+                                    let w = _mm256_ternarylogic_epi64::<0xe4>(b, a, mask);
+                                    let p = _mm256_gf2p8affine_epi64_epi8::<0>(w, swap);
+                                    _mm256_store_si256(out.r12[lo].as_mut_ptr().cast(), p);
+                                    _mm256_store_si256(out.r12[lo + 27].as_mut_ptr().cast(), q);
+                                } else {
+                                    _mm256_store_si256(out.r12[row - 27].as_mut_ptr().cast(), cur);
+                                }
+                            }
+                        }
+                    }};
+                }
+                store_one!(i, false);
+                store_one!(i + 4, true);
+            }
+        }};
+    }
+    emit!(r0, 0);
+    emit!(r1, 2);
+    emit!(r2, 4);
+    emit!(r3, 6);
 }
 #[cfg(test)]mod sms_joint_constructor_guards{use super::*;
  #[repr(C,align(64))]struct Guard{pre:[u64;8],value:SmsBinaryIndex32,post:[u64;8]}

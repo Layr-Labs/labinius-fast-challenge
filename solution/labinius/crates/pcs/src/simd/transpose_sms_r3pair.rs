@@ -1,6 +1,7 @@
 #[repr(C, align(64))]
 pub(crate) struct SmsR3PairIndex32 {
-    pub(crate) rows: [[u16; 32]; 81],
+    pub(crate) r0: [[u16; 32]; 27],
+    pub(crate) r12: [[u8; 32]; 54],
 }
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
@@ -8,12 +9,9 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
     cols: &[*const crate::fields::scalar::B128; 16],
     out: &mut SmsR3PairIndex32,
 ) {
-    // The row pairing is applied by the row emitter itself (one load of the earlier
-    // partner per pair) instead of a separate pass over rows 27..81.
-    slice_b128_cols16_sms_r3pair_rows_into(
-        cols,
-        &mut *(out as *mut SmsR3PairIndex32 as *mut SmsBinaryIndex32),
-    );
+    // Emit rows 0..27 as 16-bit byte-split indices and paired rows 27..81 as compact 8-bit
+    // 6-bit indices (256-bit YMM pairing), shrinking SmsR3PairIndex32 from 5184 B to 3456 B.
+    slice_b128_cols16_sms_r3pair_compact_into(cols, out);
 }
 #[cfg(test)]
 mod r3pair_index_guard {
@@ -40,8 +38,8 @@ mod r3pair_index_guard {
                     }
                 }
                 let ptrs = core::array::from_fn(|i| columns[i].as_ptr());
-                let mut want = SmsR3PairIndex32 { rows: [[0x5a5a; 32]; 81] };
-                slice_b128_cols16_sms_into(&ptrs, &mut *(&mut want as *mut SmsR3PairIndex32 as *mut SmsBinaryIndex32));
+                let mut want = SmsBinaryIndex32 { rows: [[0x5a5a; 32]; 81] };
+                slice_b128_cols16_sms_into(&ptrs, &mut want);
                 let mask = _mm512_set1_epi16(0x15);
                 let swap = _mm512_set1_epi64(0x0201080420108040);
                 for i in 0..27 {
@@ -52,9 +50,14 @@ mod r3pair_index_guard {
                     _mm512_store_si512(want.rows[i + 27].as_mut_ptr().cast(), _mm512_gf2p8affine_epi64_epi8::<0>(v, swap));
                     _mm512_store_si512(want.rows[i + 54].as_mut_ptr().cast(), q);
                 }
-                let mut got = SmsR3PairIndex32 { rows: [[0xa5a5; 32]; 81] };
+                let mut got = SmsR3PairIndex32 { r0: [[0xa5a5; 32]; 27], r12: [[0xa5; 32]; 54] };
                 slice_b128_cols16_r3pair_into(&ptrs, &mut got);
-                assert!(got.rows == want.rows, "fixture={fixture}");
+                assert!(got.r0 == want.rows[..27], "fixture={fixture} r0");
+                for r in 0..54 {
+                    for lane in 0..32 {
+                        assert_eq!(got.r12[r][lane] as u16, want.rows[27 + r][lane], "fixture={fixture} r={r} lane={lane}");
+                    }
+                }
             }
         }
     }

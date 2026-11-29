@@ -161,7 +161,7 @@ macro_rules! tail27_scaled {
             bfly!(0, 9, 18, 28),
             level4_mem!(plain 6, 15, 24, 384, 960, 1536, 28 $(, $rot)?),
             bfly!(3, 12, 21, 29),
-            level4_mem!(lut 1, 10, 19, 64, 640, 1216, 29 $(, $rot)?),
+            level4_mem!(bar 1, 10, 19, 64, 640, 1216, 29 $(, $rot)?),
             bfly!(6, 15, 24, 28),
             level4_mem!(plain 4, 13, 22, 256, 832, 1408, 28 $(, $rot)?),
             bfly!(1, 10, 19, 29),
@@ -316,9 +316,7 @@ bfly!(0,9,18,28),
 "vmovdqa64 zmm1, [{i}+64]\n",
 "vmovdqa64 zmm10, [{i}+640]\n",
 "vmovdqa64 zmm19, [{i}+1216]\n",
-"vpsrlw zmm30, zmm1, 11\n",
-"vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
-"vpaddw zmm1, zmm1, zmm30\n",
+bar_a0!(1),
 
 
 "vpsubw zmm28, zmm10, zmm19\n",
@@ -330,9 +328,7 @@ bfly!(1,10,19,28),
 "vmovdqa64 zmm2, [{i}+128]\n",
 "vmovdqa64 zmm11, [{i}+704]\n",
 "vmovdqa64 zmm20, [{i}+1280]\n",
-"vpsrlw zmm30, zmm2, 11\n",
-"vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
-"vpaddw zmm2, zmm2, zmm30\n",
+bar_a0!(2),
 
 
 "vpsubw zmm28, zmm11, zmm20\n",
@@ -517,6 +513,29 @@ unsafe fn tail27_sms_band0_leaf(
         options(nostack)
     );
 }
+// Band 4's first level has the twiddle pair (-1, 1). With b1 = -a1 the rotation input is
+// b1 - a2 = -(a1 + a2), so u = mont(-(a1 + a2), omega) = mont(a1 + a2, -omega): the same
+// Montgomery low product (t * -omega' = -t * omega' mod 2^16) and the same high product
+// (t * -omega = -t * omega as integers), hence the same word, without negating a1 first. The
+// three outputs are then the butterfly's with b1 = -a1 substituted: every stored word is
+// unchanged. `[{c}+576]` / `[{c}+640]` hold -omega and its Montgomery low factor.
+macro_rules! band4_fold {
+    ($a0:literal, $a1:literal, $a2:literal) => {
+        concat!(
+            "vpaddw zmm28, zmm", $a1, ", zmm", $a2, "\n",
+            "vpmullw zmm30, zmm28, [{c}+640]\n",
+            "vpmulhw zmm28, zmm28, [{c}+576]\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+            "vpsubw zmm30, zmm", $a2, ", zmm", $a1, "\n",
+            "vpsubw zmm", $a2, ", zmm", $a0, ", zmm", $a2, "\n",
+            "vpaddw zmm", $a2, ", zmm", $a2, ", zmm28\n",
+            "vpaddw zmm", $a1, ", zmm", $a0, ", zmm", $a1, "\n",
+            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm28\n",
+            "vpaddw zmm", $a0, ", zmm", $a0, ", zmm30\n",
+        )
+    };
+}
 macro_rules! tail27_sms_band4 {
     () => {
         concat!(
@@ -533,117 +552,41 @@ macro_rules! tail27_sms_band4 {
 "vmovdqa64 zmm0, [{i}+0]\n",
 "vmovdqa64 zmm9, [{i}+576]\n",
 "vmovdqa64 zmm18, [{i}+1152]\n",
-
-
-$zi, "vpsubw zmm9, ", $z, ", zmm9\n",
-"vpsubw zmm28, zmm9, zmm18\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(0,9,18,28),
+band4_fold!(0,9,18),
 "vmovdqa64 zmm1, [{i}+64]\n",
 "vmovdqa64 zmm10, [{i}+640]\n",
 "vmovdqa64 zmm19, [{i}+1216]\n",
-"vpsrlw zmm30, zmm1, 11\n",
-"vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
-"vpaddw zmm1, zmm1, zmm30\n",
-
-
-$zi, "vpsubw zmm10, ", $z, ", zmm10\n",
-"vpsubw zmm28, zmm10, zmm19\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(1,10,19,28),
+bar_a0!(1),
+band4_fold!(1,10,19),
 "vmovdqa64 zmm2, [{i}+128]\n",
 "vmovdqa64 zmm11, [{i}+704]\n",
 "vmovdqa64 zmm20, [{i}+1280]\n",
-"vpsrlw zmm30, zmm2, 11\n",
-"vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
-"vpaddw zmm2, zmm2, zmm30\n",
-
-
-$zi, "vpsubw zmm11, ", $z, ", zmm11\n",
-"vpsubw zmm28, zmm11, zmm20\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(2,11,20,28),
+bar_a0!(2),
+band4_fold!(2,11,20),
 "vmovdqa64 zmm3, [{i}+192]\n",
 "vmovdqa64 zmm12, [{i}+768]\n",
 "vmovdqa64 zmm21, [{i}+1344]\n",
-
-
-$zi, "vpsubw zmm12, ", $z, ", zmm12\n",
-"vpsubw zmm28, zmm12, zmm21\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(3,12,21,28),
+band4_fold!(3,12,21),
 "vmovdqa64 zmm4, [{i}+256]\n",
 "vmovdqa64 zmm13, [{i}+832]\n",
 "vmovdqa64 zmm22, [{i}+1408]\n",
-
-
-$zi, "vpsubw zmm13, ", $z, ", zmm13\n",
-"vpsubw zmm28, zmm13, zmm22\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(4,13,22,28),
+band4_fold!(4,13,22),
 "vmovdqa64 zmm5, [{i}+320]\n",
 "vmovdqa64 zmm14, [{i}+896]\n",
 "vmovdqa64 zmm23, [{i}+1472]\n",
-
-
-$zi, "vpsubw zmm14, ", $z, ", zmm14\n",
-"vpsubw zmm28, zmm14, zmm23\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(5,14,23,28),
+band4_fold!(5,14,23),
 "vmovdqa64 zmm6, [{i}+384]\n",
 "vmovdqa64 zmm15, [{i}+960]\n",
 "vmovdqa64 zmm24, [{i}+1536]\n",
-
-
-$zi, "vpsubw zmm15, ", $z, ", zmm15\n",
-"vpsubw zmm28, zmm15, zmm24\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(6,15,24,28),
+band4_fold!(6,15,24),
 "vmovdqa64 zmm7, [{i}+448]\n",
 "vmovdqa64 zmm16, [{i}+1024]\n",
 "vmovdqa64 zmm25, [{i}+1600]\n",
-
-
-$zi, "vpsubw zmm16, ", $z, ", zmm16\n",
-"vpsubw zmm28, zmm16, zmm25\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(7,16,25,28),
+band4_fold!(7,16,25),
 "vmovdqa64 zmm8, [{i}+512]\n",
 "vmovdqa64 zmm17, [{i}+1088]\n",
 "vmovdqa64 zmm26, [{i}+1664]\n",
-
-
-$zi, "vpsubw zmm17, ", $z, ", zmm17\n",
-"vpsubw zmm28, zmm17, zmm26\n",
-"vpmullw zmm30, zmm28, ", $rot, "\n",
-"vpmulhw zmm28, zmm28, [{c}+64]\n",
-"vpmulhw zmm30, zmm30, zmm27\n",
-"vpsubw zmm28, zmm28, zmm30\n",
-bfly!(8,17,26,28),
+band4_fold!(8,17,26),
             "vpsrlw zmm28, zmm9, 11\n",
             "vpermw zmm28, zmm28, zmmword ptr [{c}+512]\n",
             "vpaddw zmm9, zmm9, zmm28\n",

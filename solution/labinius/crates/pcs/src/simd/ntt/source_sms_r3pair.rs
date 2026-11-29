@@ -625,6 +625,26 @@ mod r3pair_tail_interval_proof {
                     regs.insert(ops[0].to_string(), [(0, 0); 32]);
                 }
                 "vpmulhrsw" => {
+                    // Fused two-multiply Barrett: vpmulhrsw t, a, [c+192]; vpmullw t, t, zmm27;
+                    // vpsubw a, a, t. Exact over the lane's whole interval.
+                    if ops[2] == "[{c}+192]" && i + 2 < lines.len() && lines[i + 1] == format!("vpmullw {0}, {0}, zmm27", ops[0]) && lines[i + 2] == format!("vpsubw {0}, {0}, {1}", ops[1], ops[0]) {
+                        let bv = mem(ops[2]).unwrap();
+                        let av = regs[ops[1]];
+                        let r: V = core::array::from_fn(|l| {
+                            let (mut lo, mut hi) = (i64::MAX, i64::MIN);
+                            for v in av[l].0..=av[l].1 {
+                                assert!((-32768..32768).contains(&v));
+                                let r = barrett(v, bv[l].0, 9721);
+                                lo = lo.min(r);
+                                hi = hi.max(r);
+                            }
+                            (lo, hi)
+                        });
+                        for &(x, y) in &r { worst = worst.max(x.abs()).max(y.abs()); }
+                        regs.insert(ops[1].to_string(), r);
+                        i += 3;
+                        continue;
+                    }
                     let (a, b) = (src(&regs, ops[1]), src(&regs, ops[2]));
                     let r: V = core::array::from_fn(|l| {
                         let c = [a[l].0 * b[l].0, a[l].0 * b[l].1, a[l].1 * b[l].0, a[l].1 * b[l].1];

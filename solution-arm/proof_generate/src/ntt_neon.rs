@@ -2410,3 +2410,12 @@ mod indices_asm_tests {
 
 #[path = "ntt_neon_weighted.rs"]
 mod weighted;
+
+#[path = "ntt_neon_weighted_bare.rs"]
+mod weighted_bare;
+#[path = "ntt_sms_bare.rs"]
+pub mod sms_bare;
+#[path = "ntt_sms_group.rs"]
+pub mod sms_group;
+#[path = "ntt_sms_predicate.rs"]
+pub mod sms_predicate;

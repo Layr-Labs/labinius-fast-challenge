@@ -2178,8 +2178,109 @@ fn yield_to_everything_else() {
     unsafe { sched_setscheduler(0, SCHED_IDLE, &SchedParam { priority: 0 }) };
 }
 
+/// Diagnostic: the kernel's memory event counters (`/proc/vmstat`, one read of a small procfs file)
+/// at the start of `main`, so that the end-of-run report can show what this run cost the kernel:
+/// page faults, transparent huge page allocations and fallbacks, compaction stalls and direct
+/// reclaim. An unreadable file gives an empty report and changes nothing else.
+fn vm_read() -> String {
+    std::fs::read_to_string("/proc/vmstat").unwrap_or_default()
+}
+
+/// Diagnostic: at the start of `main`, before any other thread exists, the core clock relative to
+/// the TSC (TSC ticks for a dependent chain of 2^17 adds: more ticks = a slower core clock), and the
+/// cost of first-touch faults on fresh anonymous memory (512 pages of 4 KB without huge pages, and
+/// 2 huge pages of 2 MB). Reported as the `labinius-probe2` line; about half a millisecond per run.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn clock_probe() -> String {
+    let t0 = unsafe { core::arch::x86_64::_rdtsc() };
+    let mut x = 1u64;
+    for i in 0..(1u64 << 17) {
+        x = core::hint::black_box(x.wrapping_add(i));
+    }
+    let ticks = unsafe { core::arch::x86_64::_rdtsc() } - t0;
+    let touch = |len: usize, huge: bool, step: usize| -> u64 {
+        const ALIGN: usize = 2 << 20;
+        unsafe {
+            let raw = sys::mmap(
+                core::ptr::null_mut(),
+                len + ALIGN,
+                sys::PROT_READ | sys::PROT_WRITE,
+                sys::MAP_PRIVATE | sys::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            if raw as isize == -1 {
+                return 0;
+            }
+            let start = (raw as usize + ALIGN - 1) & !(ALIGN - 1);
+            sys::madvise(start as *mut _, len, if huge { sys::MADV_HUGEPAGE } else { 15 });
+            let t = std::time::Instant::now();
+            let mut off = 0;
+            while off < len {
+                core::ptr::write_volatile((start + off) as *mut u8, 1);
+                off += step;
+            }
+            let ns = t.elapsed().as_nanos() as u64;
+            sys::munmap(raw, len + ALIGN);
+            ns / (len / step) as u64
+        }
+    };
+    let ns4k = touch(2 << 20, false, 4096);
+    let ns2m = touch(4 << 20, true, 2 << 20);
+    format!("labinius-probe2 adds_ticks={} touch4k_ns={} touch2m_ns={} chk={}\n", ticks, ns4k, ns2m, x & 1)
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+fn clock_probe() -> String {
+    String::new()
+}
+
+/// The `labinius-vm` report line: a few memory gauges at the start of `main` (`s_`), the change
+/// of each event counter over the run (`d_`), and four `/proc/meminfo` fields at the end (`e_`, kB).
+fn vm_report(start: &str) -> String {
+    const GAUGES: [&str; 5] = ["nr_free_pages", "nr_file_pages", "nr_dirty", "nr_writeback", "nr_anon_transparent_hugepages"];
+    const EVENTS: [&str; 14] = [
+        "pgfault", "pgmajfault", "thp_fault_alloc", "thp_fault_fallback", "thp_fault_fallback_charge", "compact_stall",
+        "compact_fail", "compact_success", "allocstall_normal", "allocstall_movable", "pgscan_direct", "pgsteal_direct",
+        "pgscan_kswapd", "thp_split_pmd",
+    ];
+    let end = vm_read();
+    let parse = |s: &str| -> std::collections::HashMap<String, u64> {
+        s.lines()
+            .filter_map(|l| {
+                let mut it = l.split_whitespace();
+                Some((it.next()?.to_string(), it.next()?.parse().ok()?))
+            })
+            .collect()
+    };
+    let (a, b) = (parse(start), parse(&end));
+    let mut out = String::from("labinius-vm");
+    for k in GAUGES.iter() {
+        if let Some(v) = a.get(*k) {
+            out += &format!(" s_{}={}", k, v);
+        }
+    }
+    for k in EVENTS.iter() {
+        if let (Some(x), Some(y)) = (a.get(*k), b.get(*k)) {
+            out += &format!(" d_{}={}", k, y.saturating_sub(*x));
+        }
+    }
+    let mem = std::fs::read_to_string("/proc/meminfo").unwrap_or_default();
+    for l in mem.lines() {
+        for k in ["MemFree:", "MemAvailable:", "Cached:", "AnonHugePages:"].iter() {
+            if let Some(r) = l.strip_prefix(*k) {
+                out += &format!(" e_{}={}", k.trim_end_matches(':'), r.trim().trim_end_matches(" kB"));
+            }
+        }
+    }
+    out.push('\n');
+    out
+}
+
 fn main() {
     let main_ns = monotonic_ns();
+    let vm_start = vm_read();
+    let clock_line = clock_probe();
     #[cfg(target_os = "linux")]
     huge::reserve();
     #[cfg(target_os = "linux")]
@@ -2207,12 +2308,14 @@ fn main() {
     output.write(proof);
     let write_time = output_clock.elapsed() - prove_return;
     let report = format!(
-        "{}labinius-output prove_return_us={} write_us={}\nlabinius-clock main_ns={} exit_ns={}\n",
+        "{}labinius-output prove_return_us={} write_us={}\nlabinius-clock main_ns={} exit_ns={}\n{}{}",
         PROFILE.get().map_or("", |p| p.as_str()),
         prove_return.as_micros(),
         write_time.as_micros(),
         main_ns,
-        monotonic_ns()
+        monotonic_ns(),
+        vm_report(&vm_start),
+        clock_line
     );
     {
         use std::io::Write;

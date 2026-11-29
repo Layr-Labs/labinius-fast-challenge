@@ -426,7 +426,7 @@ const _: () = assert!(STREAMS == 7 && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 4;
+const PREFETCH_SLOTS: usize = 2;
 
 // Quarter-scaled witnesses and reciprocal public keys preserve every product.
 // The64-pair window retains the baseline's statistical accumulation strategy;
@@ -576,14 +576,14 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             if PREFETCH_SLOTS > 0 {
                 let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
                 let p2 = p.wrapping_add(N * STREAMS * LOCK * 4);
-                _mm_prefetch::<_MM_HINT_T1>(p);
-                _mm_prefetch::<_MM_HINT_T1>(p2);
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
-                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(192));
+                _mm_prefetch::<_MM_HINT_T0>(p);
+                _mm_prefetch::<_MM_HINT_T0>(p2);
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(192));
+                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(192));
             }
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
@@ -866,7 +866,7 @@ impl SmsWorker {
             acc: zeroed_slice(1),
             pend: zeroed_slice(1),
             total: zeroed_slice(1),
-            idx: zeroed_slice(16),
+            idx: zeroed_slice(19),
             w: zeroed_slice(6 * 16),
         }
     }
@@ -1394,7 +1394,10 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let next = AtomicUsize::new(0);
     // Per pair: the unit its last pair claim left for the other sibling.
     let pending: Vec<std::sync::Mutex<Option<usize>>> = (0..pairs).map(|_| std::sync::Mutex::new(None)).collect();
+    #[repr(C, align(128))]
+    struct Stamp(std::sync::atomic::AtomicU64);
     let done: Vec<Progress> = (0..2 * pairs).map(|_| Progress(AtomicUsize::new(0))).collect();
+    let stamps: Vec<Stamp> = (0..2 * pairs).map(|_| Stamp(std::sync::atomic::AtomicU64::new(0))).collect();
     let coupled: Vec<AtomicBool> = (0..pairs).map(|_| AtomicBool::new(true)).collect();
     let diag = sms_diag();
     let sys0 = if diag { Some(sys_snapshot()) } else { None };
@@ -1426,6 +1429,11 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
         let pair = worker / 2;
         let mine = &done[worker].0;
         let other = &done[worker ^ 1].0;
+        let my_stamp = &stamps[worker].0;
+        let peer_stamp = &stamps[worker ^ 1].0;
+        let mut prev_tsc: u64 = 0;
+        let mut tq_avg: u64 = 0;
+        let mut cooldown: u32 = 0;
         let coupled = &coupled[pair];
         let mut ws: Option<SmsWorker> = None;
         let mut ran = 0u32;
@@ -1496,10 +1504,55 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 }
                 let d = base + (b_done - from);
                 mine.store(d, Ordering::Release);
+                if waitpkg && coupled.load(Ordering::Relaxed) {
+                    let now = unsafe { core::arch::x86_64::_rdtsc() };
+                    my_stamp.store(now, Ordering::Relaxed);
+                    if (worker & 1) == 1 {
+                        if prev_tsc != 0 {
+                            let dt = now.wrapping_sub(prev_tsc);
+                            if dt > 20_000 && dt < 2_000_000 {
+                                let q = dt >> 2;
+                                tq_avg = if tq_avg == 0 { q } else { (tq_avg * 7 + q) >> 3 };
+                                if cooldown > 0 {
+                                    cooldown -= 1;
+                                } else if tq_avg > 10_000 {
+                                    let ps = peer_stamp.load(Ordering::Relaxed);
+                                    if ps != 0 {
+                                        let phase = now.wrapping_sub(ps) % tq_avg;
+                                        let half = tq_avg >> 1;
+                                        let band = tq_avg >> 3;
+                                        if phase < half.saturating_sub(band) || phase > half + band {
+                                            let wait = if phase < half { half - phase } else { tq_avg + half - phase };
+                                            let cap = wait.min(tq_avg);
+                                            let dl = now.wrapping_add(cap);
+                                            unsafe {
+                                                core::arch::asm!(
+                                                    ".byte 0xf3, 0x0f, 0xae, 0xf0",
+                                                    in("rax") peer_stamp as *const std::sync::atomic::AtomicU64 as *const u8,
+                                                    options(nostack, preserves_flags)
+                                                );
+                                                core::arch::asm!(
+                                                    ".byte 0xf2, 0x0f, 0xae, 0xf1",
+                                                    in("ecx") 1u32,
+                                                    in("eax") dl as u32,
+                                                    in("edx") (dl >> 32) as u32,
+                                                    options(nostack)
+                                                );
+                                            }
+                                            cooldown = 3;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        prev_tsc = now;
+                    }
+                }
                 if !coupled.load(Ordering::Relaxed) {
                     return;
                 }
-                if other.load(Ordering::Acquire) + PAIR_LEAD >= d {
+                let o = other.load(Ordering::Acquire);
+                if o + PAIR_LEAD >= d || o + 8 * PAIR_LEAD < d {
                     return;
                 }
                 // The partner's progress is on a line of its own: with WAITPKG this thread

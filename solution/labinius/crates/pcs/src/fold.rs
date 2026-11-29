@@ -1451,13 +1451,17 @@ mod bitsliced {
             touch(v.as_mut_ptr() as *mut u8, cap * 2);
             terms.push(v);
         }
-        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(2 * workers);
+        let teams = (workers / 2).max(1);
+        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(teams + workers);
+        for _ in 0..teams {
+            let mut v: Vec<__m512i> = Vec::with_capacity(GUARD + COL_GROUP * STRIDE);
+            touch(v.as_mut_ptr() as *mut u8, (GUARD + COL_GROUP * STRIDE) * 64);
+            vectors.push(v);
+        }
         for _ in 0..workers {
-            for n in [GUARD + COL_GROUP * STRIDE, 2 * PAIRS * BITS] {
-                let mut v: Vec<__m512i> = Vec::with_capacity(n);
-                touch(v.as_mut_ptr() as *mut u8, n * 64);
-                vectors.push(v);
-            }
+            let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
+            touch(v.as_mut_ptr() as *mut u8, (2 * PAIRS * BITS) * 64);
+            vectors.push(v);
         }
         drop(terms);
         drop(vectors);
@@ -1786,7 +1790,7 @@ mod bitsliced {
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
             for i in 0..16 {
-                _mm_prefetch::<{ _MM_HINT_T1 }>((next as *const i8).add(1024 * t + 64 * i));
+                _mm_prefetch::<{ _MM_HINT_T0 }>((next as *const i8).add(1024 * t + 64 * i));
             }
             transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
         }
@@ -2566,6 +2570,34 @@ mod bitsliced {
         }
     }
 
+    #[allow(unused_unsafe)]
+    fn fold_has_waitpkg() -> bool {
+        static W: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *W.get_or_init(|| {
+            let max = unsafe { core::arch::x86_64::__cpuid(0) }.eax;
+            max >= 7 && unsafe { core::arch::x86_64::__cpuid_count(7, 0) }.ecx & (1 << 5) != 0
+        })
+    }
+
+    #[inline]
+    unsafe fn fold_umwait_u64(state: &std::sync::atomic::AtomicU64, cur: u64) -> u64 {
+        let line = state as *const std::sync::atomic::AtomicU64 as *const u8;
+        core::arch::asm!(".byte 0xf3, 0x0f, 0xae, 0xf0", in("rax") line, options(nostack, preserves_flags));
+        let x = state.load(std::sync::atomic::Ordering::Acquire);
+        if x != cur {
+            return x;
+        }
+        let deadline = core::arch::x86_64::_rdtsc().wrapping_add(48_000);
+        core::arch::asm!(
+            ".byte 0xf2, 0x0f, 0xae, 0xf1",
+            in("ecx") 0u32,
+            in("eax") deadline as u32,
+            in("edx") (deadline >> 32) as u32,
+            options(nostack)
+        );
+        state.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     /// How long a team member waits for its sibling's half before leaving the team: a half
     /// takes tens of microseconds at the scored host's clock, so this is a lost CPU, not a
     /// slow half.
@@ -2665,17 +2697,23 @@ mod bitsliced {
                     }
                     // The sibling runs the open phase's other half (or fetches the first task):
                     // wait for the state to change, or leave a sibling that has lost its CPU.
+                    let waitpkg = fold_has_waitpkg();
                     let mut spins = 0u32;
                     let mut since: Option<std::time::Instant> = None;
                     loop {
-                        core::hint::spin_loop();
-                        let x = state.load(Acquire);
+                        let x = if waitpkg && spins >= 2 {
+                            fold_umwait_u64(state, s)
+                        } else {
+                            core::hint::spin_loop();
+                            state.load(Acquire)
+                        };
                         if x != s {
                             s = x;
                             break;
                         }
                         spins += 1;
-                        if spins % 64 == 0 {
+                        let check = if waitpkg { spins >= 16 && spins % 8 == 0 } else { spins % 512 == 0 };
+                        if check {
                             let start = *since.get_or_insert_with(std::time::Instant::now);
                             if start.elapsed() > TEAM_WAIT {
                                 return (ran, true);

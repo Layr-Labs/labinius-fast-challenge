@@ -3,12 +3,41 @@
 //! (`21:`) read `forward_diagonal_fixed` hoisted once into `v14` across all 24 calls.
 use super::*;
 
+#[inline(always)]
+pub unsafe fn read_fpsr() -> u64 {
+    let v: u64;
+    core::arch::asm!("mrs {v}, fpsr", v = out(reg) v, options(nomem, nostack, preserves_flags));
+    v
+}
+
+#[inline(always)]
+pub unsafe fn write_fpsr(v: u64) {
+    core::arch::asm!("msr fpsr, {v}", v = in(reg) v, options(nomem, nostack, preserves_flags));
+}
+
+#[inline(always)]
+pub unsafe fn clear_fpsr_qc() {
+    core::arch::asm!("msr fpsr, xzr", options(nomem, nostack, preserves_flags));
+}
+
 #[inline(never)]
 pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
+    pass_tail_guarded_diagonal_mode::<true>(x, y, kern)
+}
+
+#[inline(never)]
+pub unsafe fn pass_tail_guarded_diagonal_fast(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
+    pass_tail_guarded_diagonal_mode::<false>(x, y, kern)
+}
+
+#[inline(always)]
+unsafe fn pass_tail_guarded_diagonal_mode<const SAVE_FPSR: bool>(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
     let status: u64;
     core::arch::asm!(
+        ".if {save_fpsr}",
         "mrs x11, fpsr",
         "msr fpsr, xzr",
+        ".endif",
         "ldr q14, [{t}]",
         "ldr q15, [{kc}, #0]",
         "bl 20f",
@@ -1413,7 +1442,10 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
         "ret",
         "9:",
         "mrs {status}, fpsr",
+        ".if {save_fpsr}",
         "msr fpsr, x11",
+        ".endif",
+        save_fpsr = const SAVE_FPSR as usize,
         x = inout(reg) x.as_ptr() => _,
         y = inout(reg) y.as_mut_ptr() => _,
         c = inout(reg) kern.forward_diagonal.as_ptr() => _,

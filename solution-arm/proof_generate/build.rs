@@ -26,8 +26,10 @@ fn main() {
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
     let [data, means, mu, meta, digits, mean_int, mean_side, phases] = sms_images();
+    let data_csm = permute_csm(&data, RING_ELEMENTS);
     for (name, bytes) in [
         ("sms-data.bin", data),
+        ("sms-data-csm.bin", data_csm),
         ("sms-means.bin", means),
         ("sms-mu.bin", mu),
         ("sms-meta.bin", meta),
@@ -38,6 +40,34 @@ fn main() {
     ] {
         std::fs::write(dir.join(name), bytes).expect("write an SMS image");
     }
+}
+
+fn permute_csm(data: &[u8], elements: usize) -> Vec<u8> {
+    if data.is_empty() {
+        return Vec::new();
+    }
+    const N: usize = 648;
+    const ROWS: usize = 5;
+    const LOCK: usize = 8;
+    const CHUNK: usize = 104;
+    const ENTRY_BYTES: usize = ROWS * LOCK * 2;
+    assert_eq!(data.len(), elements.div_ceil(LOCK) * N * ENTRY_BYTES);
+    let mut out = vec![0u8; data.len()];
+    let mut e = 0usize;
+    while e < elements {
+        let end = ((e / CHUNK + 1) * CHUNK).min(elements);
+        let groups = (end - e).div_ceil(LOCK);
+        let base_off = (e / LOCK) * N * ENTRY_BYTES;
+        for s in 0..N {
+            for g in 0..groups {
+                let src = base_off + (g * N + s) * ENTRY_BYTES;
+                let dst = base_off + (s * groups + g) * ENTRY_BYTES;
+                out[dst..dst + ENTRY_BYTES].copy_from_slice(&data[src..src + ENTRY_BYTES]);
+            }
+        }
+        e = end;
+    }
+    out
 }
 
 #[cfg(target_arch = "aarch64")]

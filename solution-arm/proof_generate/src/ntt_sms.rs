@@ -577,7 +577,7 @@ macro_rules! narrow_saturated_all {
 /// When `COMPACT` is true, `acc` stores only the base row (64-byte stride per slot).
 #[cfg(target_feature = "sve")]
 #[inline(never)]
-unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool>(
+unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool, const CSM: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
@@ -598,6 +598,74 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 ".endif",
                 $( $init, )*
                 "mov {zp}, {z}",
+                ".if {csm}",
+                "mov {n}, {groups}",
+                "3:",
+                "ldp q0, q1, [{k}]",
+                "ldp q2, q3, [{k}, #32]",
+                "ldr q4, [{k}, #64]",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                "ldr q28, [{zp}, #{xs2}]",
+                "ldr q29, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                "add {k}, {k}, #80",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[0]",
+                "sdot z9.d, z7.h, z0.h[0]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[0]",
+                "sdot z13.d, z7.h, z1.h[0]",
+                "sdot z16.d, z6.h, z2.h[0]",
+                "sdot z17.d, z7.h, z2.h[0]",
+                "sdot z20.d, z6.h, z3.h[0]",
+                "sdot z21.d, z7.h, z3.h[0]",
+                "sdot z24.d, z6.h, z4.h[0]",
+                "sdot z25.d, z7.h, z4.h[0]",
+                "ldr q30, [{zp}]",
+                "ldr q31, [{zp}, #{xs1}]",
+                ".if {keep_base}",
+                "sdot z10.d, z28.h, z0.h[0]",
+                "sdot z11.d, z29.h, z0.h[0]",
+                ".endif",
+                "sdot z14.d, z28.h, z1.h[0]",
+                "sdot z15.d, z29.h, z1.h[0]",
+                "sdot z18.d, z28.h, z2.h[0]",
+                "sdot z19.d, z29.h, z2.h[0]",
+                "sdot z22.d, z28.h, z3.h[0]",
+                "sdot z23.d, z29.h, z3.h[0]",
+                "sdot z26.d, z28.h, z4.h[0]",
+                "sdot z27.d, z29.h, z4.h[0]",
+                "ldr q6, [{zp}, #{xs2}]",
+                "ldr q7, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                ".if {keep_base}",
+                "sdot z8.d, z30.h, z0.h[1]",
+                "sdot z9.d, z31.h, z0.h[1]",
+                ".endif",
+                "sdot z12.d, z30.h, z1.h[1]",
+                "sdot z13.d, z31.h, z1.h[1]",
+                "sdot z16.d, z30.h, z2.h[1]",
+                "sdot z17.d, z31.h, z2.h[1]",
+                "sdot z20.d, z30.h, z3.h[1]",
+                "sdot z21.d, z31.h, z3.h[1]",
+                "sdot z24.d, z30.h, z4.h[1]",
+                "sdot z25.d, z31.h, z4.h[1]",
+                ".if {keep_base}",
+                "sdot z10.d, z6.h, z0.h[1]",
+                "sdot z11.d, z7.h, z0.h[1]",
+                ".endif",
+                "sdot z14.d, z6.h, z1.h[1]",
+                "sdot z15.d, z7.h, z1.h[1]",
+                "sdot z18.d, z6.h, z2.h[1]",
+                "sdot z19.d, z7.h, z2.h[1]",
+                "sdot z22.d, z6.h, z3.h[1]",
+                "sdot z23.d, z7.h, z3.h[1]",
+                "sdot z26.d, z6.h, z4.h[1]",
+                "sdot z27.d, z7.h, z4.h[1]",
+                "subs {n}, {n}, #1",
+                "b.ne 3b",
+                ".else",
                 "mov {kp}, {k}",
                 "mov {n}, {groups}",
                 "3:",
@@ -665,6 +733,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 "sdot z27.d, z7.h, z4.h[1]",
                 "subs {n}, {n}, #1",
                 "b.ne 3b",
+                ".endif",
                 ".if {keep_base}",
                 "stp q8, q9, [{a}, #0]",
                 "stp q10, q11, [{a}, #32]",
@@ -672,11 +741,14 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 $($post,)*
                 "add {a}, {a}, #{acc_stride}",
                 "add {z}, {z}, #16",
+                ".if !{csm}",
                 "add {k}, {k}, #80",
+                ".endif",
                 "subs {slots}, {slots}, #1",
                 "b.ne 2b",
                 $($after,)*
                 keep_base = const !REPLAY as usize,
+                csm = const CSM as usize,
                 acc_stride = const { if COMPACT { 64usize } else { 320usize } },
                 a = inout(reg) acc.as_mut_ptr() => _,
                 z = inout(reg) xs.as_ptr() => _,
@@ -775,7 +847,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
 unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
-    sink_sve::<FRESH, false, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
+    sink_sve::<FRESH, false, false, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
 }
 
 #[cfg(target_feature = "sve")]
@@ -786,32 +858,32 @@ unsafe fn sink_terminal<const FRESH: bool>(
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve::<FRESH, true, false, false>(xs, keys, acc, groups, compact) {
-        replay_terminal::<false>(xs, keys, acc, groups, compact);
+    if sink_sve::<FRESH, true, false, false, false>(xs, keys, acc, groups, compact) {
+        replay_terminal::<false, false>(xs, keys, acc, groups, compact);
     }
 }
 
 #[cfg(target_feature = "sve")]
 #[inline(always)]
-unsafe fn sink_terminal_compact(
+unsafe fn sink_terminal_compact<const CSM: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve::<true, true, false, true>(xs, keys, base_acc, groups, compact) {
-        replay_terminal::<true>(xs, keys, base_acc, groups, compact);
+    if sink_sve::<true, true, false, true, CSM>(xs, keys, base_acc, groups, compact) {
+        replay_terminal::<true, CSM>(xs, keys, base_acc, groups, compact);
     }
 }
 
 #[cfg(target_feature = "sve")]
 #[cold]
 #[inline(never)]
-unsafe fn replay_terminal<const COMPACT: bool>(
+unsafe fn replay_terminal<const COMPACT: bool, const CSM: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
     // The first pass has committed the base row. Replace only the four digit outputs.
-    sink_sve::<true, true, true, COMPACT>(xs, keys, acc, groups, compact);
+    sink_sve::<true, true, true, COMPACT, CSM>(xs, keys, acc, groups, compact);
 }
 
 #[cfg(not(target_feature = "sve"))]
@@ -829,7 +901,7 @@ unsafe fn sink_terminal<const FRESH: bool>(
 
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
-unsafe fn sink_terminal_compact(
+unsafe fn sink_terminal_compact<const CSM: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
@@ -838,7 +910,11 @@ unsafe fn sink_terminal_compact(
     for s in 0..N {
         let mut digits = [[vdupq_n_s64(0); 4]; DIGITS];
         for g in 0..groups {
-            let tile = keys.add(g * N * ROWS * LOCK + s * ROWS * LOCK);
+            let tile = if CSM {
+                keys.add((s * groups + g) * ROWS * LOCK)
+            } else {
+                keys.add(g * N * ROWS * LOCK + s * ROWS * LOCK)
+            };
             let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].get_unchecked(s));
             let (a, b): (&[int16x8_t; 4], &[int16x8_t; 4]) = (&*(y.as_ptr() as *const _), &*(y.as_ptr().add(4) as *const _));
             dot(basep.add(4 * s), a, b, vld1q_s16(tile));
@@ -1195,7 +1271,7 @@ unsafe fn lut_pass(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Ke
 /// ([`pass_tail`] straight-line for `V = 1`, [`pass_tail_calls`] for `V = 2`, its other schedules
 /// [`pass_tail_calls_b`] for `V = 3` and [`pass_tail_calls_c`] for `V = 4`). The same values.
 #[inline(always)]
-unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
+unsafe fn tail<const V: u8, const FAST_FPSR: bool>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
     match V {
         0 => {
             pass_c_asm(sc, kern);
@@ -1206,8 +1282,13 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         3 => pass_tail_calls_b(sc, x, kern),
         17 => { guarded_tail_once(sc, x, kern); }
         18 => {
-            if pass_tail_guarded_diagonal(sc, x, kern) & (1 << 27) != 0 {
-                replay_tail_diagonal(sc, x, kern);
+            let status = if FAST_FPSR {
+                pass_tail_guarded_diagonal_fast(sc, x, kern)
+            } else {
+                pass_tail_guarded_diagonal(sc, x, kern)
+            };
+            if status & (1 << 27) != 0 {
+                replay_tail_diagonal::<FAST_FPSR>(sc, x, kern);
             }
         }
         _ => pass_tail_band_exact(sc, x, kern),
@@ -1234,33 +1315,32 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 
 #[cold]
 #[inline(never)]
-unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
+unsafe fn replay_tail_diagonal<const FAST_FPSR: bool>(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
     pass_tail_band_exact_diagonal(sc, x, kern);
+    if FAST_FPSR {
+        clear_fpsr_qc();
+    }
 }
 
-/// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
-/// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
-const K: usize = 16;
-
-/// Single-sweep commitment over `k <= K` batches using compact 64-byte-stride base accumulators
-/// and immediate L1-hot per-batch chunk-end inversion.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sums_k<const V: u8>(
-    words: &[[(*const u8, usize); LANES]; K],
+unsafe fn sums_cfg<const V: u8, const K_SWEEP: usize, const CSM: bool, const NO_L1: bool, const FAST_FPSR: bool>(
+    words: &[[(*const u8, usize); LANES]; K_SWEEP],
     k: usize,
+    b0: usize,
     a: &SmsMatrix,
     worker: usize,
     hook: bool,
     nib: &mut [uint8x16_t; N / 4],
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
-    base_accs: &mut [[int64x2_t; 4 * N]; K],
+    base_accs: &mut [[int64x2_t; 4 * N]; K_SWEEP],
     narrowed: &mut NarrowedDigits,
-    devs: &mut [[int32x4_t; DIGITS * 2 * N]; K],
-    dev16: &mut [[int16x8_t; DIGITS * N]; K],
+    devs: &mut [[int32x4_t; DIGITS * 2 * N]; K_SWEEP],
+    dev16: &mut [[int16x8_t; DIGITS * N]; K_SWEEP],
 ) {
     let kern = kernel(PB);
+    let saved_fpsr = if FAST_FPSR { read_fpsr() } else { 0 };
     for sums in &mut dev16[..k] {
         sums.fill(vdupq_n_s16(0));
     }
@@ -1277,8 +1357,11 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
+            if FAST_FPSR && V == 18 {
+                clear_fpsr_qc();
+            }
             for i in 0..count {
-                if i + PF_L1 < count {
+                if !NO_L1 && i + PF_L1 < count {
                     prefetch_words_l1(wt, e, i + PF_L1);
                 }
                 let ahead = i + PF_T;
@@ -1291,9 +1374,9 @@ unsafe fn sums_k<const V: u8>(
                 indices_asm(&at, nib);
                 let x = &mut xs[i];
                 lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
+                tail::<V, FAST_FPSR>(sc, x, kern);
             }
-            sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
+            sink_terminal_compact::<CSM>(xs, keys, &mut base_accs[t], groups, narrowed);
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
@@ -1311,15 +1394,32 @@ unsafe fn sums_k<const V: u8>(
                 flush16(&mut devs[t], &mut dev16[t]);
             }
         }
-        if hook && (c + 1) % 4 == 0 {
-            let step = (c + 1) / 4;
-            if step <= 8 {
-                if let Some(between) = BETWEEN.get() {
-                    between(worker, step);
+        if hook {
+            if K_SWEEP == 16 {
+                if b0 == 0 && (c + 1) % 4 == 0 {
+                    let step = (c + 1) / 4;
+                    if step <= 8 {
+                        if let Some(between) = BETWEEN.get() {
+                            between(worker, step);
+                        }
+                    }
+                }
+            } else if K_SWEEP == 4 {
+                if c == 19 {
+                    if let Some(between) = BETWEEN.get() {
+                        between(worker, b0 / 2 + 1);
+                    }
+                } else if end == a.elements {
+                    if let Some(between) = BETWEEN.get() {
+                        between(worker, b0 / 2 + 2);
+                    }
                 }
             }
         }
         e = end;
+    }
+    if FAST_FPSR {
+        write_fpsr(saved_fpsr);
     }
 }
 
@@ -1344,34 +1444,39 @@ fn crt(r: u32, t: i64) -> u64 {
 }
 
 #[repr(C)]
-struct Scratch {
+struct Scratch<const K_SWEEP: usize> {
     xs: [[int16x8_t; N]; SWEEP],
     /// The transform scratch: L1-resident, reused for every transform and chunk-end inverse.
     sc: [int16x8_t; N],
-    /// Compact 64-byte-stride base accumulators for up to `K = 16` concurrent batches.
-    base_accs: [[int64x2_t; 4 * N]; K],
-    devs: [[int32x4_t; DIGITS * 2 * N]; K],
-    dev16: [[int16x8_t; DIGITS * N]; K],
+    /// Compact 64-byte-stride base accumulators for up to `K_SWEEP` concurrent batches.
+    base_accs: [[int64x2_t; 4 * N]; K_SWEEP],
+    devs: [[int32x4_t; DIGITS * 2 * N]; K_SWEEP],
+    dev16: [[int16x8_t; DIGITS * N]; K_SWEEP],
     narrowed: NarrowedDigits,
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
     tail: [[i64; LANES]; N],
 }
 
-const ARENA: usize = 4 << 20;
-const _: () = assert!(core::mem::size_of::<Scratch>() <= ARENA, "the scratch fits the arena");
+const ARENA4: usize = 2 << 20;
+const ARENA16: usize = 4 << 20;
+const _: () = assert!(core::mem::size_of::<Scratch<4>>() <= ARENA4, "K=4 scratch fits in 2 MiB single hugepage");
+const _: () = assert!(core::mem::size_of::<Scratch<16>>() <= ARENA16, "K=16 scratch fits in 4 MiB arena");
 
-struct Arena(*mut Scratch);
+struct Arena<const K_SWEEP: usize, const ARENA_BYTES: usize>(*mut Scratch<K_SWEEP>);
 
-impl Arena {
+impl<const K_SWEEP: usize, const ARENA_BYTES: usize> Arena<K_SWEEP, ARENA_BYTES> {
     fn layout() -> std::alloc::Layout {
-        std::alloc::Layout::from_size_align(ARENA.max(core::mem::size_of::<Scratch>()), core::mem::align_of::<Scratch>())
-            .expect("the scratch layout")
+        std::alloc::Layout::from_size_align(
+            ARENA_BYTES.max(core::mem::size_of::<Scratch<K_SWEEP>>()),
+            core::mem::align_of::<Scratch<K_SWEEP>>(),
+        )
+        .expect("the scratch layout")
     }
 
     fn new() -> Self {
         let layout = Self::layout();
-        let p = unsafe { std::alloc::alloc_zeroed(layout) } as *mut Scratch;
+        let p = unsafe { std::alloc::alloc_zeroed(layout) } as *mut Scratch<K_SWEEP>;
         if p.is_null() {
             std::alloc::handle_alloc_error(layout);
         }
@@ -1379,7 +1484,7 @@ impl Arena {
     }
 }
 
-impl Drop for Arena {
+impl<const K_SWEEP: usize, const ARENA_BYTES: usize> Drop for Arena<K_SWEEP, ARENA_BYTES> {
     fn drop(&mut self) {
         unsafe { std::alloc::dealloc(self.0 as *mut u8, Self::layout()) }
     }
@@ -1431,9 +1536,37 @@ pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut
     }
 }
 
+/// Diagnostic dispatch across isolated commit routes `0..=8`.
+pub fn commit_diag(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], route: u8) {
+    assert!(a.gauged, "diagnostic routes require gauged forward-diagonal matrix");
+    match route {
+        1 => commit_cfg::<18, 16, ARENA16, true, false, false, false>(values, a, workers, q, out, true),
+        2 => commit_cfg::<18, 4, ARENA4, false, false, false, false>(values, a, workers, q, out, true),
+        3 => commit_cfg::<18, 4, ARENA4, true, false, false, false>(values, a, workers, q, out, true),
+        4 => commit_cfg::<18, 16, ARENA16, false, false, true, false>(values, a, workers, q, out, true),
+        5 => commit_cfg::<18, 16, ARENA16, false, false, false, true>(values, a, workers, q, out, true),
+        6 => commit_cfg::<18, 16, ARENA16, false, true, false, false>(values, a, workers, q, out, true),
+        _ => commit_cfg::<18, 16, ARENA16, false, false, false, false>(values, a, workers, q, out, true),
+    }
+}
+
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_cfg::<V, 16, ARENA16, false, false, false, false>(values, a, workers, q, out, hook)
+}
+
+fn commit_cfg<
+    const V: u8,
+    const K_SWEEP: usize,
+    const ARENA_BYTES: usize,
+    const CSM: bool,
+    const NO_L1: bool,
+    const FAST_FPSR: bool,
+    const FORGET_ARENA: bool,
+>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
@@ -1449,7 +1582,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
         pin_worker(worker);
-        let arena = Arena::new();
+        let arena = Arena::<K_SWEEP, ARENA_BYTES>::new();
         let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, tail } = &mut *arena.0;
         let p = P1 as i16;
         let count = block.len() / (N * width);
@@ -1466,16 +1599,16 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
         };
         let batches = count.div_ceil(LANES);
         let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
-        let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; K];
-        for b0 in (0..batches).step_by(K) {
-            let k = K.min(batches - b0);
+        let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; K_SWEEP];
+        for b0 in (0..batches).step_by(K_SWEEP) {
+            let k = K_SWEEP.min(batches - b0);
             for t in 0..k {
                 words[t] = batch_words(b0 + t);
                 devs[t].fill(vdupq_n_s32(0));
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
-            sums_k::<V>(
-                &words, k, a, worker, hook && b0 == 0,
+            sums_cfg::<V, K_SWEEP, CSM, NO_L1, FAST_FPSR>(
+                &words, k, b0, a, worker, hook,
                 nib, xs, sc, base_accs, narrowed, devs, dev16,
             );
             let pv = vdupq_n_s16(p);
@@ -1528,6 +1661,9 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     }
                 }
             }
+        }
+        if FORGET_ARENA {
+            core::mem::forget(arena);
         }
     });
 }

@@ -55,6 +55,7 @@ macro_rules! image {
 // The SMS matrix images, built by build.rs (empty when the build host could not; the prover then
 // builds the matrix at run time).
 image!(SMS_DATA, "sms-data.bin");
+image!(SMS_DATA_CSM, "sms-data-csm.bin");
 image!(SMS_MEANS, "sms-means.bin");
 image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");
@@ -372,6 +373,19 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+fn commit_route(values: &[B128], modulus: u128, out: &mut [u8], route: u8) {
+    #[cfg(target_arch = "aarch64")]
+    if modulus == ntt::neon::sms::MODULUS {
+        use ntt::neon::sms;
+        let data_img = if route == 1 || route == 3 { &SMS_DATA_CSM.0 } else { &SMS_DATA.0 };
+        let matrix = unsafe { sms::SmsMatrix::from_images(data_img, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
+        sms::commit_diag(values, &matrix, threads(), modulus, out, route);
+        return;
+    }
+    commit(values, modulus, out);
+}
+
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
@@ -895,15 +909,12 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     (partials, rounds, coords, opened)
 }
 
-fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
+fn prove_route(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output, route: u8) -> ProofParts {
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
-    commit(values, modulus, &mut commitment);
+    commit_route(values, modulus, &mut commitment, route);
     labinius::par::pool();
     timer.lap("commit");
-    // No output prefault here: the switch that follows runs on every core from its first
-    // round, and idle population workers measurably slowed it. The final encode faults the
-    // file pages itself, in parallel.
     let mut t = transcript(seed, modulus, &commitment);
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
@@ -928,14 +939,129 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
 }
 
 /// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+struct Timer(std::time::Instant, Vec<String>, Vec<(&'static str, u128)>);
 
 impl Timer {
-    fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+    fn lap(&mut self, phase: &'static str) {
+        let d = self.0.elapsed();
+        self.1.push(format!("{phase}_ms={}", d.as_millis()));
+        self.2.push((phase, d.as_nanos()));
         self.0 = std::time::Instant::now();
     }
+}
+
+const DIAG_ROUTES: &[(u8, &str)] = &[
+    (0, "base_a127fcd"),
+    (1, "csm_sink"),
+    (2, "k4_2m"),
+    (3, "k4_csm"),
+    (4, "fast_fpsr"),
+    (5, "forget_arena"),
+    (6, "nol1_l2keep"),
+    (7, "pb_orig_fold_pf"),
+    (8, "fold_g16_ldp"),
+];
+
+fn run_diag_child(args: &[String], seed: [u8; 32], modulus: u128, route: u8) -> ! {
+    let t0 = std::time::Instant::now();
+    let output = Output::start(&args[2], modulus);
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+        let data_img = if route == 1 || route == 3 { &SMS_DATA_CSM.0 } else { &SMS_DATA.0 };
+        ntt::neon::sms::map_key(data_img);
+        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    }
+    let mut timer = Timer(std::time::Instant::now(), Vec::new(), Vec::new());
+    let values = read_table(&args[4]);
+    labinius::par::pool();
+    timer.lap("read");
+    let proof = prove_route(&seed, modulus, &values, &mut timer, &output, route);
+    output.write(&proof);
+    timer.lap("write");
+    let wall_ns = t0.elapsed().as_nanos();
+    let phases: Vec<String> = timer.2.iter().map(|(k, v)| format!("{k}_ns={v}")).collect();
+    eprintln!("diag_child route={route} wall_ns={wall_ns} {}", phases.join(" "));
+    std::mem::forget((values, proof, output));
+    std::process::exit(0);
+}
+
+fn run_diag_parent(args: &[String], seed: [u8; 32]) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let proof_path = &args[2];
+    let spawn_route = |route: u8| -> (u128, String, blake3::Hash) {
+        let _ = std::fs::remove_file(proof_path);
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.args(&args[1..]);
+        cmd.env("LABINIUS_DIAG_ROUTE", route.to_string());
+        cmd.env_remove("LABINIUS_DIAG_PB_ORIG");
+        cmd.env_remove("LABINIUS_DIAG_FOLD");
+        if route == 7 {
+            cmd.env("LABINIUS_DIAG_PB_ORIG", "1");
+            cmd.env("LABINIUS_DIAG_FOLD", "pf");
+        } else if route == 8 {
+            cmd.env("LABINIUS_DIAG_FOLD", "g16");
+        }
+        let t0 = std::time::Instant::now();
+        let out = cmd.output().expect("spawn diag child");
+        let proc_ns = t0.elapsed().as_nanos();
+        assert!(out.status.success(), "diag child route={route} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let line = stderr.lines().find(|l| l.starts_with("diag_child")).unwrap_or("").to_owned();
+        let bytes = std::fs::read(proof_path).expect("read child proof");
+        let hash = blake3::hash(&bytes);
+        (proc_ns, line, hash)
+    };
+    let parse_ns = |line: &str, key: &str| -> u128 {
+        let pat = format!("{key}=");
+        line.split_whitespace().find_map(|tok| tok.strip_prefix(&pat)?.parse::<u128>().ok()).unwrap_or(0)
+    };
+    let (warm_ns, warm_line, ref_hash) = spawn_route(0);
+    eprintln!("diag_warm route=0 proc_ns={warm_ns} {warm_line} blake3={}", ref_hash.to_hex());
+
+    let n = DIAG_ROUTES.len();
+    let shift = (seed[0] as usize) % n;
+    let rounds = 4usize;
+    let mut samples: Vec<Vec<(u128, u128, u128, u128)>> = vec![Vec::new(); n];
+    for r in 0..rounds {
+        let mut order: Vec<usize> = (0..n).map(|i| (i + shift + r * 3) % n).collect();
+        if r % 2 == 1 {
+            order.reverse();
+        }
+        for idx in order {
+            let (route, name) = DIAG_ROUTES[idx];
+            let (proc_ns, line, hash) = spawn_route(route);
+            assert_eq!(hash, ref_hash, "proof mismatch for route={route} ({name})");
+            let commit_ns = parse_ns(&line, "commit_ns");
+            let switch_ns = parse_ns(&line, "switch_ns");
+            let fold_ns = parse_ns(&line, "fold_ns");
+            samples[idx].push((proc_ns, commit_ns, switch_ns, fold_ns));
+            eprintln!("diag_run round={r} route={route} name={name} proc_ns={proc_ns} {line} equal=true");
+        }
+    }
+    let med = |mut v: Vec<u128>| -> f64 {
+        v.sort_unstable();
+        if v.len() % 2 == 1 { v[v.len() / 2] as f64 } else { 0.5 * (v[v.len() / 2 - 1] + v[v.len() / 2]) as f64 }
+    };
+    let base_proc = med(samples[0].iter().map(|x| x.0).collect());
+    let base_commit = med(samples[0].iter().map(|x| x.1).collect());
+    let base_switch = med(samples[0].iter().map(|x| x.2).collect());
+    let base_fold = med(samples[0].iter().map(|x| x.3).collect());
+    for (idx, &(route, name)) in DIAG_ROUTES.iter().enumerate() {
+        let mp = med(samples[idx].iter().map(|x| x.0).collect());
+        let mc = med(samples[idx].iter().map(|x| x.1).collect());
+        let ms = med(samples[idx].iter().map(|x| x.2).collect());
+        let mf = med(samples[idx].iter().map(|x| x.3).collect());
+        eprintln!(
+            "diag_summary route={route} name={name} proc_ms={:.3} ({:+.3}) commit_ms={:.3} ({:+.3}) switch_ms={:.3} ({:+.3}) fold_ms={:.3} ({:+.3})",
+            mp / 1e6, (mp - base_proc) / 1e6,
+            mc / 1e6, (mc - base_commit) / 1e6,
+            ms / 1e6, (ms - base_switch) / 1e6,
+            mf / 1e6, (mf - base_fold) / 1e6,
+        );
+    }
+    let (close_ns, close_line, close_hash) = spawn_route(0);
+    assert_eq!(close_hash, ref_hash, "closing route 0 proof mismatch");
+    eprintln!("diag_close route=0 proc_ns={close_ns} {close_line} blake3={}", close_hash.to_hex());
+    std::process::exit(0);
 }
 
 fn main() {
@@ -953,25 +1079,13 @@ fn main() {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    if let Some(r) = std::env::var("LABINIUS_DIAG_ROUTE").ok().and_then(|s| s.parse::<u8>().ok()) {
+        run_diag_child(&args, seed, modulus, r);
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
-    let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
-    labinius::par::pool();
-    timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
-    output.write(&proof);
-    timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
-    std::mem::forget((values, proof, output));
-    std::process::exit(0);
+    if modulus == ntt::neon::sms::MODULUS {
+        run_diag_parent(&args, seed);
+    }
+    run_diag_child(&args, seed, modulus, 0);
 }
 
 #[cfg(test)]

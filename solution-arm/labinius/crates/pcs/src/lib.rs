@@ -37,6 +37,12 @@ pub mod f162;
 pub mod fields;
 pub mod fold;
 pub mod fold_bits;
+pub mod fold_bits_rotated30;
+pub mod fold_bits_rotated32;
+pub mod fold_bits_halo31;
+
+pub static FOLD_COMPARISON_WINDOW: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 pub mod fold_bits2;
 pub mod key;
 pub mod labrador;

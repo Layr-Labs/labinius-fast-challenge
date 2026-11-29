@@ -249,6 +249,13 @@ impl Output {
             if w == chunks && pairs == 1 { labinius::challenge::warm(); }
         })
     }
+    pub fn comparison_mapped(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        { self.state.mapped().is_some() }
+        #[cfg(not(target_os = "linux"))]
+        { false }
+    }
+
     pub fn write(&self, p: &ProofParts) {
         self.quiesce();
         for i in 0..self.state.claimed.len() { self.state.populate_once(i); }

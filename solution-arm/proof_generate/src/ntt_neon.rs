@@ -1200,7 +1200,7 @@ pub struct LazyInverse {
 }
 
 impl LazyInverse {
-    fn new(index: usize) -> LazyInverse {
+    fn new<const QUOTIENT: bool>(index: usize) -> LazyInverse {
         use super::{ORDER, RADICES};
         let plan = &primes()[index];
         let p = plan.p;
@@ -1226,6 +1226,9 @@ impl LazyInverse {
         // ordinary level-1 twiddle in lanes 0 and 1.
         if p == 9721 {
             r2[4][2..6].copy_from_slice(&[-4724, -7962, -4406, -7426]);
+            if QUOTIENT {
+                r2[5][2..5].copy_from_slice(&[-1283, -2162, 11]);
+            }
         }
         let mut u = [0i16; 8];
         u[..2].copy_from_slice(&twiddle(p, plan.inv_split as u64));
@@ -1242,7 +1245,12 @@ impl LazyInverse {
 
 pub fn lazy_inverses() -> &'static [LazyInverse; 3] {
     static K: OnceLock<[LazyInverse; 3]> = OnceLock::new();
-    K.get_or_init(|| [LazyInverse::new(0), LazyInverse::new(1), LazyInverse::new(2)])
+    K.get_or_init(|| [LazyInverse::new::<false>(0), LazyInverse::new::<false>(1), LazyInverse::new::<false>(2)])
+}
+
+fn lazy_inverses_quotient() -> &'static [LazyInverse; 3] {
+    static K: OnceLock<[LazyInverse; 3]> = OnceLock::new();
+    K.get_or_init(|| [LazyInverse::new::<true>(0), LazyInverse::new::<true>(1), LazyInverse::new::<true>(2)])
 }
 
 /// The factor [`inverse_lazy`]'s output carries: `3^4 2^2`, the radices it does not divide by.
@@ -1434,7 +1442,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
 ) {
-    inverse_lazy_io2_blocks::<DIGIT>(x, false, input, |h, j, w, _| {
+    inverse_lazy_io2_blocks::<DIGIT, 17>(x, false, input, |h, j, w, _| {
         for (i, value) in w.into_iter().enumerate() {
             output(h, j + 81 * i, value);
         }
@@ -1444,7 +1452,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
 /// The last inverse outputs reach the callback as four degree-324 pairs.
 /// The pointer identifies the same row's scratch array.
 #[inline(always)]
-pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
+pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool, const V: u8>(
     x: [&mut [int16x8_t; N]; 2],
     phase: bool,
     mut input: impl FnMut(usize, usize) -> int16x8_t,
@@ -1452,7 +1460,7 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
 ) {
     const { assert!(PRIMES[1] == 9721) };
     let k = vld1q_s16(kernels()[1].k.as_ptr());
-    let inv = &lazy_inverses()[1];
+    let inv = if V == 19 { &lazy_inverses_quotient()[1] } else { &lazy_inverses()[1] };
     let (r3, r2) = (&inv.r3[..], &inv.r2[..]);
     let [x0, x1] = x;
     let xs: [*mut int16x8_t; 2] = [x0.as_mut_ptr(), x1.as_mut_ptr()];
@@ -1530,6 +1538,90 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
                     (w[2 * n], w[2 * n + 1]) = ib2(w[2 * n], w[2 * n + 1], t2[n], k);
                 }
             }
+            if V == 18 {
+            for w in v.iter_mut() {
+                // Exact ordinary odd route and the halving sum pair.
+                let (x, y) = (w[1], w[3]);
+                (w[1], w[3]) = (vaddq_s16(x, y), mulc::<0, 1>(vsubq_s16(x, y), t1[0], k));
+                (w[5], w[7]) = ib2(w[5], w[7], t1[1], k);
+                let u = vaddq_s16(w[0], w[2]);
+                let z = r13(vaddq_s16(w[4], w[6]), k);
+                let f = vsubq_s16(w[0], w[2]);
+                let g = vsubq_s16(w[4], w[6]);
+                let difference = vsubq_s16(f, g);
+                let sum = vaddq_s16(f, g);
+                let h = vqrdmulhq_laneq_s16::<3>(difference, t1[0]);
+                let i = vqrdmulhq_laneq_s16::<5>(sum, t1[0]);
+                let mut m = vmulq_laneq_s16::<2>(difference, t1[0]);
+                let mut n = vmulq_laneq_s16::<4>(sum, t1[0]);
+                core::arch::asm!(
+                    "mls {m:v}.8h, {h:v}.8h, {u:v}.h[6]",
+                    "mls {n:v}.8h, {i:v}.8h, {u:v}.h[6]",
+                    m = inout(vreg) m, n = inout(vreg) n,
+                    h = in(vreg) h, i = in(vreg) i, u = in(vreg_low16) uv,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                (w[0],w[4])=lazy_unsplit::<true>(u,z,uv,k);
+                w[2] = m;
+                w[6] = vhsubq_s16(n,m);
+                for i in [1,3] {
+                    (w[i],w[i+4])=lazy_unsplit::<true>(w[i],w[i+4],uv,k);
+                }
+            }
+            } else if V == 19 {
+            for w in v.iter_mut() {
+                // Exact ordinary odd route and the halving sum pair.
+                let (x, y) = (w[1], w[3]);
+                (w[1], w[3]) = (vaddq_s16(x, y), mulc::<0, 1>(vsubq_s16(x, y), t1[0], k));
+                let (x, y) = (w[5], w[7]);
+                (w[5], w[7]) = (vaddq_s16(x, y), mulc::<0, 1>(vsubq_s16(x, y), t1[1], k));
+                let u = vaddq_s16(w[0], w[2]);
+                let z = vaddq_s16(w[4], w[6]);
+                let f = vsubq_s16(w[0], w[2]);
+                let g = vsubq_s16(w[4], w[6]);
+                let difference = vsubq_s16(f, g);
+                let sum = vaddq_s16(f, g);
+                let h = vqrdmulhq_laneq_s16::<3>(difference, t1[0]);
+                let i = vqrdmulhq_laneq_s16::<5>(sum, t1[0]);
+                let mut m = vmulq_laneq_s16::<2>(difference, t1[0]);
+                let mut n = vmulq_laneq_s16::<4>(sum, t1[0]);
+                core::arch::asm!(
+                    "mls {m:v}.8h, {h:v}.8h, {u:v}.h[6]",
+                    "mls {n:v}.8h, {i:v}.8h, {u:v}.h[6]",
+                    m = inout(vreg) m, n = inout(vreg) n,
+                    h = in(vreg) h, i = in(vreg) i, u = in(vreg_low16) uv,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                let dn = vsubq_s16(z, u);
+                let s = vaddq_s16(u, z);
+                let arg = vqrdmlahq_laneq_s16::<4>(dn, z, t1[1]);
+                let h = vqrdmulhq_laneq_s16::<3>(arg, t1[1]);
+                let mut b = vmulq_laneq_s16::<2>(dn, t1[1]);
+                core::arch::asm!(
+                    "mls {b:v}.8h, {h:v}.8h, {uv:v}.h[6]",
+                    b = inout(vreg) b, h = in(vreg) h, uv = in(vreg_low16) uv,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                w[0] = vhsubq_s16(s, b);
+                w[4] = b;
+                w[2] = m;
+                w[6] = vhsubq_s16(n,m);
+                // Use the raw odd sums. The quotient shift only changes a multiple of p.
+                let dn = vsubq_s16(w[5], w[1]);
+                let s = vaddq_s16(w[1], w[5]);
+                let arg = vrsraq_n_s16::<12>(dn, w[5]);
+                let h = vqrdmulhq_laneq_s16::<3>(arg, t1[1]);
+                let mut b = vmulq_laneq_s16::<2>(dn, t1[1]);
+                core::arch::asm!(
+                    "mls {b:v}.8h, {h:v}.8h, {uv:v}.h[6]",
+                    b = inout(vreg) b, h = in(vreg) h, uv = in(vreg_low16) uv,
+                    options(pure, nomem, nostack, preserves_flags),
+                );
+                w[1] = vhsubq_s16(s, b);
+                w[5] = b;
+                (w[3],w[7]) = lazy_unsplit::<true>(w[3],w[7],uv,k);
+            }
+            } else {
             for w in v.iter_mut() {
                 // Exact ordinary odd route and the halving sum pair.
                 for n in 0..2 {
@@ -1558,6 +1650,7 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
                 for i in [1,3] {
                     (w[i],w[i+4])=lazy_unsplit::<true>(w[i],w[i+4],uv,k);
                 }
+            }
             }
             for (h, w) in v.into_iter().enumerate() {
                 output(h, j, w, xs[h]);

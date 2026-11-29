@@ -4,7 +4,7 @@ use super::scalar::{B128, F162};
 use crate::par;
 
 const PACK: usize = 128;
-const PREFIX: usize = 7;
+const PREFIX: usize = 8;
 const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
 const DENSE_HALF: usize = 4096;

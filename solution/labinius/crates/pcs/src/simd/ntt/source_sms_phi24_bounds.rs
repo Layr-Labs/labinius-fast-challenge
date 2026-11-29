@@ -170,6 +170,7 @@ mod phi24_source_bounds16752_proof {
                     i += 3;
                     continue;
                 }
+                "prefetchw" | "prefetcht0" => {}
                 other => panic!("unsupported {other}: {l}"),
             }
             i += 1;

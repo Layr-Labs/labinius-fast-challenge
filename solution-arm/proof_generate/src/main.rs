@@ -971,6 +971,14 @@ fn main() {
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        _exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
     std::process::exit(0);
 }
 

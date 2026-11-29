@@ -1206,7 +1206,7 @@ unsafe fn tail<const V: u8>(sc: &mut [int16x8_t; N], x: &mut [int16x8_t; N], ker
         3 => pass_tail_calls_b(sc, x, kern),
         17 => { guarded_tail_once(sc, x, kern); }
         18 => {
-            if pass_tail_guarded_diagonal(sc, x, kern) & (1 << 27) != 0 {
+            if pass_tail_guarded_diagonal_nomsr(sc, x, kern) & (1 << 27) != 0 {
                 replay_tail_diagonal(sc, x, kern);
             }
         }
@@ -1236,6 +1236,7 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 #[inline(never)]
 unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
     pass_tail_band_exact_diagonal(sc, x, kern);
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
 
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
@@ -1277,6 +1278,9 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
+            if V == 18 {
+                core::arch::asm!("msr fpsr, xzr", options(nostack));
+            }
             for i in 0..count {
                 if i + PF_L1 < count {
                     prefetch_words_l1(wt, e, i + PF_L1);
@@ -1446,11 +1450,20 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     assert_eq!(out.len(), columns * N * width);
     let seed_at = a.elements.div_ceil(CHUNK) * DIGITS * N;
     let base_seed = core::array::from_fn(|s| i64::from(a.mean_residues[seed_at + s]));
+    struct Slab { ptr: *mut u8, layout: std::alloc::Layout }
+    impl Drop for Slab {
+        fn drop(&mut self) { unsafe { std::alloc::dealloc(self.ptr, self.layout); } }
+    }
+    let stride = ARENA.max(core::mem::size_of::<Scratch>());
+    let slab_layout = std::alloc::Layout::from_size_align(stride * workers.max(1), core::mem::align_of::<Scratch>()).expect("slab layout");
+    let slab_ptr = unsafe { std::alloc::alloc_zeroed(slab_layout) };
+    if slab_ptr.is_null() { std::alloc::handle_alloc_error(slab_layout); }
+    let slab = Slab { ptr: slab_ptr, layout: slab_layout };
+    let slab_base = slab.ptr as usize;
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
         pin_worker(worker);
-        let arena = Arena::new();
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, tail } = &mut *arena.0;
+        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, tail } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {

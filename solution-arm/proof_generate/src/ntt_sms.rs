@@ -103,6 +103,22 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
 
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
+
+pub fn comparison_loop_addresses() -> [usize; 2] {
+    #[cfg(target_feature = "sve")]
+    {
+        unsafe extern "C" {
+            static labinius_comparison_terminal_record: u8;
+            static labinius_comparison_terminal_aligned: u8;
+        }
+        [core::ptr::addr_of!(labinius_comparison_terminal_record) as usize,
+         core::ptr::addr_of!(labinius_comparison_terminal_aligned) as usize]
+    }
+    #[cfg(not(target_feature = "sve"))]
+    { [0, 0] }
+}
+
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
 pub fn map_key(image: &'static [u8]) {
@@ -240,6 +256,8 @@ impl SmsMatrix {
         &self.mean_residues[(c * DIGITS + d) * N..][..N]
     }
 
+    #[inline]
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
     #[inline]
     fn phase_residues(&self, c: usize, d: usize) -> Option<&[i16]> {
         self.phase.map(|p| &p[(c * DIGITS + d) * N..][..N])
@@ -532,8 +550,8 @@ macro_rules! narrow_saturated_row {
 /// Load each witness once and use it for all five rows before loading the next.
 /// Keep the slot loop inside the assembler so the callee saves occur once per sweep.
 #[cfg(target_feature = "sve")]
-#[inline(never)]
-unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
+#[inline(always)]
+unsafe fn sink_sve_impl<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const ALIGNED: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
@@ -692,7 +710,18 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
             narrow_saturated_row!(20, 21, 22, 23, "{row2}"),
             narrow_saturated_row!(24, 25, 26, 27, "{row3}"),
             "add {compact}, {compact}, #16",
-        ], ["mrs {saved}, fpsr", "msr fpsr, xzr"], ["mrs {status}, fpsr", "msr fpsr, {saved}"],
+        ], [
+            ".if {aligned}",
+            ".p2align 5", "nop",
+            ".globl labinius_comparison_terminal_aligned",
+            ".set labinius_comparison_terminal_aligned, 3f",
+            ".else",
+            ".globl labinius_comparison_terminal_record",
+            ".set labinius_comparison_terminal_record, 3f",
+            ".endif",
+            "mrs {saved}, fpsr", "msr fpsr, xzr"
+        ], ["mrs {status}, fpsr", "msr fpsr, {saved}"],
+            aligned = const ALIGNED as usize,
             saved = out(reg) _,
             status = lateout(reg) status,
             coefficients = in(reg) NARROW_COEFFICIENTS.as_ptr(),
@@ -728,6 +757,27 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(
     false
 }
 
+
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+#[unsafe(link_section = ".text.labinius_terminal_record")]
+unsafe fn sink_sve_record(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize, compact: *mut int16x8_t) -> bool {
+    sink_sve_impl::<true, true, false, false>(xs, keys, acc, groups, compact)
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+#[unsafe(link_section = ".text.labinius_terminal_aligned")]
+unsafe fn sink_sve_aligned(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize, compact: *mut int16x8_t) -> bool {
+    sink_sve_impl::<true, true, false, true>(xs, keys, acc, groups, compact)
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize, compact: *mut int16x8_t) -> bool {
+    sink_sve_impl::<FRESH, TERMINAL, REPLAY, false>(xs, keys, acc, groups, compact)
+}
+
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
@@ -736,12 +786,19 @@ unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16
 
 #[cfg(target_feature = "sve")]
 #[inline(always)]
-unsafe fn sink_terminal<const FRESH: bool>(
+unsafe fn sink_terminal<const FRESH: bool, const ALIGNED: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve::<FRESH, true, false>(xs, keys, acc, groups, compact) {
+    let replay = if !FRESH {
+        sink_sve::<false, true, false>(xs, keys, acc, groups, compact)
+    } else if ALIGNED {
+        sink_sve_aligned(xs, keys, acc, groups, compact)
+    } else {
+        sink_sve_record(xs, keys, acc, groups, compact)
+    };
+    if replay {
         replay_terminal(xs, keys, acc, groups, compact);
     }
 }
@@ -759,7 +816,7 @@ unsafe fn replay_terminal(
 
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
-unsafe fn sink_terminal<const FRESH: bool>(
+unsafe fn sink_terminal<const FRESH: bool, const ALIGNED: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
@@ -1130,7 +1187,7 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 }
 
 #[inline(never)]
-unsafe fn sums<const V: u8>(
+unsafe fn sums<const V: u8, const ALIGNED: bool>(
     words: &[(*const u8, usize); LANES],
     a: &SmsMatrix,
     nib: &mut [uint8x16_t; N / 4],
@@ -1158,7 +1215,7 @@ unsafe fn sums<const V: u8>(
             tail::<V>(sc, x, kern);
         }
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
-        sink_terminal::<true>(xs, keys, acc, groups, narrowed);
+        sink_terminal::<true, ALIGNED>(xs, keys, acc, groups, narrowed);
         e = end;
         let c = (end - 1) / CHUNK;
         let ctx = &Repair { words, a, c };
@@ -1181,7 +1238,7 @@ unsafe fn sums<const V: u8>(
 /// ce686fcc): per sweep, batch A's transforms into `xs` and their sink, then batch B's into the
 /// same `xs` and their sink against the same key lines, which are then still cached.
 #[inline(never)]
-unsafe fn sums2<const V: u8>(
+unsafe fn sums2<const V: u8, const ALIGNED: bool>(
     words: [&[(*const u8, usize); LANES]; 2],
     a: &SmsMatrix,
     nib: &mut [uint8x16_t; N / 4],
@@ -1236,7 +1293,7 @@ unsafe fn sums2<const V: u8>(
                 lut_pass2(nib, sc, kern);
                 tail::<V>(sc, x, kern);
             }
-            sink_terminal::<true>(xs, keys, accs[t], groups, &mut narrowed[t]);
+            sink_terminal::<true, ALIGNED>(xs, keys, accs[t], groups, &mut narrowed[t]);
         }
         e = end;
         let c = (end - 1) / CHUNK;
@@ -1374,6 +1431,16 @@ pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] between batch pairs.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_impl::<V, false>(values, a, workers, q, out, hook);
+}
+
+pub fn commit_aligned(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
+    commit_impl::<17, true>(values, a, workers, q, out, true);
+}
+
+fn commit_impl<const V: u8, const ALIGNED: bool>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
     let columns = values.len() / len;
@@ -1414,9 +1481,9 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     seed_base(acc2, &base_seed);
                     let (w0, w1) = (batch_words(b), batch_words(b + 1));
                     let [d16a, d16b] = dev16;
-                    sums2::<V>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
+                    sums2::<V, ALIGNED>([&w0, &w1], a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
                 } else {
-                    sums::<V>(&batch_words(b), a, nib, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
+                    sums::<V, ALIGNED>(&batch_words(b), a, nib, xs, sc, acc, &mut narrowed[0], y, dev, &mut dev16[0]);
                 }
             } else {
                 core::mem::swap(dev, dev2);
@@ -1642,7 +1709,7 @@ mod tests {
             let mut got = initial.to_vec();
             let mut compact = Box::new([[vdupq_n_s16(0); N]; DIGITS]);
             sink::<FRESH>(xs, keys.as_ptr(), &mut want, groups);
-            sink_terminal::<FRESH>(xs, keys.as_ptr(), &mut got, groups, &mut compact);
+            sink_terminal::<FRESH, false>(xs, keys.as_ptr(), &mut got, groups, &mut compact);
             for s in 0..N {
                 let at = idx(s, 0);
                 for q in 0..4 {

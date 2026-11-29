@@ -1525,6 +1525,13 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                         return;
                     }
                 }
+                if sleep {
+                    // Stagger the released leader by ~16 us (~half a quarter) so SMT siblings
+                    // execute p5 prefix and p0 tail27/VNNI out of phase instead of lock-stepping.
+                    for _ in 0..6 {
+                        unsafe { umwait_on(mine as *const AtomicUsize as *const u8, || false) };
+                    }
+                }
             });
             progressed += end - from;
             mine.store(progressed, Ordering::Release);

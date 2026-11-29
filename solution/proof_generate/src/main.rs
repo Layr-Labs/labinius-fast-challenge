@@ -1601,20 +1601,16 @@ impl Output {
         // absorb a runner's absence (~0.3 ms). Then the switch's pages, the fold's buffers
         // (`labinius::fold::prewarm`, so that its allocations find faulted blocks), and the
         // key image's release.
-        let job = labinius::par::pool().idle(1 + nf + 1 + nr, move |i| {
+        let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
                 for k in 1..=chunks {
                     worker_state.chunk(k);
                 }
-                return;
-            }
-            let j = i - 1;
-            if j == nf {
                 labinius::fold::prewarm(COLUMNS, workers);
                 return;
             }
-            let j = if j > nf { j - 1 } else { j };
+            let j = i - 1;
             if let Some(&(addr, len)) = first.get(j) {
                 #[cfg(target_os = "linux")]
                 unsafe {

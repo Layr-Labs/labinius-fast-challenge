@@ -1434,7 +1434,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
     input: impl FnMut(usize, usize) -> int16x8_t,
     mut output: impl FnMut(usize, usize, int16x8_t),
 ) {
-    inverse_lazy_io2_blocks::<DIGIT>(x, false, input, |h, j, w, _| {
+    inverse_lazy_io2_blocks::<DIGIT, 17>(x, false, input, |h, j, w, _| {
         for (i, value) in w.into_iter().enumerate() {
             output(h, j + 81 * i, value);
         }
@@ -1444,7 +1444,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
 /// The last inverse outputs reach the callback as four degree-324 pairs.
 /// The pointer identifies the same row's scratch array.
 #[inline(always)]
-pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
+pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool, const V: u8>(
     x: [&mut [int16x8_t; N]; 2],
     phase: bool,
     mut input: impl FnMut(usize, usize) -> int16x8_t,
@@ -1532,10 +1532,20 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
             }
             for w in v.iter_mut() {
                 // Exact ordinary odd route and the halving sum pair.
+                if V == 19 {
+                let (x, y) = (w[1], w[3]);
+                (w[1], w[3]) = (vaddq_s16(x, y), mulc::<0, 1>(vsubq_s16(x, y), t1[0], k));
+                (w[5], w[7]) = ib2(w[5], w[7], t1[1], k);
+                } else {
                 for n in 0..2 {
                     (w[4*n+1],w[4*n+3])=ib2(w[4*n+1],w[4*n+3],t1[n],k);
                 }
-                let u = r13(vaddq_s16(w[0], w[2]), k);
+                }
+                let u = if V == 17 {
+                    r13(vaddq_s16(w[0], w[2]), k)
+                } else {
+                    vaddq_s16(w[0], w[2])
+                };
                 let z = r13(vaddq_s16(w[4], w[6]), k);
                 let f = vsubq_s16(w[0], w[2]);
                 let g = vsubq_s16(w[4], w[6]);

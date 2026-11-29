@@ -2056,11 +2056,27 @@ pub mod neon {
 
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
+        let elements = column_words / 4;
+        let mut out = Vec::<RingElement>::with_capacity(elements);
+        run_fold::<false>(words, column_words, challenges, threads, out.as_mut_ptr() as usize);
+        // SAFETY: every block wrote all fields of its 32 elements.
+        unsafe { out.set_len(elements) };
+        out
+    }
+
+    #[cfg(target_endian = "little")]
+    pub fn fold_wire(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize, wire: &mut [u8]) {
+        assert_eq!(wire.len(), column_words.checked_mul(N).expect("fold size overflow"));
+        run_fold::<true>(words, column_words, challenges, threads, wire.as_mut_ptr() as usize);
+    }
+
+    fn run_fold<const WIRE: bool>(
+        words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize, out_addr: usize,
+    ) {
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
         assert!(fits(challenges), "the counters would overflow");
-        let elements = column_words / 4;
         let blocks = column_words / LANES;
         let ngroups = groups(challenges.len());
         let built: Vec<OnceLock<Group>> = (0..ngroups).map(|_| OnceLock::new()).collect();
@@ -2076,11 +2092,10 @@ pub mod neon {
         } else { None };
         let checkpoints = plan.as_deref();
 
-        let mut out: Vec<RingElement> = Vec::with_capacity(elements);
-        let out_addr = out.as_mut_ptr() as usize;
         let words_addr = words.as_ptr() as usize;
         let (groups, bias) = (&groups, &bias);
         pool.run(workers, |w| {
+            let mut scratch = Vec::<RingElement>::with_capacity(if WIRE { BLOCK_ELEMENTS } else { 0 });
             let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
             // Each worker folds one contiguous run of blocks, so its table reads stay sequential.
             let mut n = w * blocks / workers;
@@ -2096,10 +2111,13 @@ pub mod neon {
             };
             let mut block = claim();
             while let Some(b) = block {
-                // SAFETY: blocks are disjoint runs of 32 elements of `out`'s capacity.
+                // A worker owns this block's output and the reusable scratch.
+                // The checkpoint path reports failure before its finish writes the block.
                 unsafe {
                     let w = words_addr as *const u128;
-                    let out = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
+                    let out = if WIRE { scratch.as_mut_ptr() } else {
+                        (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS)
+                    };
                     block = if let Some(checkpoints) = checkpoints {
                         let (next, ok) = fold_block_width::<5, 16>(w, column_words, groups, bias,
                             checkpoints, bounded, b, &mut claim, &mut ws, out);
@@ -2113,13 +2131,34 @@ pub mod neon {
                         fold_block_width::<HI, 1>(w, column_words, groups, bias,
                             &[], bounded, b, &mut claim, &mut ws, out).0
                     };
+                    #[cfg(target_endian = "little")]
+                    if WIRE {
+                        let start = b * BLOCK_ELEMENTS * N * 4;
+                        wire_store_block(out, (out_addr as *mut u8).add(start));
+                    }
                 }
             }
         });
-        // SAFETY: every block wrote all fields of its 32 elements.
-        unsafe { out.set_len(elements) };
-        out
     }
+
+
+    /// Write the ordinary contiguous proof payload with one reusable block per worker.
+    #[cfg(target_endian = "little")]
+    #[inline(never)]
+    unsafe fn wire_store_block(block: *const RingElement, mut out: *mut u8) {
+        for e in 0..BLOCK_ELEMENTS {
+            let coeff = core::ptr::addr_of!((*block.add(e)).v).cast::<i16>();
+            for k in (0..N).step_by(8) {
+                let v = vld1q_s16(coeff.add(k));
+                let lo = vmovl_s16(vget_low_s16(v));
+                let hi = vmovl_high_s16(v);
+                vst1q_u8(out, vreinterpretq_u8_s32(lo));
+                vst1q_u8(out.add(16), vreinterpretq_u8_s32(hi));
+                out = out.add(32);
+            }
+        }
+    }
+
 
     #[cfg(test)]
     mod tests {

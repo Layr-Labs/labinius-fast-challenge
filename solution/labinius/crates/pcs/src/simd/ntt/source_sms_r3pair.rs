@@ -143,13 +143,14 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
 
             core::arch::asm!("/* {0} */", inout(zmm_reg) bv, options(pure, nomem, nostack, preserves_flags));
             for h in 0..core::hint::black_box(H) {
-                let ip = core::ptr::addr_of!((*idx.add(h)).rows).cast::<u8>();
+                let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
+                let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
                 let bp = wbuf.add(32 * 27 * h);
                 for i in 9 * band..9 * band + 9 {
-                    let nx = ldb(ip, i);
+                    let nx = ldb(ip0, i);
                     let ny = _mm512_srli_epi16::<4>(nx);
-                    let n1 = ldb(ip, i + 27);
-                    let n2 = ldb(ip, i + 54);
+                    let n1 = _mm512_cvtepu8_epi16(_mm256_load_si256(ip12.add(64 * i) as *const __m256i));
+                    let n2 = _mm512_cvtepu8_epi16(_mm256_load_si256(ip12.add(64 * i + 32) as *const __m256i));
                     let x = _mm512_permutexvar_epi8(nx, l000);
                     let y = _mm512_permutexvar_epi8(ny, l001);
                     let a0 = _mm512_add_epi16(x, y);
@@ -259,7 +260,8 @@ mod sms_r3pair_source_guards {
                 .collect();
             let mut joint: Vec<SmsR3PairIndex32> = (0..H)
                 .map(|_| SmsR3PairIndex32 {
-                    rows: [[0; 32]; 81],
+                    r0: [[0; 32]; 27],
+                    r12: [[[0; 32]; 2]; 27],
                 })
                 .collect();
             for h in 0..H {
@@ -301,7 +303,8 @@ mod sms_r3pair_source_guards {
                 .collect();
             let mut ij: Vec<SmsR3PairIndex32> = (0..H)
                 .map(|_| SmsR3PairIndex32 {
-                    rows: [[0x7531; 32]; 81],
+                    r0: [[0x7531; 32]; 27],
+                    r12: [[[0x31; 32]; 2]; 27],
                 })
                 .collect();
             let mut wb = vec![poison; 6 * H * 27 + 2];
@@ -442,11 +445,17 @@ mod r3pair_tail_interval_proof {
                 }
             }
             let ptrs = core::array::from_fn(|i| columns[i].as_ptr());
-            let mut out = SmsR3PairIndex32 { rows: [[0; 32]; 81] };
+            let mut out = SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 32]; 2]; 27] };
             unsafe { slice_b128_cols16_r3pair_into(&ptrs, &mut out) };
-            for r in 0..81 {
-                for &w in &out.rows[r] {
-                    sets[r / 27].insert(w);
+            for r in 0..27 {
+                for &w in &out.r0[r] {
+                    sets[0].insert(w);
+                }
+                for &w in &out.r12[r][0] {
+                    sets[1].insert(w as u16);
+                }
+                for &w in &out.r12[r][1] {
+                    sets[2].insert(w as u16);
                 }
             }
         }

@@ -1927,13 +1927,16 @@ mod bitsliced {
                 _mm512_store_si512(p, x);
                 carry = _mm512_ternarylogic_epi64::<0xb2>($h[2], x, carry);
                 for b in 9..BITS - 1 {
+                    if _mm512_test_epi64_mask(carry, carry) == 0 { break; }
                     let p = $slot.add(b);
                     let old = _mm512_load_si512(p);
                     _mm512_store_si512(p, _mm512_xor_si512(old, carry));
                     carry = _mm512_and_si512(old, carry);
                 }
-                let p = $slot.add(BITS - 1);
-                _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
+                if _mm512_test_epi64_mask(carry, carry) != 0 {
+                    let p = $slot.add(BITS - 1);
+                    _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
+                }
             }};
         }
         let mut t: *const u16;
@@ -2616,8 +2619,8 @@ mod bitsliced {
         let planes = team.planes as *mut __m512i;
         let (words, column_words, groups) = (sh.words, sh.column_words, sh.groups);
         let tasks = sh.tasks();
-        // The write's two halves: whole 8-slot rows, about half the output each.
-        let slot_split = (OUT_SLOTS / 2).next_multiple_of(8);
+        // The write's two halves: whole 8-slot rows, balanced 80 / 82 instead of 88 / 74.
+        let slot_split = (OUT_SLOTS / 2) & !7;
         let state = &team.state;
         let mut ran = 0u32;
         let mut last_task = TEAM_IDLE;

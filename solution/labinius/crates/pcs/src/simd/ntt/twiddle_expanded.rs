@@ -36,6 +36,13 @@ macro_rules! level4_mem {
             mont_mem!("t4", "", $a1, $a2, $t $(, $rot)?),
         )
     };
+    (bar $a0:literal, $a1:literal, $a2:literal,
+     $o0:literal, $o1:literal, $o2:literal, $t:literal $(, $rot:literal)?) => {
+        concat!(
+            level4_mem!(plain $a0, $a1, $a2, $o0, $o1, $o2, $t $(, $rot)?),
+            bar_a0!($a0),
+        )
+    };
     (lut $a0:literal, $a1:literal, $a2:literal,
      $o0:literal, $o1:literal, $o2:literal, $t:literal $(, $rot:literal)?) => {
         concat!(
@@ -45,6 +52,19 @@ macro_rules! level4_mem {
             "vpsrlw zmm30, zmm", $a0, ", 11\n",
             "vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
             "vpaddw zmm", $a0, ", zmm", $a0, ", zmm30\n",
+        )
+    };
+}
+
+// Level-4 a0 reduction by the two-multiply `vpmulhrsw` Barrett (3 uops) instead of the lookup
+// Barrett (4 uops on Sapphire Rapids, where `vpermw` is 2): r = a - q * round(3 a / 2^15),
+// |r| <= 6663 for |a| <= 24000. The interval proof covers the wider result.
+macro_rules! bar_a0 {
+    ($a0:literal) => {
+        concat!(
+            "vpmulhrsw zmm30, zmm", $a0, ", [{c}+192]\n",
+            "vpmullw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm", $a0, ", zmm", $a0, ", zmm30\n",
         )
     };
 }

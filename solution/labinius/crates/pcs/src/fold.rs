@@ -1492,6 +1492,34 @@ mod bitsliced {
         terms: Vec<u16>,
     }
 
+    /// In `R_162 = Z[Y]/(Y^162 - Y^81 + 1)`, `1 - Y^81 = -Y^162`, so a pair of positions
+    /// `(p, p + 81)` with opposite effective signs (equal challenge sign bits, since their
+    /// parities differ) collapses into one negated term at `p + 162`.
+    #[inline]
+    fn lag81_pairs(c: &ShortChallenge) -> (u32, u32) {
+        let mut upper = [u8::MAX; 81];
+        for t in 0..c.weight {
+            let p = c.positions[t] as usize;
+            assert!(p < 162);
+            if p >= 81 {
+                upper[p - 81] = t as u8;
+            }
+        }
+        let (mut moved, mut removed) = (0u32, 0u32);
+        for t in 0..c.weight {
+            let p = c.positions[t] as usize;
+            if p < 81 {
+                let j = upper[p];
+                if j != u8::MAX && ((c.signs >> t) ^ (c.signs >> j)) & 1 == 0 {
+                    moved |= 1 << t;
+                    removed |= 1 << j;
+                    upper[p] = u8::MAX;
+                }
+            }
+        }
+        (moved, removed)
+    }
+
     /// The schedule of column group `g` (columns `cs`), and per slot pair the number of its
     /// negative entries (padding included): each adds one to the bias of both slots.
     fn plan_group<const GROUP: usize>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) { unsafe {
@@ -1500,12 +1528,18 @@ mod bitsliced {
         // meets pairs `[0, (wrap - 1) / 2]`, with the opposite sign (`Y^243 = -1`).
         // `count_diff[negative]`: the entries of each sign per pair, as range differences.
         let mut count_diff = [[0i32; PAIRS + 1]; 2];
-        for c in cs.iter() {
+        let mut paired = [(0u32, 0u32); GROUP];
+        for (j, c) in cs.iter().enumerate() {
             assert!(c.weight <= c.positions.len());
+            let (moved, removed) = lag81_pairs(c);
+            paired[j] = (moved, removed);
             for t in 0..c.weight {
-                let m = c.positions[t] as usize;
-                assert!(m < 162);
-                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0);
+                if (removed >> t) & 1 != 0 {
+                    continue;
+                }
+                let is_moved = (moved >> t) & 1 != 0;
+                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
+                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
                 let end = (m + 128).min(SLOTS);
                 count_diff[negative as usize][m / 2] += 1;
                 count_diff[negative as usize][(end + 1) / 2] -= 1;
@@ -1561,9 +1595,14 @@ mod bitsliced {
             ];
             for (j, c) in cs.iter().enumerate() {
                 let column = GUARD + j * STRIDE;
+                let (moved, removed) = paired[j];
                 for t in 0..c.weight {
-                    let m = c.positions[t] as usize;
-                    let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0);
+                    if (removed >> t) & 1 != 0 {
+                        continue;
+                    }
+                    let is_moved = (moved >> t) & 1 != 0;
+                    let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
+                    let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
                     let end = (m + 128).min(SLOTS);
                     // The plane of slot `2q` for the run starting at slot `m`: `column + 2q - m`, which
                     // is the guard before the run when `2q = m - 1`; the odd slot reads one plane

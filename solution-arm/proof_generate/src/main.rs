@@ -965,6 +965,14 @@ fn main() {
     labinius::par::pool();
     timer.lap("read");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    if let Table::Mapped { ptr, len, .. } = &values {
+        #[cfg(target_arch = "aarch64")]
+        let (kaddr, klen) = ntt::neon::sms::key_mapped_range().unwrap_or((0, 0));
+        #[cfg(not(target_arch = "aarch64"))]
+        let (kaddr, klen) = (0usize, 0usize);
+        output::defer_release(*ptr as usize, *len * 16, kaddr, klen);
+    }
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));

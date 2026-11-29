@@ -82,9 +82,16 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
     let addr = out as usize;
     let ctasks = if p.commitment.is_empty() { 0 } else { 4 };
     let ftasks = if elements.is_empty() { 0 } else { 4 * par::threads() };
-    par::pool().run(ctasks + ftasks, |i| {
+    #[cfg(target_os = "linux")]
+    let rtasks = if DEFERRED_RELEASE.get().is_some() { par::threads() } else { 0 };
+    #[cfg(not(target_os = "linux"))]
+    let rtasks = 0usize;
+    par::pool().run(ctasks + ftasks + rtasks, |i| {
         let out = addr as *mut u8;
-        if i < ctasks {
+        if i >= ctasks + ftasks {
+            #[cfg(target_os = "linux")]
+            release_part(i - ctasks - ftasks, rtasks);
+        } else if i < ctasks {
             let (s, e) = par::block(p.commitment.len(), ctasks, i, 4096);
             core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
         } else {
@@ -108,6 +115,30 @@ mod sys {
         pub fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
         pub fn munmap(addr: *mut u8, len: usize) -> i32;
         pub fn madvise(addr: *mut u8, len: usize, advice: i32) -> i32;
+    }
+}
+
+/// Read-only witness and key mapping ranges released via `MADV_DONTNEED` alongside proof encode.
+#[cfg(target_os = "linux")]
+static DEFERRED_RELEASE: OnceLock<(usize, usize, usize, usize)> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+pub(super) fn defer_release(words_addr: usize, words_bytes: usize, key_addr: usize, key_bytes: usize) {
+    let _ = DEFERRED_RELEASE.set((words_addr, words_bytes, key_addr, key_bytes));
+}
+
+#[cfg(target_os = "linux")]
+fn release_part(part: usize, parts: usize) {
+    const MADV_DONTNEED: i32 = 4;
+    let Some(&(w, wb, k, kb)) = DEFERRED_RELEASE.get() else { return };
+    for (addr, bytes) in [(w, wb), (k, kb)] {
+        if bytes == 0 { continue; }
+        let (lo, hi) = (addr & !4095, (addr + bytes + 4095) & !4095);
+        let pages = (hi - lo) / 4096;
+        let (a, b) = (lo + 4096 * (pages * part / parts), lo + 4096 * (pages * (part + 1) / parts));
+        if b > a {
+            unsafe { sys::madvise(a as *mut u8, b - a, MADV_DONTNEED) };
+        }
     }
 }
 
@@ -256,6 +287,9 @@ impl Output {
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {
                 unsafe { encode_into(p, layout, map.addr as *mut u8); }
+                // Bytes are in the page cache; drop PTEs so exit does not walk them on one core.
+                #[cfg(target_os = "linux")]
+                unsafe { sys::madvise(map.addr as *mut u8, layout.len(), 4); }
                 return;
             }
         }

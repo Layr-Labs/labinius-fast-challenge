@@ -897,31 +897,8 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// running into the next sweep's first elements at a sweep's end.
 const PF_T: usize = 16;
 
-/// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
-/// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
-/// streams are eight (sixteen with paired batches) 64-byte-per-element column walks; this keeps
-/// them ahead of the transforms instead of relying on the hardware stream prefetcher. A hint:
-/// addresses past a column's end are never dereferenced. Official Graviton4 runs show the same
-/// commit lap with and without it (234-235 ms against 233-234): the table stream does not stall
-/// there, so this is neutral, kept as the measured variant.
-#[inline(always)]
-unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
-    let (h, q) = (t / 4, t % 4);
-    for l in 0..2 {
-        let (w, stride) = words[2 * q + l];
-        let p = w.wrapping_add((e + 4 * h) * stride);
-        core::arch::asm!(
-            "prfm pldl1keep, [{p}]", "prfm pldl1keep, [{p}, #64]",
-            "prfm pldl1keep, [{p}, #128]", "prfm pldl1keep, [{p}, #192]",
-            p = in(reg) p, options(nostack, preserves_flags, readonly)
-        );
-    }
-}
-
-/// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
-/// [`PF_T`] ahead (in-process A/B on the grader, diagnostic 422a97c9: about 0.5 ms per commitment).
-const PF_L1: usize = 4;
-
+/// Prefetches the input words of transform `t` of a pass starting at element `e` into L2 only
+/// (L1 prefetching evicts active transform scratch `sc`/`nib`/LUT tables on Neoverse V2).
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
     let (h, q) = (t / 4, t % 4);
@@ -1236,6 +1213,7 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 #[inline(never)]
 unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
     pass_tail_band_exact_diagonal(sc, x, kern);
+    clear_fpsr_qc();
 }
 
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
@@ -1261,6 +1239,7 @@ unsafe fn sums_k<const V: u8>(
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
 ) {
     let kern = kernel(PB);
+    let saved_fpsr = read_fpsr();
     for sums in &mut dev16[..k] {
         sums.fill(vdupq_n_s16(0));
     }
@@ -1277,10 +1256,10 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
+            if V == 18 {
+                clear_fpsr_qc();
+            }
             for i in 0..count {
-                if i + PF_L1 < count {
-                    prefetch_words_l1(wt, e, i + PF_L1);
-                }
                 let ahead = i + PF_T;
                 if ahead < count {
                     prefetch_words(wt, e, ahead);
@@ -1321,6 +1300,7 @@ unsafe fn sums_k<const V: u8>(
         }
         e = end;
     }
+    write_fpsr(saved_fpsr);
 }
 
 #[inline]

@@ -1359,6 +1359,62 @@ pub mod neon {
         a
     }
 
+    /// Prefetch one 2 KiB column slice into L2 (streaming) before bit-slicing it.
+    #[inline(always)]
+    unsafe fn pf_slice_l2strm(p: *const u8) {
+        for off in (0..2048).step_by(64) {
+            core::arch::asm!(
+                "prfm pldl2strm, [{p}]",
+                p = in(reg) p.wrapping_add(off),
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+    }
+
+    /// Like [`slice`], interleaving streaming L2 prefetches of the next column slice (`pf`)
+    /// with the 16 128-byte groups of the current column (`src`).
+    #[inline(always)]
+    unsafe fn slice_pf(src: *const u8, pf: *const u8, dst: *mut V, tmp: *mut V) {
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        for g in 0..16 {
+            let pp = pf.wrapping_add(128 * g);
+            core::arch::asm!(
+                "prfm pldl2strm, [{p}]",
+                "prfm pldl2strm, [{p}, #64]",
+                p = in(reg) pp,
+                options(nostack, preserves_flags, readonly)
+            );
+            let p = src.add(128 * g);
+            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+            for i in 0..4 {
+                let (x, y) = (a[i], a[i + 4]);
+                a[i] = vsliq_n_u8::<4>(x, y);
+                a[i + 4] = vsriq_n_u8::<4>(y, x);
+            }
+            for i in [0, 1, 4, 5] {
+                let (x, y) = (a[i], a[i + 2]);
+                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
+                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
+            }
+            for i in [0, 2, 4, 6] {
+                let (x, y) = (a[i], a[i + 1]);
+                a[i] = vbslq_u8(m55, x, vshlq_n_u8::<1>(y));
+                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
+            }
+            for (i, &x) in a.iter().enumerate() {
+                *tmp.add(16 * i + g) = x;
+            }
+        }
+        for i in 0..8 {
+            let r: [V; 16] = core::array::from_fn(|g| *tmp.add(16 * i + g));
+            let p = t16(r);
+            for (k, &x) in p.iter().enumerate() {
+                *dst.add(8 * k + i) = x;
+            }
+        }
+    }
+
     /// The 128 words at `src` as 128 bit planes at `dst`: plane `q` lane `l` is bit `q` of word
     /// `l`. Groups of eight words first exchange the word index with the bit-in-byte index
     /// (nibble, pair and bit swaps), then a byte transpose per bit-in-byte index finishes.
@@ -1944,8 +2000,16 @@ pub mod neon {
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
-            for jl in 0..g.columns {
-                slice(src(g.first + jl, block), planes.add(GUARD + jl * STRIDE), tmp);
+            if g.columns > 0 {
+                pf_slice_l2strm(src(g.first, block));
+                for jl in 0..g.columns {
+                    let dst = planes.add(GUARD + jl * STRIDE);
+                    if jl + 1 < g.columns {
+                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                    } else {
+                        slice(src(g.first + jl, block), dst, tmp);
+                    }
+                }
             }
             // No prefetch of the next group's slices: its 30 columns sit 256 KiB apart, so on 2 MiB
             // table pages their lines share L2 sets, and the hint loop measured no faster than

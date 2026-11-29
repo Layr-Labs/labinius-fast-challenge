@@ -1188,6 +1188,18 @@ unsafe fn lut_pass(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Ke
     super::weighted::pass_lut_weighted_neon(nib, x);
 }
 
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_inline(nib, x);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_neon(nib, x);
+}
+
 /// The batch's pass: each chunk's digit sums inverted to canonical coefficients, handed to
 /// `chunk(c, d, coefficients)`; on return `y` holds the base row's coefficients.
 /// Levels 4 to 6 of one transform, from the scratch `sc` into the sweep buffer slot `x`:
@@ -1239,6 +1251,46 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
     core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
 
+/// Fused forward-transform batch loop for `V == 18`: inlines `indices_asm_inline`,
+/// `pass_lut_weighted_inline`, and `pass_tail_guarded_diagonal_nomsr_inline` into one
+/// ABI frame so callee-saved `d8..d15` and `x30` are preserved once per 104-transform
+/// batch instead of 312 times, while keeping exact per-transform FPSR.QC checking.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal(
+    wt: &[(*const u8, usize); LANES],
+    next_wt: &[(*const u8, usize); LANES],
+    elements: usize,
+    e: usize,
+    next_e: usize,
+    count: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    sc: &mut [int16x8_t; N],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    kern: &Kernel,
+) {
+    debug_assert!(count <= SWEEP);
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words(wt, e, ahead);
+        } else {
+            prefetch_words(next_wt, next_e, ahead - count);
+        }
+        let at = pass_words(wt, elements, e, i);
+        indices_asm_inline(&at, nib);
+        lut_pass_inline(nib, sc, kern);
+        let x = xs.get_unchecked_mut(i);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
 /// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
 const K: usize = 16;
@@ -1279,23 +1331,24 @@ unsafe fn sums_k<const V: u8>(
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
-                core::arch::asm!("msr fpsr, xzr", options(nostack));
-            }
-            for i in 0..count {
-                if i + PF_L1 < count {
-                    prefetch_words_l1(wt, e, i + PF_L1);
+                forward_batch_diagonal(wt, &words[next_t], a.elements, e, next_e, count, nib, sc, xs, kern);
+            } else {
+                for i in 0..count {
+                    if i + PF_L1 < count {
+                        prefetch_words_l1(wt, e, i + PF_L1);
+                    }
+                    let ahead = i + PF_T;
+                    if ahead < count {
+                        prefetch_words(wt, e, ahead);
+                    } else {
+                        prefetch_words(&words[next_t], next_e, ahead - count);
+                    }
+                    let at = pass_words(wt, a.elements, e, i);
+                    indices_asm(&at, nib);
+                    let x = &mut xs[i];
+                    lut_pass2(nib, sc, kern);
+                    tail::<V>(sc, x, kern);
                 }
-                let ahead = i + PF_T;
-                if ahead < count {
-                    prefetch_words(wt, e, ahead);
-                } else {
-                    prefetch_words(&words[next_t], next_e, ahead - count);
-                }
-                let at = pass_words(wt, a.elements, e, i);
-                indices_asm(&at, nib);
-                let x = &mut xs[i];
-                lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
             }
             sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             let ctx = Repair { words: wt, a, c };

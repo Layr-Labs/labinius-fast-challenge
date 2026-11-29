@@ -1451,13 +1451,17 @@ mod bitsliced {
             touch(v.as_mut_ptr() as *mut u8, cap * 2);
             terms.push(v);
         }
-        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(2 * workers);
+        let teams = (workers / 2).max(1);
+        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(teams + workers);
+        for _ in 0..teams {
+            let mut v: Vec<__m512i> = Vec::with_capacity(GUARD + COL_GROUP * STRIDE);
+            touch(v.as_mut_ptr() as *mut u8, (GUARD + COL_GROUP * STRIDE) * 64);
+            vectors.push(v);
+        }
         for _ in 0..workers {
-            for n in [GUARD + COL_GROUP * STRIDE, 2 * PAIRS * BITS] {
-                let mut v: Vec<__m512i> = Vec::with_capacity(n);
-                touch(v.as_mut_ptr() as *mut u8, n * 64);
-                vectors.push(v);
-            }
+            let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
+            touch(v.as_mut_ptr() as *mut u8, (2 * PAIRS * BITS) * 64);
+            vectors.push(v);
         }
         drop(terms);
         drop(vectors);

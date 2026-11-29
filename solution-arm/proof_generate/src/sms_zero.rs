@@ -378,7 +378,7 @@ unsafe fn materialize_phase_class(raw: *mut int16x8_t, phase: *const i16, class:
 }
 
 #[inline(never)]
-pub(super) unsafe fn linear_row(
+pub(super) unsafe fn linear_row_cfg<const MODE: u8>(
     raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
     row: usize, ctx: &Repair, dev: *mut int32x4_t,
 ) {
@@ -389,7 +389,11 @@ pub(super) unsafe fn linear_row(
     if let Some(sides) = sides {
         for (class, &mean) in sides.iter().enumerate() {
             let (side, mass) = if let Some(phase) = phase {
-                predicate_exact::<{ cfg!(target_feature = "sve") }>(raw_ptr, phase.as_ptr(), carry, class, mean)
+                match MODE {
+                    1 => predicate_exact_inline::<{ cfg!(target_feature = "sve") }, false>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                    2 => predicate_exact_inline::<{ cfg!(target_feature = "sve") }, true>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                    _ => predicate_exact::<{ cfg!(target_feature = "sve") }>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                }
             } else {
                 #[cfg(target_feature = "sve")]
                 { predicate_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean) }
@@ -420,6 +424,15 @@ pub(super) unsafe fn linear_row(
             }
         }
     }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(super) unsafe fn linear_row(
+    raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
+    row: usize, ctx: &Repair, dev: *mut int32x4_t,
+) {
+    linear_row_cfg::<0>(raw, means, carry, sides, row, ctx, dev);
 }
 
 #[cfg(test)]
@@ -816,13 +829,20 @@ const PAIR_WEIGHTS: [[i16; 4]; 40] = [
 unsafe fn predicate_exact<const SVE: bool>(
     raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
 ) -> ([int16x8_t; 2], uint16x8_t) {
+    predicate_exact_inline::<SVE, false>(raw, phase, carry, class, side)
+}
+
+#[inline(always)]
+unsafe fn predicate_exact_inline<const SVE: bool, const BRANCHLESS: bool>(
+    raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
+) -> ([int16x8_t; 2], uint16x8_t) {
     let mut forward_lo = vdupq_n_s32(i32::from(side[0]));
     let mut forward_hi = forward_lo;
     let mut reverse_lo = vdupq_n_s32(i32::from(side[1]));
     let mut reverse_hi = reverse_lo;
     let mut mass = vdupq_n_u16(0);
     core::arch::asm!(
-        ".if {sve}",
+        ".if {sve_br}",
         "ptrue p0.h, vl8",
         ".endif",
         "2:",
@@ -850,7 +870,10 @@ unsafe fn predicate_exact<const SVE: bool>(
         "abs v21.8h, v24.8h",
         "shadd v22.8h, v21.8h, v23.8h",
         "add v25.8h, v21.8h, v22.8h",
-        ".if {sve}",
+        ".if {branchless}",
+        "cmgt v22.8h, v25.8h, v16.8h",
+        "smax v21.8h, v25.8h, v23.8h",
+        ".elseif {sve}",
         "cmpgt p1.h, p0/z, z25.h, z16.h",
         "smax v21.8h, v25.8h, v23.8h",
         "b.eq 3f",
@@ -912,7 +935,10 @@ unsafe fn predicate_exact<const SVE: bool>(
         "abs v21.8h, v24.8h",
         "shadd v22.8h, v21.8h, v23.8h",
         "add v25.8h, v21.8h, v22.8h",
-        ".if {sve}",
+        ".if {branchless}",
+        "cmgt v22.8h, v25.8h, v16.8h",
+        "smax v21.8h, v25.8h, v23.8h",
+        ".elseif {sve}",
         "cmpgt p1.h, p0/z, z25.h, z16.h",
         "smax v21.8h, v25.8h, v23.8h",
         "b.eq 3f",
@@ -991,7 +1017,10 @@ unsafe fn predicate_exact<const SVE: bool>(
         "abs v21.8h, v24.8h",
         "shadd v22.8h, v21.8h, v23.8h",
         "add v25.8h, v21.8h, v22.8h",
-        ".if {sve}",
+        ".if {branchless}",
+        "cmgt v22.8h, v25.8h, v16.8h",
+        "smax v21.8h, v25.8h, v23.8h",
+        ".elseif {sve}",
         "cmpgt p1.h, p0/z, z25.h, z16.h",
         "smax v21.8h, v25.8h, v23.8h",
         "b.eq 3f",
@@ -1037,6 +1066,8 @@ unsafe fn predicate_exact<const SVE: bool>(
         "str q21, [{carry}]",
         "str q23, [{carry}, #5184]",
         sve = const { SVE as u8 },
+        branchless = const { BRANCHLESS as u8 },
+        sve_br = const { (SVE && !BRANCHLESS) as u8 },
         raw = inout(reg) raw.add(class) => _,
         carry = inout(reg) carry.add(class) => _,
         phase = inout(reg) phase.add(class) => _,

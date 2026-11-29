@@ -4,9 +4,11 @@ use super::*;
 
 /// Levels 0 to 3 for prime 9721 (3-band scaled, unified 78-stp, overlapped table reloads).
 #[cfg(target_feature = "sve")]
-#[inline(never)]
-pub(super) unsafe fn pass_lut_weighted(idx: &[uint8x16_t; GROUPS], x: &mut [int16x8_t; N]) {
-    core::arch::asm!(
+macro_rules! pass_lut_weighted_body {
+    ($idx:expr, $x:expr) => {{
+        let idx = $idx;
+        let x = $x;
+        core::arch::asm!(
         "ptrue p7.h",
         "mov {n}, #4",
         "3:",
@@ -1055,6 +1057,19 @@ pub(super) unsafe fn pass_lut_weighted(idx: &[uint8x16_t; GROUPS], x: &mut [int1
         out("p7") _,
         options(nostack)
     );
+    }};
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+pub(super) unsafe fn pass_lut_weighted(idx: &[uint8x16_t; GROUPS], x: &mut [int16x8_t; N]) {
+    pass_lut_weighted_body!(idx, x);
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+pub(super) unsafe fn pass_lut_weighted_inline(idx: &[uint8x16_t; GROUPS], x: &mut [int16x8_t; N]) {
+    pass_lut_weighted_body!(idx, x);
 }
 
 #[path = "ntt_neon_weighted_tables.rs"]

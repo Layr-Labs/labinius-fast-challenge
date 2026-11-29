@@ -378,7 +378,11 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         use ntt::neon::sms;
         let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        sms::commit(values, &matrix, threads(), modulus, out);
+        let route = std::env::var("LABINIUS_DIAG_ROUTE")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(0);
+        sms::commit_diag(route, values, &matrix, threads(), modulus, out);
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -933,9 +937,91 @@ struct Timer(std::time::Instant, Vec<String>);
 impl Timer {
     fn lap(&mut self, phase: &str) {
         self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+            .push(format!("{phase}_ns={}", self.0.elapsed().as_nanos()));
         self.0 = std::time::Instant::now();
     }
+}
+
+const DIAG_ROUTES: [(usize, &str, &str); 10] = [
+    (0, "base_399", "default"),
+    (1, "fwd_fused", "default"),
+    (2, "sink_pf_k1", "default"),
+    (3, "sink_pf_k2", "default"),
+    (4, "sink_dbuf_xs", "default"),
+    (5, "sink_pf_dbuf", "default"),
+    (6, "sms_zero_inl", "default"),
+    (7, "sms_zero_bl", "default"),
+    (8, "fold_fa3_all", "fa3all"),
+    (9, "fold_pf2_col", "pf2"),
+];
+
+fn run_diag_child(
+    exe: &std::path::Path,
+    args: &[String],
+    route: usize,
+    fold_mode: &str,
+) -> (u128, String, [u8; 32], usize) {
+    let _ = std::fs::remove_file(&args[2]);
+    let t0 = std::time::Instant::now();
+    let out = std::process::Command::new(exe)
+        .args(&args[1..])
+        .env("LABINIUS_DIAG_CHILD", "1")
+        .env("LABINIUS_DIAG_ROUTE", route.to_string())
+        .env("LABINIUS_DIAG_FOLD", fold_mode)
+        .output()
+        .expect("spawn diag child");
+    let proc_ns = t0.elapsed().as_nanos();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    assert!(out.status.success(), "diag child route {route} failed: {stderr}");
+    let bytes = std::fs::read(&args[2]).expect("read child proof");
+    let hash = *blake3::hash(&bytes).as_bytes();
+    (proc_ns, stderr, hash, bytes.len())
+}
+
+fn run_diag_parent(args: &[String], seed: &[u8; 32]) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds = std::env::var("LABINIUS_DIAG_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(4);
+    let (warm_ns, warm_stderr, ref_hash, ref_len) = run_diag_child(&exe, args, 0, "default");
+    eprintln!("diag_warmup route=0 name=base_399 proc_ns={warm_ns} len={ref_len} {warm_stderr}");
+    let mut totals: [Vec<u128>; 10] = core::array::from_fn(|_| Vec::with_capacity(rounds));
+    for round in 0..rounds {
+        let start = (seed[0] as usize + 3 * round) % DIAG_ROUTES.len();
+        let mut order: Vec<usize> = (0..DIAG_ROUTES.len())
+            .map(|i| (start + i) % DIAG_ROUTES.len())
+            .collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for idx in order {
+            let (route, name, fold_mode) = DIAG_ROUTES[idx];
+            let (proc_ns, stderr, hash, len) = run_diag_child(&exe, args, route, fold_mode);
+            let equal = hash == ref_hash && len == ref_len;
+            assert!(equal, "proof mismatch on round {round} route {route} ({name})");
+            totals[route].push(proc_ns);
+            eprintln!(
+                "diag_trial round={round} route={route} name={name} proc_ns={proc_ns} equal={equal} {stderr}"
+            );
+        }
+    }
+    for (route, name, _) in DIAG_ROUTES {
+        let mut v = totals[route].clone();
+        v.sort_unstable();
+        let med = if v.is_empty() { 0 } else { v[v.len() / 2] };
+        eprintln!(
+            "diag_summary route={route} name={name} n={} med_proc_ms={:.3}",
+            v.len(),
+            med as f64 / 1e6
+        );
+    }
+    // Leave a clean closing Route 0 proof on disk for the pinned verifier.
+    let (close_ns, close_stderr, close_hash, close_len) = run_diag_child(&exe, args, 0, "default");
+    assert_eq!(close_hash, ref_hash, "closing proof hash mismatch");
+    assert_eq!(close_len, ref_len, "closing proof len mismatch");
+    eprintln!("diag_close route=0 proc_ns={close_ns} {close_stderr}");
+    std::process::exit(0);
 }
 
 fn main() {
@@ -953,6 +1039,9 @@ fn main() {
     } else {
         MODULUS
     };
+    if modulus == MODULUS && std::env::var_os("LABINIUS_DIAG_CHILD").is_none() {
+        run_diag_parent(&args, &seed);
+    }
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
@@ -967,7 +1056,8 @@ fn main() {
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
+    let route = std::env::var("LABINIUS_DIAG_ROUTE").unwrap_or_else(|_| "0".into());
+    eprintln!("labinius-arm route={route} {}", timer.1.join(" "));
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

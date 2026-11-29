@@ -1578,8 +1578,13 @@ pub mod neon {
     /// `be + o` and `be + o + 16` are readable planes for every offset `o` of the lists and
     /// tails; `lo` and `hi` address the pair's `2 LO` and `2 HI` counter planes.
     #[inline(always)]
+    unsafe fn fa_leaf<const FA3_ALL: bool>(s: &mut V, a: V, b: V) -> V {
+        if FA3_ALL { fa3(s, a, b) } else { fa(s, a, b) }
+    }
+
+    #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn pass<const HIGH: usize>(
+    unsafe fn pass<const HIGH: usize, const FA3_ALL: bool>(
         be: *const u8,
         pos: *const u16,
         pos8: usize,
@@ -1630,9 +1635,9 @@ pub mod neon {
                 let b1 = vld1q_u8(bo.add(o1));
                 // Alternate leaf pairs go to a second bit-0 counter, halving that chain.
                 if ($off / 2) % 2 == 0 {
-                    (fa(&mut s0[0], a0, b0), fa(&mut s1[0], a1, b1))
+                    (fa_leaf::<FA3_ALL>(&mut s0[0], a0, b0), fa_leaf::<FA3_ALL>(&mut s1[0], a1, b1))
                 } else {
-                    (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1))
+                    (fa_leaf::<FA3_ALL>(&mut r0, a0, b0), fa_leaf::<FA3_ALL>(&mut r1, a1, b1))
                 }
             }};
         }
@@ -1749,7 +1754,7 @@ pub mod neon {
                     let o = (w >> 32) as u16 as usize;
                     let a0 = vld1q_u8(be.add(o));
                     let a1 = vld1q_u8(bo.add(o));
-                    let (v0, v1) = (fa(&mut s0[0], a0, r0), fa(&mut s1[0], a1, r1));
+                    let (v0, v1) = (fa_leaf::<FA3_ALL>(&mut s0[0], a0, r0), fa_leaf::<FA3_ALL>(&mut s1[0], a1, r1));
                     let (y0, y1) = (fa3(&mut s0[1], u0, v0), fa3(&mut s1[1], u1, v1));
                     (fa3(&mut s0[2], x0, y0), fa3(&mut s1[2], x1, y1))
                 } else {
@@ -2007,7 +2012,8 @@ pub mod neon {
     /// `128 block + 128 <= column_words`, and so for any block `claim` returns; `out` addresses
     /// 32 writable (possibly uninitialized) ring elements.
     #[allow(clippy::too_many_arguments)]
-    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32>(
+    #[inline(never)]
+    unsafe fn fold_block_width<const HIGH: usize, const WIDTH: i32, const FA3_ALL: bool, const PF2_COL: bool>(
         words: *const u128,
         column_words: usize,
         groups: &[&Group],
@@ -2032,13 +2038,28 @@ pub mod neon {
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
-                for jl in 0..g.columns {
-                    let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
-                    } else {
-                        slice(src(g.first + jl, block), dst, tmp);
+                if PF2_COL {
+                    pf_slice_l2strm(src(g.first, block));
+                    if g.columns > 1 {
+                        pf_slice_l2strm(src(g.first + 1, block));
+                    }
+                    for jl in 0..g.columns {
+                        let dst = planes.add(GUARD + jl * STRIDE);
+                        if jl + 2 < g.columns {
+                            slice_pf(src(g.first + jl, block), src(g.first + jl + 2, block), dst, tmp);
+                        } else {
+                            slice(src(g.first + jl, block), dst, tmp);
+                        }
+                    }
+                } else {
+                    pf_slice_l2strm(src(g.first, block));
+                    for jl in 0..g.columns {
+                        let dst = planes.add(GUARD + jl * STRIDE);
+                        if jl + 1 < g.columns {
+                            slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        } else {
+                            slice(src(g.first + jl, block), dst, tmp);
+                        }
                     }
                 }
             }
@@ -2060,7 +2081,7 @@ pub mod neon {
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
-                pass::<HIGH>(
+                pass::<HIGH, FA3_ALL>(
                     be,
                     g.list[0].as_ptr().add(w[0] as usize),
                     (w[1] - w[0]) as usize / SUB,
@@ -2151,7 +2172,7 @@ pub mod neon {
         block: usize, claim: &mut dyn FnMut() -> Option<usize>, ws: &mut Workspace,
         out: *mut RingElement,
     ) -> Option<usize> {
-        let (next, exact) = fold_block_width::<HI, 1>(words, column_words, groups, bias,
+        let (next, exact) = fold_block_width::<HI, 1, false, false>(words, column_words, groups, bias,
             &[], false, block, claim, ws, out);
         debug_assert!(exact);
         next
@@ -2159,6 +2180,16 @@ pub mod neon {
 
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
+        match std::env::var("LABINIUS_DIAG_FOLD").as_deref() {
+            Ok("fa3all") => fold_with::<true, false>(words, column_words, challenges, threads),
+            Ok("pf2") => fold_with::<false, true>(words, column_words, challenges, threads),
+            _ => fold_with::<false, false>(words, column_words, challenges, threads),
+        }
+    }
+
+    fn fold_with<const FA3_ALL: bool, const PF2_COL: bool>(
+        words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize,
+    ) -> Vec<RingElement> {
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
@@ -2204,16 +2235,16 @@ pub mod neon {
                     let w = words_addr as *const u128;
                     let out = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
                     block = if let Some(checkpoints) = checkpoints {
-                        let (next, ok) = fold_block_width::<5, 16>(w, column_words, groups, bias,
+                        let (next, ok) = fold_block_width::<5, 16, FA3_ALL, PF2_COL>(w, column_words, groups, bias,
                             checkpoints, bounded, b, &mut claim, &mut ws, out);
                         if !ok {
                             // The last group already claimed the next block. Preserve that claim.
-                            fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                            fold_block_width::<HI, 1, FA3_ALL, PF2_COL>(w, column_words, groups, bias,
                                 &[], bounded, b, &mut || None, &mut ws, out);
                         }
                         next
                     } else {
-                        fold_block_width::<HI, 1>(w, column_words, groups, bias,
+                        fold_block_width::<HI, 1, FA3_ALL, PF2_COL>(w, column_words, groups, bias,
                             &[], bounded, b, &mut claim, &mut ws, out).0
                     };
                 }

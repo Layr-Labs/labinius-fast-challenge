@@ -577,7 +577,7 @@ macro_rules! narrow_saturated_all {
 /// When `COMPACT` is true, `acc` stores only the base row (64-byte stride per slot).
 #[cfg(target_feature = "sve")]
 #[inline(never)]
-unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool>(
+unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool, const PF_K: usize, const DBUF_XS: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
@@ -604,6 +604,76 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 "ldp q0, q1, [{kp}]",
                 "ldp q2, q3, [{kp}, #32]",
                 "ldr q4, [{kp}, #64]",
+                ".if {pf_k} == 1",
+                "add {kpf}, {kp}, {ks}",
+                "prfm pldl1keep, [{kpf}]",
+                "prfm pldl1keep, [{kpf}, #64]",
+                ".elseif {pf_k} == 2",
+                "add {kpf}, {kp}, {ks}, lsl #1",
+                "prfm pldl1keep, [{kpf}]",
+                "prfm pldl1keep, [{kpf}, #64]",
+                ".endif",
+                ".if {dbuf_xs}",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                "ldr q28, [{zp}, #{xs2}]",
+                "ldr q29, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[0]",
+                "sdot z9.d, z7.h, z0.h[0]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[0]",
+                "sdot z13.d, z7.h, z1.h[0]",
+                "sdot z16.d, z6.h, z2.h[0]",
+                "sdot z17.d, z7.h, z2.h[0]",
+                "sdot z20.d, z6.h, z3.h[0]",
+                "sdot z21.d, z7.h, z3.h[0]",
+                "sdot z24.d, z6.h, z4.h[0]",
+                "sdot z25.d, z7.h, z4.h[0]",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                ".if {keep_base}",
+                "sdot z10.d, z28.h, z0.h[0]",
+                "sdot z11.d, z29.h, z0.h[0]",
+                ".endif",
+                "sdot z14.d, z28.h, z1.h[0]",
+                "sdot z15.d, z29.h, z1.h[0]",
+                "sdot z18.d, z28.h, z2.h[0]",
+                "sdot z19.d, z29.h, z2.h[0]",
+                "sdot z22.d, z28.h, z3.h[0]",
+                "sdot z23.d, z29.h, z3.h[0]",
+                "sdot z26.d, z28.h, z4.h[0]",
+                "sdot z27.d, z29.h, z4.h[0]",
+                "ldr q28, [{zp}, #{xs2}]",
+                "ldr q29, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                "add {kp}, {kp}, {ks}",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[1]",
+                "sdot z9.d, z7.h, z0.h[1]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[1]",
+                "sdot z13.d, z7.h, z1.h[1]",
+                "sdot z16.d, z6.h, z2.h[1]",
+                "sdot z17.d, z7.h, z2.h[1]",
+                "sdot z20.d, z6.h, z3.h[1]",
+                "sdot z21.d, z7.h, z3.h[1]",
+                "sdot z24.d, z6.h, z4.h[1]",
+                "sdot z25.d, z7.h, z4.h[1]",
+                ".if {keep_base}",
+                "sdot z10.d, z28.h, z0.h[1]",
+                "sdot z11.d, z29.h, z0.h[1]",
+                ".endif",
+                "sdot z14.d, z28.h, z1.h[1]",
+                "sdot z15.d, z29.h, z1.h[1]",
+                "sdot z18.d, z28.h, z2.h[1]",
+                "sdot z19.d, z29.h, z2.h[1]",
+                "sdot z22.d, z28.h, z3.h[1]",
+                "sdot z23.d, z29.h, z3.h[1]",
+                "sdot z26.d, z28.h, z4.h[1]",
+                "sdot z27.d, z29.h, z4.h[1]",
+                ".else",
                 "ldr q6, [{zp}]",
                 "ldr q7, [{zp}, #{xs1}]",
                 ".if {keep_base}",
@@ -663,6 +733,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 "sdot z23.d, z7.h, z3.h[1]",
                 "sdot z26.d, z6.h, z4.h[1]",
                 "sdot z27.d, z7.h, z4.h[1]",
+                ".endif",
                 "subs {n}, {n}, #1",
                 "b.ne 3b",
                 ".if {keep_base}",
@@ -678,6 +749,8 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 $($after,)*
                 keep_base = const !REPLAY as usize,
                 acc_stride = const { if COMPACT { 64usize } else { 320usize } },
+                pf_k = const PF_K,
+                dbuf_xs = const DBUF_XS as usize,
                 a = inout(reg) acc.as_mut_ptr() => _,
                 z = inout(reg) xs.as_ptr() => _,
                 k = inout(reg) keys => _,
@@ -690,6 +763,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
                 xs3 = const 3 * XS,
                 zp = out(reg) _,
                 kp = out(reg) _,
+                kpf = out(reg) _,
                 n = out(reg) _,
                 $($extra)*
                 out("v0") _, out("v1") _, out("v2") _, out("v3") _,
@@ -775,7 +849,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
 unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
-    sink_sve::<FRESH, false, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
+    sink_sve::<FRESH, false, false, false, 0, false>(xs, keys, acc, groups, core::ptr::null_mut());
 }
 
 #[cfg(target_feature = "sve")]
@@ -786,19 +860,19 @@ unsafe fn sink_terminal<const FRESH: bool>(
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve::<FRESH, true, false, false>(xs, keys, acc, groups, compact) {
+    if sink_sve::<FRESH, true, false, false, 0, false>(xs, keys, acc, groups, compact) {
         replay_terminal::<false>(xs, keys, acc, groups, compact);
     }
 }
 
 #[cfg(target_feature = "sve")]
 #[inline(always)]
-unsafe fn sink_terminal_compact(
+unsafe fn sink_terminal_compact_cfg<const PF_K: usize, const DBUF_XS: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve::<true, true, false, true>(xs, keys, base_acc, groups, compact) {
+    if sink_sve::<true, true, false, true, PF_K, DBUF_XS>(xs, keys, base_acc, groups, compact) {
         replay_terminal::<true>(xs, keys, base_acc, groups, compact);
     }
 }
@@ -811,7 +885,7 @@ unsafe fn replay_terminal<const COMPACT: bool>(
     compact: *mut int16x8_t,
 ) {
     // The first pass has committed the base row. Replace only the four digit outputs.
-    sink_sve::<true, true, true, COMPACT>(xs, keys, acc, groups, compact);
+    sink_sve::<true, true, true, COMPACT, 0, false>(xs, keys, acc, groups, compact);
 }
 
 #[cfg(not(target_feature = "sve"))]
@@ -825,6 +899,15 @@ unsafe fn sink_terminal<const FRESH: bool>(
     for (d, row) in narrowed.iter_mut().enumerate() {
         narrow_digits(acc, d + 1, row);
     }
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn sink_terminal_compact_cfg<const PF_K: usize, const DBUF_XS: bool>(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
+    sink_terminal_compact(xs, keys, base_acc, groups, narrowed);
 }
 
 #[cfg(not(target_feature = "sve"))]
@@ -1040,7 +1123,7 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
 /// Run two digit inverses together, then normalize and scan each row by class.
 #[inline(always)]
-unsafe fn chunk_row2(
+unsafe fn chunk_row2<const SMS_MODE: u8>(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
@@ -1057,7 +1140,7 @@ unsafe fn chunk_row2(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+        zero::linear_row_cfg::<SMS_MODE>(raw, means, dev16[h], side, row, ctx, dev[h]);
     }
 }
 
@@ -1188,6 +1271,18 @@ unsafe fn lut_pass(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Ke
     super::weighted::pass_lut_weighted_neon(nib, x);
 }
 
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_inline(nib, x);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_neon(nib, x);
+}
+
 /// The batch's pass: each chunk's digit sums inverted to canonical coefficients, handed to
 /// `chunk(c, d, coefficients)`; on return `y` holds the base row's coefficients.
 /// Levels 4 to 6 of one transform, from the scratch `sc` into the sweep buffer slot `x`:
@@ -1239,6 +1334,42 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
     core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
 
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal(
+    wt: &[(*const u8, usize); LANES],
+    next_wt: &[(*const u8, usize); LANES],
+    elements: usize,
+    e: usize,
+    next_e: usize,
+    count: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    sc: &mut [int16x8_t; N],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    kern: &Kernel,
+) {
+    debug_assert!(count <= SWEEP);
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words(wt, e, ahead);
+        } else {
+            prefetch_words(next_wt, next_e, ahead - count);
+        }
+        let at = pass_words(wt, elements, e, i);
+        indices_asm_inline(&at, nib);
+        lut_pass_inline(nib, sc, kern);
+        let x = xs.get_unchecked_mut(i);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
 /// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
 const K: usize = 16;
@@ -1247,7 +1378,7 @@ const K: usize = 16;
 /// and immediate L1-hot per-batch chunk-end inversion.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sums_k<const V: u8>(
+unsafe fn sums_k<const V: u8, const FUSED_FWD: bool, const PF_K: usize, const DBUF_XS: bool, const SMS_MODE: u8>(
     words: &[[(*const u8, usize); LANES]; K],
     k: usize,
     a: &SmsMatrix,
@@ -1278,31 +1409,35 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
-            if V == 18 {
-                core::arch::asm!("msr fpsr, xzr", options(nostack));
-            }
-            for i in 0..count {
-                if i + PF_L1 < count {
-                    prefetch_words_l1(wt, e, i + PF_L1);
+            if FUSED_FWD && V == 18 {
+                forward_batch_diagonal(wt, &words[next_t], a.elements, e, next_e, count, nib, sc, xs, kern);
+            } else {
+                if V == 18 {
+                    core::arch::asm!("msr fpsr, xzr", options(nostack));
                 }
-                let ahead = i + PF_T;
-                if ahead < count {
-                    prefetch_words(wt, e, ahead);
-                } else {
-                    prefetch_words(&words[next_t], next_e, ahead - count);
+                for i in 0..count {
+                    if i + PF_L1 < count {
+                        prefetch_words_l1(wt, e, i + PF_L1);
+                    }
+                    let ahead = i + PF_T;
+                    if ahead < count {
+                        prefetch_words(wt, e, ahead);
+                    } else {
+                        prefetch_words(&words[next_t], next_e, ahead - count);
+                    }
+                    let at = pass_words(wt, a.elements, e, i);
+                    indices_asm(&at, nib);
+                    let x = &mut xs[i];
+                    lut_pass2(nib, sc, kern);
+                    tail::<V>(sc, x, kern);
                 }
-                let at = pass_words(wt, a.elements, e, i);
-                indices_asm(&at, nib);
-                let x = &mut xs[i];
-                lut_pass2(nib, sc, kern);
-                tail::<V>(sc, x, kern);
             }
-            sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
+            sink_terminal_compact_cfg::<PF_K, DBUF_XS>(xs, keys, &mut base_accs[t], groups, narrowed);
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             for d in (0..DIGITS).step_by(2) {
-                chunk_row2(
+                chunk_row2::<SMS_MODE>(
                     [&narrowed[d], &narrowed[d + 1]],
                     d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
@@ -1429,15 +1564,40 @@ unsafe fn seed_base_compact(base_acc: &mut [int64x2_t; 4 * N], seed: &[i64; N]) 
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     if a.gauged {
-        commit_v::<18>(values, a, workers, q, out, true)
+        commit_v_cfg::<18, false, 0, false, 0>(values, a, workers, q, out, true)
     } else {
-        commit_v::<17>(values, a, workers, q, out, true)
+        commit_v_cfg::<17, false, 0, false, 0>(values, a, workers, q, out, true)
     }
+}
+
+/// Round 7 10-route diagnostic dispatcher on top of 399a9dd.
+pub fn commit_diag(route: usize, values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
+    if !a.gauged {
+        commit_v_cfg::<17, false, 0, false, 0>(values, a, workers, q, out, true);
+        return;
+    }
+    match route {
+        1 => commit_v_cfg::<18, true, 0, false, 0>(values, a, workers, q, out, true),
+        2 => commit_v_cfg::<18, false, 1, false, 0>(values, a, workers, q, out, true),
+        3 => commit_v_cfg::<18, false, 2, false, 0>(values, a, workers, q, out, true),
+        4 => commit_v_cfg::<18, false, 0, true, 0>(values, a, workers, q, out, true),
+        5 => commit_v_cfg::<18, false, 1, true, 0>(values, a, workers, q, out, true),
+        6 => commit_v_cfg::<18, false, 0, false, 1>(values, a, workers, q, out, true),
+        7 => commit_v_cfg::<18, false, 0, false, 2>(values, a, workers, q, out, true),
+        _ => commit_v_cfg::<18, false, 0, false, 0>(values, a, workers, q, out, true),
+    }
+}
+
+#[cfg(test)]
+pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_v_cfg::<V, false, 0, false, 0>(values, a, workers, q, out, hook);
 }
 
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
-pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+fn commit_v_cfg<const V: u8, const FUSED_FWD: bool, const PF_K: usize, const DBUF_XS: bool, const SMS_MODE: u8>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
@@ -1487,7 +1647,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 devs[t].fill(vdupq_n_s32(0));
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
-            sums_k::<V>(
+            sums_k::<V, FUSED_FWD, PF_K, DBUF_XS, SMS_MODE>(
                 &words, k, a, worker, hook && b0 == 0,
                 nib, xs, sc, base_accs, narrowed, devs, dev16,
             );

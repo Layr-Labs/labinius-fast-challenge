@@ -587,7 +587,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             }
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
+                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
                         $($xn = in(zmm_reg) x[$xi],)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
@@ -595,7 +595,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             }
             macro_rules! call_first {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
+                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
                         b = in(reg) self.b.add(j * DIGITS),
                         $($xn = in(zmm_reg) x[$xi],)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
@@ -1087,16 +1087,16 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         // The producer requests each h once, in order. Partial groups use
         // enough zero words for all LOCK pointer advances.
         let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-            crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
-            // Prefetch the next pair batch after converting this one, while its
-            // first prefix runs. The final batch needs no lookahead.
+            // Prefetch the next pair batch into L2 *before* slicing this one so DRAM fetch
+            // overlaps the full ~400-cycle AVX-512 transpose without evicting L1d scratch.
             if _h + 1 < step {
                 for l in 0..g {
                     let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T0>(p);
-                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                    _mm_prefetch::<_MM_HINT_T1>(p);
+                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
                 }
             }
+            crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
             for p in &mut cols16 { *p = p.add(8); }
         };
         let k = kbase.add((b / LOCK) * LOCK_WORDS);

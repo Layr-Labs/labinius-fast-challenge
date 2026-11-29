@@ -2323,25 +2323,42 @@ impl<'a> LeanSwitch<'a> {
         let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
-        let ranges = crate::par::ranges((1usize << k) * (PACK / TILE), self.threads, 1);
+        let base_tasks = (1usize << k) * (PACK / TILE);
+        let splits = if base_tasks < self.threads && scales.len() >= 2 {
+            self.threads.div_ceil(base_tasks).min(scales.len())
+        } else {
+            1
+        };
+        let ranges = crate::par::ranges(base_tasks * splits, self.threads, 1);
         let parts = crate::par::pool().map(ranges.len(), |runner| {
             let mut msg = [F162::ZERO; 2];
             let mut sums0 = [B128::ZERO; TILE];
             let mut sums1 = [B128::ZERO; TILE];
             let mut tmp = [B128::ZERO; TILE];
             for task in ranges[runner].clone() {
-                let z = task / (PACK / TILE);
-                let tile = task % (PACK / TILE);
+                let sp = task % splits;
+                let base_task = task / splits;
+                let z = base_task / (PACK / TILE);
+                let tile = base_task % (PACK / TILE);
                 let start = TILE * tile;
+                let s0 = sp * scales.len() / splits;
+                let s1 = (sp + 1) * scales.len() / splits;
+                if s0 >= s1 { continue; }
                 let weight = (0..k).fold(F162::ONE, |a, i| {
                     a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
                 });
                 let g0 = z << (prefix - k);
                 let g1 = g0 | (1 << suffix);
-                sums0.copy_from_slice(&sets[g0][start..start + TILE]);
-                sums1.copy_from_slice(&sets[g1][start..start + TILE]);
                 unsafe {
-                    for (s, &scale) in scales.iter().enumerate().skip(1) {
+                    if s0 == 0 {
+                        sums0.copy_from_slice(&sets[g0][start..start + TILE]);
+                        sums1.copy_from_slice(&sets[g1][start..start + TILE]);
+                    } else {
+                        scale_b128_row(&sets[g0 | s0][start..start + TILE], scales[s0], sums0.as_mut_ptr());
+                        scale_b128_row(&sets[g1 | s0][start..start + TILE], scales[s0], sums1.as_mut_ptr());
+                    }
+                    for s in (s0 + 1)..s1 {
+                        let scale = scales[s];
                         scale_b128_row(&sets[g0 | s][start..start + TILE], scale, tmp.as_mut_ptr());
                         for i in (0..TILE).step_by(4) {
                             let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);

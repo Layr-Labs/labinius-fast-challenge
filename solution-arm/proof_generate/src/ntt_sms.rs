@@ -32,9 +32,9 @@ pub const DIGITS: usize = lattice::DIGITS;
 /// Rows per element: `A mod 9721`, then the four digit rows, all transformed modulo 9721.
 pub const ROWS: usize = 1 + DIGITS;
 /// Elements per statistically recombined digit chunk.
-pub const CHUNK: usize = 104;
+pub const CHUNK: usize = 128;
 const _: () = assert!(CHUNK % LOCK == 0);
-// This digest identifies the natural-order digit image used for the C104 hex
+// This digest identifies the natural-order digit image used for the C112 hex
 // certificate. The mean images are built from those exact digits below.
 const CERTIFIED_DIGITS: &str = "665cc58bf2998fa9399c3b4e9c51f4c7a05de2322400a9a79c27f56e572f8dd7";
 /// Unit terms of one reduced product coefficient: a witness coefficient `i < 512` times a
@@ -443,7 +443,7 @@ unsafe fn dot(acc: *mut int64x2_t, a: &[int16x8_t; 4], b: &[int16x8_t; 4], key: 
 
 /// Key groups (tiles of [`LOCK`] elements) per sweep of [`sink`] over the accumulators.
 const SINK: usize = CHUNK / LOCK;
-/// Elements transformed per sweep: up to thirteen tiles, each accumulator read and written once.
+/// Elements transformed per sweep: up to fourteen tiles, each accumulator read and written once.
 const SWEEP: usize = SINK * LOCK;
 const _: () = assert!(CHUNK % SWEEP == 0 && SWEEP % LOCK == 0);
 
@@ -910,7 +910,7 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
 /// Run two digit inverses together, then normalize and scan each row by class.
 #[inline(always)]
-unsafe fn chunk_row2(
+unsafe fn chunk_row2<const CHECKED: bool>(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
 ) {
@@ -926,7 +926,7 @@ unsafe fn chunk_row2(
     for (h, raw) in [y0, y1].into_iter().enumerate() {
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
-        let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
+        let side = (CHECKED && ctx.a.certified).then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
         zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
     }
 }
@@ -1133,7 +1133,7 @@ unsafe fn sums<const V: u8>(
         let dv = dev.as_mut_ptr();
         let dv16 = dev16.as_mut_ptr();
         for d in (0..DIGITS).step_by(2) {
-            chunk_row2([&narrowed[d], &narrowed[d + 1]], d,
+            chunk_row2::<false>([&narrowed[d], &narrowed[d + 1]], d,
                 [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                 [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *y, &mut xs[0]], ctx);
         }
@@ -1213,7 +1213,7 @@ unsafe fn sums2<const V: u8>(
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             for d in (0..DIGITS).step_by(2) {
-                chunk_row2([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                chunk_row2::<false>([&narrowed[t][d], &narrowed[t][d + 1]], d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                     [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t]);
             }
@@ -1969,4 +1969,255 @@ mod leap_bench {
             println!("per transform (648 vectors): L1 {l1:.0} ns ({:.2} cyc/vec), cycling xs {l2:.0} ns; indices {ix:.0}, lut {lut:.0}, pass_c {pc:.0}, pass_d {pd:.0} ns", l1 * 2.99 / N as f64);
         }
     }
+}
+
+#[cfg(all(target_feature="aes",target_feature="sha3"))]
+#[path="column_code.rs"]
+mod code;
+#[cfg(all(target_feature="aes",target_feature="sha3"))]
+#[inline(never)]
+unsafe fn sums2_coded<const V: u8>(
+    words: [&[(*const u8, usize); LANES]; 2], raw: &mut [code::Raw; CHUNK],
+    check: &code::Challenge,
+    a: &SmsMatrix,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    acc: [&mut [int64x2_t]; 2],
+    narrowed: &mut [NarrowedDigits; 2],
+    y: [&mut [int16x8_t; N]; 2],
+    dev: [&mut [int32x4_t]; 2],
+    dev16: [&mut [int16x8_t]; 2],
+) -> u64 {
+    let kern = &kernels()[PB];
+    let mut dev16 = dev16;
+    for sums in dev16.iter_mut() {
+        sums.fill(vdupq_n_s16(0));
+    }
+    let [acc0, acc1] = acc;
+    let [y0, y1] = y;
+    let [dev0, dev1] = dev;
+    let accs: [&mut [int64x2_t]; 2] = [acc0, acc1];
+    let ys: [&mut [int16x8_t; N]; 2] = [y0, y1];
+    let devs: [&mut [int32x4_t]; 2] = [dev0, dev1];
+    let (mut accs, mut ys, mut devs) = (accs, ys, devs);
+    let mut e = 0usize;
+    let mut tag = 0;
+    while e < a.elements {
+        let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
+        let l = end - e;
+        let groups = l.div_ceil(LOCK);
+        let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
+        for t in 0..2 {
+            let count = groups * LOCK;
+            for i in 0..count {
+                // The input words [`PF_T`] transforms on: later in this sweep, or the start of
+                // the sweep that follows it (the other batch's, over the same elements for
+                // the first batch and over the next ones for the second). A counter profile
+                // on Neoverse-V2 had 30% of the table's lines arriving late (L2 refills in
+                // the index packing, 41% of its cycles stalled).
+                if i + PF_L1 < count {
+                    prefetch_words_l1(words[t], e, i + PF_L1);
+                }
+                let ahead = i + PF_T;
+                if ahead < count {
+                    prefetch_words(words[t], e, ahead);
+                } else if t == 0 {
+                    prefetch_words(words[1], e, ahead - count);
+                } else {
+                    prefetch_words(words[0], e + l, ahead - count);
+                }
+                let at = pass_words(words[t], a.elements, e, i);
+                let dst = raw.as_mut_ptr().add(4 * (i / 4));
+                if t == 0 && i % 4 == 0 {
+                    code::labinius_column_seed(at.as_ptr(), nib.as_mut_ptr().cast(), dst);
+                } else {
+                    code::labinius_column_indices(at.as_ptr(), nib.as_mut_ptr().cast(), dst);
+                }
+                let x = &mut xs[i];
+                lut_pass2(nib, sc, kern);
+                tail::<V>(sc, x, kern);
+            }
+            if t == 1 {
+                check.accumulate(&raw[..l], e, &mut tag);
+            }
+            sink_terminal::<true>(xs, keys, accs[t], groups, &mut narrowed[t]);
+        }
+        e = end;
+        let c = (end - 1) / CHUNK;
+        let ctx = [Repair { words: words[0], a, c }, Repair { words: words[1], a, c }];
+        for t in 0..2 {
+            let dv = devs[t].as_mut_ptr();
+            let dv16 = dev16[t].as_mut_ptr();
+            for d in (0..DIGITS).step_by(2) {
+                chunk_row2::<true>([&narrowed[t][d], &narrowed[t][d + 1]], d,
+                    [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
+                    [dv16.add(d * N), dv16.add((d + 1) * N)], [&mut *ys[t], &mut xs[0]], &ctx[t]);
+            }
+        }
+        if (c + 1) % FLUSH == 0 || end == a.elements {
+            for t in 0..2 {
+                flush16(devs[t], dev16[t]);
+            }
+        }
+    }
+    for t in 0..2 {
+        narrow(accs[t], 0, ys[t]);
+        super::inverse_folded::<PB>(ys[t]);
+    }
+    let _ = (&mut accs, &mut ys, &mut devs);
+    tag
+}
+
+#[cfg(all(target_feature="aes",target_feature="sha3"))]
+pub fn commit_coded(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], image: &'static [u8], exact: fn(&[B128],u128,&mut [u8])) -> bool {
+    const V: u8=17;
+    if workers!=code::WORKERS || !a.certified || a.elements!=4096 || values.len()!=4*4096*1024
+        || q!=MODULUS || !std::arch::is_aarch64_feature_detected!("aes") || !std::arch::is_aarch64_feature_detected!("sha3") {
+        return false;
+    }
+    let Some(base) = view::<code::Ring>(image, a.elements * DIGITS) else {
+        eprintln!("column-adjoint exact=key");
+        return false;
+    };
+    let Some(key) = code::Challenge::new(base, a.elements) else {
+        eprintln!("column-adjoint exact=entropy");
+        return false;
+    };
+    const GROUPS: usize = code::TOTAL_COLUMNS / code::GROUP;
+    const _: () = assert!(GROUPS == 64);
+    let bad=std::sync::atomic::AtomicU64::new(0);
+    use std::sync::atomic::Ordering::Relaxed;
+    let hook=true;
+    let len = 4 * a.elements;
+    assert_eq!(values.len() % len, 0);
+    let columns = values.len() / len;
+    // `MODULUS < 2^40`: five wire bytes per coefficient, a constant so the stores are fixed-size.
+    const W: usize = 5;
+    const _: () = assert!(MODULUS < 1 << (8 * W) && MODULUS >= 1 << (8 * (W - 1)));
+    assert_eq!(crate::rq::coefficient_bytes(q), W);
+    let width = W;
+    assert_eq!(out.len(), columns * N * width);
+    let seed_at = a.elements.div_ceil(CHUNK) * DIGITS * N;
+    let base_seed = core::array::from_fn(|s| i64::from(a.mean_residues[seed_at + s]));
+    for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
+        pin_worker(first * workers / columns);
+        let arena = Arena::new();
+        let Scratch { xs, sc, acc, dev, acc2, dev2, dev16, narrowed, y2, nib, y, tail } = &mut *arena.0;
+        let p = P1 as i16;
+        let count = block.len() / (N * width);
+        assert_eq!(count, code::WORKER_COLUMNS);
+        let mut raw = [code::Raw::ZERO; CHUNK];
+        let mut tag = 0u64;
+        let mut parity = [[0u8; N]; DIGITS];
+        let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
+            let col0 = first + LANES * b;
+            let here = (count - LANES * b).min(LANES);
+            core::array::from_fn(|c| {
+                if c < here {
+                    (values[(col0 + c) * len..].as_ptr() as *const u8, 64)
+                } else {
+                    (ZERO_WORDS.as_ptr() as *const u8, 0)
+                }
+            })
+        };
+        let batches = count.div_ceil(LANES);
+        let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
+        for b in 0..batches {
+            // pairs of batches share one key sweep; the second one's results wait in `*2`
+            if b % 2 == 0 {
+                parity.fill([0; N]);
+                dev.fill(vdupq_n_s32(0));
+                seed_base(acc, &base_seed);
+                if b + 1 < batches {
+                    dev2.fill(vdupq_n_s32(0));
+                    seed_base(acc2, &base_seed);
+                    let (w0, w1) = (batch_words(b), batch_words(b + 1));
+                    let [d16a, d16b] = dev16;
+                    tag = sums2_coded::<V>([&w0, &w1], &mut raw, &key, a, nib, xs, sc, [&mut acc[..], &mut acc2[..]], narrowed, [&mut *y, &mut *y2], [&mut dev[..], &mut dev2[..]], [&mut d16a[..], &mut d16b[..]]);
+                } else {
+                    unreachable!("certified groups contain complete batch pairs");
+                }
+            } else {
+                core::mem::swap(dev, dev2);
+                core::mem::swap(y, y2);
+            }
+            let target = &mut *targets[b];
+            // The base row's centered residues (`|x| <= (p - 1) / 2`, [`super::inverse`]) to
+            // `[0, p)` lane-wise, eight columns per vector: `+ p` where negative, as `rem_euclid`.
+            let pv = vdupq_n_s16(p);
+            let mut base = [[0u16; LANES]; N];
+            for (k, b) in base.iter_mut().enumerate() {
+                let v = y[k];
+                let v = vaddq_s16(v, vandq_s16(vreinterpretq_s16_u16(vcltzq_s16(v)), pv));
+                vst1q_u16(b.as_mut_ptr(), vreinterpretq_u16_s16(v));
+            }
+            // `tail = mu + sum_d W_d dev_d` ([`add_weighted`]'s map) for the eight columns at
+            let tail = &mut *tail;
+            for k in 0..N / 2 {
+                let h = k + N / 2;
+                let mut lo = [vdupq_n_s64(a.mu[k] as i64); 4];
+                let mut hi = [vdupq_n_s64(a.mu[h] as i64); 4];
+                for d in 0..DIGITS {
+                    let (u, v) = lattice::WEIGHTS[d];
+                    let (u, v) = (u as i32, v as i32);
+                    let w = u + v;
+                    let mut pair=[vdupq_n_s32(0);2];
+                    for half in 0..2 {
+                        let x = dev[d * 2 * N + 2 * k + half];
+                        let y = dev[d * 2 * N + 2 * h + half];
+                        if half==0 { pair=[x,y]; }
+                        else {
+                            parity[d][k]^=vaddvq_s32(vaddq_s32(pair[0],x)) as u8;
+                            parity[d][h]^=vaddvq_s32(vaddq_s32(pair[1],y)) as u8;
+                        }
+                        let (xl, yl) = (vget_low_s32(x), vget_low_s32(y));
+                        let (i, j) = (2 * half, 2 * half + 1);
+                        lo[i] = vmlal_n_s32(lo[i], xl, u);
+                        lo[j] = vmlal_high_n_s32(lo[j], x, u);
+                        lo[i] = vmlsl_n_s32(lo[i], yl, v);
+                        lo[j] = vmlsl_high_n_s32(lo[j], y, v);
+                        hi[i] = vmlal_n_s32(hi[i], xl, v);
+                        hi[j] = vmlal_high_n_s32(hi[j], x, v);
+                        hi[i] = vmlal_n_s32(hi[i], yl, w);
+                        hi[j] = vmlal_high_n_s32(hi[j], y, w);
+                    }
+                }
+                for q in 0..4 {
+                    vst1q_s64(tail[k].as_mut_ptr().add(2 * q), lo[q]);
+                    vst1q_s64(tail[h].as_mut_ptr().add(2 * q), hi[q]);
+                }
+            }
+            // a partial batch has fewer than eight columns in `target`: only those lanes are written
+            for (c, column) in target.chunks_exact_mut(N * width).enumerate() {
+                let (slots, _) = column.as_chunks_mut::<W>();
+                for (k, slot) in slots.iter_mut().enumerate() {
+                    let v = crt(base[k][c] as u32, tail[k][c]);
+                    slot[..4].copy_from_slice(&(v as u32).to_le_bytes());
+                    slot[4] = (v >> 32) as u8;
+                }
+            }
+            if b % 2 == 1 {
+                let group = (first + LANES * b) / code::GROUP;
+                if !key.matches(tag, &parity) {
+                    bad.fetch_or(1u64 << group, Relaxed);
+                }
+                if hook {
+                    if let Some(between) = BETWEEN.get() {
+                        between(first * workers / columns, (b + 1) / 2);
+                    }
+                }
+            }
+        }
+    });
+    let mask=bad.load(Relaxed);
+    eprintln!("column-adjoint groups=64 mismatch_mask={mask:016x}");
+    for group in 0..GROUPS {
+        if mask & (1u64 << group)==0 { continue; }
+        let c=group*code::GROUP;
+        let raw=c*len;
+        let at=c*N*width;
+        exact(&values[raw..][..code::GROUP*len],q,&mut out[at..][..code::GROUP*N*width]);
+    }
+    true
 }

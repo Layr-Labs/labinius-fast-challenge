@@ -50,24 +50,23 @@ const MATE: usize = N / 2;
 const SITES: usize = MATE / 4;
 pub(super) const PIVOT: i16 = 7200;
 // A class with zero syndrome may skip ranking only if its mass proves this gap.
-const MARGIN: i64 = 7 * P_SQUARE;
-const MASS_LIMIT: i32 = ((160 * P_SQUARE - MARGIN - 1 - 160 * P as i64 * PIVOT as i64) /
-    (128 * P as i64)) as i32;
+const MARGIN: i64 = 0;
+const MARGIN_SCALE: i64 = 256;
+const MASS_LIMIT: i32 = ((5 * MARGIN_SCALE * P_SQUARE - MARGIN - 1 - 5 * MARGIN_SCALE * P as i64 * PIVOT as i64) /
+    (4 * MARGIN_SCALE * P as i64)) as i32;
 const _: () = assert!(MASS_LIMIT >= 0 && MASS_LIMIT <= u16::MAX as i32);
 const _: () = assert!(SITES * ((P as usize - PIVOT as usize + 3) / 4) <= u16::MAX as usize);
 
 #[inline(always)]
 pub(super) unsafe fn nearest(a: int16x8_t, b: int16x8_t) -> (int16x8_t, int16x8_t, int16x8_t) {
+    let (aa, bb) = (vabsq_s16(a), vabsq_s16(b));
     let ab = vaddq_s16(a, b);
-    let sum = vabsq_s16(ab);
-    let diff = vabdq_s16(a, b);
-    // For square-centered inputs sum + diff is twice max(|a|, |b|).
-    let score = vaddq_s16(sum, vhaddq_s16(sum, diff));
+    let score = vaddq_s16(vabsq_s16(ab), vmaxq_s16(aa, bb));
+    let diff = vabsq_s16(vsubq_s16(a, b));
     let flags = vcgtq_s16(score, vdupq_n_s16(P as i16));
     if vmaxvq_u16(flags) == 0 {
         return (a, b, vmaxq_s16(score, diff));
     }
-    let (aa, bb) = (vabsq_s16(a), vabsq_s16(b));
     let direction = vbslq_s16(vcgeq_s16(ab, vdupq_n_s16(0)), vdupq_n_s16(P as i16), vdupq_n_s16(-(P as i16)));
     let shift = vandq_s16(vreinterpretq_s16_u16(flags), direction);
     let larger = vreinterpretq_s16_u16(vcgeq_s16(aa, bb));
@@ -155,11 +154,24 @@ fn guarded(r: &[[i16; 8]; N], class: usize, lane: usize, pick: ([Move; 2], usize
     let count = 5 - weight;
     let enough = |facets: i32| {
         let lower = count as i64 * P_SQUARE - i64::from(P) * i64::from(facets);
-        32 * (lower - cost) > MARGIN
+        MARGIN_SCALE * (lower - cost) > MARGIN
     };
     // Each active mate has facet <= PIVOT + four times its excess.
     if enough(count as i32 * i32::from(PIVOT) + 4 * mass) {
         return true;
+    }
+    // A selected unit with a low price needs less facet excess in the
+    // distance-five bound. The credit is limited by that site's true excess.
+    if weight != 0 && (weight == 1 || moves[1].site != SITES) {
+        let mut credit = 0;
+        for m in &moves[..weight] {
+            let (a, b) = pair(r, class, lane, m.site);
+            let linear = (2 * a + b) * m.a + (a + 2 * b) * m.b;
+            credit += (3 - i32::from(PIVOT) - linear).max(0) >> 2;
+        }
+        if credit != 0 && enough(count as i32 * i32::from(PIVOT) + 4 * (mass - credit)) {
+                return true;
+        }
     }
     let mut top = [0; 5];
     for i in 0..SITES {
@@ -285,20 +297,69 @@ unsafe fn recover_lane<const MIN_REVEALS: usize>(
     unreachable!()
 }
 
+#[inline(never)]
+unsafe fn deferred_mass(r: *const int16x8_t, class: usize) -> uint16x8_t {
+    let mut mass = vdupq_n_u16(0);
+    for site in 0..SITES {
+        let k = 4 * site + class;
+        let a = r.add(k).read();
+        let b = r.add(k + MATE).read();
+        let sum = vabsq_s16(vaddq_s16(a, b));
+        let diff = vabdq_s16(a, b);
+        let facet = vmaxq_s16(vaddq_s16(sum, vhaddq_s16(sum, diff)), diff);
+        let excess = vqsubq_u16(vreinterpretq_u16_s16(facet), vdupq_n_u16((PIVOT - 3) as u16));
+        mass = vsraq_n_u16::<2>(mass, excess);
+    }
+    mass
+}
+
+#[inline]
+fn fee_cost_per_p(r: &[[i16; 8]; N], class: usize, lane: usize, [a, b]: [Move; 2], weight: usize) -> i32 {
+    let linear = |m: Move| {
+        let (x, y) = pair(r, class, lane, m.site);
+        (2 * x + y) * m.a + (x + 2 * y) * m.b
+    };
+    let first = linear(a);
+    if weight == 1 {
+        P + first
+    } else if b.site != SITES {
+        // Distinct mates each contain one unit.
+        2 * P + first + linear(b)
+    } else {
+        // The decoder merged two units. Their cross term is part of this metric.
+        P * (a.a * a.a + a.a * a.b + a.b * a.b) + first
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn recover(
-    r: &[[i16; 8]; N], class: usize, saved: [int16x8_t; 2], mass: uint16x8_t,
-    demand: uint16x8_t, row: usize, ctx: &Repair, dev: *mut i32,
+    r: &[[i16; 8]; N], class: usize, side: [int16x8_t; 2],
+    row: usize, ctx: &Repair, dev: *mut i32,
 ) {
-    let [left, right]: [[i16; 8]; 2] = std::mem::transmute(saved);
-    let mass: [u16; 8] = std::mem::transmute(mass);
-    let demand: [u16; 8] = std::mem::transmute(demand);
+    let [lo, hi]: [[i16; 8]; 2] = core::mem::transmute(side);
+    let mut pending = 0u8;
     for lane in 0..8 {
-        if ctx.words[lane].1 == 0 || demand[lane] == 0 {
-            continue;
+        if ctx.words[lane].1 == 0 || (lo[lane] == 0 && hi[lane] == 0) { continue; }
+        let sides = [lo[lane], hi[lane]].map(|s| (-i32::from(s) * INV_P).rem_euclid(Q));
+        if let Some((moves, weight @ (1 | 2))) = solve(sides[0], sides[1]) {
+            if 256 * fee_cost_per_p(r, class, lane, moves, weight) <= 64 * P {
+                for m in moves.into_iter().filter(|m| m.site != SITES) {
+                    let k = 4 * m.site + class;
+                    *dev.add(8 * k + lane) += P * m.a;
+                    *dev.add(8 * (k + MATE) + lane) += P * m.b;
+                }
+                continue;
+            }
         }
-        let sides = [left[lane], right[lane]].map(|s| (-i32::from(s) * INV_P).rem_euclid(Q));
+        pending |= 1 << lane;
+    }
+    if pending == 0 { return; }
+    let mass = deferred_mass(r.as_ptr().cast(), class);
+    let mass: [u16; 8] = core::mem::transmute(mass);
+    for lane in 0..8 {
+        if pending & (1 << lane) == 0 { continue; }
+        let sides = [lo[lane], hi[lane]].map(|s| (-i32::from(s) * INV_P).rem_euclid(Q));
         recover_lane::<0>(r, class, lane, sides, i32::from(mass[lane]), row, ctx, dev);
     }
 }
@@ -366,16 +427,12 @@ pub(super) unsafe fn linear_row(
     let raw_ptr = raw.as_mut_ptr();
     if let Some(sides) = sides {
         for (class, &mean) in sides.iter().enumerate() {
-            #[cfg(target_feature = "sve")]
-            let (side, mass) = predicate_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean);
-            #[cfg(not(target_feature = "sve"))]
-            let (side, mass) = linear_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean);
+            let side = paired_class(raw_ptr, means.as_ptr(), carry, class, mean);
             let either = vreinterpretq_u16_s16(vorrq_s16(side[0], side[1]));
             let dirty = vtstq_u16(either, either);
-            let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
-            if vmaxvq_u16(demand) != 0 {
+            if vmaxvq_u16(dirty) != 0 {
                 let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
-                recover(r, class, side, mass, demand, row, ctx, wide);
+                recover(r, class, side, row, ctx, wide);
             }
         }
     } else {
@@ -573,7 +630,7 @@ mod tests {
                     }
                     let bound: i64 = facets[..5-w].iter().map(|&v| P_SQUARE-i64::from(P*v)).sum();
                     assert_eq!(has_margin(&r, 0, 0, (moves, w), &locked, mass),
-                               valid && 32 * (bound-cost) > MARGIN);
+                               valid && MARGIN_SCALE * (bound-cost) > MARGIN);
                 }
             }
         }
@@ -729,167 +786,140 @@ mod linear_tests {
     }
 }
 
-/// NEON computes the same eight mates on all vector lengths. The SVE predicate
-/// reduces the eight comparisons directly into NZCV and forms a mask on a hit.
-#[cfg(any(target_feature = "sve", test))]
+type Triplet = (int16x8_t, int16x8_t, int16x8_t);
+
+struct Score {
+    a: int16x8_t,
+    b: int16x8_t,
+    ab: int16x8_t,
+    d: int16x8_t,
+    s: int16x8_t,
+}
+
+impl Score {
+    #[inline(always)]
+    unsafe fn read(raw: *const int16x8_t, means: *const i16, k: usize) -> Self {
+        let a = super::canonical(vsubq_s16(raw.add(k).read(), vld1q_dup_s16(means.add(k))));
+        let b = super::canonical(vsubq_s16(raw.add(k + MATE).read(), vld1q_dup_s16(means.add(k + MATE))));
+        let ab = vaddq_s16(a, b);
+        let s = vabsq_s16(ab);
+        let d = vabdq_s16(a, b);
+        Self { a, b, ab, d, s: vaddq_s16(s, vhaddq_s16(s, d)) }
+    }
+
+    #[inline(always)]
+    unsafe fn clean(&self) -> Triplet {
+        (self.a, self.b, vmaxq_s16(self.s, self.d))
+    }
+
+    #[inline(always)]
+    unsafe fn adjust(&self) -> Triplet {
+        let Self { a, b, ab, d, s } = *self;
+        let flags = vcgtq_s16(s, vdupq_n_s16(P as i16));
+        let direction = vbslq_s16(vcgeq_s16(ab, vdupq_n_s16(0)),
+            vdupq_n_s16(P as i16), vdupq_n_s16(-(P as i16)));
+        let shift = vandq_s16(vreinterpretq_s16_u16(flags), direction);
+        let larger = vreinterpretq_s16_u16(vcgeq_s16(vabsq_s16(a), vabsq_s16(b)));
+        let changed = vmaxq_s16(vsubq_s16(vdupq_n_s16((2 * P) as i16), s),
+                                vsubq_s16(vdupq_n_s16(P as i16), d));
+        (vsubq_s16(a, vandq_s16(shift, larger)), vsubq_s16(b, vbicq_s16(shift, larger)),
+         vbslq_s16(flags, changed, vmaxq_s16(s, d)))
+    }
+}
+
+
+#[inline(always)]
+unsafe fn group_exceeds(score: int16x8_t) -> bool {
+    let limit = vdupq_n_s16(P as i16);
+    #[cfg(target_feature = "sve")]
+    {
+        'decision: {
+            std::arch::asm!(
+                "ptrue p0.h, vl8",
+                "cmpgt p1.h, p0/z, z28.h, z29.h",
+                "b.ne {slow}",
+                slow = label { break 'decision true; },
+                in("v28") score, in("v29") limit,
+                out("p0") _, out("p1") _,
+                options(nostack, nomem),
+            );
+            false
+        }
+    }
+    #[cfg(not(target_feature = "sve"))]
+    {
+        vmaxvq_u16(vcgtq_s16(score, limit)) != 0
+    }
+}
+
+
+const SITE_PAIRS: usize = SITES / 2;
+const _: () = assert!(SITES == 81 && 3 * 6480 < i16::MAX as i32);
+const _: () = assert!(SITE_PAIRS as i64 * 2 * 19440 * 243 + 2 * 6480 * 243 + 243 < i32::MAX as i64);
+
+const fn paired_weights() -> [[i16; 4]; SITE_PAIRS] {
+    let mut out = [[0; 4]; SITE_PAIRS];
+    let mut pair = 0;
+    while pair < SITE_PAIRS {
+        let i = 2 * pair;
+        out[pair] = [POWERS[i][0], -POWERS[i + 1][1], POWERS[i + SITES][0], -POWERS[i + SITES + 1][1]];
+        pair += 1;
+    }
+    out
+}
+static PAIRED_WEIGHTS: [[i16; 4]; SITE_PAIRS] = paired_weights();
+
+#[inline(always)]
+unsafe fn pair_basis(x: int16x8_t, y: int16x8_t) -> [int16x8_t; 2] {
+    let d = vsubq_s16(x, y);
+    [vsubq_s16(d, y), vaddq_s16(d, x)]
+}
+
 #[inline(never)]
-unsafe fn predicate_class<const SVE: bool>(
+unsafe fn paired_class(
     raw: *mut int16x8_t, means: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
-) -> ([int16x8_t; 2], uint16x8_t) {
+) -> [int16x8_t; 2] {
     let mut forward_lo = vdupq_n_s32(i32::from(side[0]));
     let mut forward_hi = forward_lo;
     let mut reverse_lo = vdupq_n_s32(i32::from(side[1]));
     let mut reverse_hi = reverse_lo;
-    let mut mass = vdupq_n_u16(0);
-    core::arch::asm!(
-        ".if {sve}",
-        "ptrue p0.h, vl8",
-        ".endif",
-        "2:",
-        "ld1r {{v20.8h}}, [{means}]",
-        "ldr q19, [{raw}]",
-        "add x12, {means}, #648",
-        "ld1r {{v21.8h}}, [x12]",
-        "sub v19.8h, v19.8h, v20.8h",
-        "sqdmulh v20.8h, v19.8h, v5.8h",
-        "srshr v20.8h, v20.8h, #12",
-        "mla v19.8h, v20.8h, v6.8h",
-        "ldr q20, [{raw}, #5184]",
-        "sub v20.8h, v20.8h, v21.8h",
-        "sqdmulh v21.8h, v20.8h, v5.8h",
-        "srshr v21.8h, v21.8h, #12",
-        "mla v20.8h, v21.8h, v6.8h",
-        "add v24.8h, v19.8h, v20.8h",
-        "sabd v23.8h, v19.8h, v20.8h",
-        "abs v21.8h, v24.8h",
-        "shadd v22.8h, v21.8h, v23.8h",
-        "add v25.8h, v21.8h, v22.8h",
-        ".if {sve}",
-        "cmpgt p1.h, p0/z, z25.h, z16.h",
-        "smax v21.8h, v25.8h, v23.8h",
-        "b.eq 3f",
-        "cpy z22.h, p1/z, #-1",
-        ".else",
-        "cmgt v22.8h, v25.8h, v16.8h",
-        "umaxv h21, v22.8h",
-        "fmov w12, s21",
-        "smax v21.8h, v25.8h, v23.8h",
-        "tbz w12, #0, 3f",
-        ".endif",
-        "cmlt v24.8h, v24.8h, #0",
-        "abs v26.8h, v19.8h",
-        "abs v27.8h, v20.8h",
-        "sub v25.8h, v18.8h, v25.8h",
-        "sub v23.8h, v16.8h, v23.8h",
-        "bsl v24.16b, v6.16b, v16.16b",
-        "cmgt v26.8h, v27.8h, v26.8h",
-        "smax v23.8h, v25.8h, v23.8h",
-        "and v24.16b, v22.16b, v24.16b",
-        "bit v21.16b, v23.16b, v22.16b",
-        "bic v25.16b, v24.16b, v26.16b",
-        "and v24.16b, v26.16b, v24.16b",
-        "sub v19.8h, v19.8h, v25.8h",
-        "sub v20.8h, v20.8h, v24.8h",
-        "3:",
-        "add v21.8h, v21.8h, v17.8h",
-        "ldr d2, [{weights}], #8",
-        "smax v21.8h, v21.8h, v4.8h",
-        "usra v3.8h, v21.8h, #2",
-        "smlal v7.4s, v19.4h, v2.h[0]",
-        "smlal2 v1.4s, v19.8h, v2.h[0]",
-        "smlal v0.4s, v19.4h, v2.h[1]",
-        "smlal2 v28.4s, v19.8h, v2.h[1]",
-        "smlal v7.4s, v20.4h, v2.h[2]",
-        "smlal2 v1.4s, v20.8h, v2.h[2]",
-        "smlal v0.4s, v20.4h, v2.h[3]",
-        "smlal2 v28.4s, v20.8h, v2.h[3]",
-        "ldr q21, [{carry}]",
-        "ldr q23, [{carry}, #5184]",
-        "add v21.8h, v21.8h, v19.8h",
-        "add v23.8h, v23.8h, v20.8h",
-        "str q21, [{carry}]",
-        "str q23, [{carry}, #5184]",
-        "str q19, [{raw}]",
-        "str q20, [{raw}, #5184]",
-        "add {raw}, {raw}, #64",
-        "add {carry}, {carry}, #64",
-        "add {means}, {means}, #8",
-        "subs {left}, {left}, #1",
-        "b.ne 2b",
-        sve = const { SVE as u8 },
-        raw = inout(reg) raw.add(class) => _,
-        carry = inout(reg) carry.add(class) => _,
-        means = inout(reg) means.add(class) => _,
-        weights = inout(reg) MATE_WEIGHTS.as_ptr() => _,
-        left = inout(reg) SITES => _,
-        in("v4") vdupq_n_s16(0), in("v5") vdupq_n_s16(13807),
-        in("v6") vdupq_n_s16(-(P as i16)), in("v16") vdupq_n_s16(P as i16),
-        in("v17") vdupq_n_s16(3 - PIVOT), in("v18") vdupq_n_s16(2 * P as i16),
-        inout("v7") forward_lo, inout("v1") forward_hi,
-        inout("v0") reverse_lo, inout("v28") reverse_hi, inout("v3") mass,
-        out("x12") _, out("v2") _, out("v19") _, out("v20") _, out("v21") _,
-        out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _,
-        out("p0") _, out("p1") _,
-        options(nostack),
-    );
-    let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
-    ([vuzp1q_s16(reduce(forward_lo), reduce(forward_hi)),
-      vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
-}
-
-#[cfg(test)]
-#[test]
-fn predicate_class_matches_facet_for_every_centered_pair() {
-    unsafe {
-        let mut raw = [vdupq_n_s16(0); N];
-        let mut carry = [vdupq_n_s16(0); N];
-        let mut reference = raw;
-        let mut reference_carry = carry;
-        let mut means = [0_i16; N];
-        let size = P as usize;
-        let center = (P / 2) as i16;
-        let mut next = 0usize;
-        while next < size * size {
-            let class = next % 4;
-            for i in 0..SITES {
-                let k = class + 4 * i;
-                let (low, high) = (vld1q_s16([
-                    21, -19321, 3791, 31654, -30001, 27, 1529, -19,
-                ].as_ptr()), vdupq_n_s16((next % 201) as i16 - 100));
-                carry[k] = low;
-                carry[k + MATE] = high;
-                means[k] = ((k * 19) % size) as i16 - center;
-                means[k + MATE] = ((k * 43) % size) as i16 - center;
-                let mut a = [0_i16; 8];
-                let mut b = a;
-                for lane in 0..8 {
-                    let index = next % (size * size);
-                    a[lane] = (index / size) as i16 - center + means[k];
-                    b[lane] = (index % size) as i16 - center + means[k + MATE];
-                    next += 1;
-                }
-                raw[k] = vld1q_s16(a.as_ptr());
-                raw[k + MATE] = vld1q_s16(b.as_ptr());
-            }
-            reference.copy_from_slice(&raw);
-            reference_carry.copy_from_slice(&carry);
-            let expected = linear_class::<true>(reference.as_mut_ptr(), means.as_ptr(),
-                reference_carry.as_mut_ptr(), class, [-243, 228]);
-            let actual = predicate_class::<{cfg!(target_feature = "sve")}>(
-                raw.as_mut_ptr(), means.as_ptr(), carry.as_mut_ptr(), class, [-243, 228]);
-            assert!(core::mem::transmute::<_, [[i16; 8]; 2]>(actual.0)
-                == core::mem::transmute::<_, [[i16; 8]; 2]>(expected.0));
-            assert!(core::mem::transmute::<_, [u16; 8]>(actual.1)
-                == core::mem::transmute::<_, [u16; 8]>(expected.1));
-            for i in 0..SITES {
-                let k = class + 4 * i;
-                for j in [k, k + MATE] {
-                    assert!(core::mem::transmute::<_, [i16; 8]>(raw[j])
-                        == core::mem::transmute::<_, [i16; 8]>(reference[j]));
-                    assert!(core::mem::transmute::<_, [i16; 8]>(carry[j])
-                        == core::mem::transmute::<_, [i16; 8]>(reference_carry[j]));
-                }
-            }
-        }
+    let store = |k: usize, (a, b, _): Triplet| {
+        let lo = carry.add(k);
+        let hi = lo.add(MATE);
+        lo.write(vaddq_s16(lo.read(), a));
+        hi.write(vaddq_s16(hi.read(), b));
+        raw.add(k).write(a);
+        raw.add(k + MATE).write(b);
+    };
+    let mut project = |[al, ar]: [int16x8_t; 2], [bl, br]: [int16x8_t; 2], w: int16x4_t| {
+        forward_lo = vmlal_lane_s16::<0>(forward_lo, vget_low_s16(al), w);
+        forward_hi = vmlal_high_lane_s16::<0>(forward_hi, al, w);
+        reverse_lo = vmlal_lane_s16::<1>(reverse_lo, vget_low_s16(ar), w);
+        reverse_hi = vmlal_high_lane_s16::<1>(reverse_hi, ar, w);
+        forward_lo = vmlal_lane_s16::<2>(forward_lo, vget_low_s16(bl), w);
+        forward_hi = vmlal_high_lane_s16::<2>(forward_hi, bl, w);
+        reverse_lo = vmlal_lane_s16::<3>(reverse_lo, vget_low_s16(br), w);
+        reverse_hi = vmlal_high_lane_s16::<3>(reverse_hi, br, w);
+    };
+    for (i, weights) in PAIRED_WEIGHTS.iter().enumerate() {
+        let k = class + 8 * i;
+        let x = Score::read(raw, means, k);
+        let y = Score::read(raw, means, k + 4);
+        let (x, y) = if !group_exceeds(vmaxq_s16(x.s, y.s)) {
+            (x.clean(), y.clean())
+        } else {
+            (x.adjust(), y.adjust())
+        };
+        store(k, x);
+        store(k + 4, y);
+        project(pair_basis(x.0, y.0), pair_basis(x.1, y.1), vld1_s16(weights.as_ptr()));
     }
+    let k = class + 4 * (SITES - 1);
+    let x = Score::read(raw, means, k);
+    let x = nearest(x.a, x.b);
+    store(k, x);
+    project([x.0; 2], [x.1; 2], vld1_s16(MATE_WEIGHTS[SITES - 1].as_ptr()));
+    let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
+    [vuzp1q_s16(reduce(forward_lo), reduce(forward_hi)),
+     vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))]
 }

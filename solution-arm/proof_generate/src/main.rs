@@ -61,6 +61,7 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_SIDE, "sms-side.bin");
+image!(SMS_CODE, "sms-adjoint.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -375,9 +376,16 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, RING_ELEMENTS) }
-            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        sms::commit(values, &matrix, threads(), modulus, out);
+        #[cfg(all(target_feature="aes",target_feature="sha3"))]
+        {
+            let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, RING_ELEMENTS) };
+            if let Some(matrix) = matrix {
+                if sms::commit_coded(values, &matrix, threads(), modulus, out, &SMS_CODE.0, commit_integer_columns) {
+                    return;
+                }
+            }
+        }
+        commit_integer_columns(values, modulus, out);
         return;
     }
     #[cfg(target_arch = "aarch64")]
@@ -392,6 +400,14 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer_columns(values,modulus,out);
+}
+
+fn commit_integer_columns(values:&[B128],modulus:u128,out:&mut [u8]) {
+    assert_eq!(values.len()%COLUMN_LEN,0);
+    let columns=values.len()/COLUMN_LEN;
+    assert!(columns>0);
+    assert_eq!(out.len(),columns*rq::N*rq::coefficient_bytes(modulus));
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -399,8 +415,8 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     }
     let matrix: Vec<u64> = matrix.iter().map(|&a| a as u64).collect();
     let q = modulus as u64;
-    let per = COLUMNS.div_ceil(threads());
-    let mut coeffs = vec![0u128; COLUMNS * rq::N];
+    let per = columns.div_ceil(threads());
+    let mut coeffs = vec![0u128; columns * rq::N];
     std::thread::scope(|scope| {
         for (block, first) in coeffs.chunks_mut(per * rq::N).zip((0..).step_by(per)) {
             let matrix = &matrix;

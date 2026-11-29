@@ -1220,6 +1220,10 @@ impl LazyInverse {
         let w = plan.root(super::HALF);
         u[2..4].copy_from_slice(&twiddle(p, w));
         u[4..6].copy_from_slice(&twiddle(p, plan.inv_split as u64 * w % p as u64));
+        // Twice p, used only by the digit unsplit for p = 9721.
+        if p == 9721 {
+            u[6] = (2 * p) as i16;
+        }
         LazyInverse { r3, r2, u }
     }
 }
@@ -1279,10 +1283,18 @@ unsafe fn lazy_unsplit<const DIGIT: bool>(
 ) -> (int16x8_t, int16x8_t) {
     let d = vsubq_s16(u, z);
     if DIGIT {
-        // w has order six and w^5 = 1 - w. For D = w - w^5,
-        // (2w - D)/D = 1/D, so 2t - d is the second coefficient.
-        let t = mulc::<4, 5>(d, uv, k);
-        (vsubq_s16(u, t), vsubq_s16(vaddq_s16(t, t), d))
+        // With t = 642*d - p*h, b = 2*t - d and u - t = (u + z - b)/2.
+        // Both operands of the signed halving subtract fit i16, and their difference is even.
+        let s = vaddq_s16(u, z);
+        let h = vqrdmulhq_laneq_s16::<5>(d, uv);
+        let mut b = vmulq_laneq_s16::<0>(d, uv);
+        // Preserve the single lane MLS if LLVM reassociates the products.
+        core::arch::asm!(
+            "mls {b:v}.8h, {h:v}.8h, {uv:v}.h[6]",
+            b = inout(vreg) b, h = in(vreg) h, uv = in(vreg_low16) uv,
+            options(pure, nomem, nostack, preserves_flags),
+        );
+        (vhsubq_s16(s, b), b)
     } else {
         let b = mulc::<0, 1>(d, uv, k);
         let a = r13(vsubq_s16(u, mulc::<2, 3>(b, uv, k)), k);

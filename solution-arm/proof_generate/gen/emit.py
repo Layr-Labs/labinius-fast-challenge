@@ -206,6 +206,11 @@ def apply_regular_order(body):
     tag = '        "21:",\n'
     start = body.index(tag) + len(tag)
     end = body.index('        "ret",', start)
+    seq = gen_tail.pair_memory(lines.splitlines(), "ldr", "XPTR")
+    seq = gen_tail.pair_memory(seq, "ldr", "CPTR")
+    seq = gen_tail.pair_memory(seq, "ldr", "DPTR")
+    seq = gen_tail.pair_memory(seq, "str", "YPTR")
+    lines = "\n".join(seq)
     for token, operand in zip("XYCD", "xyct"):
         lines = lines.replace(f"{token}PTR", f"{{{operand}}}")
     return body[:start] + "".join(f'        "{line}",\n' for line in lines.splitlines()) + body[end:]
@@ -219,7 +224,7 @@ out += "\n" + pass_band_tail("pass_tail_band_exact", lambda n: False, lambda n: 
 unit_only = lambda n: (n % 6) in (0, 4)
 out += "\n" + guard_status(apply_regular_order(pass_band_tail(
     "pass_tail_guarded", lambda n: True, l5_band_mask, guard4=unit_only,
-    force_r4=lambda n: False, memory_pairs="str", fused_eps=True,
+    force_r4=lambda n: False, memory_pairs="both", fused_eps=True,
     mode_kb={1: (16, 30), 2: (24, 30)},
 )))
 open(os.path.join(os.path.dirname(__file__), '..', 'src', 'ntt_neon_asm.rs'), 'w', newline='').write(out.replace('\n', '\r\n'))

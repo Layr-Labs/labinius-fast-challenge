@@ -252,6 +252,8 @@ def emit_calls(K=8, B=26, reserve=1, width=6, ls=2, omit6=None, omit5=None, memo
                               force_r4=force_r4(n) if force_r4 else None, fused_eps=fused_eps)
         if memory_pairs == 'both':
             asm = pair_memory(asm, 'ldr', 'XPTR')
+            asm = pair_memory(asm, 'ldr', 'CPTR')
+            asm = pair_memory(asm, 'ldr', 'DPTR')
         if memory_pairs:
             asm = pair_memory(asm, 'str', 'YPTR')
         out.append(f'"{20 + i}:"')

@@ -171,6 +171,9 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
 fn map_image(_: &'static [u8]) -> Option<usize> { None }
 
 /// [`map_key`]'s mapping of `image`, if there is one.
+pub fn key_mapping() -> Option<(usize, usize)> {
+    KEY.get().map(|&(_, at, len)| (at, len))
+}
 fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
     // SAFETY: the mapping holds `len` bytes of the read-only executable and is never unmapped.
     KEY.get().filter(|(src, _, len)| *src == image.as_ptr() as usize && *len == image.len())

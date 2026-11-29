@@ -1531,33 +1531,49 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
                 }
             }
             for w in v.iter_mut() {
-                // Exact ordinary odd route and the halving sum pair.
-                for n in 0..2 {
-                    (w[4*n+1],w[4*n+3])=ib2(w[4*n+1],w[4*n+3],t1[n],k);
-                }
-                let u = r13(vaddq_s16(w[0], w[2]), k);
-                let z = r13(vaddq_s16(w[4], w[6]), k);
-                let f = vsubq_s16(w[0], w[2]);
-                let g = vsubq_s16(w[4], w[6]);
-                let difference = vsubq_s16(f, g);
-                let sum = vaddq_s16(f, g);
-                let h = vqrdmulhq_laneq_s16::<3>(difference, t1[0]);
-                let i = vqrdmulhq_laneq_s16::<5>(sum, t1[0]);
-                let mut m = vmulq_laneq_s16::<2>(difference, t1[0]);
-                let mut n = vmulq_laneq_s16::<4>(sum, t1[0]);
+                // Fuse BOTH even (0,2,4,6) and odd (1,3,5,7) level-1 + unsplit pairs.
+                // Odd inputs come from level-2 mulc (|x| <= 4861), so u1/z1 fit [-9722, 9722]
+                // with no r13 needed (unsplit outputs stay <= 14532 <= 16384).
+                let u0 = r13(vaddq_s16(w[0], w[2]), k);
+                let z0 = r13(vaddq_s16(w[4], w[6]), k);
+                let f0 = vsubq_s16(w[0], w[2]);
+                let g0 = vsubq_s16(w[4], w[6]);
+                let d0 = vsubq_s16(f0, g0);
+                let s0 = vaddq_s16(f0, g0);
+                let h0 = vqrdmulhq_laneq_s16::<3>(d0, t1[0]);
+                let i0 = vqrdmulhq_laneq_s16::<5>(s0, t1[0]);
+                let mut m0 = vmulq_laneq_s16::<2>(d0, t1[0]);
+                let mut n0 = vmulq_laneq_s16::<4>(s0, t1[0]);
+
+                let u1 = vaddq_s16(w[1], w[3]);
+                let z1 = vaddq_s16(w[5], w[7]);
+                let f1 = vsubq_s16(w[1], w[3]);
+                let g1 = vsubq_s16(w[5], w[7]);
+                let d1 = vsubq_s16(f1, g1);
+                let s1 = vaddq_s16(f1, g1);
+                let h1 = vqrdmulhq_laneq_s16::<3>(d1, t1[0]);
+                let i1 = vqrdmulhq_laneq_s16::<5>(s1, t1[0]);
+                let mut m1 = vmulq_laneq_s16::<2>(d1, t1[0]);
+                let mut n1 = vmulq_laneq_s16::<4>(s1, t1[0]);
+
                 core::arch::asm!(
-                    "mls {m:v}.8h, {h:v}.8h, {u:v}.h[6]",
-                    "mls {n:v}.8h, {i:v}.8h, {u:v}.h[6]",
-                    m = inout(vreg) m, n = inout(vreg) n,
-                    h = in(vreg) h, i = in(vreg) i, u = in(vreg_low16) uv,
+                    "mls {m0:v}.8h, {h0:v}.8h, {u:v}.h[6]",
+                    "mls {n0:v}.8h, {i0:v}.8h, {u:v}.h[6]",
+                    "mls {m1:v}.8h, {h1:v}.8h, {u:v}.h[6]",
+                    "mls {n1:v}.8h, {i1:v}.8h, {u:v}.h[6]",
+                    m0 = inout(vreg) m0, n0 = inout(vreg) n0,
+                    h0 = in(vreg) h0, i0 = in(vreg) i0,
+                    m1 = inout(vreg) m1, n1 = inout(vreg) n1,
+                    h1 = in(vreg) h1, i1 = in(vreg) i1,
+                    u = in(vreg_low16) uv,
                     options(pure, nomem, nostack, preserves_flags),
                 );
-                (w[0],w[4])=lazy_unsplit::<true>(u,z,uv,k);
-                w[2] = m;
-                w[6] = vhsubq_s16(n,m);
-                for i in [1,3] {
-                    (w[i],w[i+4])=lazy_unsplit::<true>(w[i],w[i+4],uv,k);
-                }
+                (w[0], w[4]) = lazy_unsplit::<true>(u0, z0, uv, k);
+                w[2] = m0;
+                w[6] = vhsubq_s16(n0, m0);
+                (w[1], w[5]) = lazy_unsplit::<true>(u1, z1, uv, k);
+                w[3] = m1;
+                w[7] = vhsubq_s16(n1, m1);
             }
             for (h, w) in v.into_iter().enumerate() {
                 output(h, j, w, xs[h]);

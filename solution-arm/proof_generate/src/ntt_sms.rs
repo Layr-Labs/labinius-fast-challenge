@@ -19,7 +19,7 @@ mod lattice;
 mod zero;
 
 /// The transform prime, by index into [`PRIMES`].
-const PB: usize = 1;
+const PB: usize = 2;
 const P1: u32 = PRIMES[PB];
 const PHASE_EXACT_K: u16 = 29623;
 const _: () = assert!((PHASE_EXACT_K as u32 * P1) & 0xffff == 0xffff);

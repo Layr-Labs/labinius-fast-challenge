@@ -59,7 +59,8 @@ def build():
 def emit():
     # Keep all 11 nibble tables in registers. No twiddle register.
     reserved = tuple(range(16, 27))
-    seq, _ = schedule(build(), skew=6, budget=21, reserve=0, cap=21, width=6, ls=1)
+    # Live budget 20 (was 21): measured 0.1 ms faster per commit on Neoverse V2.
+    seq, _ = schedule(build(), skew=6, budget=20, reserve=0, cap=20, width=6, ls=1)
     asm, _ = allocate(seq, {}, set(), reserved=reserved)
     instructions = ["ptrue p7.h", "mov {n}, #4", "3:"]
     instructions += [f"ldp q{r}, q{r + 1}, [{{lut}}, #{16 * (r - 16)}]" for r in range(16, 26, 2)]

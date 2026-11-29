@@ -618,6 +618,60 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
     }
 }
 
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+    let pend = pendp as *mut Batch32;
+    let p0 = (*pend.add(0)).v.as_mut_ptr() as *mut __m512i;
+    let p1 = (*pend.add(1)).v.as_mut_ptr() as *mut __m512i;
+    let p2 = (*pend.add(2)).v.as_mut_ptr() as *mut __m512i;
+    let fold_w = _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i);
+    let fold_xor = _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i);
+    let perm = _mm512_loadu_si512(PAIR_INTERLEAVE_PERM.as_ptr() as *const __m512i);
+    for i in r0..r1 {
+        let j = 27 * blk + i;
+        let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
+        let k = kp.add(j * STREAMS * LOCK);
+        let a = accp.add(j * STREAMS * 16);
+        if PREFETCH_SLOTS > 0 {
+            let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
+            let pk2 = p.wrapping_add(N * STREAMS * LOCK * 4);
+            _mm_prefetch::<_MM_HINT_T1>(p);
+            _mm_prefetch::<_MM_HINT_T1>(pk2);
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(pk2.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
+            _mm_prefetch::<_MM_HINT_T1>(pk2.wrapping_add(128));
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
+            _mm_prefetch::<_MM_HINT_T1>(pk2.wrapping_add(192));
+        }
+        let (s0, s1, s2, s3, s4, s5, s6): (__m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i);
+        core::arch::asm!(
+            concat!(sms_wide16!(mac_drain), "/* {w} {k2} */"),
+            w = in(reg) w0.add(32*i + 10368),
+            a = in(reg) a,
+            k = in(reg) k,
+            k2 = in(reg) k.add(N * STREAMS * LOCK),
+            x0 = in(zmm_reg) x[0], x1 = in(zmm_reg) x[1], x2 = in(zmm_reg) x[2], x3 = in(zmm_reg) x[3],
+            x4 = in(zmm_reg) x[4], x5 = in(zmm_reg) x[5], x6 = in(zmm_reg) x[6], x7 = in(zmm_reg) x[7],
+            out("zmm20") s0, out("zmm21") s1, out("zmm22") s2, out("zmm23") s3,
+            out("zmm24") s4, out("zmm25") s5, out("zmm26") s6,
+            out("zmm30") _, options(nostack, preserves_flags)
+        );
+        let f0 = _mm512_madd_epi16(_mm512_xor_si512(s0, fold_xor), fold_w);
+        _mm512_store_si512(a as *mut __m512i, f0);
+        let f1 = _mm512_madd_epi16(_mm512_xor_si512(s1, fold_xor), fold_w);
+        let f2 = _mm512_madd_epi16(_mm512_xor_si512(s2, fold_xor), fold_w);
+        _mm512_store_si512(p0.add(j), _mm512_permutexvar_epi16(perm, _mm512_packs_epi32(red_folded(f1), red_folded(f2))));
+        let f3 = _mm512_madd_epi16(_mm512_xor_si512(s3, fold_xor), fold_w);
+        let f4 = _mm512_madd_epi16(_mm512_xor_si512(s4, fold_xor), fold_w);
+        _mm512_store_si512(p1.add(j), _mm512_permutexvar_epi16(perm, _mm512_packs_epi32(red_folded(f3), red_folded(f4))));
+        let f5 = _mm512_madd_epi16(_mm512_xor_si512(s5, fold_xor), fold_w);
+        let f6 = _mm512_madd_epi16(_mm512_xor_si512(s6, fold_xor), fold_w);
+        _mm512_store_si512(p2.add(j), _mm512_permutexvar_epi16(perm, _mm512_packs_epi32(red_folded(f5), red_folded(f6))));
+    }
+}
+
 const PAIR_PACK_PERM: [i64; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
 
 /// Stream `s` of the accumulators modulo 9721 as `i16` representatives (`|r| < 2q`) into lanes
@@ -864,9 +918,9 @@ impl SmsWorker {
     fn new() -> Self {
         SmsWorker {
             acc: zeroed_slice(1),
-            pend: zeroed_slice(1),
+            pend: zeroed_slice(3),
             total: zeroed_slice(1),
-            idx: zeroed_slice(16),
+            idx: zeroed_slice(19),
             w: zeroed_slice(6 * 16),
         }
     }
@@ -1131,13 +1185,20 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let mut sk = Sink::<false> { k, acc, b: bias };
             for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
         } else if step==16 {
-            let f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize) = match (fold_now, first) {
-                (true, true) => wide_sink_rows::<true, true>,
-                (false, true) => wide_sink_rows::<false, true>,
-                (true, false) => wide_sink_rows::<true, false>,
-                (false, false) => wide_sink_rows::<false, false>,
+            let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
+            let drain_step = !first && mode != 3 && (local_chk % CHUNK_PAIRS == 0 || local_chk == hl);
+            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize), *const i32) = if drain_step {
+                (wide_sink_rows_drain, ws.pend.as_mut_ptr() as *const i32)
+            } else {
+                let ff = match (fold_now, first) {
+                    (true, true) => wide_sink_rows::<true, true>,
+                    (false, true) => wide_sink_rows::<false, true>,
+                    (true, false) => wide_sink_rows::<true, false>,
+                    (false, false) => wide_sink_rows::<false, false>,
+                };
+                (ff, bias)
             };
-            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: b_arg, f }, &mut source);
         } else if first && fold_now {
             vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
         } else if first {
@@ -1152,12 +1213,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let (e, cph) = (b + step, chunks_per_half(np));
         let (eh, local) = ((e - 1) / hl, e - (e - 1) / hl * hl);
         if (local % CHUNK_PAIRS == 0 || local == hl) && mode != 3 {
+            let drained = step == 16 && !first;
             let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
             for d in (0..CHUNKED-1).step_by(2) {
-                let pd = &mut ws.pend[0];
+                let pd = if drained { &mut ws.pend[d / 2] } else { &mut ws.pend[0] };
                 for blk in 0..4 {
-                    finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + d, 2 + d, pd, blk);
+                    if !drained {
+                        finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + d, 2 + d, pd, blk);
+                    }
                     gen_small::intt_sms_scaled_blk_9721(pd, blk);
                 }
                 if d < 4 {

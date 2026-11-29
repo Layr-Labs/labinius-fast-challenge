@@ -194,13 +194,8 @@ const fn build_tables<const Q: u16>() -> Tables {
         cv[3][i] = barrett_v(Q);
         // vpmultishiftqb control: both bytes of word j of a qword take bits 11..18 of that
         // word, i.e. the 5-bit quotient window (a >> 11) & 31 plus 3 ignored/masked bits.
-        cv[4][i] = ((16 * (i % 4) + 11) * 257) as i16;
-        // the byte-split correction table: byte u (u < 32) is the low half of -k(u) q,
-        // byte 32 + u its high half; the `vpermb` index is u for the low byte of every lane
-        // and 32 + u for the high byte.
-        let (u0, u1) = (2 * i, 2 * i + 1);
-        let (b0, b1) = (lut_byte(u0, Q), lut_byte(u1, Q));
-        cv[5][i] = (b0 as u16 | ((b1 as u16) << 8)) as i16;
+        cv[4][i] = cv[1][i].wrapping_neg();
+        cv[5][i] = cv[2][i].wrapping_neg();
         cv[6][i] = 0x1f1f;
         cv[7][i] = 0x2000;
         i += 1;

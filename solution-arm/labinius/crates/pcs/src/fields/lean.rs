@@ -7,7 +7,7 @@ const PACK: usize = 128;
 const PREFIX: usize = 8;
 const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
-const DENSE_HALF: usize = 4096;
+const DENSE_HALF: usize = 2048;
 
 fn inverse(x: B128) -> B128 {
     assert_ne!(x, B128::ZERO);
@@ -192,15 +192,26 @@ impl<'a> Switch<'a> {
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
         let tasks = weights.len() * PACK;
+        // Scale 0 is one; the others multiply through `scaled_pair` with one reduction per sum.
+        let sv = neon::scale_vectors(&scale[1..]);
+        let sv = &sv;
         let sums = par::map_blocks(tasks, par::workers(tasks, 16), 16, |_, start, end| {
             let mut msg = [F162::ZERO; 2];
             let mut task = start;
+            let mut r0: Vec<*const B128> = Vec::with_capacity(scale.len());
+            let mut r1: Vec<*const B128> = Vec::with_capacity(scale.len());
             while task < end {
                 let z = task / PACK;
                 let first = task % PACK;
                 let count = (PACK - first).min(end - task);
                 let g0 = z << (prefix - k);
                 let g1 = g0 | (1 << suffix);
+                r0.clear();
+                r1.clear();
+                for q in 1..scale.len() {
+                    r0.push(self.prepared.sets[g0 | q].as_ptr());
+                    r1.push(self.prepared.sets[g1 | q].as_ptr());
+                }
                 let mut a = [F162::ZERO; PACK];
                 let mut d = a;
                 let mut basis = [B128::ZERO; PACK];
@@ -208,9 +219,10 @@ impl<'a> Switch<'a> {
                     let bit = first + j;
                     let mut s0 = self.prepared.sets[g0][bit];
                     let mut s1 = self.prepared.sets[g1][bit];
-                    for (q, &s) in scale.iter().enumerate().skip(1) {
-                        s0 = s0 + self.prepared.sets[g0 | q][bit] * s;
-                        s1 = s1 + self.prepared.sets[g1 | q][bit] * s;
+                    if !sv.is_empty() {
+                        let (t0, t1) = unsafe { neon::scaled_pair(&r0, &r1, sv, bit) };
+                        s0 = s0 + t0;
+                        s1 = s1 + t1;
                     }
                     a[j] = l.apply(s0);
                     d[j] = lp.apply(s0 + s1);

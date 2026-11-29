@@ -2,9 +2,13 @@
 P = 9721
 ZETA = 7086  # ntt::primitive_root(9721)
 
-# Quarter scales chosen with circular unwrapping mod P to minimize band-0 max (<= 16,409)
-# and sigma (~4,650) while keeping all three bands and every intermediate strictly in i16.
-QUARTER_SCALE = (2875, 148, 781, 1216)
+# Quarter scales. Band 0 enters level 4 unreduced on every node, and band 1 too on the unit
+# nodes 6*q + 0 and 6*q + 4 once their red13(b) is dropped, so the guarded level-4 outputs of a
+# unit node clip with the spread of raw a + raw b. Each scale is, among the scales that keep
+# every table sum in i16 and the regular nodes' level-4 no-overflow interval proof, one with a
+# small var(a) + var(b) on the unit nodes (sigma 6312 / 6794 / 6820 / 6448, from 6749 / 7087 /
+# 7299 / 6943 with the former 2875, 148, 781, 1216) and a regular band-0 sigma below 5200.
+QUARTER_SCALE = (756, 4463, 1803, 2609)
 # Level-4 twiddle exponent of node 6*q + 0 in each quarter. Pre-multiplying band b
 # (j in 9*b .. 9*b + 8) by zeta^(BAND_EXPS[q] * b) turns nodes 6*q + 0 (t4_eff = +1)
 # and 6*q + 4 (t4_eff = zeta^324 = -eps^2) into unit-twiddle level-4 butterflies.

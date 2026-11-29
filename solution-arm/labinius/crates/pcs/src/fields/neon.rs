@@ -381,6 +381,66 @@ pub(super) fn dot_lifted4(a: &[F162], b: [&[B128]; 4]) -> [F162; 4] {
 }
 
 
+/// `sum_q rows[q][bit] * scale[q]` for the two row sets `r0` and `r1` (same scales), each product
+/// left unreduced (schoolbook limb products: `sv[q] = [s, s swapped]`) and the sums reduced once
+/// modulo the GHASH polynomial, as [`B128`]'s multiplication does. Two terms per `EOR3`.
+///
+/// # Safety
+/// The CPU must have PMULL and SHA3; every `r0[q]`, `r1[q]` addresses at least `bit + 1` words.
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn scaled_pair(r0: &[*const B128], r1: &[*const B128], sv: &[[uint64x2_t; 2]], bit: usize) -> (B128, B128) {
+    let n = sv.len();
+    debug_assert!(r0.len() == n && r1.len() == n && n >= 1);
+    let z = vdupq_n_u64(0);
+    let (mut l0, mut m0, mut h0, mut l1, mut m1, mut h1) = (z, z, z, z, z, z);
+    let ld = |p: *const B128| vld1q_u64(p.add(bit) as *const u64);
+    let mut q = 0;
+    while q + 2 <= n {
+        let ([sa, wa], [sb, wb]) = (sv[q], sv[q + 1]);
+        let (xa, xb) = (ld(r0[q]), ld(r0[q + 1]));
+        let (ya, yb) = (ld(r1[q]), ld(r1[q + 1]));
+        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
+        h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
+        m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
+        l1 = veor3q_u64(l1, pmul_lo(ya, sa), pmul_lo(yb, sb));
+        h1 = veor3q_u64(h1, pmul_hi(ya, sa), pmul_hi(yb, sb));
+        m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(ya, wa), pmul_hi(ya, wa)), pmul_lo(yb, wb), pmul_hi(yb, wb));
+        q += 2;
+    }
+    if q < n {
+        let [sa, wa] = sv[q];
+        let (xa, ya) = (ld(r0[q]), ld(r1[q]));
+        l0 = veorq_u64(l0, pmul_lo(xa, sa));
+        h0 = veorq_u64(h0, pmul_hi(xa, sa));
+        m0 = veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa));
+        l1 = veorq_u64(l1, pmul_lo(ya, sa));
+        h1 = veorq_u64(h1, pmul_hi(ya, sa));
+        m1 = veor3q_u64(m1, pmul_lo(ya, wa), pmul_hi(ya, wa));
+    }
+    #[inline(always)]
+    unsafe fn ghash_reduce(lo: uint64x2_t, mid: uint64x2_t, hi: uint64x2_t) -> B128 {
+        let zero = vdupq_n_u64(0);
+        let r = vdupq_n_u64(0x87);
+        let l = veorq_u64(lo, vextq_u64::<1>(zero, mid));
+        let h = veorq_u64(hi, vextq_u64::<1>(mid, zero));
+        let r0 = pmul_lo(h, r);
+        let r1 = pmul_hi(h, r);
+        let r2 = pmul_hi(r1, r);
+        B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
+    }
+    (ghash_reduce(l0, m0, h0), ghash_reduce(l1, m1, h1))
+}
+
+/// The scales of [`scaled_pair`]: each as `[s, s with its limbs swapped]`.
+pub(super) fn scale_vectors(scale: &[B128]) -> Vec<[uint64x2_t; 2]> {
+    unsafe {
+        scale.iter().map(|s| {
+            let v = vld1q_u64(&s.0 as *const u128 as *const u64);
+            [v, vextq_u64::<1>(v, v)]
+        }).collect()
+    }
+}
+
 #[inline(always)]
 unsafe fn to_u128(x: uint64x2_t) -> u128 {
     vgetq_lane_u64::<0>(x) as u128 | (vgetq_lane_u64::<1>(x) as u128) << 64
@@ -735,71 +795,120 @@ unsafe fn whole(mut v: uint64x2_t) -> uint64x2_t {
     v
 }
 
-/// `acc += w * (two words p)`, unreduced (limb product 2 is always zero: B128 has two limbs).
+/// `acc[lane] += w * (the word in that lane)` for two rows (`w` with `p`, `v` with `q`), unreduced and
+/// schoolbook: limb sums `c0 = w0 p0`, `c1 = w0 p1 + w1 p0`, `c2 = w1 p1 + w2 p0`, `c3 = w2 p1` (B128
+/// has two limbs). Six PMULLs per word and row, against Karatsuba's five, but every `EOR3` adds two
+/// products: three plain vector ops per word and row instead of five and a half. Plain vector ops
+/// are what slow every core down when all eight run them.
 #[inline(always)]
-unsafe fn mat_step(acc: &mut [[uint64x2_t; 6]; 2], w: &[uint64x2_t; 6], p: uint64x2x2_t) {
-    let k = [p.0, p.1, vdupq_n_u64(0), x2(p.0, p.1), p.0, p.1];
-    for j in [0, 1, 3, 4, 5] {
-        acc[0][j] = x2(acc[0][j], pmul_lo(w[j], k[j]));
-        acc[1][j] = x2(acc[1][j], pmul_hi(w[j], k[j]));
-    }
+unsafe fn mat_step2(acc: &mut [[uint64x2_t; 4]; 2], w: &[uint64x2_t; 3], p: uint64x2x2_t, v: &[uint64x2_t; 3], q: uint64x2x2_t) {
+    let a = &mut acc[0];
+    a[0] = veor3q_u64(a[0], pmul_lo(w[0], p.0), pmul_lo(v[0], q.0));
+    a[1] = veor3q_u64(veor3q_u64(a[1], pmul_lo(w[0], p.1), pmul_lo(w[1], p.0)), pmul_lo(v[0], q.1), pmul_lo(v[1], q.0));
+    a[2] = veor3q_u64(veor3q_u64(a[2], pmul_lo(w[1], p.1), pmul_lo(w[2], p.0)), pmul_lo(v[1], q.1), pmul_lo(v[2], q.0));
+    a[3] = veor3q_u64(a[3], pmul_lo(w[2], p.1), pmul_lo(v[2], q.1));
+    let b = &mut acc[1];
+    b[0] = veor3q_u64(b[0], pmul_hi(w[0], p.0), pmul_hi(v[0], q.0));
+    b[1] = veor3q_u64(veor3q_u64(b[1], pmul_hi(w[0], p.1), pmul_hi(w[1], p.0)), pmul_hi(v[0], q.1), pmul_hi(v[1], q.0));
+    b[2] = veor3q_u64(veor3q_u64(b[2], pmul_hi(w[1], p.1), pmul_hi(w[2], p.0)), pmul_hi(v[1], q.1), pmul_hi(v[2], q.0));
+    b[3] = veor3q_u64(b[3], pmul_hi(w[2], p.1), pmul_hi(v[2], q.1));
 }
 
-#[target_feature(enable = "aes")]
+/// [`mat_step2`] for one row.
+#[inline(always)]
+unsafe fn mat_step1(acc: &mut [[uint64x2_t; 4]; 2], w: &[uint64x2_t; 3], p: uint64x2x2_t) {
+    let a = &mut acc[0];
+    a[0] = veorq_u64(a[0], pmul_lo(w[0], p.0));
+    a[1] = veor3q_u64(a[1], pmul_lo(w[0], p.1), pmul_lo(w[1], p.0));
+    a[2] = veor3q_u64(a[2], pmul_lo(w[1], p.1), pmul_lo(w[2], p.0));
+    a[3] = veorq_u64(a[3], pmul_lo(w[2], p.1));
+    let b = &mut acc[1];
+    b[0] = veorq_u64(b[0], pmul_hi(w[0], p.0));
+    b[1] = veor3q_u64(b[1], pmul_hi(w[0], p.1), pmul_hi(w[1], p.0));
+    b[2] = veor3q_u64(b[2], pmul_hi(w[1], p.1), pmul_hi(w[2], p.0));
+    b[3] = veorq_u64(b[3], pmul_hi(w[2], p.1));
+}
+
+/// The limbs `p0..p5` of a schoolbook accumulator `c0 .. c3` (64-bit steps).
+#[inline(always)]
+fn assemble_sb(c: [u128; 4]) -> [u64; 6] {
+    let lo = |x: u128| x as u64;
+    let hi = |x: u128| (x >> 64) as u64;
+    [lo(c[0]), hi(c[0]) ^ lo(c[1]), hi(c[1]) ^ lo(c[2]), hi(c[2]) ^ lo(c[3]), hi(c[3]), 0]
+}
+
+/// Rows per group: the group's partial sums of a chunk stay in `scratch` between groups.
+const MAT_GROUP: usize = 32;
+/// L2 prefetch distance, in 64-byte lines along each row of the group.
+const MAT_AHEAD: usize = 6;
+
+#[target_feature(enable = "aes,sha3")]
 pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
     let stride = words.len() / weights.len();
     let [o0, o1, o2] = out;
     let len = o0.len();
     assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
-    let wk: Vec<_> = weights.iter().map(|w| kara(w.0.map(|x| vdupq_n_u64(x)))).collect();
+    let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
     const PAIRS: usize = 74;
     let z = vdupq_n_u64(0);
-    let mut scratch = vec![[[z; 6]; 2]; PAIRS];
+    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
     for first in (0..len).step_by(2 * PAIRS) {
         let pairs = ((len - first) / 2).min(PAIRS);
-        for (group, ws) in wk.chunks(8).enumerate() {
-            // The first eight lines of this group's rows; the step loop then keeps eight lines
-            // ahead within the same rows. Prefetching each group's rows of the next chunk instead
-            // (the eight rows of every group share their L2 sets on 2 MiB pages) measured 4.9-5.3 ms
-            // per pass on the grader against 4.47-4.49 for this (diagnostic 99d228aa).
+        for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
             for g in 0..ws.len() {
-                let row = words.as_ptr().add((8 * group + g) * stride + start + first) as *const u8;
-                prefetch_l2(row, 64 * 8.min(pairs.div_ceil(2)));
+                let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
+                prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
             }
-            // Two pairs (one 64-byte line of each row) per step: the eight rows of a group sit 4 MiB
-            // apart, so their lines share one L1 set; reading a line once instead of once per pair
-            // halves the L1 refills (a 4-way set cannot hold eight rows' lines between two pairs).
+            // Two pairs (one 64-byte line of each row) per step: the rows of a group sit a power of
+            // two apart, so their lines share one L1 set; reading a line once instead of once per
+            // pair halves the L1 refills.
             let mut i = 0;
             while i + 2 <= pairs {
-                let mut a = if group == 0 { [[z; 6]; 2] } else { scratch[i] };
-                let mut b = if group == 0 { [[z; 6]; 2] } else { scratch[i + 1] };
-                for (g, w) in ws.iter().enumerate() {
-                    let w: [uint64x2_t; 6] = core::array::from_fn(|j| whole(w[j]));
-                    let w = &w;
-                    let q = 8 * group + g;
-                    let row = words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64;
-                    if i + 2 * 8 + 2 <= pairs {
-                        core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * 8), options(nostack, preserves_flags, readonly));
+                let mut a = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
+                let mut b = if group == 0 { [[z; 4]; 2] } else { scratch[i + 1] };
+                let base = words.as_ptr().add(MAT_GROUP * group * stride + start + first + 2 * i) as *const u64;
+                macro_rules! two_rows {
+                    ($g:expr) => {{
+                        let g = $g;
+                        let w: [uint64x2_t; 3] = core::array::from_fn(|j| whole(ws[g][j]));
+                        let v: [uint64x2_t; 3] = core::array::from_fn(|j| whole(ws[g + 1][j]));
+                        let row = base.add(2 * g * stride);
+                        let next = row.add(2 * stride);
+                        if i + 2 * MAT_AHEAD + 2 <= pairs {
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                        }
+                        mat_step2(&mut a, &w, vld2q_u64(row), &v, vld2q_u64(next));
+                        mat_step2(&mut b, &w, vld2q_u64(row.add(4)), &v, vld2q_u64(next.add(4)));
+                    }};
+                }
+                if ws.len() == MAT_GROUP {
+                    for g in (0..MAT_GROUP).step_by(2) { two_rows!(g); }
+                } else {
+                    let even = ws.len() & !1;
+                    for g in (0..even).step_by(2) { two_rows!(g); }
+                    if even < ws.len() {
+                        let row = base.add(2 * even * stride);
+                        mat_step1(&mut a, &ws[even], vld2q_u64(row));
+                        mat_step1(&mut b, &ws[even], vld2q_u64(row.add(4)));
                     }
-                    mat_step(&mut a, w, vld2q_u64(row));
-                    mat_step(&mut b, w, vld2q_u64(row.add(4)));
                 }
                 scratch[i] = a;
                 scratch[i + 1] = b;
                 i += 2;
             }
             if i < pairs {
-                let mut acc = if group == 0 { [[z; 6]; 2] } else { scratch[i] };
+                let mut acc = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
                 for (g, w) in ws.iter().enumerate() {
-                    let q = 8 * group + g;
-                    mat_step(&mut acc, w, vld2q_u64(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
+                    let q = MAT_GROUP * group + g;
+                    mat_step1(&mut acc, w, vld2q_u64(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
                 }
                 scratch[i] = acc;
             }
         }
         for (i, acc) in scratch[..pairs].iter().enumerate() {
-            let a = reduce(assemble(acc[0].map(|v| to_u128(v))));
-            let b = reduce(assemble(acc[1].map(|v| to_u128(v))));
+            let a = reduce(assemble_sb(acc[0].map(|v| to_u128(v))));
+            let b = reduce(assemble_sb(acc[1].map(|v| to_u128(v))));
             let j = first + 2 * i;
             for (dst, k) in [(&mut *o0, 0), (&mut *o1, 1), (&mut *o2, 2)] {
                 dst[j] = a.0[k]; dst[j + 1] = b.0[k];

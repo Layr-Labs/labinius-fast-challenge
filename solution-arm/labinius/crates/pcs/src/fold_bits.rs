@@ -1099,28 +1099,28 @@ pub mod neon {
     /// Slot pairs; the odd slot of the last pair (243) is a dummy.
     const PAIRS: usize = SLOTS.div_ceil(2);
     /// Most columns per group: the groups split the columns as evenly as they can.
-    pub const GROUP: usize = 30;
+    pub const GROUP: usize = 31;
     /// Zero planes in front of the first column (plane 1 is column 0's leading guard).
     const GUARD: usize = 2;
     /// Planes per column: 128 and the trailing zero guard (the next column's leading guard).
     const STRIDE: usize = WORD_BITS + 1;
-    /// The first of the two zero planes and the two all-ones planes after the columns, which
-    /// the padding entries of a list's tail point at.
-    const PAD_ZERO: usize = GUARD + GROUP * STRIDE;
-    const PAD_ONES: usize = PAD_ZERO + 2;
-    /// The group's plane buffer.
-    const PLANES: usize = PAD_ONES + 2;
+    /// The zero and all-one pairs immediately after this group's columns.
+    fn pad_zero(columns: usize) -> usize { GUARD + columns * STRIDE }
+    const PLANES: usize = GUARD + GROUP * STRIDE + 4;
+    const OFFSET_PERIOD: usize = (u16::MAX as usize + 1) / 16;
+
     /// Entries of a subtree: lists run in subtrees of eight, the last one padded.
     const SUB: usize = 8;
     /// Counter bits kept in registers during a pair's pass.
     const LO: usize = 6;
     /// Counter bits above them, in memory: counts stay below `2^15`.
     const HI: usize = 9;
-    /// Planes added to every offset. This is the largest bias that keeps the padding offsets in
-    /// u16. Later columns can use every position; the first column only merges positions it fits.
+    /// Bias plus a leading halo so wrapped u16 byte offsets can address mirrored planes.
     const BIAS_PLANES: usize = 219;
-    const _: () = assert!(16 * (GUARD + (GROUP - 1) * STRIDE + BIAS_PLANES + WORD_BITS) <= u16::MAX as usize);
-    const _: () = assert!(16 * (BIAS_PLANES + PLANES) <= u16::MAX as usize);
+    const MIRROR_FROM: usize = OFFSET_PERIOD - BIAS_PLANES;
+    const _: () = assert!(PLANES <= OFFSET_PERIOD);
+    const _: () = assert!(GUARD + (GROUP - 2) * STRIDE + BIAS_PLANES + WORD_BITS < OFFSET_PERIOD);
+    const _: () = assert!(BIAS_PLANES + GUARD + (GROUP - 1) * STRIDE + 3 < OFFSET_PERIOD);
     const _: () = assert!(GUARD + BIAS_PLANES >= Q162);
 
     type V = uint8x16_t;
@@ -1254,7 +1254,7 @@ pub mod neon {
                     core::array::from_fn(|sign| {
                         let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
                         let full = lo + (hi - lo) / SUB * SUB;
-                        let pad = [PAD_ZERO, PAD_ONES][sign];
+                        let pad = pad_zero(cs.len()) + 2 * sign;
                         let pad = (16 * (BIAS_PLANES + pad) - 32 * i) as u16;
                         core::array::from_fn(|k| if full + k < hi { list[sign][full + k] } else { pad })
                     })
@@ -1308,9 +1308,7 @@ pub mod neon {
 
         fn width(h: usize) -> Workspace {
             unsafe {
-                let mut planes = vec![vdupq_n_u8(0); PLANES];
-                planes[PAD_ONES] = vdupq_n_u8(0xFF);
-                planes[PAD_ONES + 1] = vdupq_n_u8(0xFF);
+                let planes = vec![vdupq_n_u8(0); BIAS_PLANES + PLANES];
                 Workspace {
                     planes,
                     lo: vec![vdupq_n_u8(0); PAIRS * 2 * LO],
@@ -1525,6 +1523,24 @@ pub mod neon {
         a
     }
 
+    /// [`fa`] with the new sum as one `EOR3` of `s` and both planes, into a fresh register:
+    /// `t = a ^ b` is still made for the carry, but the sum no longer issues a plain `EOR`. Plain
+    /// vector ops issued near four per cycle on every core slow the whole chip; `EOR3` (one pipe)
+    /// does not.
+    #[inline(always)]
+    unsafe fn fa3(s: &mut V, mut a: V, b: V) -> V {
+        let n: V;
+        core::arch::asm!(
+            "eor3 {n:v}.16b, {s:v}.16b, {a:v}.16b, {b:v}.16b",
+            "eor {b:v}.16b, {a:v}.16b, {b:v}.16b",
+            "bit {a:v}.16b, {s:v}.16b, {b:v}.16b",
+            n = out(vreg) n, s = in(vreg) *s, a = inout(vreg) a, b = inout(vreg) b => _,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+        *s = n;
+        a
+    }
+
     /// Bits of the register counter `h` above the `LO` bits (weights `2^6 .. 2^8`), added into
     /// the memory bits at the end of a pass, or within it once the trees have added
     /// `H_MAX - 1` carries.
@@ -1582,9 +1598,11 @@ pub mod neon {
         let (mut r0, mut r1) = (z, z);
         let mut h0 = [z; HB];
         let mut h1 = [z; HB];
-        // Carries in `h`: the trees' carries flush it at `H_MAX - 1`, which leaves room for
-        // the one carry of the list's end.
+        // Carries in `h`: it is flushed only when an eighth carry arrives (`need_h`), so a pass
+        // with at most `H_MAX` carries flushes once, at its end.
         let mut hn = 0usize;
+        // The positive list's last weight-32 carry, which waits for the negative list's.
+        let (mut w0, mut w1) = (z, z);
         let mut t: *const u16;
         macro_rules! add_h {
             ($c0:expr, $c1:expr) => {{
@@ -1622,7 +1640,7 @@ pub mod neon {
             ($bit:literal, $lower:ident, $off:expr, $neg:literal) => {{
                 let (x0, x1) = $lower!($off, $neg);
                 let (y0, y1) = $lower!($off + (1 << $bit), $neg);
-                (fa(&mut s0[$bit], x0, y0), fa(&mut s1[$bit], x1, y1))
+                (fa3(&mut s0[$bit], x0, y0), fa3(&mut s1[$bit], x1, y1))
             }};
         }
         macro_rules! four { ($off:expr, $neg:literal) => { level!(1, two, $off, $neg) }; }
@@ -1652,7 +1670,7 @@ pub mod neon {
             }};
         }
         macro_rules! entries {
-            ($list:expr, $n8:expr, $tail:expr, $neg:literal) => {{
+            ($list:expr, $n8:expr, $tail:expr, $neg:literal, $merge:literal) => {{
                 let none = if $neg { ones } else { z };
                 let (mut p30, mut p31) = (none, none);
                 let (mut p40, mut p41) = (none, none);
@@ -1663,21 +1681,21 @@ pub mod neon {
                     () => {{
                         let (a0, a1) = eight!(0, $neg);
                         let (b0, b1) = eight!(SUB, $neg);
-                        let d0 = fa(&mut s0[3], a0, b0);
-                        let d1 = fa(&mut s1[3], a1, b1);
+                        let d0 = fa3(&mut s0[3], a0, b0);
+                        let d1 = fa3(&mut s1[3], a1, b1);
                         let (a0, a1) = eight!(2 * SUB, $neg);
                         let (b0, b1) = eight!(3 * SUB, $neg);
-                        let f0 = fa(&mut s0[3], a0, b0);
-                        let f1 = fa(&mut s1[3], a1, b1);
-                        let e = (fa(&mut s0[4], d0, f0), fa(&mut s1[4], d1, f1));
+                        let f0 = fa3(&mut s0[3], a0, b0);
+                        let f1 = fa3(&mut s1[3], a1, b1);
+                        let e = (fa3(&mut s0[4], d0, f0), fa3(&mut s1[4], d1, f1));
                         t = t.add(4 * SUB);
                         e
                     }};
                 }
-                macro_rules! check_h {
+                // Room in `h` for one more carry.
+                macro_rules! need_h {
                     () => {{
-                        hn += 1;
-                        if hn >= H_MAX - 1 {
+                        if hn == H_MAX {
                             flush::<HIGH>(hi, &h0);
                             flush::<HIGH>(hi.add(HIGH), &h1);
                             h0 = [z; HB];
@@ -1689,15 +1707,17 @@ pub mod neon {
                 for _ in 0..$n8 / 8 {
                     let (x0, x1) = tree32!();
                     let (y0, y1) = tree32!();
-                    let c0 = fa(&mut s0[5], x0, y0);
-                    let c1 = fa(&mut s1[5], x1, y1);
+                    let c0 = fa3(&mut s0[5], x0, y0);
+                    let c1 = fa3(&mut s1[5], x1, y1);
+                    need_h!();
                     add_h!(fix!(c0, $neg), fix!(c1, $neg));
-                    check_h!();
+                    hn += 1;
                 }
                 if ($n8 / 4) % 2 == 1 {
                     let (e0, e1) = tree32!();
+                    need_h!();
                     half5!(fix!(e0, $neg), fix!(e1, $neg), $neg);
-                    check_h!();
+                    hn += 1;
                 }
                 // Up to three more subtrees of eight.
                 let left = $n8 % 4;
@@ -1707,8 +1727,8 @@ pub mod neon {
                     if left != 1 {
                         let (c0, c1) = eight!(0, $neg);
                         t = t.add(SUB);
-                        p40 = fa(&mut s0[3], p30, c0);
-                        p41 = fa(&mut s1[3], p31, c1);
+                        p40 = fa3(&mut s0[3], p30, c0);
+                        p41 = fa3(&mut s1[3], p31, c1);
                         (p30, p31) = (none, none);
                         if left != 2 {
                             (p30, p31) = eight!(0, $neg);
@@ -1717,16 +1737,44 @@ pub mod neon {
                 }
                 // The tail, and whatever waits at bits 3 and 4, into `h`.
                 t = $tail.as_ptr();
-                let (c0, c1) = eight!(0, $neg);
-                let d0 = fa(&mut s0[3], p30, c0);
-                let d1 = fa(&mut s1[3], p31, c1);
-                let e0 = fa(&mut s0[4], p40, d0);
-                let e1 = fa(&mut s1[4], p41, d1);
-                half5!(fix!(e0, $neg), fix!(e1, $neg), $neg);
-                hn += 1;
+                let (c0, c1) = if $merge {
+                    // The last list's tail: its entry 7 is always a pad (a tail holds at most
+                    // seven real entries), so the second bit-0 counters take its place in the
+                    // last leaf. In the negative list `r` is held complemented, which is the raw
+                    // form of a plane standing for `r` itself: the leaf adds `r` into the
+                    // counter exactly, and no ripple through the `LO` bits is needed afterwards.
+                    let (x0, x1) = four!(0, $neg);
+                    let (u0, u1) = two!(4, $neg);
+                    let w = (t.add(4) as *const u64).read_unaligned();
+                    let o = (w >> 32) as u16 as usize;
+                    let a0 = vld1q_u8(be.add(o));
+                    let a1 = vld1q_u8(bo.add(o));
+                    let (v0, v1) = (fa(&mut s0[0], a0, r0), fa(&mut s1[0], a1, r1));
+                    let (y0, y1) = (fa3(&mut s0[1], u0, v0), fa3(&mut s1[1], u1, v1));
+                    (fa3(&mut s0[2], x0, y0), fa3(&mut s1[2], x1, y1))
+                } else {
+                    eight!(0, $neg)
+                };
+                let d0 = fa3(&mut s0[3], p30, c0);
+                let d1 = fa3(&mut s1[3], p31, c1);
+                let e0 = fa3(&mut s0[4], p40, d0);
+                let e1 = fa3(&mut s1[4], p41, d1);
+                if $merge {
+                    // The two lists' last weight-32 carries meet in one full adder at bit 5
+                    // (the positive one, a true value, enters the complemented list as its
+                    // complement), so the pass ends with one carry into `h` instead of two.
+                    let (x0, x1) = (vmvnq_u8(w0), vmvnq_u8(w1));
+                    let c0 = fa3(&mut s0[5], e0, x0);
+                    let c1 = fa3(&mut s1[5], e1, x1);
+                    need_h!();
+                    add_h!(fix!(c0, $neg), fix!(c1, $neg));
+                    hn += 1;
+                } else {
+                    (w0, w1) = (e0, e1);
+                }
             }};
         }
-        entries!(pos, pos8, tail[0], false);
+        entries!(pos, pos8, tail[0], false, false);
         // The negative list's planes stand for complements, and so do its carries. With the
         // counter bits complemented too, the positive full adder is exact for it: for
         // `t = a ^ b` it returns `t ? ~s : ~a = ~(t ? s : a)` as the carry and `~s ^ t = ~(s ^ t)`
@@ -1737,30 +1785,12 @@ pub mod neon {
             s1[b] = vmvnq_u8(s1[b]);
         }
         (r0, r1) = (vmvnq_u8(r0), vmvnq_u8(r1));
-        entries!(neg, neg8, tail[1], true);
+        // The negative tail's last leaf has taken the second bit-0 counters (`$merge`).
+        entries!(neg, neg8, tail[1], true, true);
         for b in 0..LO {
             s0[b] = vmvnq_u8(s0[b]);
             s1[b] = vmvnq_u8(s1[b]);
         }
-        (r0, r1) = (vmvnq_u8(r0), vmvnq_u8(r1));
-        // The second bit-0 counters into the first: a ripple through the `LO` bits, the carry
-        // out of the top into `h`.
-        let (mut c0, mut c1) = (r0, r1);
-        for b in 0..LO {
-            let (u0, u1) = (vandq_u8(s0[b], c0), vandq_u8(s1[b], c1));
-            s0[b] = veorq_u8(s0[b], c0);
-            s1[b] = veorq_u8(s1[b], c1);
-            (c0, c1) = (u0, u1);
-        }
-        if hn >= H_MAX {
-            flush::<HIGH>(hi, &h0);
-            flush::<HIGH>(hi.add(HIGH), &h1);
-            h0 = [z; HB];
-            h1 = [z; HB];
-            hn = 0;
-        }
-        add_h!(c0, c1);
-        hn += 1;
         debug_assert!(hn <= H_MAX);
         flush::<HIGH>(hi, &h0);
         flush::<HIGH>(hi.add(HIGH), &h1);
@@ -1993,7 +2023,8 @@ pub mod neon {
         ws.lo.fill(z);
         if ws.hi.len() < PAIRS * 2 * HIGH { ws.hi.resize(PAIRS * 2 * HIGH, z); }
         ws.hi[..PAIRS * 2 * HIGH].fill(z);
-        let planes = ws.planes.as_mut_ptr();
+        let halo = ws.planes.as_mut_ptr();
+        let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut claimed = None;
@@ -2017,7 +2048,15 @@ pub mod neon {
             if gi + 1 == groups.len() {
                 claimed = claim();
             }
-            let base = (planes as *const u8).wrapping_sub(16 * BIAS_PLANES);
+            let padding = planes.add(pad_zero(g.columns));
+            padding.write(z);
+            padding.add(1).write(z);
+            padding.add(2).write(vdupq_n_u8(0xFF));
+            padding.add(3).write(vdupq_n_u8(0xFF));
+            if g.columns == GROUP {
+                core::ptr::copy_nonoverlapping(planes.add(MIRROR_FROM), halo, PLANES - MIRROR_FROM);
+            }
+            let base = halo.cast::<u8>();
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
@@ -2291,7 +2330,7 @@ pub mod neon {
                         }
                         let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
                         let full = lo + (hi - lo) / SUB * SUB;
-                        let pad = (16 * (BIAS_PLANES + [PAD_ZERO, PAD_ONES][sign]) - 32 * i) as u16;
+                        let pad = (16 * (BIAS_PLANES + (pad_zero(group.columns) + 2 * sign)) - 32 * i) as u16;
                         for k in 0..SUB {
                             let e = if full + k < hi { group.list[sign][full + k] } else { pad };
                             assert_eq!(group.tail[i][sign][k], e, "tail of group {g} pair {i} sign {sign}");

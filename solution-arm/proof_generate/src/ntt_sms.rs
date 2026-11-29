@@ -103,6 +103,8 @@ fn view<T>(image: &'static [u8], len: usize) -> Option<&'static [T]> {
 /// The source image (its address), the mapping of it and its length.
 static KEY: std::sync::OnceLock<(usize, usize, usize)> = std::sync::OnceLock::new();
 
+pub fn comparison_key_mapped() -> bool { KEY.get().is_some() }
+
 /// Maps the key image for [`SmsMatrix::from_images`]. With `LABINIUS_KEY_IN_PLACE` set, or when
 /// the executable cannot be mapped that way, the loader's mapping is read instead.
 pub fn map_key(image: &'static [u8]) {
@@ -240,6 +242,8 @@ impl SmsMatrix {
         &self.mean_residues[(c * DIGITS + d) * N..][..N]
     }
 
+    #[inline]
+    pub fn comparison_phase_active(&self) -> bool { self.phase.is_some() }
     #[inline]
     fn phase_residues(&self, c: usize, d: usize) -> Option<&[i16]> {
         self.phase.map(|p| &p[(c * DIGITS + d) * N..][..N])

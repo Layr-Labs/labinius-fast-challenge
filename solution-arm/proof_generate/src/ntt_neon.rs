@@ -1532,10 +1532,10 @@ pub(super) unsafe fn inverse_lazy_io2_blocks<const DIGIT: bool>(
             }
             for w in v.iter_mut() {
                 // Exact ordinary odd route and the halving sum pair.
-                for n in 0..2 {
-                    (w[4*n+1],w[4*n+3])=ib2(w[4*n+1],w[4*n+3],t1[n],k);
-                }
-                let u = r13(vaddq_s16(w[0], w[2]), k);
+                let (x, y) = (w[1], w[3]);
+                (w[1], w[3]) = (vaddq_s16(x, y), mulc::<0, 1>(vsubq_s16(x, y), t1[0], k));
+                (w[5], w[7]) = ib2(w[5], w[7], t1[1], k);
+                let u = vaddq_s16(w[0], w[2]);
                 let z = r13(vaddq_s16(w[4], w[6]), k);
                 let f = vsubq_s16(w[0], w[2]);
                 let g = vsubq_s16(w[4], w[6]);

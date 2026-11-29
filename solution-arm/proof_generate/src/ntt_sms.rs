@@ -1282,6 +1282,83 @@ const K: usize = 16;
 /// `pass_lut_weighted_inline`, and `pass_tail_guarded_diagonal_nomsr_inline` into one
 /// ABI frame so callee-saved `d8..d15` and `x30` are preserved once per 104-transform
 /// batch instead of 312 times, while keeping exact per-transform FPSR.QC checking.
+#[inline(always)]
+unsafe fn prefetch_words_l1_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
+    let off = (e + 4 * (t / 4)) * 64;
+    let q = 2 * (t % 4);
+    for l in 0..2 {
+        let p = ptrs[q + l].add(off);
+        core::arch::asm!(
+            "prfm pldl1keep, [{p}]",
+            "prfm pldl1keep, [{p}, #64]",
+            "prfm pldl1keep, [{p}, #128]",
+            "prfm pldl1keep, [{p}, #192]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
+
+#[inline(always)]
+unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
+    let off = (e + 4 * (t / 4)) * 64;
+    let q = 2 * (t % 4);
+    for l in 0..2 {
+        let p = ptrs[q + l].add(off);
+        core::arch::asm!(
+            "prfm pldl2keep, [{p}]",
+            "prfm pldl2keep, [{p}, #64]",
+            "prfm pldl2keep, [{p}, #128]",
+            "prfm pldl2keep, [{p}, #192]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
+    }
+}
+
+/// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
+/// Hoisted completely out of the generic `pass_words` path so LLVM allocates zero spill slots
+/// for 8-pointer bounds checks and replaces all `madd` prefetch address calculations with `lsl #6`.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_full<const FWD_LDP: bool>(
+    wt: &[*const u8; LANES],
+    next_wt: &[*const u8; LANES],
+    e: usize,
+    count: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1_s64(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words_s64(wt, e, ahead);
+        } else {
+            prefetch_words_s64(next_wt, next_e, ahead - count);
+        }
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        let status = if FWD_LDP {
+            pass_tail_guarded_diagonal_ldp_nomsr_inline(sc, x, kern)
+        } else {
+            pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern)
+        };
+        if status & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_batch_diagonal(
@@ -1320,7 +1397,7 @@ unsafe fn forward_batch_diagonal(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sums_k<const V: u8>(
+unsafe fn sums_k<const V: u8, const HOIST: bool, const FWD_LDP: bool>(
     words: &[[(*const u8, usize); LANES]; K],
     k: usize,
     a: &SmsMatrix,
@@ -1339,6 +1416,13 @@ unsafe fn sums_k<const V: u8>(
     for sums in &mut dev16[..k] {
         sums.fill(vdupq_n_s16(0));
     }
+    let all_s64 = HOIST && words[..k].iter().all(|w| w.iter().all(|&(_, s)| s == 64));
+    let mut ptr_table = [[core::ptr::null::<u8>(); LANES]; K];
+    if all_s64 {
+        for t in 0..k {
+            ptr_table[t] = core::array::from_fn(|c| words[t][c].0);
+        }
+    }
     let mut e = 0usize;
     while e < a.elements {
         let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
@@ -1353,7 +1437,11 @@ unsafe fn sums_k<const V: u8>(
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
-                forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                if all_s64 && e + count <= a.elements {
+                    forward_batch_diagonal_full::<FWD_LDP>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                } else {
+                    forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                }
             } else {
                 for i in 0..count {
                     if i + PF_L1 < count {
@@ -1505,15 +1593,31 @@ unsafe fn seed_base_compact(base_acc: &mut [int64x2_t; 4 * N], seed: &[i64; N]) 
 /// Commit with the weighted forward transform and four C64 digit rows.
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     if a.gauged {
-        commit_v::<18>(values, a, workers, q, out, true)
+        commit_v_cfg::<18, false, false>(values, a, workers, q, out, true)
     } else {
-        commit_v::<17>(values, a, workers, q, out, true)
+        commit_v_cfg::<17, false, false>(values, a, workers, q, out, true)
     }
 }
 
-/// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
-/// runs [`BETWEEN`] on a staggered schedule across key chunks.
+pub fn commit_diag(route: usize, values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
+    if !a.gauged {
+        return commit_v_cfg::<17, false, false>(values, a, workers, q, out, true);
+    }
+    match route {
+        4 => commit_v_cfg::<18, true, false>(values, a, workers, q, out, true),
+        7 => commit_v_cfg::<18, true, true>(values, a, workers, q, out, true),
+        _ => commit_v_cfg::<18, false, false>(values, a, workers, q, out, true),
+    }
+}
+
+#[allow(dead_code)]
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_v_cfg::<V, false, false>(values, a, workers, q, out, hook)
+}
+
+pub fn commit_v_cfg<const V: u8, const HOIST: bool, const FWD_LDP: bool>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
@@ -1563,7 +1667,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 devs[t].fill(vdupq_n_s32(0));
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
-            sums_k::<V>(
+            sums_k::<V, HOIST, FWD_LDP>(
                 &words, k, a, worker, hook && b0 == 0,
                 nib, xs, sc, base_accs, narrowed, devs, dev16,
             );

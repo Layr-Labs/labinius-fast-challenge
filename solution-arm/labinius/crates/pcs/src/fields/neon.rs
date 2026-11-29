@@ -143,21 +143,15 @@ impl ByteTables {
         assert_eq!(batch.len(), 128);
         let mut lo = vec![0u128; 16 * 256];
         let mut top = vec![0u64; 16 * 256];
-        // Entry `s` is the sum of `batch[8 b + i]` over the set bits `i` of `s`: each doubling
-        // step XORs one more batch element into a copy of the entries built so far.
         for b in 0..16 {
-            let l = &mut lo[256 * b..256 * b + 256];
-            let t = &mut top[256 * b..256 * b + 256];
-            for i in 0..8 {
-                let x = batch[8 * b + i];
-                let (xl, xt) = (x.0[0] as u128 | (x.0[1] as u128) << 64, x.0[2]);
-                let n = 1usize << i;
-                let (dl, sl) = l.split_at_mut(n);
-                let (dt, st) = t.split_at_mut(n);
-                for s in 0..n {
-                    sl[s] = dl[s] ^ xl;
-                    st[s] = dt[s] ^ xt;
-                }
+            let mut t = [F162::ZERO; 256];
+            for s in 1..256usize {
+                let i = s.trailing_zeros() as usize;
+                t[s] = t[s & (s - 1)] + batch[8 * b + i];
+            }
+            for (s, x) in t.iter().enumerate() {
+                lo[256 * b + s] = x.0[0] as u128 | (x.0[1] as u128) << 64;
+                top[256 * b + s] = x.0[2];
             }
         }
         Self { lo, top }
@@ -537,19 +531,27 @@ unsafe fn lookup_one<const KK: u32>(t: &[*const uint8x16_t; PASS], idx: &[u64; P
     // instead of eight `EOR`s: fewer instructions in a loop that is issue-bound.
     let a = eor3(v(0), v(1), v(2));
     let b = eor3(v(3), v(4), v(5));
-    let w = eor3(eor_plain(a, b), v(6), v(7));
-    *s = eor_plain(*s, w);
+    let c = eor_plain(v(6), v(7));
+    *s = eor_plain(*s, eor_plain(eor_plain(a, b), c));
 }
 
 /// `a ^ b ^ c` as one `EOR3`.
 #[inline(always)]
-unsafe fn eor3(mut a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
-    core::arch::asm!(
-        "eor3 {a:v}.16b, {a:v}.16b, {b:v}.16b, {c:v}.16b",
-        a = inout(vreg) a, b = in(vreg) b, c = in(vreg) c,
-        options(pure, nomem, nostack, preserves_flags)
-    );
-    a
+unsafe fn eor3(a: uint8x16_t, b: uint8x16_t, c: uint8x16_t) -> uint8x16_t {
+    #[cfg(target_feature = "sha3")]
+    {
+        let mut a = a;
+        core::arch::asm!(
+            "eor3 {a:v}.16b, {a:v}.16b, {b:v}.16b, {c:v}.16b",
+            a = inout(vreg) a, b = in(vreg) b, c = in(vreg) c,
+            options(pure, nomem, nostack, preserves_flags)
+        );
+        a
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    {
+        veorq_u8(veorq_u8(a, b), c)
+    }
 }
 
 /// `a ^ b` as one plain `EOR` that LLVM cannot fuse into `EOR3` (V0-only on Neoverse V2).
@@ -650,6 +652,8 @@ pub(super) fn partial_evals_sums(
     assert_eq!(words.len() % stride, 0);
     assert!(end <= stride && end % GROUP == 0);
     let blocks = words.len() / stride;
+    #[cfg(target_os = "linux")]
+    let use_scheduled_lookup = std::arch::is_aarch64_feature_detected!("sha3");
     unsafe {
         // Both on 64-byte boundaries (a few tenths of a millisecond per pass on Neoverse V2 against
         // the allocator's 16-byte alignment).
@@ -668,7 +672,7 @@ pub(super) fn partial_evals_sums(
                 combinations(tile.as_ptr().add(GROUP * x), &mut tabs[x]);
             }
             #[cfg(target_os = "linux")]
-            if count == PASS {
+            if count == PASS && use_scheduled_lookup {
                 // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
                 // its schedule runs this pass about 4% faster on Neoverse V2.
                 labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,

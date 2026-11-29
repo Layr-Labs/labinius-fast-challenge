@@ -241,7 +241,7 @@ impl<'a> Switch<'a> {
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
         let p = &self.planes;
-        let parts = par::workers(half, 1 << 9);
+        let parts = par::workers(half, 1 << 10);
         let sums = par::map_blocks(half, parts, 64.min(half), |_, start, end| unsafe {
             let mut out = [F162::ZERO; 2];
             let mut eq = [B128::ZERO; 64];
@@ -305,7 +305,7 @@ impl<'a> Switch<'a> {
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
         let eq = &self.prepared.eq;
-        let parts = par::workers(hh, 1 << 9);
+        let parts = par::workers(hh, 1 << 10);
         let edges: Vec<_> = (0..parts).map(|t| par::block(hh, parts, t, 64.min(hh))).collect();
         let [p0, p1, p2] = &mut self.planes;
         fn split(p: &mut [u64], hh: usize) -> (&mut [u64], &mut [u64], &[u64], &[u64]) {

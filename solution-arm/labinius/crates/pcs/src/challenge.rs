@@ -621,51 +621,7 @@ pub fn warm() {
 /// as soon as some root exceeds the bound. This is what the rejection loop calls: at the default
 /// bound the great majority of attempts die in the first block.
 fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    return unsafe { within_neon(c, bound_sq) };
-    #[cfg(not(target_arch = "aarch64"))]
     unsafe { within_blocks(c, bound_sq) }
-}
-
-/// [`within_blocks`] on NEON: the same per-root sums (each root adds the signed phase rows in
-/// term order from zero, then `re * re + im * im` without fusing, compared with `> bound_sq`),
-/// eight roots at a time so that the accumulators stay in registers, returning at the first
-/// eight with a root over the bound. Each root's value is bit-identical to the AVX-512 kernel's,
-/// so the decision is too (eight at a time measured faster than sixteen or twenty-four).
-#[cfg(target_arch = "aarch64")]
-unsafe fn within_neon(c: &ShortChallenge, bound_sq: f64) -> bool {
-    use core::arch::aarch64::*;
-    const STEP: usize = 8;
-    let (re, im) = &*PHASE;
-    let b = vdupq_n_f64(bound_sq);
-    let mut off = 0;
-    while off < LANES {
-        let pairs = (LANES - off).min(STEP) / 2;
-        let mut vr = [vdupq_n_f64(0.0); STEP / 2];
-        let mut vi = [vdupq_n_f64(0.0); STEP / 2];
-        for i in 0..c.weight {
-            let row = c.positions[i] as usize * LANES + off;
-            let s = vdupq_n_u64((((c.signs >> i) & 1) as u64) << 63);
-            for k in 0..STEP / 2 {
-                if k < pairs {
-                    let pr = vreinterpretq_u64_f64(vld1q_f64(re.as_ptr().add(row + 2 * k)));
-                    let pi = vreinterpretq_u64_f64(vld1q_f64(im.as_ptr().add(row + 2 * k)));
-                    vr[k] = vaddq_f64(vr[k], vreinterpretq_f64_u64(veorq_u64(s, pr)));
-                    vi[k] = vaddq_f64(vi[k], vreinterpretq_f64_u64(veorq_u64(s, pi)));
-                }
-            }
-        }
-        let mut over = vdupq_n_u64(0);
-        for k in 0..pairs {
-            let sq = vaddq_f64(vmulq_f64(vr[k], vr[k]), vmulq_f64(vi[k], vi[k]));
-            over = vorrq_u64(over, vcgtq_f64(sq, b));
-        }
-        if vmaxvq_u32(vreinterpretq_u32_u64(over)) != 0 {
-            return false;
-        }
-        off += STEP;
-    }
-    true
 }
 
 /// The same quantity by Horner's rule in complex f64 over all 162 roots and all 162 coefficients —

@@ -12,6 +12,12 @@ mod hugealloc;
 mod output;
 use output::{Output, ProofParts};
 mod ntt;
+mod full_match;
+mod comparison_window;
+mod comparison_direct;
+mod comparison_paired;
+mod comparison_finish;
+mod output_direct;
 
 #[global_allocator]
 static ALLOCATOR: hugealloc::Allocator = hugealloc::Allocator;
@@ -61,6 +67,7 @@ image!(SMS_META, "sms-meta.bin");
 image!(SMS_DIGITS, "sms-digits.bin");
 image!(SMS_MEAN_INT, "sms-mean-int.bin");
 image!(SMS_SIDE, "sms-side.bin");
+image!(SMS_PHASE, "sms-phase.bin");
 const MODULUS: u128 = ntt::neon::sms::MODULUS;
 
 /// Coefficients of a witness ring element per table lookup in [`commit`].
@@ -375,8 +382,9 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, RING_ELEMENTS) }
-            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
+        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+            .expect("exact phase key image");
+        assert!(matrix.certified && matrix.comparison_phase_active());
         sms::commit(values, &matrix, threads(), modulus, out);
         return;
     }
@@ -392,6 +400,10 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
         output::pack_into(&ntt::commit(values, &ntt::matrix(RING_ELEMENTS, threads()), threads()), modulus, out);
         return;
     }
+    commit_integer(values, modulus, out);
+}
+
+fn commit_integer(values: &[B128], modulus: u128, out: &mut [u8]) {
     let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
     if modulus >= FAST_MODULUS {
         output::pack_into(&commit_reference(values, &matrix, modulus), modulus, out);
@@ -937,7 +949,7 @@ impl Timer {
     }
 }
 
-fn main() {
+fn run() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -960,13 +972,16 @@ fn main() {
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
-    labinius::par::pool();
     timer.lap("read");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
+    let key_map = ntt::neon::sms::comparison_key_mapped();
+    let output_map = output.comparison_mapped();
+    let wire_map = false;
+    let layout = SMS_META.0[0];
+    eprintln!("fullmatch-child child=0 key_map={key_map} output_map={output_map} wire_map={wire_map} layout={layout}");
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));
@@ -1077,9 +1092,11 @@ mod tests {
         {
             use ntt::neon::sms;
             let built = sms::matrix(RING_ELEMENTS, 8);
-            let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, RING_ELEMENTS) }
+            let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
                 .expect("the build embeds the SMS images");
-            assert!(built.data == embedded.data && built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
+            let images = built.images(SMS_META.0 == [2]);
+            assert!(images[0].as_slice() == &SMS_DATA.0 && images[7].as_slice() == &SMS_PHASE.0);
+            assert!(built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
             assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.mean_side == embedded.mean_side);
             assert!(built.certified && embedded.certified);
         }
@@ -1291,4 +1308,15 @@ mod tests {
         }
     }
 }
-// draw variant 2 (comment only)
+
+fn main() {
+    match std::env::var(full_match::CHILD).ok().as_deref() {
+        Some("0") => run(),
+        Some("1") => comparison_window::run(),
+        Some("2") => comparison_direct::run(),
+        Some("3") => comparison_paired::run(),
+        Some("4") => comparison_finish::run(),
+        Some(_) => panic!("invalid private child route"),
+        None => full_match::compare(&std::env::args().collect::<Vec<_>>()),
+    }
+}

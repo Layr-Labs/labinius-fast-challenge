@@ -21,10 +21,11 @@ fn main() {
         println!("cargo:rerun-if-changed={f}");
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
-    let [data, means, mu, meta, digits, mean_int, mean_side] = sms_images();
+    let [data, means, mu, meta, digits, mean_int, mean_side, phases] = sms_images();
     for (name, bytes) in [
         ("sms-data.bin", data),
         ("sms-means.bin", means),
@@ -33,24 +34,27 @@ fn main() {
         ("sms-digits.bin", digits),
         ("sms-mean-int.bin", mean_int),
         ("sms-side.bin", mean_side),
+        ("sms-phase.bin", phases),
     ] {
         std::fs::write(dir.join(name), bytes).expect("write an SMS image");
     }
 }
 
 #[cfg(target_arch = "aarch64")]
-fn sms_images() -> [Vec<u8>; 7] {
+fn sms_images() -> [Vec<u8>; 8] {
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         return Default::default();
     }
     let workers = std::thread::available_parallelism().map_or(1, |n| n.get());
     let m = ntt::neon::sms::matrix(RING_ELEMENTS, workers);
     println!("cargo:warning=SMS C104 hex certificate active: {}", m.certified);
-    m.images()
+    let use_phase = env::var("CARGO_CFG_TARGET_FEATURE")
+        .is_ok_and(|features| features.split(',').any(|f| f == "sve"));
+    m.images(use_phase)
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn sms_images() -> [Vec<u8>; 7] {
+fn sms_images() -> [Vec<u8>; 8] {
     Default::default()
 }
 

@@ -2046,30 +2046,35 @@ mod bitsliced {
                 if !rest.is_empty() {
                     t = rest.as_ptr();
                     let n = rest.len();
-                    if n & 32 != 0 {
-                        let (c0, c1) = thirty_two!(0, $leaf);
-                        half_adders!(c0, c1, 5);
-                        t = t.add(32);
+                    let (mut c0, mut c1, mut has) = (zero, zero, false);
+                    macro_rules! merge {
+                        ($bit:literal, $tree:ident, $adv:literal) => {{
+                            if n & (1 << $bit) != 0 {
+                                let (x0, x1) = $tree!(0, $leaf);
+                                if $adv != 0 { t = t.add($adv); }
+                                if has {
+                                    c0 = csa(&mut s0[$bit], c0, x0);
+                                    c1 = csa(&mut s1[$bit], c1, x1);
+                                } else {
+                                    let (u0, u1) = (_mm512_and_si512(s0[$bit], x0), _mm512_and_si512(s1[$bit], x1));
+                                    s0[$bit] = _mm512_xor_si512(s0[$bit], x0);
+                                    s1[$bit] = _mm512_xor_si512(s1[$bit], x1);
+                                    (c0, c1, has) = (u0, u1, true);
+                                }
+                            } else if has {
+                                let (u0, u1) = (_mm512_and_si512(s0[$bit], c0), _mm512_and_si512(s1[$bit], c1));
+                                s0[$bit] = _mm512_xor_si512(s0[$bit], c0);
+                                s1[$bit] = _mm512_xor_si512(s1[$bit], c1);
+                                (c0, c1) = (u0, u1);
+                            }
+                        }};
                     }
-                    if n & 16 != 0 {
-                        let (c0, c1) = sixteen!(0, $leaf);
-                        half_adders!(c0, c1, 4, 5);
-                        t = t.add(16);
-                    }
-                    if n & 8 != 0 {
-                        let (c0, c1) = eight!(0, $leaf);
-                        half_adders!(c0, c1, 3, 4, 5);
-                        t = t.add(8);
-                    }
-                    if n & 4 != 0 {
-                        let (c0, c1) = four!(0, $leaf);
-                        half_adders!(c0, c1, 2, 3, 4, 5);
-                        t = t.add(4);
-                    }
-                    if n & 2 != 0 {
-                        let (c0, c1) = two!(0, $leaf);
-                        half_adders!(c0, c1, 1, 2, 3, 4, 5);
-                    }
+                    merge!(1, two, 2);
+                    merge!(2, four, 4);
+                    merge!(3, eight, 8);
+                    merge!(4, sixteen, 16);
+                    merge!(5, thirty_two, 0);
+                    add_carry64!(c0, c1);
                     step_pending!();
                 }
             }};
@@ -2286,14 +2291,8 @@ mod bitsliced {
                 let end_c = (pf_c + 2).min(pf_cols);
                 while pf_c < end_c {
                     let base = pf_base.add(pf_c * pf_col_words) as *const i8;
-                    if pf_c < 2 {
-                        for k in 0..128 {
-                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                        }
-                    } else {
-                        for k in 0..128 {
-                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                        }
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
                     }
                     pf_c += 1;
                 }
@@ -3021,6 +3020,19 @@ mod bitsliced {
                 // The slot of the CPU this runner is on, so that pinning it moves nothing.
                 let worker = placement.claim(taken);
                 let _guard = placement.pin(worker);
+                let init_t = worker / 2;
+                if init_t < sh.blocks && !sh.groups.is_empty() {
+                    let iblk = sh.blocks - 1 - init_t;
+                    let g0 = &sh.groups[0];
+                    let nh = g0.columns / 2;
+                    let (c0, c1) = if worker & 1 == 0 { (0, nh) } else { (nh, g0.columns) };
+                    for j in c0..c1 {
+                        let base = sh.words.as_ptr().add((g0.first + j) * sh.column_words + iblk * LANES) as *const i8;
+                        for k in 0..128 {
+                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
+                        }
+                    }
+                }
                 let (mut ran, detached) = run_team::<GROUP, WIRE>(
                     &team[worker / 2],
                     sh,
@@ -3095,8 +3107,8 @@ mod bitsliced {
       for fixture in 0..12{
        for slot in 0..SLOTS {let counts:[u16;LANES]=core::array::from_fn(|lane|{state^=state<<13;state^=state>>7;state^=state<<17;match fixture{0=>0,1=>32767,2=>16384,3=>if (lane+slot)&1==0{0}else{32767},_=>(state&32767)as u16}});
         for bit in 0..BITS {let bits:[u64;8]=core::array::from_fn(|word|{let mut v=0;for b in 0..64{v|=(((counts[64*word+b]>>bit)&1)as u64)<<b;}v});acc[slot*BITS+bit]=core::mem::transmute(bits);}}
-       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS);old.set_len(LANES/4);
-       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS);
+       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS,core::ptr::null(),0,0);old.set_len(LANES/4);
+       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS,core::ptr::null(),0,0);
        assert!(got[..32].iter().chain(got[32+LANES/4*N..].iter()).all(|&x|x==0x1a2b3c4d));
        for (i,e)in old.iter().enumerate(){for j in 0..N{assert_eq!(got[32+i*N+j],e.v[j]as i32,"fixture={fixture} e={i} j={j}");}}
       }

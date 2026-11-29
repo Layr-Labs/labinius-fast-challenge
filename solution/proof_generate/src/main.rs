@@ -2164,7 +2164,7 @@ fn monotonic_ns() -> u128 {
 /// of waiting for one of the prover's threads to be preempted. The prover still has every CPU
 /// nothing else wants, which on an otherwise idle host is all of them. Threads created later
 /// inherit the policy. Lowering one's own policy needs no privilege; a refusal changes nothing.
-/// `LABINIUS_NORMAL_SCHED` (any value) keeps the default policy, for A/B measurements.
+/// Not used by default any more (see `main`); `LABINIUS_IDLE_SCHED` (any value) turns it on.
 #[cfg(target_os = "linux")]
 fn yield_to_everything_else() {
     #[repr(C)]
@@ -2182,8 +2182,11 @@ fn main() {
     let main_ns = monotonic_ns();
     #[cfg(target_os = "linux")]
     huge::reserve();
+    // The default scheduling policy: `SCHED_IDLE` (below) was added for a harness that polled for the
+    // prover's exit; the harness now waits for the exit directly, and under `SCHED_IDLE` any other
+    // runnable task takes a prover CPU outright. `LABINIUS_IDLE_SCHED` (any value) restores it, for A/B.
     #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+    if std::env::var_os("LABINIUS_IDLE_SCHED").is_some() {
         yield_to_everything_else();
     }
     let args: Vec<_> = std::env::args().collect();

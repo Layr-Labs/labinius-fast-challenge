@@ -601,7 +601,7 @@ fn check<E: BatchSource>(elems: E, a: &[Batch32]) {
 }
 
 /// Distance, in batches, of the A prefetch.
-pub const PF_DIST: usize = 1;
+pub const PF_DIST: usize = 0;
 
 // =============================================================================================
 // quadratic-slot limbs

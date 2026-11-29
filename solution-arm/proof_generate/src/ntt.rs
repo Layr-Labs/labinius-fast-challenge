@@ -672,6 +672,14 @@ pub fn scalar_commit(values: &[B128], a: &Matrix, workers: usize) -> Vec<u128> {
 #[path = "ntt_neon.rs"]
 pub mod neon;
 
+#[cfg(target_arch = "aarch64")]
+#[path = "ntt_neon_phase.rs"]
+pub mod neon_phase;
+
+#[cfg(target_arch = "aarch64")]
+#[path = "ntt_neon_fused.rs"]
+pub mod neon_fused;
+
 /// The commitment of every column of `values` under the transformed matrix `a`.
 pub fn commit(values: &[B128], a: &Matrix, workers: usize) -> Vec<u128> {
     #[cfg(target_arch = "aarch64")]

@@ -1603,6 +1603,9 @@ pub mod hybrid;
 #[path = "ntt_sms.rs"]
 pub mod sms;
 
+#[path = "ntt_sms_pair.rs"]
+pub mod sms_pair;
+
 #[cfg(test)]
 mod tests {
     use super::super::{product_bound, reduced_bound, tests::xorshift};

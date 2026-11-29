@@ -750,6 +750,7 @@ unsafe fn center(x: __m512i, q: __m512i, half: __m512i, nhalf: __m512i) -> __m51
 /// Level 6 (the first inverse level) for one 27-block. The three loaded values are Barretted
 /// here: at the declared input bound even `y1 - y2` leaves i16, and this is the only place the
 /// input is touched, so no separate reduction pass is needed.
+#[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn ipass_d<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
     let q = _mm512_set1_epi32(Tw::<Q>::QD as i32);
@@ -779,6 +780,7 @@ unsafe fn ipass_d<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
 /// Level 5 for one 27-block: 3 groups of 9 vectors, 3 butterflies each. The Barrett flag is
 /// indexed by `j`, the position class inside the 9-block: only `j = 0` inherits an untwiddled
 /// level-6 output in all three inputs.
+#[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn ipass_c5<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
     let q = _mm512_set1_epi32(Tw::<Q>::QD as i32);
@@ -941,6 +943,54 @@ unsafe fn ipass_a<const Q: u16, const AUX: bool>(p: *mut __m512i) {
     }
 }
 
+/// Fused inverse levels 6 and 5 (radix-9) for one 27-block: keeps all 9 vectors of each
+/// 9-block in ZMM registers across level 6 into level 5, eliminating the intermediate store/load.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn ipass_d_c5<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
+    let q = _mm512_set1_epi32(Tw::<Q>::QD as i32);
+    let bv = _mm512_set1_epi32(Tw::<Q>::BV as i32);
+    let omp = bc(Tw::<Q>::OM.as_ptr());
+    let om = bc(Tw::<Q>::OM.as_ptr().add(1));
+    let t6 = TwI::<Q, AUX>::IL6.as_ptr().add(36 * k4);
+    let t5 = TwI::<Q, AUX>::IL5.as_ptr().add(12 * k4);
+    let base = k4 * 27;
+    for bb in 0..3 {
+        let b0 = base + 9 * bb;
+        let r6 = |sub: usize| -> (__m512i, __m512i, __m512i) {
+            let b = b0 + 3 * sub;
+            let (mut y0, mut y1, mut y2) = (ld(p, b), ld(p, b + 1), ld(p, b + 2));
+            if TwI::<Q, AUX>::BAR_IN {
+                y0 = barrett(y0, bv, q);
+                y1 = barrett(y1, bv, q);
+                y2 = barrett(y2, bv, q);
+            }
+            let (mut s, a1, a2) = ir3(y0, y1, y2, t6.add(4 * (3 * bb + sub)), omp, om, q);
+            if TwI::<Q, AUX>::BAR_S6 {
+                s = barrett(s, bv, q);
+            }
+            (s, a1, a2)
+        };
+        let (v0, v1, v2) = r6(0);
+        let (v3, v4, v5) = r6(1);
+        let (v6, v7, v8) = r6(2);
+        let tw5 = t5.add(4 * bb);
+        macro_rules! bf5 {
+            ($j:literal, $a:expr, $b:expr, $c:expr) => {{
+                let (mut s, a1, a2) = ir3($a, $b, $c, tw5, omp, om, q);
+                if TwI::<Q, AUX>::BAR_S5[$j] {
+                    s = barrett(s, bv, q);
+                }
+                st(p, b0 + $j, s);
+                st(p, b0 + 3 + $j, a1);
+                st(p, b0 + 6 + $j, a2);
+            }};
+        }
+        bf5!(0, v0, v3, v6);
+        bf5!(1, v1, v4, v7);
+        bf5!(2, v2, v5, v8);
+    }
+}
+
 /// Shared inverse implementation; public entry points specify the input contract.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
@@ -949,8 +999,7 @@ unsafe fn intt_core<const Q: u16, const AUX: bool, const SMS_SCALED: bool>(b: &m
     let p = b.v.as_mut_ptr() as *mut __m512i;
     for blk in 0..4 {
         for k4 in 6 * blk..6 * blk + 6 {
-            ipass_d::<Q, AUX>(p, k4);
-            ipass_c5::<Q, AUX>(p, k4);
+            ipass_d_c5::<Q, AUX>(p, k4);
             ipass_c4::<Q, AUX>(p, k4);
         }
         ipass_b::<Q, AUX>(p, blk);

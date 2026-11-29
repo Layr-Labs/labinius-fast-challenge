@@ -39,7 +39,7 @@ const _: () = {
 };
 /// Pair batches per reconstruction chunk; the build checks the public matrix's margin.
 pub const CHUNK_PAIRS: usize = 208;
-const FOLD_PAIRS:usize=64;
+const FOLD_PAIRS:usize=80;
 fn folds_in_chunk(np:usize,c:usize)->usize{let r=chunk_range(np,c);(r.end-r.start).div_ceil(FOLD_PAIRS)}
 fn folds_in_range(np:usize,r:core::ops::Range<usize>)->usize{(chunk_at(np,r.start)..chunk_at(np,r.end)).map(|c|folds_in_chunk(np,c)).sum()}
 /// The index of the chunk that starts at pair batch `b` (a chunk boundary; `np` gives the count).
@@ -564,7 +564,8 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                 let hi = lo + STREAMS * LOCK * 4;
                 let mut p = (lo + 63) & !63;
                 while p < hi {
-                    _mm_prefetch::<_MM_HINT_T0>(p as *const i8);
+                    _mm_prefetch::<_MM_HINT_T1>(p as *const i8);
+                    _mm_prefetch::<_MM_HINT_T1>((p + N * STREAMS * LOCK * 4) as *const i8);
                     p += 64;
                 }
             }
@@ -606,6 +607,7 @@ const PAIR_PACK_PERM: [i64; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
 /// Stream `s` of the accumulators modulo 9721 as `i16` representatives (`|r| < 2q`) into lanes
 /// `16 half .. 16 half + 16` of `out`. The stream's next chunk starts from the worker's bias
 /// instead ([`Sink`] with `FIRST`), so nothing is written back into the accumulator here.
+#[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx512bw")]
 unsafe fn finish_stream(a: &mut SAcc, s: usize, out: &mut Batch32, half: usize) {
     let p = (a.v.as_mut_ptr() as *mut __m512i).add(s);
@@ -619,6 +621,22 @@ unsafe fn finish_stream(a: &mut SAcc, s: usize, out: &mut Batch32, half: usize) 
         let u = _mm512_permutexvar_epi64(perm, packed);
         _mm256_storeu_si256(out.v[j].as_mut_ptr().add(l0) as *mut __m256i, _mm512_castsi512_si256(u));
         _mm256_storeu_si256(out.v[j + 1].as_mut_ptr().add(l0) as *mut __m256i, _mm512_extracti64x4_epi64::<1>(u));
+    }
+}
+
+/// Paired version of [`finish_stream`]: loads adjacent streams `s0` and `s1` for each slot `j`
+/// and writes one full 512-bit row into `out.v[j]` (`s0` in lanes `0..16`, `s1` in lanes `16..32`).
+#[target_feature(enable = "avx512f,avx512bw")]
+unsafe fn finish_stream_pair(a: &mut SAcc, s0: usize, s1: usize, out: &mut Batch32) {
+    let p0 = (a.v.as_mut_ptr() as *mut __m512i).add(s0);
+    let p1 = (a.v.as_mut_ptr() as *mut __m512i).add(s1);
+    let perm = _mm512_loadu_si512(PAIR_PACK_PERM.as_ptr() as *const __m512i);
+    for j in 0..N {
+        let x0 = _mm512_load_si512(p0.add(STREAMS * j));
+        let x1 = _mm512_load_si512(p1.add(STREAMS * j));
+        let packed = _mm512_packs_epi32(red_folded(x0), red_folded(x1));
+        let u = _mm512_permutexvar_epi64(perm, packed);
+        _mm512_store_si512(out.v[j].as_mut_ptr() as *mut __m512i, u);
     }
 }
 
@@ -1006,8 +1024,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
             for d in (0..CHUNKED-1).step_by(2) {
                 let pd = &mut ws.pend[0];
-                finish_stream(&mut ws.acc[0], 1 + d, pd, 0);
-                finish_stream(&mut ws.acc[0], 2 + d, pd, 1);
+                finish_stream_pair(&mut ws.acc[0], 1 + d, 2 + d, pd);
                 pd.representation = Representation::Ntt;
                 gen_small::intt_sms_scaled_batch32_9721(pd);
                 reconstruct_repair(pd,d,chunk,keys,&mut ws.total[0],g,&mut repair_flags);
@@ -1920,9 +1937,9 @@ pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,
 #[cfg(test)]mod fold_window_tests {
  use super::*;
  #[test]fn counts_short_chunk_folds(){
-  assert_eq!(folds_in_chunk(320,0),3);assert_eq!(folds_in_chunk(320,1),3);
-  assert_eq!(folds_in_range(320,0..160),3);assert_eq!(folds_in_range(320,160..320),3);assert_eq!(folds_in_range(320,0..320),6);
-  assert_eq!(folds_in_range(256,0..256),4);assert_eq!(folds_in_range(512,0..512),10);
+  assert_eq!(folds_in_chunk(320,0),2);assert_eq!(folds_in_chunk(320,1),2);
+  assert_eq!(folds_in_range(320,0..160),2);assert_eq!(folds_in_range(320,160..320),2);assert_eq!(folds_in_range(320,0..320),4);
+  assert_eq!(folds_in_range(256,0..256),4);assert_eq!(folds_in_range(512,0..512),8);
  }
  #[test]#[should_panic(expected="public key exceeds relocated 8-pair step range")]
  fn rejects_insufficient_public_step_margin(){

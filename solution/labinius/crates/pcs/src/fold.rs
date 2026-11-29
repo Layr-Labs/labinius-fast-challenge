@@ -1492,6 +1492,34 @@ mod bitsliced {
         terms: Vec<u16>,
     }
 
+    /// In `R_162 = Z[Y]/(Y^162 - Y^81 + 1)`, `1 - Y^81 = -Y^162`, so a pair of positions
+    /// `(p, p + 81)` with opposite effective signs (equal challenge sign bits, since their
+    /// parities differ) collapses into one negated term at `p + 162`.
+    #[inline]
+    fn lag81_pairs(c: &ShortChallenge) -> (u32, u32) {
+        let mut upper = [u8::MAX; 81];
+        for t in 0..c.weight {
+            let p = c.positions[t] as usize;
+            assert!(p < 162);
+            if p >= 81 {
+                upper[p - 81] = t as u8;
+            }
+        }
+        let (mut moved, mut removed) = (0u32, 0u32);
+        for t in 0..c.weight {
+            let p = c.positions[t] as usize;
+            if p < 81 {
+                let j = upper[p];
+                if j != u8::MAX && ((c.signs >> t) ^ (c.signs >> j)) & 1 == 0 {
+                    moved |= 1 << t;
+                    removed |= 1 << j;
+                    upper[p] = u8::MAX;
+                }
+            }
+        }
+        (moved, removed)
+    }
+
     /// The schedule of column group `g` (columns `cs`), and per slot pair the number of its
     /// negative entries (padding included): each adds one to the bias of both slots.
     fn plan_group<const GROUP: usize>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) { unsafe {
@@ -1500,12 +1528,18 @@ mod bitsliced {
         // meets pairs `[0, (wrap - 1) / 2]`, with the opposite sign (`Y^243 = -1`).
         // `count_diff[negative]`: the entries of each sign per pair, as range differences.
         let mut count_diff = [[0i32; PAIRS + 1]; 2];
-        for c in cs.iter() {
+        let mut paired = [(0u32, 0u32); GROUP];
+        for (j, c) in cs.iter().enumerate() {
             assert!(c.weight <= c.positions.len());
+            let (moved, removed) = lag81_pairs(c);
+            paired[j] = (moved, removed);
             for t in 0..c.weight {
-                let m = c.positions[t] as usize;
-                assert!(m < 162);
-                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0);
+                if (removed >> t) & 1 != 0 {
+                    continue;
+                }
+                let is_moved = (moved >> t) & 1 != 0;
+                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
+                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
                 let end = (m + 128).min(SLOTS);
                 count_diff[negative as usize][m / 2] += 1;
                 count_diff[negative as usize][(end + 1) / 2] -= 1;
@@ -1545,59 +1579,62 @@ mod bitsliced {
         let cap = (total_terms + PF_AHEAD).max(terms_capacity(GROUP, weight.max(crate::challenge::DEFAULT_WEIGHT)));
         group.terms = Vec::with_capacity(cap);
         core::ptr::write_bytes(group.terms.as_mut_ptr().add(total_terms), 0, PF_AHEAD);
-        unsafe {
-            let terms_ptr = group.terms.as_mut_ptr();
-            for q in 0..PAIRS {
-                if group.mid[q] > group.offsets[q] {
-                    *terms_ptr.add(group.mid[q] - 1) = 0;
-                }
-                if group.offsets[q + 1] > group.mid[q] {
-                    *terms_ptr.add(group.offsets[q + 1] - 1) = 0;
-                }
+        let terms_ptr = group.terms.as_mut_ptr();
+        for q in 0..PAIRS {
+            if group.mid[q] > group.offsets[q] {
+                *terms_ptr.add(group.mid[q] - 1) = 0;
             }
-            let mut at: [[u32; PAIRS]; 2] = [
-                core::array::from_fn(|q| group.offsets[q] as u32),
-                core::array::from_fn(|q| group.mid[q] as u32),
-            ];
-            for (j, c) in cs.iter().enumerate() {
-                let column = GUARD + j * STRIDE;
-                for t in 0..c.weight {
-                    let m = c.positions[t] as usize;
-                    let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0);
-                    let end = (m + 128).min(SLOTS);
-                    // The plane of slot `2q` for the run starting at slot `m`: `column + 2q - m`, which
-                    // is the guard before the run when `2q = m - 1`; the odd slot reads one plane
-                    // further, the guard after the run when `2q + 1 = end`.
-                    let q0 = m / 2;
-                    let q1 = (end + 1) / 2;
-                    let at_ptr = at[negative as usize].as_mut_ptr();
-                    let mut val = (8 * (column + 2 * q0).wrapping_sub(m)) as u16;
-                    for q in q0..q1 {
+            if group.offsets[q + 1] > group.mid[q] {
+                *terms_ptr.add(group.offsets[q + 1] - 1) = 0;
+            }
+        }
+        let mut at: [[u32; PAIRS]; 2] = [
+            core::array::from_fn(|q| group.offsets[q] as u32),
+            core::array::from_fn(|q| group.mid[q] as u32),
+        ];
+        for (j, c) in cs.iter().enumerate() {
+            let column = GUARD + j * STRIDE;
+            let (moved, removed) = paired[j];
+            for t in 0..c.weight {
+                if (removed >> t) & 1 != 0 {
+                    continue;
+                }
+                let is_moved = (moved >> t) & 1 != 0;
+                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
+                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                let end = (m + 128).min(SLOTS);
+                // The plane of slot `2q` for the run starting at slot `m`: `column + 2q - m`, which
+                // is the guard before the run when `2q = m - 1`; the odd slot reads one plane
+                // further, the guard after the run when `2q + 1 = end`.
+                let q0 = m / 2;
+                let q1 = (end + 1) / 2;
+                let at_ptr = at[negative as usize].as_mut_ptr();
+                let mut val = (8 * (column + 2 * q0).wrapping_sub(m)) as u16;
+                for q in q0..q1 {
+                    let p = at_ptr.add(q);
+                    let idx = *p as usize;
+                    debug_assert!(idx < if negative { group.offsets[q + 1] } else { group.mid[q] });
+                    *p = idx as u32 + 1;
+                    *terms_ptr.add(idx) = val;
+                    val = val.wrapping_add(16);
+                }
+                let wrap = (m + 128).saturating_sub(SLOTS);
+                if wrap != 0 {
+                    let q1 = (wrap + 1) / 2;
+                    let at_ptr = at[!negative as usize].as_mut_ptr();
+                    let mut val = (8 * (column + (end - m))) as u16;
+                    for q in 0..q1 {
                         let p = at_ptr.add(q);
                         let idx = *p as usize;
-                        debug_assert!(idx < if negative { group.offsets[q + 1] } else { group.mid[q] });
+                        debug_assert!(idx < if !negative { group.offsets[q + 1] } else { group.mid[q] });
                         *p = idx as u32 + 1;
                         *terms_ptr.add(idx) = val;
                         val = val.wrapping_add(16);
                     }
-                    let wrap = (m + 128).saturating_sub(SLOTS);
-                    if wrap != 0 {
-                        let q1 = (wrap + 1) / 2;
-                        let at_ptr = at[!negative as usize].as_mut_ptr();
-                        let mut val = (8 * (column + (end - m))) as u16;
-                        for q in 0..q1 {
-                            let p = at_ptr.add(q);
-                            let idx = *p as usize;
-                            debug_assert!(idx < if !negative { group.offsets[q + 1] } else { group.mid[q] });
-                            *p = idx as u32 + 1;
-                            *terms_ptr.add(idx) = val;
-                            val = val.wrapping_add(16);
-                        }
-                    }
                 }
             }
-            group.terms.set_len(total_terms + PF_AHEAD);
         }
+        group.terms.set_len(total_terms + PF_AHEAD);
         (group, negatives)
     } }
 

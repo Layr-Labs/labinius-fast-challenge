@@ -2123,6 +2123,20 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     let row_time = clock.elapsed();
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
+        let col_words = COLUMN_LEN / 128;
+        let blocks = col_words / 512;
+        for b in blocks.saturating_sub(4)..blocks {
+            for j in 0..32usize {
+                let base = values.as_ptr().add(j * col_words + b * 512) as *const i8;
+                for k in 0..64 {
+                    _mm_prefetch::<_MM_HINT_T2>(base.add(k * 128));
+                }
+            }
+        }
+    }
     let challenges = folding_challenges(&mut t, &row);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {

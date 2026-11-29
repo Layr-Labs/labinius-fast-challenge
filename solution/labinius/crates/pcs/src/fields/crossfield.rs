@@ -1178,9 +1178,10 @@ unsafe fn partials_blocks<const G: usize>(
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runners = threads.max(1).min(chunks);
     let pi0_addr = pi0.as_ptr() as usize;
-    let parts: Vec<Vec<RawAcc>> = crate::par::pool().map(runners, |_| {
+    let total = std::sync::Mutex::new([[[_mm512_setzero_si512(); 16]; 2]; G]);
+    crate::par::pool().run(runners, |_| {
         let pi0 = pi0_addr as *const B128;
-        let mut acc: Vec<RawAcc> = vec![[[_mm512_setzero_si512(); 16]; 2]; G];
+        let mut acc: [RawAcc; G] = [[[_mm512_setzero_si512(); 16]; 2]; G];
         let mut scratch = RowScratch::new(groups);
         let mut row = vec![B128::ZERO; low.len()];
         loop {
@@ -1195,18 +1196,16 @@ unsafe fn partials_blocks<const G: usize>(
                 partials_row::<PARTIALS_AHEAD>(&mut acc, pi0.add(jh << h), block_len, row.as_ptr(), groups, &mut scratch, next_row);
             }
         }
-        acc
-    });
-    let mut total: Vec<RawAcc> = vec![[[_mm512_setzero_si512(); 16]; 2]; G];
-    for part in &parts {
-        for (t, p) in total.iter_mut().zip(part) {
+        let mut g = total.lock().unwrap();
+        for (t, p) in g.iter_mut().zip(&acc) {
             for hh in 0..2 {
                 for k in 0..16 {
                     t[hh][k] = _mm512_xor_si512(t[hh][k], p[hh][k]);
                 }
             }
         }
-    }
+    });
+    let total = total.into_inner().unwrap();
     let v = core::array::from_fn(|q| finish_raw(&total[q]));
     (v, EqFactors { high, low, h })
 }

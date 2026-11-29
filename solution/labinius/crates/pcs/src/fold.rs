@@ -1451,13 +1451,17 @@ mod bitsliced {
             touch(v.as_mut_ptr() as *mut u8, cap * 2);
             terms.push(v);
         }
-        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(2 * workers);
+        let teams = (workers / 2).max(1);
+        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(teams + workers);
+        for _ in 0..teams {
+            let mut v: Vec<__m512i> = Vec::with_capacity(GUARD + COL_GROUP * STRIDE);
+            touch(v.as_mut_ptr() as *mut u8, (GUARD + COL_GROUP * STRIDE) * 64);
+            vectors.push(v);
+        }
         for _ in 0..workers {
-            for n in [GUARD + COL_GROUP * STRIDE, 2 * PAIRS * BITS] {
-                let mut v: Vec<__m512i> = Vec::with_capacity(n);
-                touch(v.as_mut_ptr() as *mut u8, n * 64);
-                vectors.push(v);
-            }
+            let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
+            touch(v.as_mut_ptr() as *mut u8, (2 * PAIRS * BITS) * 64);
+            vectors.push(v);
         }
         drop(terms);
         drop(vectors);
@@ -1786,7 +1790,7 @@ mod bitsliced {
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
             for i in 0..16 {
-                _mm_prefetch::<{ _MM_HINT_T1 }>((next as *const i8).add(1024 * t + 64 * i));
+                _mm_prefetch::<{ _MM_HINT_T0 }>((next as *const i8).add(1024 * t + 64 * i));
             }
             transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
         }
@@ -1900,16 +1904,15 @@ mod bitsliced {
     /// entries their complements (leaf full adders by [`csa_neg`]).
     #[target_feature(enable = "avx512f")]
     #[inline(never)]
-    unsafe fn accumulate_pair(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i) {
+    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i) {
         let planes = planes as *const u64;
         let (even, odd) = (acc, acc.add(BITS));
-        let mut s0: [__m512i; 6] = core::array::from_fn(|b| _mm512_load_si512(even.add(b)));
-        let mut s1: [__m512i; 6] = core::array::from_fn(|b| _mm512_load_si512(odd.add(b)));
-        // The weight-64 carries of up to seven chunks, in registers at weights 64, 128 and 256;
-        // every seventh chunk they are added into the nine upper counter bits in memory.
         let zero = _mm512_setzero_si512();
-        let (mut h0, mut h1) = ([zero; 3], [zero; 3]);
+        let mut s0: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(even.add(b))) };
+        let mut s1: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(odd.add(b))) };
+        let (mut h0, mut h1) = ([zero; 4], [zero; 4]);
         let mut pending = 0usize;
+        let mut flushed = false;
         macro_rules! flush {
             ($slot:ident, $h:ident) => {{
                 let p = $slot.add(6);
@@ -1926,7 +1929,12 @@ mod bitsliced {
                 let x = _mm512_ternarylogic_epi64::<0x96>(m8, $h[2], carry);
                 _mm512_store_si512(p, x);
                 carry = _mm512_ternarylogic_epi64::<0xb2>($h[2], x, carry);
-                for b in 9..BITS - 1 {
+                let p = $slot.add(9);
+                let m9 = _mm512_load_si512(p);
+                let x = _mm512_ternarylogic_epi64::<0x96>(m9, $h[3], carry);
+                _mm512_store_si512(p, x);
+                carry = _mm512_ternarylogic_epi64::<0xb2>($h[3], x, carry);
+                for b in 10..BITS - 1 {
                     if _mm512_test_epi64_mask(carry, carry) == 0 { break; }
                     let p = $slot.add(b);
                     let old = _mm512_load_si512(p);
@@ -1976,24 +1984,40 @@ mod bitsliced {
                 let (c0, c1) = ($c0, $c1);
                 let u0 = _mm512_and_si512(h0[0], c0);
                 let v0 = _mm512_and_si512(h0[1], u0);
+                let w0 = _mm512_and_si512(h0[2], v0);
                 h0[0] = _mm512_xor_si512(h0[0], c0);
                 h0[1] = _mm512_xor_si512(h0[1], u0);
                 h0[2] = _mm512_xor_si512(h0[2], v0);
+                h0[3] = _mm512_xor_si512(h0[3], w0);
                 let u1 = _mm512_and_si512(h1[0], c1);
                 let v1 = _mm512_and_si512(h1[1], u1);
+                let w1 = _mm512_and_si512(h1[2], v1);
                 h1[0] = _mm512_xor_si512(h1[0], c1);
                 h1[1] = _mm512_xor_si512(h1[1], u1);
                 h1[2] = _mm512_xor_si512(h1[2], v1);
+                h1[3] = _mm512_xor_si512(h1[3], w1);
             }};
         }
         macro_rules! step_pending {
             () => {{
                 pending += 1;
-                if pending == 7 {
-                    flush!(even, h0);
-                    flush!(odd, h1);
-                    h0 = [zero; 3];
-                    h1 = [zero; 3];
+                if pending == 15 {
+                    if FIRST && !flushed {
+                        for b in 0..4 {
+                            _mm512_store_si512(even.add(6 + b), h0[b]);
+                            _mm512_store_si512(odd.add(6 + b), h1[b]);
+                        }
+                        for b in 10..BITS {
+                            _mm512_store_si512(even.add(b), zero);
+                            _mm512_store_si512(odd.add(b), zero);
+                        }
+                        flushed = true;
+                    } else {
+                        flush!(even, h0);
+                        flush!(odd, h1);
+                    }
+                    h0 = [zero; 4];
+                    h1 = [zero; 4];
                     pending = 0;
                 }
             }};
@@ -2061,7 +2085,16 @@ mod bitsliced {
         }
         entries!(pos, csa);
         entries!(neg, csa_neg);
-        if pending != 0 {
+        if FIRST && !flushed {
+            for b in 0..4 {
+                _mm512_store_si512(even.add(6 + b), h0[b]);
+                _mm512_store_si512(odd.add(6 + b), h1[b]);
+            }
+            for b in 10..BITS {
+                _mm512_store_si512(even.add(b), zero);
+                _mm512_store_si512(odd.add(b), zero);
+            }
+        } else if pending != 0 {
             flush!(even, h0);
             flush!(odd, h1);
         }
@@ -2414,7 +2447,7 @@ mod bitsliced {
                 #[cfg(test)]
                 let start = profile.then(std::time::Instant::now);
                 for q in 0..PAIRS {
-                    accumulate_pair(
+                    accumulate_pair::<false>(
                         planes.as_ptr(),
                         &group.terms[group.offsets[q]..group.mid[q]],
                         &group.terms[group.mid[q]..group.offsets[q + 1]],
@@ -2569,7 +2602,7 @@ mod bitsliced {
     /// How long a team member waits for its sibling's half before leaving the team: a half
     /// takes tens of microseconds at the scored host's clock, so this is a lost CPU, not a
     /// slow half.
-    const TEAM_WAIT: std::time::Duration = std::time::Duration::from_micros(500);
+    const TEAM_WAIT: std::time::Duration = std::time::Duration::from_micros(2500);
 
     // `Team::state`: claimed halves (bits 0-1), done halves (bits 2-3), phase (bits 8-31),
     // task (bits 32-63) or one of the markers below.
@@ -2675,7 +2708,7 @@ mod bitsliced {
                             break;
                         }
                         spins += 1;
-                        if spins % 64 == 0 {
+                        if spins % 2048 == 0 {
                             let start = *since.get_or_insert_with(std::time::Instant::now);
                             if start.elapsed() > TEAM_WAIT {
                                 return (ran, true);
@@ -2701,11 +2734,7 @@ mod bitsliced {
                 let gi = gr.start + p / 2;
                 let group = &groups[gi];
                 if p % 2 == 0 {
-                    if p == 0 {
-                        for i in 2 * BITS * pairs.start..2 * BITS * pairs.end {
-                            _mm512_store_si512(acc.add(i), zero);
-                        }
-                    }
+
                     let half = group.columns / 2;
                     let cols = if h == 0 { 0..half } else { half..group.columns };
                     for j in cols.clone() {
@@ -2723,14 +2752,27 @@ mod bitsliced {
                         };
                         slice(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
-                } else {
-                    for q in pairs {
-                        accumulate_pair(
+                } else if p == 1 {
+                    let mut q = h;
+                    while q < PAIRS {
+                        accumulate_pair::<true>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
                             acc.add(2 * q * BITS),
                         );
+                        q += 2;
+                    }
+                } else {
+                    let mut q = h;
+                    while q < PAIRS {
+                        accumulate_pair::<false>(
+                            planes,
+                            &group.terms[group.offsets[q]..group.mid[q]],
+                            &group.terms[group.mid[q]..group.offsets[q + 1]],
+                            acc.add(2 * q * BITS),
+                        );
+                        q += 2;
                     }
                 }
             } else if part && p == 2 * n {
@@ -3147,7 +3189,7 @@ mod bitsliced {
                                 }
                             }
                         }
-                        accumulate_pair(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr());
+                        accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr());
                     }
                     for slot in 0..2 {
                         let mut got = [0i16; LANES];

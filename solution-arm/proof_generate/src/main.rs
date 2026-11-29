@@ -960,6 +960,8 @@ fn main() {
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
+    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
+    labinius::par::pool();
     timer.lap("read");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);

@@ -25,11 +25,17 @@ mod phi24_source_bounds16752_proof {
                 }
             }
             let ptrs = core::array::from_fn(|i| columns[i].as_ptr());
-            let mut out = SmsR3PairIndex32 { rows: [[0; 32]; 81] };
+            let mut out = SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 32]; 2]; 27] };
             unsafe { slice_b128_cols16_r3pair_into(&ptrs, &mut out) };
-            for r in 0..81 {
-                for &w in &out.rows[r] {
-                    sets[r / 27].insert(w);
+            for r in 0..27 {
+                for &w in &out.r0[r] {
+                    sets[0].insert(w);
+                }
+                for &w in &out.r12[r][0] {
+                    sets[1].insert(w as u16);
+                }
+                for &w in &out.r12[r][1] {
+                    sets[2].insert(w as u16);
                 }
             }
         }
@@ -170,6 +176,7 @@ mod phi24_source_bounds16752_proof {
                     i += 3;
                     continue;
                 }
+                "prefetchw" | "prefetcht0" => {}
                 other => panic!("unsupported {other}: {l}"),
             }
             i += 1;
@@ -222,7 +229,8 @@ mod sms_phi24_source_interval_guards {
                 .collect();
             let mut joint: Vec<SmsR3PairIndex32> = (0..H)
                 .map(|_| SmsR3PairIndex32 {
-                    rows: [[0; 32]; 81],
+                    r0: [[0; 32]; 27],
+                    r12: [[[0; 32]; 2]; 27],
                 })
                 .collect();
             for h in 0..H {
@@ -264,7 +272,8 @@ mod sms_phi24_source_interval_guards {
                 .collect();
             let mut ij: Vec<SmsR3PairIndex32> = (0..H)
                 .map(|_| SmsR3PairIndex32 {
-                    rows: [[0x7531; 32]; 81],
+                    r0: [[0x7531; 32]; 27],
+                    r12: [[[0x31; 32]; 2]; 27],
                 })
                 .collect();
             let mut wb = vec![poison; 6 * H * 27 + 2];

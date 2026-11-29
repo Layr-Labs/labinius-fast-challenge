@@ -426,7 +426,7 @@ const _: () = assert!(STREAMS == 7 && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 2;
+const PREFETCH_SLOTS: usize = 4;
 
 // Quarter-scaled witnesses and reciprocal public keys preserve every product.
 // The64-pair window retains the baseline's statistical accumulation strategy;
@@ -528,6 +528,20 @@ impl<const RED: bool, const FIRST: bool> Sink<RED, FIRST> {
     }
 }
 
+struct WideSinkDyn {
+    k: *const u32,
+    acc: *mut i32,
+    b: *const i32,
+    f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+}
+impl vb::SliceSink<16> for WideSinkDyn {
+    #[inline(always)]
+    unsafe fn rows(&mut self, blk: usize, w: [*const i16; 16], r0: usize, r1: usize) {
+        debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
+        (self.f)(self.k, self.acc, self.b, blk, w[0], r0, r1);
+    }
+}
+
 struct WideSink<const RED: bool, const FIRST: bool = false> {
     k: *const u32,
     acc: *mut i32,
@@ -560,18 +574,20 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             let k = self.k.add(j * STREAMS * LOCK);
             let a = self.acc.add(j * STREAMS * 16);
             if PREFETCH_SLOTS > 0 {
-                let lo = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as usize;
-                let hi = lo + STREAMS * LOCK * 4;
-                let mut p = (lo + 63) & !63;
-                while p < hi {
-                    _mm_prefetch::<_MM_HINT_T1>(p as *const i8);
-                    _mm_prefetch::<_MM_HINT_T1>((p + N * STREAMS * LOCK * 4) as *const i8);
-                    p += 64;
-                }
+                let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
+                let p2 = p.wrapping_add(N * STREAMS * LOCK * 4);
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p2);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(64));
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(128));
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
+                _mm_prefetch::<_MM_HINT_T1>(p2.wrapping_add(192));
             }
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} */"), w = in(reg) w0.add(32*i), a = in(reg) a, k = in(reg) k, f = in(reg) FOLD.0.as_ptr(),
+                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
                         $($xn = in(zmm_reg) x[$xi],)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
@@ -579,7 +595,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             }
             macro_rules! call_first {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} */"), w = in(reg) w0.add(32*i), a = in(reg) a, k = in(reg) k, f = in(reg) FOLD.0.as_ptr(),
+                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
                         b = in(reg) self.b.add(j * DIGITS),
                         $($xn = in(zmm_reg) x[$xi],)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
@@ -624,19 +640,127 @@ unsafe fn finish_stream(a: &mut SAcc, s: usize, out: &mut Batch32, half: usize) 
     }
 }
 
-/// Paired version of [`finish_stream`]: loads adjacent streams `s0` and `s1` for each slot `j`
-/// and writes one full 512-bit row into `out.v[j]` (`s0` in lanes `0..16`, `s1` in lanes `16..32`).
+const PAIR_INTERLEAVE_PERM: [i16; 32] = {
+    let mut a = [0i16; 32];
+    let mut c = 0;
+    while c < 16 {
+        let lane = 8 * (c / 4) + (c % 4);
+        a[2 * c] = lane as i16;
+        a[2 * c + 1] = (lane + 4) as i16;
+        c += 1;
+    }
+    a
+};
+
+/// Paired version of [`finish_stream`] for one 162-slot quarter `blk`: loads adjacent streams
+/// `s0` and `s1` and writes interleaved `[s0_0, s1_0, ..., s0_15, s1_15]` rows directly into
+/// `out.v[162*blk..162*(blk+1)]` so the subsequent inverse NTT and reconstruction need no
+/// per-coefficient `vpermw` interleave.
 #[target_feature(enable = "avx512f,avx512bw")]
-unsafe fn finish_stream_pair(a: &mut SAcc, s0: usize, s1: usize, out: &mut Batch32) {
+unsafe fn finish_stream_pair_blk_interleaved(a: &mut SAcc, s0: usize, s1: usize, out: &mut Batch32, blk: usize) {
     let p0 = (a.v.as_mut_ptr() as *mut __m512i).add(s0);
     let p1 = (a.v.as_mut_ptr() as *mut __m512i).add(s1);
-    let perm = _mm512_loadu_si512(PAIR_PACK_PERM.as_ptr() as *const __m512i);
-    for j in 0..N {
+    let perm = _mm512_loadu_si512(PAIR_INTERLEAVE_PERM.as_ptr() as *const __m512i);
+    let j0 = 162 * blk;
+    for j in j0..j0 + 162 {
         let x0 = _mm512_load_si512(p0.add(STREAMS * j));
         let x1 = _mm512_load_si512(p1.add(STREAMS * j));
         let packed = _mm512_packs_epi32(red_folded(x0), red_folded(x1));
-        let u = _mm512_permutexvar_epi64(perm, packed);
+        let u = _mm512_permutexvar_epi16(perm, packed);
         _mm512_store_si512(out.v[j].as_mut_ptr() as *mut __m512i, u);
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn record_repair_flags_vec(vx: __m512i, vy: __m512i, m: usize, mut mx: u32, mut my: u32, d0: usize, g: usize, flags: &mut Vec<RepairFlag>) {
+    let mut ax = [0i16; 32];
+    let mut ay = [0i16; 32];
+    _mm512_storeu_si512(ax.as_mut_ptr().cast(), vx);
+    _mm512_storeu_si512(ay.as_mut_ptr().cast(), vy);
+    for (coefficient, arr, mask) in [(m, &ax, &mut mx), (m + N / 2, &ay, &mut my)] {
+        while *mask != 0 {
+            let bit = mask.trailing_zeros() as usize;
+            *mask &= *mask - 1;
+            let bank = bit & 1;
+            let col = bit / 2;
+            if col < g {
+                flags.push(RepairFlag { d: d0 + bank, m: coefficient, col, residue: arr[bit] });
+                #[cfg(test)]
+                crate::repair176_runtime::FLAGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Fused final inverse pass (`ipass_a_sms_scaled`) and Phi24 octet reconstruction with repair
+/// threshold checking: consumes the pre-interleaved `Batch32` directly in registers without
+/// storing or reloading the 41.5 KiB coefficient batch.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
+    b: &Batch32,
+    d0: usize,
+    chunk: usize,
+    d1: usize,
+    keys: &SmsKeys,
+    total: &mut Total,
+    g: usize,
+    flags: &mut Vec<RepairFlag>,
+) {
+    let (q, half, nhalf, correction, zap, za, zbp, zb, kp, k) = gen_small::ipass_a_sms_consts();
+    let p = b.v.as_ptr() as *const __m512i;
+    let (u0, v0) = digit_weight(d0);
+    let (u1, v1) = digit_weight(d1);
+    let pack = |a: i32, b: i32| _mm512_set1_epi32((a as u16 as u32 | ((b as u16 as u32) << 16)) as i32);
+    let (wu, wv) = (pack(u0, u1), pack(v0, v1));
+    let high = |v: i32| (v - v as i16 as i32) / 65536;
+    let (hu, hv) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)));
+    let data = keys.repair.expect("repair public data required");
+    let nc = chunk_count(keys.elements);
+    let packed = data.limits[d0 * nc + chunk] as u16 as u32 | ((data.limits[d1 * nc + chunk] as u16 as u32) << 16);
+    let threshold = _mm512_set1_epi32(packed as i32);
+    for m in 0..81 {
+        let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, m, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
+        let (x1, x3, x5, x7) = gen_small::ipass_a_sms_scaled_4(p, m + 81, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
+        macro_rules! flag {
+            ($x:expr, $y:expr, $k:expr) => {{
+                let mx = _mm512_cmp_epi16_mask(_mm512_abs_epi16($x), threshold, _MM_CMPINT_NLT);
+                let my = _mm512_cmp_epi16_mask(_mm512_abs_epi16($y), threshold, _MM_CMPINT_NLT);
+                if _kortestz_mask32_u8(mx, my) == 0 {
+                    record_repair_flags_vec($x, $y, m + 81 * $k, mx, my, d0, g, flags);
+                }
+            }};
+        }
+        flag!(x0, x4, 0);
+        flag!(x1, x5, 1);
+        flag!(x2, x6, 2);
+        flag!(x3, x7, 3);
+        let mut add = |j: usize, low: __m512i, high: __m512i| {
+            let pt = total.t[j].as_mut_ptr().cast::<__m512i>();
+            if HIGH {
+                let ph = total.hi[j].as_mut_ptr().cast::<__m512i>();
+                let (lo, hi) = split_add(_mm512_load_si512(pt), _mm512_load_si512(ph), low, high);
+                _mm512_store_si512(pt, lo);
+                _mm512_store_si512(ph, hi);
+            } else {
+                _mm512_store_si512(pt, _mm512_add_epi32(_mm512_load_si512(pt), low));
+            }
+        };
+        macro_rules! emit {
+            ($k:expr, $a:expr, $b:expr, $op:ident) => {{
+                let low = $op(_mm512_madd_epi16($a, wu), _mm512_madd_epi16($b, wv));
+                let high = if HIGH { $op(_mm512_madd_epi16($a, hu), _mm512_madd_epi16($b, hv)) } else { _mm512_setzero_si512() };
+                add(m + 81 * $k, low, high);
+            }};
+        }
+        emit!(0, x0, x7, _mm512_sub_epi32);
+        emit!(1, x1, x0, _mm512_add_epi32);
+        emit!(2, x2, x1, _mm512_add_epi32);
+        emit!(3, x3, x2, _mm512_add_epi32);
+        emit!(4, x4, _mm512_add_epi16(x3, x7), _mm512_add_epi32);
+        emit!(5, x5, x4, _mm512_add_epi32);
+        emit!(6, x6, x5, _mm512_add_epi32);
+        emit!(7, x7, x6, _mm512_add_epi32);
     }
 }
 
@@ -994,18 +1118,13 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let mut sk = Sink::<false> { k, acc, b: bias };
             for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
         } else if step==16 {
-            if first && fold_now {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<true,true>{k,acc,b:bias},&mut source);
-            }
-            else if first {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<false,true>{k,acc,b:bias},&mut source);
-            }
-            else if fold_now {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<true,false>{k,acc,b:bias},&mut source);
-            }
-            else if true {
-                vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx,w,&mut WideSink::<false,false>{k,acc,b:bias},&mut source);
-            }
+            let f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize) = match (fold_now, first) {
+                (true, true) => wide_sink_rows::<true, true>,
+                (false, true) => wide_sink_rows::<false, true>,
+                (true, false) => wide_sink_rows::<true, false>,
+                (false, false) => wide_sink_rows::<false, false>,
+            };
+            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source);
         } else if first && fold_now {
             vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
         } else if first {
@@ -1024,10 +1143,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
             for d in (0..CHUNKED-1).step_by(2) {
                 let pd = &mut ws.pend[0];
-                finish_stream_pair(&mut ws.acc[0], 1 + d, 2 + d, pd);
-                pd.representation = Representation::Ntt;
-                gen_small::intt_sms_scaled_batch32_9721(pd);
-                reconstruct_repair(pd,d,chunk,keys,&mut ws.total[0],g,&mut repair_flags);
+                for blk in 0..4 {
+                    finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + d, 2 + d, pd, blk);
+                    gen_small::intt_sms_scaled_blk_9721(pd, blk);
+                }
+                if d < 4 {
+                    ipass_a_and_reconstruct_repair::<false>(pd, d, chunk, d + 1, keys, &mut ws.total[0], g, &mut repair_flags);
+                } else {
+                    ipass_a_and_reconstruct_repair::<true>(pd, d, chunk, d + 1, keys, &mut ws.total[0], g, &mut repair_flags);
+                }
             }
             if !repair_flags.is_empty(){apply_repair_flags(&mut repair_flags,keys,cols,chunk,&mut ws.total[0]);}
             if e < end && !claim(e) {

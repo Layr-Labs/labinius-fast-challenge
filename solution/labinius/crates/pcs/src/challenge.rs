@@ -533,28 +533,31 @@ pub static UNITS: LazyLock<[u16; N162]> = LazyLock::new(|| {
     u
 });
 
-/// `PHASE[p * LANES + k] = exp(2 pi i p u_k / 243)`, real and imaginary parts, for `p = 0..162`
-/// and the first [`HALF`] units: 162 x 88 f64 each, ~228 KB together.
+/// Adjacent rows hold the positive and negative phases of the same position.
+/// Row `2 * p + sign` includes the seven signed zero padding lanes.
 static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
     let units = &*UNITS;
     let roots: [(f64, f64); CONDUCTOR243] = core::array::from_fn(|m| {
         let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
         (angle.cos(), angle.sin())
     });
-    let mut re = vec![0.0f64; N162 * LANES];
-    let mut im = vec![0.0f64; N162 * LANES];
+    let mut re = vec![0.0f64; 2 * N162 * LANES];
+    let mut im = vec![0.0f64; 2 * N162 * LANES];
     for p in 0..N162 {
+        let base = 2 * p * LANES;
         for k in 0..HALF {
-            let (r, i) = roots[(p * units[k] as usize) % CONDUCTOR243];
-            re[p * LANES + k] = r;
-            im[p * LANES + k] = i;
+            (re[base + k], im[base + k]) = roots[(p * units[k] as usize) % CONDUCTOR243];
+        }
+        for k in 0..LANES {
+            re[base + LANES + k] = -re[base + k];
+            im[base + LANES + k] = -im[base + k];
         }
     }
     (re, im)
 });
 
 /// Build the sampler's lazily computed tables (the phase table, the sign key) now, on this
-/// thread. Left to the first sample, the 26k-entry phase table is built by one thread of the
+/// thread. Left to the first sample, the phase table is built by one thread of the
 /// parallel sampler while the others block on it.
 pub fn warm() {
     LazyLock::force(&UNITS);
@@ -570,13 +573,13 @@ unsafe fn accumulate<const V: usize>(
     let (re, im) = &*PHASE;
     let (mut vr, mut vi) = ([_mm512_setzero_pd(); V], [_mm512_setzero_pd(); V]);
     for i in 0..c.weight {
-        let b = c.positions[i] as usize * LANES + off;
-        let s = _mm512_castsi512_pd(_mm512_set1_epi64(((c.signs >> i) & 1) as i64 * i64::MIN));
+        let sign = ((c.signs >> i) & 1) as usize;
+        let b = (2 * usize::from(c.positions[i]) + sign) * LANES + off;
         for k in 0..V {
             let pr = _mm512_loadu_pd(re.as_ptr().add(b + 8 * k));
             let pi = _mm512_loadu_pd(im.as_ptr().add(b + 8 * k));
-            vr[k] = _mm512_add_pd(vr[k], _mm512_xor_pd(s, pr));
-            vi[k] = _mm512_add_pd(vi[k], _mm512_xor_pd(s, pi));
+            vr[k] = _mm512_add_pd(vr[k], pr);
+            vi[k] = _mm512_add_pd(vi[k], pi);
         }
     }
     (vr, vi)
@@ -831,6 +834,28 @@ pub fn sample_short_challenges_parallel(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn signed_phase_rows_match_root_bits() {
+        let (re, im) = &*PHASE;
+        for p in 0..N162 {
+            for k in 0..LANES {
+                let (r, i) = if k < HALF {
+                    let m = p * usize::from(UNITS[k]) % CONDUCTOR243;
+                    let angle = 2.0 * PI * m as f64 / CONDUCTOR243 as f64;
+                    (angle.cos(), angle.sin())
+                } else {
+                    (0.0, 0.0)
+                };
+                for sign in 0..2 {
+                    let j = (2 * p + sign) * LANES + k;
+                    let mask = (sign as u64) << 63;
+                    assert_eq!(re[j].to_bits(), r.to_bits() ^ mask);
+                    assert_eq!(im[j].to_bits(), i.to_bits() ^ mask);
+                }
+            }
+        }
+    }
 
     #[test]
     fn row_absorb_and_element_count_have_distinct_framing() {

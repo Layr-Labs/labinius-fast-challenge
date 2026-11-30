@@ -75,8 +75,20 @@ use std::time::{Duration, Instant};
 
 /// How long an idle worker spins for the next dispatch before it parks.
 const WORKER_SPIN: Duration = Duration::from_millis(2);
+/// Diagnostic override of [`WORKER_SPIN`] in nanoseconds (0 keeps the constant).
+pub static DIAG_WORKER_SPIN_NS: AtomicU64 = AtomicU64::new(0);
 /// How long the dispatching thread spins for the last tasks of its dispatch before it parks.
 const MAIN_SPIN: Duration = Duration::from_millis(10);
+/// Diagnostic override of [`MAIN_SPIN`] in nanoseconds (0 keeps the constant).
+pub static DIAG_MAIN_SPIN_NS: AtomicU64 = AtomicU64::new(0);
+
+#[inline]
+fn spin_limit(over: &AtomicU64, default: Duration) -> Duration {
+    match over.load(Ordering::Relaxed) {
+        0 => default,
+        ns => Duration::from_nanos(ns),
+    }
+}
 /// Spins between two clock reads; every 16th read also yields the CPU, so that a spinning
 /// thread holds it from another runnable thread for tens of microseconds, not a time slice.
 const SPIN_CHECK: u32 = 64;
@@ -300,6 +312,7 @@ impl Pool {
         }
         s.work();
         if s.done.load(Ordering::Acquire) != tasks {
+            let main_spin = spin_limit(&DIAG_MAIN_SPIN_NS, MAIN_SPIN);
             let start = Instant::now();
             let mut spins = 0u32;
             while s.done.load(Ordering::Acquire) != tasks {
@@ -308,7 +321,7 @@ impl Pool {
                 if spins % SPIN_YIELD == 0 {
                     std::thread::yield_now();
                 }
-                if spins % SPIN_CHECK == 0 && start.elapsed() > MAIN_SPIN {
+                if spins % SPIN_CHECK == 0 && start.elapsed() > main_spin {
                     s.waiting.store(true, Ordering::SeqCst);
                     let mut g = s.lock.lock().unwrap();
                     while s.done.load(Ordering::SeqCst) != tasks {
@@ -374,6 +387,7 @@ impl Pool {
 /// A worker's loop. `seen` is the epoch the pool had when the worker was spawned: every later
 /// dispatch is one it has not served, however late the thread itself starts.
 fn worker(s: &'static Shared, mut seen: u64) {
+    let worker_spin = spin_limit(&DIAG_WORKER_SPIN_NS, WORKER_SPIN);
     loop {
         // Wait for a dispatch with a task left to take: spin (doing idle work if there is any),
         // then park.
@@ -399,7 +413,7 @@ fn worker(s: &'static Shared, mut seen: u64) {
             if spins % SPIN_YIELD == 0 {
                 std::thread::yield_now();
             }
-            if spins % SPIN_CHECK == 0 && start.elapsed() > WORKER_SPIN {
+            if spins % SPIN_CHECK == 0 && start.elapsed() > worker_spin {
                 s.sleepers.fetch_add(1, Ordering::SeqCst);
                 let mut g = s.lock.lock().unwrap();
                 while epoch_of(s.claim.load(Ordering::SeqCst)) == seen

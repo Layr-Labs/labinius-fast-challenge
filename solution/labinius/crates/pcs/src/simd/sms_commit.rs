@@ -1224,6 +1224,15 @@ fn bench_mode() -> u32 {
 #[repr(align(128))]
 struct Progress(std::sync::atomic::AtomicUsize);
 const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(10000);
+/// Diagnostic override of [`SIBLING_WAIT`] in nanoseconds (0 keeps the constant).
+pub static DIAG_SIBLING_WAIT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+#[inline]
+fn sibling_wait() -> std::time::Duration {
+    match DIAG_SIBLING_WAIT_NS.load(std::sync::atomic::Ordering::Relaxed) {
+        0 => SIBLING_WAIT,
+        ns => std::time::Duration::from_nanos(ns),
+    }
+}
 /// Maximum lead (in pair batches) between two hyperthread siblings on one physical core.
 const PAIR_LEAD: usize = 2 * PP;
 /// Longest single `umwait` of a waiting sibling, in TSC cycles (a few microseconds): the wait
@@ -1565,7 +1574,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                         core::hint::spin_loop();
                     }
                     spins += 1;
-                    if (sleep || spins % 64 == 0) && start.get_or_insert_with(std::time::Instant::now).elapsed() > SIBLING_WAIT {
+                    if (sleep || spins % 64 == 0) && start.get_or_insert_with(std::time::Instant::now).elapsed() > sibling_wait() {
                         coupled.store(false, Ordering::Relaxed);
                         let k = DECOUPLED_PAIRS.fetch_add(1, Ordering::Relaxed) as usize;
                         if k < 16 {

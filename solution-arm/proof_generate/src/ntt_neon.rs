@@ -1659,9 +1659,17 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair(
     let [x0, x1] = x;
     let xs = [x0.as_mut_ptr(), x1.as_mut_ptr()];
     let (lc, lkc) = (inv.l654_c.as_ptr(), inv.l654_kc.as_ptr());
-    for h in 0..2 {
-        if inv_asm::inv_l654_guarded(narrowed[h].as_ptr(), xs[h], lc, lkc) {
-            inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
+    // Hoist FPSR.QC across both digit rows of the pair (halves serializing mrs/msr ops).
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    inv_asm::inv_l654_nofpsr(narrowed[0].as_ptr(), xs[0], lc, lkc);
+    inv_asm::inv_l654_nofpsr(narrowed[1].as_ptr(), xs[1], lc, lkc);
+    let status: u64;
+    core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+    if status & (1 << 27) != 0 {
+        for h in 0..2 {
+            if inv_asm::inv_l654_guarded(narrowed[h].as_ptr(), xs[h], lc, lkc) {
+                inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
+            }
         }
     }
     inv_asm::inv_l3210_odd_pair(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());

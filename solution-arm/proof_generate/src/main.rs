@@ -462,13 +462,11 @@ fn dot_lifted(eq: &[F162], column: &[B128]) -> F162 {
 }
 
 fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
-    let eq = eq_table(p0);
     let mut out = vec![F162::ZERO; COLUMNS];
     #[cfg(target_arch = "aarch64")]
     {
-        let pre = cf::LiftedEq::new(&eq);
+        let pre = cf::LiftedEq::from_point_par(p0);
         let pre = &pre;
-        let eq = &eq;
         labinius::par::for_each(
             out.chunks_mut(ROW_BATCH).zip(values.chunks(ROW_BATCH * COLUMN_LEN)),
             |(block, columns)| {
@@ -484,16 +482,13 @@ fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
                     pair[0] = v0;
                     pair[1] = v1;
                 }
-                let done = block.len() / 2 * 2;
-                for (slot, column) in block[done..].iter_mut().zip(columns[done * COLUMN_LEN..].chunks_exact(COLUMN_LEN)) {
-                    *slot = dot_lifted(eq, column);
-                }
             },
         );
         return out;
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let eq = eq_table(p0);
         let eq = &eq;
         labinius::par::for_each(
             out.chunks_mut(ROW_BATCH).zip(values.chunks(ROW_BATCH * COLUMN_LEN)),
@@ -520,7 +515,7 @@ fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
     }
 }
 
-const ROW_BATCH: usize = 16;
+const ROW_BATCH: usize = 8;
 
 /// The sumcheck coordinates split into the row point `p0` and the column point `p1`.
 fn split_point(coords: &[F162]) -> (Vec<F162>, Vec<F162>) {

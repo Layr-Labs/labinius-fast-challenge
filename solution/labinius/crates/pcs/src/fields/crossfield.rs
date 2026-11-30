@@ -2156,6 +2156,50 @@ impl EqView<'_> {
 /// The most prefix coordinates the partial sets of a [`LeanSwitch`] may cover.
 pub const MAX_PREFIX: usize = 8;
 
+/// For every proper, nonempty prefix, keep the sum of its leaf rows weighted
+/// by the remaining GHASH half-ratios. The two rows a message needs are siblings.
+struct PrefixBlocks {
+    leaves: Vec<Vec<B128>>,
+    parents: Vec<[B128; PACK]>,
+}
+
+impl PrefixBlocks {
+    fn new(leaves: Vec<Vec<B128>>, hi: &[B128]) -> Self {
+        let n = leaves.len();
+        debug_assert!(n >= 2 && n.is_power_of_two());
+        let mut tree = Self { leaves, parents: Vec::with_capacity(n - 2) };
+        // Heap indices n..2*n are the leaves. Store indices n-1 down to 2:
+        // the root would sum over the very bit the first message must separate.
+        for depth in (1..tree.depth()).rev() {
+            let ratio = half_ratio(hi[depth]);
+            let width = 1 << depth;
+            for node in (width..2 * width).rev() {
+                let mut sum = [B128::ZERO; PACK];
+                let right = &tree.row(2 * node + 1)[..PACK];
+                unsafe { scale_b128_row(right, ratio, sum.as_mut_ptr()) };
+                for (value, &left) in sum.iter_mut().zip(tree.row(2 * node)) {
+                    *value = *value + left;
+                }
+                tree.parents.push(sum);
+            }
+        }
+        tree
+    }
+
+    fn depth(&self) -> usize {
+        self.leaves.len().trailing_zeros() as usize
+    }
+
+    fn row(&self, node: usize) -> &[B128] {
+        let n = self.leaves.len();
+        if node >= n {
+            &self.leaves[node - n]
+        } else {
+            &self.parents[n - 1 - node]
+        }
+    }
+}
+
 /// The switch prover that keeps `a` as a linear map and `p` in one half-size buffer (see the
 /// section comment). Drives the same transcript as [`SwitchProver`]: `msg`, `fold`, `msg`, ...
 /// `final_eval`.
@@ -2173,7 +2217,7 @@ pub struct LeanSwitch<'a> {
     prefix_r: [F162; MAX_PREFIX],
     /// Prefix-block partial sets: four, eight or sixteen blocks supply the first
     /// two, three or four messages, respectively; eq holds the first block only.
-    blocks: Option<Vec<Vec<B128>>>,
+    blocks: Option<PrefixBlocks>,
     /// The current round's half, once `msg` has been called.
     half: usize,
     round: usize,
@@ -2296,7 +2340,7 @@ impl<'a> LeanSwitch<'a> {
             lp,
             p: planes,
             prefix_r: [F162::ZERO; MAX_PREFIX],
-            blocks,
+            blocks: blocks.map(|leaves| PrefixBlocks::new(leaves, r_hi)),
             half: n,
             round: 0,
             pending: None,
@@ -2317,7 +2361,7 @@ impl<'a> LeanSwitch<'a> {
             }
             b
         };
-        let sets = self.blocks.as_ref().expect("partial sets");
+        let sets = &self.blocks.as_ref().expect("partial sets").leaves;
         let prefix = sets.len().trailing_zeros() as usize;
         let k = self.round;
         let suffix = prefix - k - 1;
@@ -2391,73 +2435,30 @@ impl<'a> LeanSwitch<'a> {
             }
             b
         };
-        let sets = self.blocks.as_ref().expect("partial sets");
-        let prefix = sets.len().trailing_zeros() as usize;
+        let blocks = self.blocks.as_ref().expect("prefix sums");
         let k = self.round;
-        let suffix = prefix - k - 1;
-        let ratios: Vec<_> = self.r_hi[k + 1..prefix].iter().copied().map(half_ratio).collect();
-        let scales: Vec<_> = (0..1usize << suffix).map(|q| {
-            (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
-                .fold(B128::ONE, |a, i| a * ratios[i])
-        }).collect();
         let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
-        let base_tasks = (1usize << k) * (PACK / TILE);
-        let splits = if base_tasks < self.threads && scales.len() >= 2 {
-            self.threads.div_ceil(base_tasks).min(scales.len())
-        } else {
-            1
-        };
-        let ranges = crate::par::ranges(base_tasks * splits, self.threads, 1);
+        let tasks = (1usize << k) * (PACK / TILE);
+        let ranges = crate::par::ranges(tasks, self.threads, 1);
         let parts = crate::par::pool().map(ranges.len(), |runner| {
             let mut msg = [F162::ZERO; 2];
-            let mut sums0 = [B128::ZERO; TILE];
-            let mut sums1 = [B128::ZERO; TILE];
-            let mut tmp = [B128::ZERO; TILE];
+            let mut delta = [B128::ZERO; TILE];
             for task in ranges[runner].clone() {
-                let sp = task % splits;
-                let base_task = task / splits;
-                let z = base_task / (PACK / TILE);
-                let tile = base_task % (PACK / TILE);
-                let start = TILE * tile;
-                let s0 = sp * scales.len() / splits;
-                let s1 = (sp + 1) * scales.len() / splits;
-                if s0 >= s1 { continue; }
+                let z = task / (PACK / TILE);
+                let start = TILE * (task % (PACK / TILE));
                 let weight = (0..k).fold(F162::ONE, |a, i| {
                     a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
                 });
-                let g0 = z << (prefix - k);
-                let g1 = g0 | (1 << suffix);
+                let left = 2 * ((1usize << k) + z);
+                let low = &blocks.row(left)[start..start + TILE];
+                let high = &blocks.row(left + 1)[start..start + TILE];
+                for ((d, &a), &b) in delta.iter_mut().zip(low).zip(high) {
+                    *d = a + b;
+                }
                 unsafe {
-                    if s0 == 0 {
-                        sums0.copy_from_slice(&sets[g0][start..start + TILE]);
-                        sums1.copy_from_slice(&sets[g1][start..start + TILE]);
-                    } else {
-                        scale_b128_row(&sets[g0 | s0][start..start + TILE], scales[s0], sums0.as_mut_ptr());
-                        scale_b128_row(&sets[g1 | s0][start..start + TILE], scales[s0], sums1.as_mut_ptr());
-                    }
-                    for s in (s0 + 1)..s1 {
-                        let scale = scales[s];
-                        scale_b128_row(&sets[g0 | s][start..start + TILE], scale, tmp.as_mut_ptr());
-                        for i in (0..TILE).step_by(4) {
-                            let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);
-                            let b = _mm512_loadu_si512(tmp.as_ptr().add(i) as *const __m512i);
-                            _mm512_storeu_si512(sums0.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
-                        }
-                        scale_b128_row(&sets[g1 | s][start..start + TILE], scale, tmp.as_mut_ptr());
-                        for i in (0..TILE).step_by(4) {
-                            let a = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
-                            let b = _mm512_loadu_si512(tmp.as_ptr().add(i) as *const __m512i);
-                            _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
-                        }
-                    }
-                    for i in (0..TILE).step_by(4) {
-                        let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);
-                        let b = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
-                        _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
-                    }
-                    for (t, (sums, m)) in [(&sums0, &ml), (&sums1, &mlp)].into_iter().enumerate() {
+                    for (t, (sums, m)) in [(low, &ml), (&delta[..], &mlp)].into_iter().enumerate() {
                         let mut acc = [_mm512_setzero_si512(); 12];
                         let mut av = [[_mm512_setzero_si512(); 8]; 3];
                         map_tile(sums.as_ptr(), m, &mut av);
@@ -2530,7 +2531,7 @@ impl<'a> LeanSwitch<'a> {
         if let Some(m) = self.pending.take() {
             return m;
         }
-        if self.blocks.as_ref().is_some_and(|v| self.round < v.len().trailing_zeros() as usize) {
+        if self.blocks.as_ref().is_some_and(|v| self.round < v.depth()) {
             return self.message_from_blocks_parallel();
         }
         debug_assert_eq!(self.round, 0);
@@ -2569,12 +2570,12 @@ impl<'a> LeanSwitch<'a> {
             }
             return;
         }
-        if self.blocks.as_ref().is_some_and(|v| self.round + 1 < v.len().trailing_zeros() as usize) {
+        if self.blocks.as_ref().is_some_and(|v| self.round + 1 < v.depth()) {
             self.prefix_r[self.round] = r;
             self.round += 1;
             return;
         }
-        if self.blocks.as_ref().is_some_and(|v| self.round + 1 == v.len().trailing_zeros() as usize) {
+        if self.blocks.as_ref().is_some_and(|v| self.round + 1 == v.depth()) {
             self.prefix_r[self.round] = r;
             let weights = eq_expand_f162(&self.prefix_r[..self.round + 1]);
             if half < 8 {
@@ -2880,6 +2881,10 @@ mod lean_tests {
             let mut lean = LeanSwitch::with_sets_factored(&pi0, factors, &r_hi, &batch, threads,
                 LeanSwitch::planes(n), sets.into()).unwrap();
             for (round, &ri) in r.iter().enumerate() {
+                if round < G.trailing_zeros() as usize {
+                    assert_eq!(lean.message_from_blocks_parallel(), lean.message_from_blocks(),
+                        "prefix message, G {G}, round {round}");
+                }
                 assert_eq!(reference.msg(), lean.msg(), "l {l} G {G} threads {threads} round {round}");
                 reference.fold(ri);
                 lean.fold(ri);

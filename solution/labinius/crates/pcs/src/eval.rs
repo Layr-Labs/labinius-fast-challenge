@@ -437,16 +437,37 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
     if columns == 0 {
         return out;
     }
-    // Columns handed out in even-sized chunks from a shared counter: a runner that starts late
-    // or shares its core with another process takes fewer of them instead of holding the phase
-    // up, and each pair of columns in a chunk shares one pass over `eq` via `dot_words2`.
-    let chunk = 4usize;
-    let chunks = columns.div_ceil(chunk);
+    // Column pairs handed out from a shared counter, so that a runner that starts late or
+    // shares its core takes fewer of them; each pair shares one pass over `eq` (`dot_words2`).
+    // Order: the switch's last pass (the prefix materialization, claimed in reverse) ends on
+    // the bottoms of each 4 MiB block's quarters, columns 4k (and 4k+1), so those pairs go first
+    // while their lines are still in the LLC; then the pairs (4k+2, 4k+3).
     let out_addr = out.as_mut_ptr() as usize;
-    let next = std::sync::atomic::AtomicUsize::new(0);
     let put = |j: usize, v: F162| unsafe {
         (out_addr as *mut F162).add(j).write(v);
     };
+    if columns % 4 == 0 {
+        let pairs = columns / 2;
+        let half = pairs / 2;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        crate::par::pool().run(workers.clamp(1, pairs), |_| loop {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n >= pairs {
+                break;
+            }
+            let p = if n < half { 2 * n } else { 2 * (n - half) + 1 };
+            let j = 2 * p;
+            let [v0, v1] = unsafe {
+                dot_words2(&eq, 0, words.as_ptr().add(j * wdim), words.as_ptr().add((j + 1) * wdim), wdim)
+            };
+            put(j, v0);
+            put(j + 1, v1);
+        });
+        return out;
+    }
+    let chunk = 4usize;
+    let chunks = columns.div_ceil(chunk);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
         let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if k >= chunks {

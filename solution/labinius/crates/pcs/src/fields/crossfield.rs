@@ -1187,10 +1187,14 @@ unsafe fn partials_blocks<const G: usize>(
         let mut scratch = RowScratch::new(groups * chunk);
         let mut row = vec![B128::ZERO; low.len() * chunk];
         loop {
-            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if c >= chunks {
+            let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n >= chunks {
                 break;
             }
+            // Interleaved over the four quarters of the row range, so that the last rows read
+            // are the tops of all four quarters: where the switch's materialization, claimed in
+            // reverse, starts reading.
+            let c = if chunks % 4 == 0 { (n % 4) * (chunks / 4) + n / 4 } else { n };
             let start = c * chunk;
             let end = (start + chunk).min(rows);
             let nr = end - start;
@@ -2937,10 +2941,14 @@ impl<'a> LeanSwitch<'a> {
                 let parts: Vec<[F162; 2]> = crate::par::pool().map(self.threads.min(lo_chunks), |_| {
                     let mut m = [F162::ZERO; 2];
                     loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= lo_chunks {
+                        let n = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if n >= lo_chunks {
                             break m;
                         }
+                        // Claimed last-first: the partials left the tops of the quarters in the
+                        // LLC, and this pass then ends on their bottoms, where the row
+                        // evaluation starts.
+                        let k = lo_chunks - 1 - n;
                         let c = (k % ways) * (lo_chunks / ways) + k / ways;
                         let lo = c * chunk..(c + 1) * chunk;
                         let hi = hh + lo.start..hh + lo.end;

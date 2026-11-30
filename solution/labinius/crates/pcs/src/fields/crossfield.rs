@@ -2373,6 +2373,62 @@ impl EqView<'_> {
 /// The most prefix coordinates the partial sets of a [`LeanSwitch`] may cover.
 pub const MAX_PREFIX: usize = 8;
 
+/// Combine the two unweighted message components for each Boolean prefix, then
+/// evaluate each component's multilinear extension at the bound coordinates.
+fn interpolate_prefix_parts(parts: Vec<(usize, Vec<[F162; 2]>)>, coords: &[F162]) -> [F162; 2] {
+    let mut values = vec![[F162::ZERO; 2]; 1 << coords.len()];
+    for (first, part) in parts {
+        for (dst, src) in values[first..first + part.len()].iter_mut().zip(part) {
+            dst[0] += src[0];
+            dst[1] += src[1];
+        }
+    }
+    // The last bound coordinate is the low bit of the prefix index. Adjacent
+    // children therefore interpolate at r as lo*(1+r) + hi*r = lo + (lo+hi)*r.
+    let mut active = values.len();
+    for &r in coords.iter().rev() {
+        active /= 2;
+        for i in 0..active {
+            let lo = values[2 * i];
+            let hi = values[2 * i + 1];
+            values[i] = core::array::from_fn(|t| lo[t] + r * (lo[t] + hi[t]));
+        }
+    }
+    values[0]
+}
+
+#[cfg(test)]
+mod prefix_interpolation_tests {
+    use super::*;
+
+    #[test]
+    fn interpolation_matches_overlapping_weighted_parts() {
+        for depth in 0..MAX_PREFIX {
+            let n = 1usize << depth;
+            let value = |z: usize| [F162([z as u64 + 1, 7, 1]), F162([11, z as u64, 2])];
+            let mut parts: Vec<_> = (0..n).step_by(3)
+                .map(|first| (first, (first..(first + 3).min(n)).map(value).collect::<Vec<_>>()))
+                .collect();
+            parts.push((n / 2, vec![[F162::ONE, F162::ZERO]; n - n / 2]));
+            for coords in [
+                vec![F162::ZERO; depth],
+                vec![F162::ONE; depth],
+                (0..depth).map(|i| F162([3 + i as u64, 5, 7])).collect(),
+            ] {
+                let weights = eq_expand_f162(&coords);
+                let mut expected = [F162::ZERO; 2];
+                for (first, rows) in &parts {
+                    for (j, row) in rows.iter().enumerate() {
+                        for t in 0..2 { expected[t] += weights[first + j] * row[t]; }
+                    }
+                }
+                assert_eq!(interpolate_prefix_parts(parts.clone(), &coords), expected);
+            }
+        }
+    }
+}
+
+
 /// The switch prover that keeps `a` as a linear map and `p` in one half-size buffer (see the
 /// section comment). Drives the same transcript as [`SwitchProver`]: `msg`, `fold`, `msg`, ...
 /// `final_eval`.
@@ -2617,7 +2673,6 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
         let base_tasks = (1usize << k) * (PACK / TILE);
@@ -2626,13 +2681,17 @@ impl<'a> LeanSwitch<'a> {
         } else {
             1
         };
+        let tasks_per_prefix = (PACK / TILE) * splits;
         let ranges = crate::par::ranges(base_tasks * splits, self.threads, 1);
         let parts = crate::par::pool().map(ranges.len(), |runner| {
-            let mut msg = [F162::ZERO; 2];
+            let range = ranges[runner].clone();
+            let first = range.start / tasks_per_prefix;
+            let last = (range.end - 1) / tasks_per_prefix;
+            let mut local = vec![[F162::ZERO; 2]; last - first + 1];
             let mut sums0 = [B128::ZERO; TILE];
             let mut sums1 = [B128::ZERO; TILE];
             let mut tmp = [B128::ZERO; TILE];
-            for task in ranges[runner].clone() {
+            for task in range {
                 let sp = task % splits;
                 let base_task = task / splits;
                 let z = base_task / (PACK / TILE);
@@ -2641,9 +2700,6 @@ impl<'a> LeanSwitch<'a> {
                 let s0 = sp * scales.len() / splits;
                 let s1 = (sp + 1) * scales.len() / splits;
                 if s0 >= s1 { continue; }
-                let weight = (0..k).fold(F162::ONE, |a, i| {
-                    a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
-                });
                 let g0 = z << (prefix - k);
                 let g1 = g0 | (1 << suffix);
                 unsafe {
@@ -2685,13 +2741,13 @@ impl<'a> LeanSwitch<'a> {
                                 load_words(BASIS.as_ptr().add(start + 8 * g)),
                             );
                         }
-                        msg[t] += weight * horiz8(acc);
+                        local[z - first][t] += horiz8(acc);
                     }
                 }
             }
-            msg
+            (first, local)
         });
-        parts.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+        interpolate_prefix_parts(parts, &self.prefix_r[..k])
     }
 
     /// The buffers for a fresh switch over `n` words.

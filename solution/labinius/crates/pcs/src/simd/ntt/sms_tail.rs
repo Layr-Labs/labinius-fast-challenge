@@ -740,7 +740,7 @@ macro_rules! bfly_ip {
 
 macro_rules! pfw1 {
     ($off:literal) => {
-        concat!("prefetcht0 [{i}+", $off, "]\n")
+        concat!("prefetchw [{i}+", $off, "]\n")
     };
 }
 
@@ -959,21 +959,28 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
     core::arch::asm!(
         "vmovdqa64 zmm27, [{c}]",
         "vmovdqa64 zmm31, [{c}+128]",
+        "test {kind}, {kind}",
+        "jz 7f",
+        "cmp {kind}, 1",
+        "jne 8f",
+        "lea {kind}, [rip + 3f]",
+        "jmp 3f",
+        "8:",
+        "lea {kind}, [rip + 4f]",
+        "jmp 4f",
+        "7:",
+        "lea {kind}, [rip + 2f]",
         ".p2align 6",
         "2:",
-        "test {kind}, {kind}",
-        "jnz 3f",
         tail27_l4_scaled!(),
         "5:",
         tail27_l56_shared!(),
         "add {i}, 1728",
         "dec {n}",
-        "jnz 2b",
-        "jmp 6f",
+        "jz 6f",
+        "jmp {kind}",
         ".p2align 6",
         "3:",
-        "cmp {kind}, 1",
-        "jne 4f",
         tail27_l4_band0!(),
         "jmp 5b",
         ".p2align 6",
@@ -983,7 +990,7 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "6:",
         i = inout(reg) bp => _,
         n = inout(reg) n => _,
-        kind = in(reg) kind,
+        kind = inout(reg) kind => _,
         t4 = in(reg) t4,
         t5 = in(reg) t5,
         t6 = in(reg) t6,

@@ -48,6 +48,19 @@ pub(super) fn mean_side(mean: &[i64]) -> MeanSide {
 
 const MATE: usize = N / 2;
 const SITES: usize = MATE / 4;
+
+/// Phase-key deviation layout: one stream for each adjacent pair of coefficient classes.
+/// Each site uses four consecutive vectors for the first class's two mates, then the second's.
+/// Both the narrow sums and the wide corrections use this order, so widening is contiguous.
+#[inline(always)]
+pub(super) fn phase_deviation_slot(coefficient: usize) -> usize {
+    debug_assert!(coefficient < N);
+    let high = coefficient >= MATE;
+    let low = if high { coefficient - MATE } else { coefficient };
+    let pair = (low & 2) >> 1;
+    pair * MATE + (low & !3) + 2 * (low & 1) + usize::from(high)
+}
+
 pub(super) const PIVOT: i16 = 7200;
 // A class with zero syndrome may skip ranking only if its mass proves this gap.
 const MARGIN: i64 = 7 * P_SQUARE;
@@ -198,12 +211,15 @@ const fn squares_and_inverses() -> ([i16; Q as usize], [i32; Q as usize]) {
 static FIELD: ([i16; Q as usize], [i32; Q as usize]) = squares_and_inverses();
 
 #[inline]
-unsafe fn repair_class(r: &[[i16; 8]; N], class: usize, lane: usize, row: usize, ctx: &Repair, dev: *mut i32) {
+unsafe fn repair_class<const PAIRED: bool>(
+    r: &[[i16; 8]; N], class: usize, lane: usize, row: usize, ctx: &Repair, dev: *mut i32,
+) {
     for k in (class..N).step_by(4) {
         let exact = repair(ctx.words[lane], ctx.a, ctx.c, row, k) as i32;
         let delta = exact - i32::from(r[k][lane]);
         debug_assert_eq!(delta % P, 0);
-        *dev.add(8 * k + lane) += delta;
+        let slot = if PAIRED { phase_deviation_slot(k) } else { k };
+        *dev.add(8 * slot + lane) += delta;
     }
 }
 
@@ -237,7 +253,7 @@ unsafe fn project_saved(r: &[[i16; 8]; N], mean: &MeanSide) -> SavedSides {
 
 #[cold]
 #[inline(never)]
-unsafe fn recover_lane<const MIN_REVEALS: usize>(
+unsafe fn recover_lane<const MIN_REVEALS: usize, const PAIRED: bool>(
     r: &[[i16; 8]; N], class: usize, lane: usize, mut sides: [i32; 2], mut mass: i32,
     row: usize, ctx: &Repair, dev: *mut i32,
 ) -> usize {
@@ -246,13 +262,19 @@ unsafe fn recover_lane<const MIN_REVEALS: usize>(
         if let Some(pick) = solve(sides[0], sides[1]).filter(|&p| step >= MIN_REVEALS && guarded(r, class, lane, p, &locked, mass, Some(sides))) {
             for m in pick.0.into_iter().chain(locked).filter(|m| m.site != SITES) {
                 let k = 4 * m.site + class;
-                *dev.add(8 * k + lane) += P * m.a;
-                *dev.add(8 * (k + MATE) + lane) += P * m.b;
+                let (low, high) = if PAIRED {
+                    let low = phase_deviation_slot(k);
+                    (low, low + 1)
+                } else {
+                    (k, k + MATE)
+                };
+                *dev.add(8 * low + lane) += P * m.a;
+                *dev.add(8 * high + lane) += P * m.b;
             }
             return step;
         }
         if step == locked.len() {
-            repair_class(r, class, lane, row, ctx, dev);
+            repair_class::<PAIRED>(r, class, lane, row, ctx, dev);
             return step + 1;
         }
         let mut largest = -1;
@@ -287,7 +309,7 @@ unsafe fn recover_lane<const MIN_REVEALS: usize>(
 
 #[cold]
 #[inline(never)]
-unsafe fn recover(
+unsafe fn recover<const PAIRED: bool>(
     r: &[[i16; 8]; N], class: usize, saved: [int16x8_t; 2], mass: uint16x8_t,
     demand: uint16x8_t, row: usize, ctx: &Repair, dev: *mut i32,
 ) {
@@ -299,7 +321,7 @@ unsafe fn recover(
             continue;
         }
         let sides = [left[lane], right[lane]].map(|s| (-i32::from(s) * INV_P).rem_euclid(Q));
-        recover_lane::<0>(r, class, lane, sides, i32::from(mass[lane]), row, ctx, dev);
+        recover_lane::<0, PAIRED>(r, class, lane, sides, i32::from(mass[lane]), row, ctx, dev);
     }
 }
 
@@ -412,7 +434,7 @@ pub(super) unsafe fn linear_row(
                     if vmaxvq_u16(demand) != 0 {
                         materialize_phase_class(raw_ptr, phase_ptr, class);
                         let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
-                        recover(r, class, side, mass, demand, row, ctx, wide);
+                        recover::<true>(r, class, side, mass, demand, row, ctx, wide);
                     }
                 }
                 check_class(raw_ptr, phase_ptr, c0, side0, mass0, row, ctx, wide);
@@ -431,7 +453,7 @@ pub(super) unsafe fn linear_row(
                 let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
                 if vmaxvq_u16(demand) != 0 {
                     let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
-                    recover(r, class, side, mass, demand, row, ctx, wide);
+                    recover::<false>(r, class, side, mass, demand, row, ctx, wide);
                 }
             }
         }
@@ -443,7 +465,7 @@ pub(super) unsafe fn linear_row(
         for lane in 0..8 {
             if ctx.words[lane].1 != 0 {
                 for class in 0..4 {
-                    repair_class(r, class, lane, row, ctx, wide);
+                    repair_class::<false>(r, class, lane, row, ctx, wide);
                 }
             }
         }
@@ -700,6 +722,7 @@ mod tests {
         for class in 0..4 {
             let mut production = [[0i32;8];N];
             let mut forced = [[0i32;8];N];
+            let mut paired_forced = [[0i32;8];N];
             for lane in 0..3 {
                 let mut sides = [0,0];
                 for i in 0..SITES {
@@ -712,13 +735,16 @@ mod tests {
                     // Force entire class replay after both mates were read. Deferring
                     // those two corrections prevents applying them a second time.
                     let mass = class_mass(&r, class, lane);
-                    assert_eq!(recover_lane::<3>(&r,class,lane,sides,mass,digit,&ctx,forced.as_mut_ptr().cast()),3);
-                    recover_lane::<1>(&r,class,lane,sides,mass,digit,&ctx,production.as_mut_ptr().cast());
+                    assert_eq!(recover_lane::<3, false>(&r,class,lane,sides,mass,digit,&ctx,forced.as_mut_ptr().cast()),3);
+                    assert_eq!(recover_lane::<3, true>(&r,class,lane,sides,mass,digit,&ctx,paired_forced.as_mut_ptr().cast()),3);
+                    recover_lane::<1, true>(&r,class,lane,sides,mass,digit,&ctx,production.as_mut_ptr().cast());
                 }
                 for k in (class..N).step_by(4) {
                     assert_eq!(i64::from(r[k][lane])+i64::from(forced[k][lane]),exact[lane][k]);
-                    assert_eq!(i64::from(r[k][lane])+i64::from(production[k][lane]),exact[lane][k]);
-                    assert_eq!(production[k][3..], [0; 5]);
+                    let packed = phase_deviation_slot(k);
+                    assert_eq!(paired_forced[packed], forced[k]);
+                    assert_eq!(i64::from(r[k][lane])+i64::from(production[packed][lane]),exact[lane][k]);
+                    assert_eq!(production[packed][3..], [0; 5]);
                 }
             }
         }
@@ -843,14 +869,14 @@ const PAIR_WEIGHTS: [[i16; 4]; 40] = [
 static PRED_PAIR_CONSTS: [i16; 8] = [super::PHASE_EXACT_K as i16, 1, 2, 0, 0, 0, 0, 0];
 
 /// Two-class fused phase predicate: processes `(class, class + 1)` together using contiguous
-/// `ldp`/`stp` on `raw`/`carry`, pure-SIMD `ldr q` + lane `dup` on `phase` (zero M0 cross-domain
-/// GPR->SIMD transfers), shared `PAIR_WEIGHTS` loads, and balanced cold `mla`/`mls` for carry
-/// accumulation and pair-weight linear combinations.
+/// `ldp`/`stp` on `raw`/`carry`. The four carry vectors at a site are one 64-byte cache line.
+/// Load `phase` directly into vector registers and reuse the pair weights across both classes.
 #[inline(always)]
 unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
     raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize,
     side0: [i16; 2], side1: [i16; 2],
 ) -> (([int16x8_t; 2], uint16x8_t), ([int16x8_t; 2], uint16x8_t)) {
+    debug_assert!(class == 0 || class == 2);
     let mut fwd0_lo = vdupq_n_s32(i32::from(side0[0]));
     let mut fwd0_hi = fwd0_lo;
     let mut rev0_lo = vdupq_n_s32(i32::from(side0[1]));
@@ -996,8 +1022,8 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "uqsub v22.8h, v22.8h, v17.8h",
         "usra v27.8h, v21.8h, #2",
         "usra v27.8h, v22.8h, #2",
-        "stp q8, q10, [{carry_lo}]",
-        "stp q9, q11, [{carry_hi}]",
+        "stp q8, q9, [{carry}]",
+        "stp q10, q11, [{carry}, #32]",
         "sub v23.8h, v10.8h, v12.8h",
         "sub v24.8h, v11.8h, v13.8h",
         "add v21.8h, v23.8h, v10.8h",
@@ -1006,10 +1032,9 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "smlal2 v15.4s, v23.8h, v2.h[0]",
         "add v22.8h, v24.8h, v11.8h",
         "sub v24.8h, v24.8h, v13.8h",
-        "stp q19, q12, [{carry_lo}, #64]",
-        "stp q20, q13, [{carry_hi}, #64]",
-        "add {carry_lo}, {carry_lo}, #128",
-        "add {carry_hi}, {carry_hi}, #128",
+        "stp q19, q20, [{carry}, #64]",
+        "stp q12, q13, [{carry}, #96]",
+        "add {carry}, {carry}, #128",
         "smlal v18.4s, v21.4h, v2.h[1]",
         "smlal2 v4.4s, v21.8h, v2.h[1]",
         "smlal v14.4s, v24.4h, v2.h[2]",
@@ -1017,8 +1042,8 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "smlal v18.4s, v22.4h, v2.h[3]",
         "smlal2 v4.4s, v22.8h, v2.h[3]",
         ".else",
-        "ldp q25, q26, [{carry_lo}]",
-        "ldp q29, q30, [{carry_hi}]",
+        "ldp q25, q26, [{carry}]",
+        "ldp q29, q30, [{carry}, #32]",
         "uqsub v21.8h, v21.8h, v17.8h",
         "uqsub v22.8h, v22.8h, v17.8h",
         "usra v27.8h, v21.8h, #2",
@@ -1028,29 +1053,28 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "add v21.8h, v23.8h, v10.8h",
         "sub v23.8h, v23.8h, v12.8h",
         "mla v25.8h, v8.8h, v5.h[1]",
-        "mla v26.8h, v10.8h, v5.h[1]",
-        "mla v29.8h, v9.8h, v5.h[1]",
+        "mla v26.8h, v9.8h, v5.h[1]",
+        "mla v29.8h, v10.8h, v5.h[1]",
         "mla v30.8h, v11.8h, v5.h[1]",
         "smlal v14.4s, v23.4h, v2.h[0]",
         "smlal2 v15.4s, v23.8h, v2.h[0]",
         "add v22.8h, v24.8h, v11.8h",
         "sub v24.8h, v24.8h, v13.8h",
-        "stp q25, q26, [{carry_lo}]",
-        "stp q29, q30, [{carry_hi}]",
-        "ldp q25, q26, [{carry_lo}, #64]",
-        "ldp q29, q30, [{carry_hi}, #64]",
+        "stp q25, q26, [{carry}]",
+        "stp q29, q30, [{carry}, #32]",
+        "ldp q25, q26, [{carry}, #64]",
+        "ldp q29, q30, [{carry}, #96]",
         "smlal v18.4s, v21.4h, v2.h[1]",
         "smlal2 v4.4s, v21.8h, v2.h[1]",
         "add v25.8h, v25.8h, v19.8h",
-        "add v26.8h, v26.8h, v12.8h",
-        "add v29.8h, v29.8h, v20.8h",
+        "add v26.8h, v26.8h, v20.8h",
+        "add v29.8h, v29.8h, v12.8h",
         "add v30.8h, v30.8h, v13.8h",
         "smlal v14.4s, v24.4h, v2.h[2]",
         "smlal2 v15.4s, v24.8h, v2.h[2]",
-        "stp q25, q26, [{carry_lo}, #64]",
-        "stp q29, q30, [{carry_hi}, #64]",
-        "add {carry_lo}, {carry_lo}, #128",
-        "add {carry_hi}, {carry_hi}, #128",
+        "stp q25, q26, [{carry}, #64]",
+        "stp q29, q30, [{carry}, #96]",
+        "add {carry}, {carry}, #128",
         "smlal v18.4s, v22.4h, v2.h[3]",
         "smlal2 v4.4s, v22.8h, v2.h[3]",
         ".endif",
@@ -1140,17 +1164,17 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "smlal v18.4s, v11.4h, v2.h[3]",
         "smlal2 v4.4s, v11.8h, v2.h[3]",
         ".if {first}",
-        "stp q8, q10, [{carry_lo}]",
-        "stp q9, q11, [{carry_hi}]",
+        "stp q8, q9, [{carry}]",
+        "stp q10, q11, [{carry}, #32]",
         ".else",
-        "ldp q21, q22, [{carry_lo}]",
-        "ldp q23, q24, [{carry_hi}]",
+        "ldp q21, q22, [{carry}]",
+        "ldp q23, q24, [{carry}, #32]",
         "add v21.8h, v21.8h, v8.8h",
-        "add v22.8h, v22.8h, v10.8h",
-        "add v23.8h, v23.8h, v9.8h",
+        "add v22.8h, v22.8h, v9.8h",
+        "add v23.8h, v23.8h, v10.8h",
         "add v24.8h, v24.8h, v11.8h",
-        "stp q21, q22, [{carry_lo}]",
-        "stp q23, q24, [{carry_hi}]",
+        "stp q21, q22, [{carry}]",
+        "stp q23, q24, [{carry}, #32]",
         ".endif",
         "b 7f",
         // Out-of-line fixup 4: Class A pair (v8, v9, v21) & (v19, v20, v22)
@@ -1267,8 +1291,7 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         first = const { FIRST as u8 },
         raw_lo = inout(reg) raw.add(class) => _,
         raw_hi = inout(reg) raw.add(class + MATE) => _,
-        carry_lo = inout(reg) carry.add(class) => _,
-        carry_hi = inout(reg) carry.add(class + MATE) => _,
+        carry = inout(reg) carry.add(phase_deviation_slot(class)) => _,
         phase_lo = inout(reg) phase.add(class) => _,
         phase_hi = inout(reg) phase.add(class + MATE) => _,
         weights = inout(reg) PAIR_WEIGHTS.as_ptr() => _,
@@ -1672,6 +1695,56 @@ unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
 }
 
 #[cfg(test)]
+#[test]
+fn paired_phase_carries_match_single_class_predicates() {
+    fn check<const FIRST: bool>() {
+        const SVE: bool = cfg!(target_feature = "sve");
+        let mut state = 0xe827_90b1_4640_ed3b;
+        let phase: [i16; N] = core::array::from_fn(|_| crate::ntt::tests::xorshift(&mut state) as i16);
+        let mut raw: [int16x8_t; N] = core::array::from_fn(|_| {
+            let v: [i16; 8] = core::array::from_fn(|_| {
+                (crate::ntt::tests::xorshift(&mut state) % 28_001) as i16 - 14_000
+            });
+            unsafe { core::mem::transmute(v) }
+        });
+        let mut linear: [int16x8_t; N] = core::array::from_fn(|i| unsafe { vdupq_n_s16(i as i16 - 300) });
+        let mut paired: [int16x8_t; N] = core::array::from_fn(|_| unsafe { vdupq_n_s16(i16::MIN) });
+        for k in 0..N {
+            let slot = phase_deviation_slot(k);
+            assert_eq!(unsafe { vgetq_lane_s16::<0>(paired[slot]) }, i16::MIN);
+            paired[slot] = linear[k];
+        }
+        let sides: MeanSide = [[-117, 203], [24, 9], [0, -77], [242, -243]];
+        let output = |(side, mass): ([int16x8_t; 2], uint16x8_t)| unsafe {
+            let side: [[i16; 8]; 2] = core::mem::transmute(side);
+            let mass: [u16; 8] = core::mem::transmute(mass);
+            (side.map(|row| row.map(|v| i32::from(v).rem_euclid(Q))), mass)
+        };
+        unsafe {
+            for class in [0, 2] {
+                let (low, high) = predicate_exact_pair::<SVE, FIRST>(
+                    raw.as_mut_ptr(), phase.as_ptr(), paired.as_mut_ptr(), class, sides[class], sides[class + 1],
+                );
+                assert_eq!(output(low), output(predicate_exact::<SVE, FIRST>(
+                    raw.as_mut_ptr(), phase.as_ptr(), linear.as_mut_ptr(), class, sides[class],
+                )));
+                assert_eq!(output(high), output(predicate_exact::<SVE, FIRST>(
+                    raw.as_mut_ptr(), phase.as_ptr(), linear.as_mut_ptr(), class + 1, sides[class + 1],
+                )));
+            }
+            for k in 0..N {
+                assert_eq!(
+                    core::mem::transmute::<_, [i16; 8]>(paired[phase_deviation_slot(k)]),
+                    core::mem::transmute::<_, [i16; 8]>(linear[k]),
+                );
+            }
+        }
+    }
+
+    check::<false>();
+    check::<true>();
+}
+
 #[test]
 fn predicate_exact_matches_predicate_body_phase() {
     unsafe {

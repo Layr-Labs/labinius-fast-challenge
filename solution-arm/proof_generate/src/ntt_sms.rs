@@ -2285,7 +2285,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 *p.add(4) = (v >> 32) as u8;
             }
             #[inline(always)]
-            unsafe fn finalize_batch<const FULL: bool>(
+            unsafe fn finalize_batch<const FULL: bool, const PAIRED: bool>(
                 y_ptr: *const int16x8_t,
                 dev_ptr: *const int32x4_t,
                 mu_ptr: *const u32,
@@ -2298,6 +2298,12 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 let n_cols = if FULL { LANES } else { cols };
                 for kk in 0..N / 2 {
                     let h = kk + N / 2;
+                    let (low_slot, high_slot) = if PAIRED {
+                        let slot = zero::phase_deviation_slot(kk);
+                        (slot, slot + 1)
+                    } else {
+                        (kk, h)
+                    };
                     let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
                     let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
                     for d in 0..DIGITS {
@@ -2305,8 +2311,8 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                         let (u, v) = (u as i32, v as i32);
                         let w = u + v;
                         for half in 0..2 {
-                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
-                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                            let x = *dev_ptr.add(d * 2 * N + 2 * low_slot + half);
+                            let yv = *dev_ptr.add(d * 2 * N + 2 * high_slot + half);
                             let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
                             let (i, j) = (2 * half, 2 * half + 1);
                             lo[i] = vmlal_n_s32(lo[i], xl, u);
@@ -2336,10 +2342,12 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 let dev = &devs[t];
                 let target = &mut *targets[b0 + t];
                 let cols = target.len() / (N * width);
-                if cols == LANES {
-                    finalize_batch::<true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv);
-                } else {
-                    finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
+                let dst = target.as_mut_ptr();
+                match (cols == LANES, a.phase.is_some()) {
+                    (true, true) => finalize_batch::<true, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, LANES, pv),
+                    (true, false) => finalize_batch::<true, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, LANES, pv),
+                    (false, true) => finalize_batch::<false, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, cols, pv),
+                    (false, false) => finalize_batch::<false, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, cols, pv),
                 }
             }
         }

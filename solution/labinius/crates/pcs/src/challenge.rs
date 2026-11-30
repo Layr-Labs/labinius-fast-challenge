@@ -38,6 +38,8 @@ use crate::ring::{PowerOfThreeRingElementWithLimbs, N162};
 use blake3::hazmat::{self, ChainingValue, HasherExt, Mode};
 use blake3::Hasher;
 use core::arch::x86_64::*;
+#[path = "challenge_phases.rs"]
+mod phases;
 use std::f64::consts::PI;
 use std::sync::LazyLock;
 
@@ -79,6 +81,7 @@ struct Stream {
 
 /// Levels of blake3's tree over a stream of at most `2^64` bytes in `2^10`-byte chunks.
 const MAX_DEPTH: usize = 54;
+const PIECE: u64 = 64 * CHUNK_LEN;
 const CHUNK_LEN: u64 = blake3::CHUNK_LEN as u64;
 
 #[inline]
@@ -147,20 +150,13 @@ impl Stream {
         hazmat::merge_subtrees_root_xof(&self.left[0], &right, Mode::Hash)
     }
 
-    /// [`update`](Self::update) of `bytes`, with the complete subtrees hashed in pieces on up
-    /// to `threads` runners of the pool and merged here: the same tree, so the same state.
-    fn update_parallel(&mut self, bytes: &[u8], threads: usize) {
-        /// Bytes per task: a power-of-two number of chunks.
-        const PIECE: u64 = 64 * CHUNK_LEN;
+    fn parallel_plan(&self, len: usize, threads: usize) -> Option<(Vec<(u64, u64)>, Vec<(usize, u64)>, u64)> {
         let head = self.tail.count();
-        if self.depth != 0 || threads <= 1 || head >= PIECE || (bytes.len() as u64) < 4 * PIECE {
-            return self.update(bytes);
+        if self.depth != 0 || threads <= 1 || head >= PIECE || (len as u64) < 4 * PIECE {
+            return None;
         }
-        let end = head + bytes.len() as u64;
-        // The prefix the subtrees cover; the tail keeps the last 1 ..= CHUNK_LEN bytes.
+        let end = head + len as u64;
         let x = (end - 1) / CHUNK_LEN * CHUNK_LEN;
-        // The complete subtrees of `0 .. x`, largest first, each cut into pieces of at most
-        // `PIECE` bytes (powers of two, aligned): `(start, len)` in stream offsets.
         let mut subtrees = Vec::new();
         let mut pieces = Vec::new();
         let mut at = 0u64;
@@ -177,20 +173,35 @@ impl Stream {
             at += size;
         }
         debug_assert_eq!(at, x);
-        let plain = &self.tail;
+        Some((pieces, subtrees, x))
+    }
+
+    fn piece_cv(&self, piece: &[u8], start: u64) -> ChainingValue {
+        if start == 0 {
+            let mut h = self.tail.clone();
+            h.update(piece);
+            h.finalize_non_root()
+        } else {
+            let mut h = Hasher::new();
+            h.set_input_offset(start);
+            h.update(piece);
+            h.finalize_non_root()
+        }
+    }
+
+    fn update_parallel(&mut self, bytes: &[u8], threads: usize) {
+        self.update_parallel_with(bytes, threads, &|_| None)
+    }
+
+    fn update_parallel_with(&mut self, bytes: &[u8], threads: usize, known: &(dyn Fn(usize) -> Option<ChainingValue> + Sync)) {
+        let head = self.tail.count();
+        let Some((pieces, subtrees, x)) = self.parallel_plan(bytes.len(), threads) else {
+            return self.update(bytes);
+        };
+        let this = &*self;
         let cvs = crate::par::pool().map(pieces.len(), |i| {
             let (start, len) = pieces[i];
-            if start == 0 {
-                // The first piece continues the stream absorbed so far.
-                let mut h = plain.clone();
-                h.update(&bytes[..(len - head) as usize]);
-                h.finalize_non_root()
-            } else {
-                let mut h = Hasher::new();
-                h.set_input_offset(start);
-                h.update(&bytes[(start - head) as usize..(start + len - head) as usize]);
-                h.finalize_non_root()
-            }
+            known(i).unwrap_or_else(|| this.piece_cv(&bytes[(start.max(head) - head) as usize..(start + len - head) as usize], start))
         });
         let mut left = [[0u8; 32]; MAX_DEPTH];
         for (d, &(first, count)) in subtrees.iter().enumerate() {
@@ -243,6 +254,31 @@ impl Transcript {
     pub fn absorb_bytes_parallel(&mut self, bytes: &[u8], threads: usize) {
         self.state.update(&(bytes.len() as u64).to_le_bytes());
         self.state.update_parallel(bytes, threads);
+    }
+
+    pub fn parallel_pieces(&self, len: usize, threads: usize) -> Vec<core::ops::Range<usize>> {
+        let mut state = self.state.clone();
+        state.update(&(len as u64).to_le_bytes());
+        let head = state.tail.count();
+        match state.parallel_plan(len, threads) {
+            Some((pieces, _, _)) => pieces.iter().map(|&(start, n)| (start.max(head) - head) as usize..(start + n - head) as usize).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    pub fn parallel_piece_cv(&self, len: usize, threads: usize, i: usize, piece: &[u8]) -> [u8; 32] {
+        let mut state = self.state.clone();
+        state.update(&(len as u64).to_le_bytes());
+        let head = state.tail.count();
+        let (pieces, _, _) = state.parallel_plan(len, threads).expect("a parallel absorb");
+        let (start, n) = pieces[i];
+        assert_eq!(piece.len() as u64, start + n - start.max(head), "the piece's bytes");
+        state.piece_cv(piece, start)
+    }
+
+    pub fn absorb_bytes_parallel_with(&mut self, bytes: &[u8], threads: usize, known: &(dyn Fn(usize) -> Option<[u8; 32]> + Sync)) {
+        self.state.update(&(bytes.len() as u64).to_le_bytes());
+        self.state.update_parallel_with(bytes, threads, known);
     }
 
     /// Absorb raw bytes, length-prefixed so that concatenations cannot collide.
@@ -537,10 +573,7 @@ pub static UNITS: LazyLock<[u16; N162]> = LazyLock::new(|| {
 /// and the first [`HALF`] units: 162 x 88 f64 each, ~228 KB together.
 static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
     let units = &*UNITS;
-    let roots: [(f64, f64); CONDUCTOR243] = core::array::from_fn(|m| {
-        let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
-        (angle.cos(), angle.sin())
-    });
+    let roots = &*phases::ROOTS;
     let mut re = vec![0.0f64; N162 * LANES];
     let mut im = vec![0.0f64; N162 * LANES];
     for p in 0..N162 {
@@ -553,13 +586,85 @@ static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
     (re, im)
 });
 
-/// Build the sampler's lazily computed tables (the phase table, the sign key) now, on this
-/// thread. Left to the first sample, the 26k-entry phase table is built by one thread of the
-/// parallel sampler while the others block on it.
+const LANES32: usize = 96;
+/// Slack of the `f32` pre-screen in [`screen_f32`], in units of `|c(zeta^u)|^2`.
+/// A sum of `<= 28` rounded `f32` phase terms differs from exact `f64` by `< 0.006` in squared
+/// modulus; outside `[bound_sq - 0.0625, bound_sq + 0.0625]` the decision matches `f64` exactly.
+const SCREEN_SLACK: f64 = 0.0625;
+
+/// Signed `f32` phase table: row `(sign * N162 + p)` holds `(-1)^sign exp(2 pi i p u_k / 243)`
+/// as `LANES32` real parts followed by `LANES32` imaginary parts (pad lanes zero).
+static PHASE32: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let roots = &*phases::ROOTS;
+    let units = &*UNITS;
+    let mut t = vec![0.0f32; 2 * N162 * 2 * LANES32];
+    let (pos, neg) = t.split_at_mut(N162 * 2 * LANES32);
+    for p in 0..N162 {
+        let base = p * 2 * LANES32;
+        for k in 0..HALF {
+            let (r, i) = roots[(p * units[k] as usize) % CONDUCTOR243];
+            let (r, i) = (r as f32, i as f32);
+            pos[base + k] = r;
+            pos[base + LANES32 + k] = i;
+            neg[base + k] = -r;
+            neg[base + LANES32 + k] = -i;
+        }
+    }
+    t
+});
+
+/// Prepare the signed screening rows and sign key before parallel sampling.
 pub fn warm() {
     LazyLock::force(&UNITS);
-    LazyLock::force(&PHASE);
+    LazyLock::force(&PHASE32);
     LazyLock::force(&SIGN_KEY);
+}
+
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> bool {
+    let t = PHASE32.as_ptr();
+    let hi = _mm512_set1_ps((bound_sq + SCREEN_SLACK) as f32);
+    let lo = _mm512_set1_ps((bound_sq - SCREEN_SLACK) as f32);
+    let mut rows = [t; MAX_WEIGHT];
+    for i in 0..c.weight {
+        let sign = ((c.signs >> i) & 1) as usize;
+        rows[i] = t.add((sign * N162 + c.positions[i] as usize) * 2 * LANES32);
+    }
+    for blk in 0..2usize {
+        let off = blk * 48;
+        let z = _mm512_setzero_ps();
+        let (mut r0, mut r1, mut r2) = (z, z, z);
+        let (mut i0, mut i1, mut i2) = (z, z, z);
+        for &row in &rows[..c.weight] {
+            let pr = row.add(off);
+            let pi = row.add(LANES32 + off);
+            r0 = _mm512_add_ps(r0, _mm512_loadu_ps(pr));
+            r1 = _mm512_add_ps(r1, _mm512_loadu_ps(pr.add(16)));
+            r2 = _mm512_add_ps(r2, _mm512_loadu_ps(pr.add(32)));
+            i0 = _mm512_add_ps(i0, _mm512_loadu_ps(pi));
+            i1 = _mm512_add_ps(i1, _mm512_loadu_ps(pi.add(16)));
+            i2 = _mm512_add_ps(i2, _mm512_loadu_ps(pi.add(32)));
+        }
+        let s0 = _mm512_fmadd_ps(r0, r0, _mm512_mul_ps(i0, i0));
+        let s1 = _mm512_fmadd_ps(r1, r1, _mm512_mul_ps(i1, i1));
+        let s2 = _mm512_fmadd_ps(r2, r2, _mm512_mul_ps(i2, i2));
+        let over = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s2, hi);
+        if over != 0 {
+            return false;
+        }
+        let near0 = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, lo);
+        let near1 = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, lo);
+        let near2 = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s2, lo);
+        if near0 | near1 | near2 != 0 {
+            let mask = u64::from(near0) | (u64::from(near1) << 16) | (u64::from(near2) << 32);
+            if !phases::within_mask(&c.positions[..c.weight], c.signs, bound_sq, &UNITS[off..HALF], mask) {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 #[inline(always)]
@@ -603,6 +708,7 @@ unsafe fn norm_sq_blocks(c: &ShortChallenge) -> f64 {
     _mm512_reduce_max_pd(m)
 }
 
+#[cfg(test)]
 #[target_feature(enable = "avx512f")]
 unsafe fn within_blocks(c: &ShortChallenge, bound_sq: f64) -> bool {
     let b = _mm512_set1_pd(bound_sq);
@@ -638,7 +744,7 @@ pub fn canonical_inf_norm_sq(c: &ShortChallenge) -> f64 {
 /// as soon as some root exceeds the bound. This is what the rejection loop calls: at the default
 /// bound the great majority of attempts die in the first block.
 fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
-    unsafe { within_blocks(c, bound_sq) }
+    unsafe { screen_f32(c, bound_sq) }
 }
 
 /// The same quantity by Horner's rule in complex f64 over all 162 roots and all 162 coefficients —
@@ -906,6 +1012,48 @@ mod parallel_tests {
                     q.fill(&mut t);
                     assert_eq!(s, t, "prefix {prefix} n {n}: reader_at {i}");
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn sparse_screen_matches_dense_at_the_norm_boundary() {
+        for weight in [0, 1, DEFAULT_WEIGHT, MAX_WEIGHT] {
+            let mut transcript = Transcript::new(b"phase-boundary");
+            for _ in 0..16 {
+                let c = sample_attempt(&mut transcript, weight).signed();
+                let norm = canonical_inf_norm_sq(&c);
+                for bound in [norm.next_down(), norm, norm.next_up(), DEFAULT_BOUND * DEFAULT_BOUND] {
+                    assert_eq!(within(&c, bound), unsafe { within_blocks(&c, bound) });
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn exact_refinement_maps_every_mask_bit_to_its_root() {
+        let positions = [0u8, 3, 17, 80, 81, 139, 161];
+        let signs = 0b0110_1001u32;
+        let (real, imag) = &*PHASE;
+        for off in [0, 48] {
+            let units = &UNITS[off..HALF];
+            for bit in 0..48 {
+                let k = off + bit;
+                let mask = 1u64 << bit;
+                if k >= HALF {
+                    assert!(phases::within_mask(&positions, signs, 0.0, units, mask));
+                    continue;
+                }
+                let (mut re, mut im) = (0.0, 0.0);
+                for (i, &p) in positions.iter().enumerate() {
+                    let index = p as usize * LANES + k;
+                    let sign = if signs & (1 << i) == 0 { 1.0 } else { -1.0 };
+                    re += sign * real[index];
+                    im += sign * imag[index];
+                }
+                let norm = re * re + im * im;
+                assert!(phases::within_mask(&positions, signs, norm, units, mask));
+                assert!(!phases::within_mask(&positions, signs, norm.next_down(), units, mask));
             }
         }
     }

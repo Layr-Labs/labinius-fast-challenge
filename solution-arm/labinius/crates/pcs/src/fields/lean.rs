@@ -46,18 +46,6 @@ fn mul_x(v: u128) -> u128 {
     (v << 1) ^ (mask & GHASH_MOD)
 }
 
-fn scales(ratios: &[B128]) -> Vec<B128> {
-    let mut out = vec![B128::ONE; 1usize << ratios.len()];
-    let mut half = 1usize;
-    for &r in ratios.iter().rev() {
-        for q in 0..half {
-            out[q + half] = out[q] * r;
-        }
-        half <<= 1;
-    }
-    out
-}
-
 fn compose(map: &ByteTables, d: B128) -> Vec<F162> {
     let mut out = Vec::with_capacity(PACK);
     let mut v = d.0;
@@ -135,9 +123,8 @@ impl EqFactors {
 /// All blocks use the first block's weights; ratios restore the prefix coordinates.
 pub struct Prepared {
     eq: EqFactors,
-    sets: Vec<Vec<B128>>,
+    suffix_levels: Vec<Vec<[B128; PACK]>>,
     inverses: Vec<B128>,
-    ratios: Vec<B128>,
     prefix: usize,
 }
 
@@ -154,7 +141,6 @@ impl Prepared {
         let prefix = requested.min(r.len() - 3);
         let shifted: Vec<B128> = r.iter().map(|&x| B128::ONE + x).collect();
         let inverses = inverses(&shifted);
-        let ratios = r.iter().zip(&inverses).map(|(&x, &d)| x * d).collect();
         let scale = r[..prefix].iter().fold(B128::ONE, |a, &x| a * (B128::ONE + x));
         let eq = EqFactors::new(&r[prefix..], scale);
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
@@ -170,32 +156,30 @@ impl Prepared {
             }, |base, tile| eq.fill(base, tile))
         });
         let parts = &parts;
-        let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
-        Some(Self { eq, sets, inverses, ratios, prefix })
+        let leaves = par::map_each(0..1usize << prefix, |g| {
+            neon::reduce_sums(parts, g).try_into().expect("one sum per packed bit")
+        });
+        let mut suffix_levels: Vec<Vec<[B128; PACK]>> = vec![leaves];
+        for axis in (0..prefix).rev() {
+            let ratio = r[axis] * inverses[axis];
+            let children = suffix_levels.last().unwrap();
+            let combine = |pair: &[[B128; PACK]]| {
+                core::array::from_fn(|bit| pair[0][bit] + ratio * pair[1][bit])
+            };
+            // Each parent includes both choices of this axis. The result is used by
+            // every earlier prefix round, and the root gives the initial partials.
+            let parents = if children.len() >= 16 {
+                par::map_each(children.chunks_exact(2), combine)
+            } else {
+                children.chunks_exact(2).map(combine).collect()
+            };
+            suffix_levels.push(parents);
+        }
+        Some(Self { eq, suffix_levels, inverses, prefix })
     }
 
     pub fn partials(&self) -> Vec<B128> {
-        if self.sets.len() == 1 {
-            return self.sets[0].clone();
-        }
-        let scale = scales(&self.ratios[..self.prefix]);
-        let sv = neon::scale_vectors(&scale[1..]);
-        let rows: Vec<usize> = self.sets[1..].iter().map(|r| r.as_ptr() as usize).collect();
-        let mut out = vec![B128::ZERO; PACK];
-        let workers = par::workers(PACK, 16);
-        let out_addr = out.as_mut_ptr() as usize;
-        let set0 = &self.sets[0];
-        let (rows, sv) = (&rows, &sv);
-        par::pool().run(workers, |w| {
-            let (start, end) = par::block(PACK, workers, w, 1);
-            let ptrs: Vec<*const B128> = rows.iter().map(|&a| a as *const B128).collect();
-            let dst = out_addr as *mut B128;
-            for bit in start..end {
-                let v = set0[bit] + unsafe { neon::scaled_one(&ptrs, sv, bit) };
-                unsafe { dst.add(bit).write(v); }
-            }
-        });
-        out
+        self.suffix_levels[self.prefix][0].to_vec()
     }
 }
 
@@ -260,106 +244,23 @@ impl<'a> Switch<'a> {
     fn prefix_message(&self) -> [F162; 2] {
         let k = self.round;
         let prefix = self.prepared.prefix;
-        let suffix = prefix - k - 1;
-        let scale = scales(&self.prepared.ratios[k + 1..prefix]);
+        let children = &self.prepared.suffix_levels[prefix - k - 1];
         let weights = eq_expand_f162(&self.prefix_r[..k]);
-        let sv = neon::scale_vectors(&scale[1..]);
-        let sv = &sv;
-        let n_w = weights.len();
-        if n_w >= 8 {
-            let sums = par::map_blocks(n_w, par::workers(n_w, 1), 1, |_, start, end| {
-                let mut msg = [F162::ZERO; 2];
-                let mut r0: Vec<*const B128> = Vec::with_capacity(scale.len());
-                let mut r1: Vec<*const B128> = Vec::with_capacity(scale.len());
-                for z in start..end {
-                    let g0 = z << (prefix - k);
-                    let g1 = g0 | (1 << suffix);
-                    r0.clear();
-                    r1.clear();
-                    for q in 1..scale.len() {
-                        r0.push(self.prepared.sets[g0 | q].as_ptr());
-                        r1.push(self.prepared.sets[g1 | q].as_ptr());
-                    }
-                    let mut s0_arr = [B128::ZERO; PACK];
-                    let mut sd_arr = [B128::ZERO; PACK];
-                    let base0 = &self.prepared.sets[g0];
-                    let base1 = &self.prepared.sets[g1];
-                    if sv.is_empty() {
-                        for bit in 0..PACK {
-                            let a = base0[bit];
-                            s0_arr[bit] = a;
-                            sd_arr[bit] = a + base1[bit];
-                        }
-                    } else {
-                        for bit in 0..PACK {
-                            let (t0, t1) = unsafe { neon::scaled_pair(&r0, &r1, sv, bit) };
-                            let a = base0[bit] + t0;
-                            let b = base1[bit] + t1;
-                            s0_arr[bit] = a;
-                            sd_arr[bit] = a + b;
-                        }
-                    }
-                    let t0 = unsafe { neon::transpose128(&s0_arr) };
-                    let td = unsafe { neon::transpose128(&sd_arr) };
-                    msg[0] += weights[z] * neon::dot_lifted(&self.l, &t0);
-                    msg[1] += weights[z] * neon::dot_lifted(&self.lp, &td);
-                }
-                msg
-            });
-            return sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
-        }
-        // Early rounds (n_w in {1, 2, 4}): parallelize scaled_pair across all 8 cores by bit chunks.
-        let mut s0_all = vec![[B128::ZERO; PACK]; n_w];
-        let mut sd_all = vec![[B128::ZERO; PACK]; n_w];
-        let s0_addr = s0_all.as_mut_ptr() as usize;
-        let sd_addr = sd_all.as_mut_ptr() as usize;
-        let tasks = n_w * PACK;
-        let workers = par::workers(tasks, 16);
-        par::pool().run(workers, |w| {
-            let (start, end) = par::block(tasks, workers, w, 16);
-            let mut r0: Vec<*const B128> = Vec::with_capacity(scale.len());
-            let mut r1: Vec<*const B128> = Vec::with_capacity(scale.len());
-            let mut task = start;
-            while task < end {
-                let z = task / PACK;
-                let first = task % PACK;
-                let count = (PACK - first).min(end - task);
-                let g0 = z << (prefix - k);
-                let g1 = g0 | (1 << suffix);
-                r0.clear();
-                r1.clear();
-                for q in 1..scale.len() {
-                    r0.push(self.prepared.sets[g0 | q].as_ptr());
-                    r1.push(self.prepared.sets[g1 | q].as_ptr());
-                }
-                let base0 = &self.prepared.sets[g0];
-                let base1 = &self.prepared.sets[g1];
-                let dst0 = unsafe { (s0_addr as *mut [B128; PACK]).add(z) };
-                let dstd = unsafe { (sd_addr as *mut [B128; PACK]).add(z) };
-                for bit in first..first + count {
-                    let mut a = base0[bit];
-                    let mut b = base1[bit];
-                    if !sv.is_empty() {
-                        let (t0, t1) = unsafe { neon::scaled_pair(&r0, &r1, sv, bit) };
-                        a = a + t0;
-                        b = b + t1;
-                    }
-                    unsafe {
-                        (*dst0)[bit] = a;
-                        (*dstd)[bit] = a + b;
-                    }
-                }
-                task += count;
+        let pieces = par::workers(weights.len(), 1);
+        let sums = par::map_blocks(weights.len(), pieces, 1, |_, start, end| {
+            let mut message = [F162::ZERO; 2];
+            for z in start..end {
+                let left = &children[2 * z];
+                let right = &children[2 * z + 1];
+                let difference = core::array::from_fn(|bit| left[bit] + right[bit]);
+                let value_bits = unsafe { neon::transpose128(left) };
+                let difference_bits = unsafe { neon::transpose128(&difference) };
+                message[0] += weights[z] * neon::dot_lifted(&self.l, &value_bits);
+                message[1] += weights[z] * neon::dot_lifted(&self.lp, &difference_bits);
             }
+            message
         });
-        let mut msg = [F162::ZERO; 2];
-        for z in 0..n_w {
-            let t0 = unsafe { neon::transpose128(&s0_all[z]) };
-            let td = unsafe { neon::transpose128(&sd_all[z]) };
-            msg[0] += weights[z] * neon::dot_lifted(&self.l, &t0);
-            msg[1] += weights[z] * neon::dot_lifted(&self.lp, &td);
-        }
-        msg
+        sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
     pub fn msg(&mut self) -> [F162; 2] {
@@ -633,7 +534,7 @@ mod tests {
             state ^= state << 17;
             state
         };
-        for (log, prefix) in [(3, 0), (7, 1), (7, 4), (8, 5), (10, 4), (10, 6), (14, 6), (18, 4), (19, 6)] {
+        for (log, prefix) in [(3, 0), (7, 1), (7, 4), (8, 5), (10, 4), (10, 6), (12, 8), (14, 6), (18, 4), (19, 6)] {
             let words: Vec<_> = (0..1 << log).map(|_| B128(next())).collect();
             let r: Vec<_> = (0..log).map(|_| B128(next())).collect();
             let batch = eq_expand_f162(&(0..7).map(|_| F162::from_b128(B128(next()))).collect::<Vec<_>>());

@@ -1600,10 +1600,21 @@ unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
     for s in 0..FLUSH_AHEAD.min(dev.len()) / 4 {
         core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) (dev.as_ptr() as *const u8).wrapping_add(64 * s), options(nostack, preserves_flags, readonly));
     }
-    for (s, v) in dev16.iter().enumerate() {
-        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ahead.wrapping_add(32 * s), options(nostack, preserves_flags, readonly));
-        *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
-        *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
+    // Two `dev16` vectors fill one 64-byte line of `dev`: one store prefetch per line, not per
+    // 32 bytes (the old loop asked for every line twice). Same stores, same order of lines.
+    let pairs = dev16.len() / 2;
+    for s in 0..pairs {
+        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ahead.wrapping_add(64 * s), options(nostack, preserves_flags, readonly));
+        let (v0, v1) = (*dev16.get_unchecked(2 * s), *dev16.get_unchecked(2 * s + 1));
+        *dev.get_unchecked_mut(4 * s) = vaddw_s16(*dev.get_unchecked(4 * s), vget_low_s16(v0));
+        *dev.get_unchecked_mut(4 * s + 1) = vaddw_high_s16(*dev.get_unchecked(4 * s + 1), v0);
+        *dev.get_unchecked_mut(4 * s + 2) = vaddw_s16(*dev.get_unchecked(4 * s + 2), vget_low_s16(v1));
+        *dev.get_unchecked_mut(4 * s + 3) = vaddw_high_s16(*dev.get_unchecked(4 * s + 3), v1);
+    }
+    for s in 2 * pairs..dev16.len() {
+        let v = *dev16.get_unchecked(s);
+        *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(v));
+        *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), v);
     }
 }
 

@@ -1899,7 +1899,23 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sys::MADV_HUGEPAGE,
             );
         }
-        populate_part(SMS_PARITY.0.as_ptr() as usize, SMS_PARITY_LEN);
+        let pairs_addr = SMS_PAIRS.0.as_ptr() as usize;
+        let pairs_len = SMS_PAIRS.0.len();
+        let par_addr = SMS_PARITY.0.as_ptr() as usize;
+        let par_len = SMS_PARITY_LEN;
+        let nth = workers.max(1);
+        labinius::par::pool().run(nth, |tid| {
+            #[cfg(target_os = "linux")]
+            huge::warm_carve();
+            let chunk = ((pairs_len + nth - 1) / nth + 4095) & !4095;
+            let off = tid * chunk;
+            if off < pairs_len {
+                populate_part(pairs_addr + off, (pairs_len - off).min(chunk));
+            }
+            if tid == 0 {
+                populate_part(par_addr, par_len);
+            }
+        });
     }
     let matrix_time = clock.elapsed();
     // The hybrid modulus commits against the embedded arranged keys when the build host made

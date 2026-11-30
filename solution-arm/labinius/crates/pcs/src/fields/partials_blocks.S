@@ -1,14 +1,14 @@
-// Neoverse-V2 PASS=10 (40 KiB LUT) partial-evaluations block loop:
-// pure EOR3 (5/vec), ubfiz + unscaled ldr q, interleaved ldr x, immediate prfm pldl2strm,
-// and 4x add v,x,x in .pat (replacing V13-only shl #1 with 4-pipe V0123 add).
+// Neoverse-V2 PASS=12 (48 KiB LUT) partial-evaluations block loop:
+// Balanced EOR3(V0)+EOR(V0..V3) tree (eliminates V0 saturation!), .p2align 6,
+// ldnp/stnp on sums to keep 48 KiB LUT pinned in L1D.
 	.arch_extension sha3
 	.text
 	.align	2
-	.p2align 5,,15
+	.p2align 6
 	.global	labinius_partials_blocks_v1
 	.type	labinius_partials_blocks_v1, %function
 labinius_partials_blocks_v1:
-	sub	sp, sp, #1536
+	sub	sp, sp, #1792
 	stp	x29, x30, [sp, #0]
 	mov	x29, sp
 	stp	x19, x20, [sp, #16]
@@ -36,10 +36,12 @@ labinius_partials_blocks_v1:
 	add	x18, x17, #4096
 	add	x19, x18, #4096
 	add	x20, x19, #4096
+	add	x21, x20, #4096
+	add	x22, x21, #4096
 	mov	x0, #4080
 	movi	v3.16b, #0x55
 	movi	v2.16b, #0x33
-	.p2align 4,,15
+	.p2align 6
 .Lp10_block:
 	ldr	x7, [sp, #152]
 	ldr	x8, [sp, #128]
@@ -48,13 +50,13 @@ labinius_partials_blocks_v1:
 	cmp	x2, x8
 	b.lo	.Lp10_pf_same
 	sub	x2, x2, x8
-	add	x3, x3, #80
+	add	x3, x3, #96
 	cmp	x2, x8
 	b.hs	.Lp10_nopf
 	cmp	x2, x7
 	b.eq	.Lp10_nopf
 .Lp10_pf_same:
-	add	x5, x3, #80
+	add	x5, x3, #96
 	cmp	x5, x4
 	b.hi	.Lp10_nopf
 	ldp	x1, x6, [sp, #96]
@@ -80,79 +82,80 @@ labinius_partials_blocks_v1:
 	prfm	pldl2strm, [x2, #1088]
 	prfm	pldl2strm, [x2, #1152]
 	prfm	pldl2strm, [x2, #1216]
+	prfm	pldl2strm, [x2, #1280]
+	prfm	pldl2strm, [x2, #1344]
+	prfm	pldl2strm, [x2, #1408]
+	prfm	pldl2strm, [x2, #1472]
 .Lp10_nopf:
 	ldr	x1, [sp, #144]
 	ldr	x2, [sp, #168]
-	add	x4, x1, #1280
-	.p2align 4,,15
+	add	x4, x1, #1536
+	.p2align 6
 .Lp10_pat:
-	ldp	q4, q1, [x1]
-	ldp	q16, q18, [x1, #32]
-	ldp	q0, q6, [x1, #64]
-	ushr	v7.16b, v4.16b, #1
-	add	v5.16b, v1.16b, v1.16b
-	add	v21.16b, v18.16b, v18.16b
-	ushr	v19.16b, v16.16b, #1
-	bit	v1.16b, v7.16b, v3.16b
-	bif	v4.16b, v5.16b, v3.16b
-	ldp	q7, q5, [x1, #96]
-	add	v20.16b, v6.16b, v6.16b
+	ldp	q4, q5, [x1]
+	ldp	q6, q7, [x1, #32]
+	ldp	q20, q21, [x1, #64]
+	ldp	q22, q23, [x1, #96]
 	add	x1, x1, #128
-	bif	v16.16b, v21.16b, v3.16b
-	mov	v17.16b, v1.16b
-	ushr	v1.16b, v0.16b, #1
-	bif	v19.16b, v18.16b, v3.16b
-	bif	v0.16b, v20.16b, v3.16b
-	shl	v25.16b, v16.16b, #2
-	bif	v1.16b, v6.16b, v3.16b
-	shl	v23.16b, v19.16b, #2
-	ushr	v21.16b, v4.16b, #2
-	add	v6.16b, v5.16b, v5.16b
-	ushr	v18.16b, v7.16b, #1
-	bif	v4.16b, v25.16b, v2.16b
-	bif	v21.16b, v16.16b, v2.16b
-	bif	v7.16b, v6.16b, v3.16b
-	ushr	v6.16b, v0.16b, #2
-	mov	v16.16b, v19.16b
-	bif	v18.16b, v5.16b, v3.16b
-	ushr	v5.16b, v1.16b, #2
-	shl	v24.16b, v7.16b, #2
-	bif	v6.16b, v7.16b, v2.16b
-	mov	v7.16b, v23.16b
-	shl	v22.16b, v18.16b, #2
-	bif	v5.16b, v18.16b, v2.16b
-	bif	v0.16b, v24.16b, v2.16b
-	mov	v18.16b, v4.16b
-	ushr	v20.16b, v17.16b, #2
-	bit	v7.16b, v17.16b, v2.16b
-	bif	v1.16b, v22.16b, v2.16b
-	mov	v17.16b, v21.16b
-	sli	v18.16b, v0.16b, #4
-	sri	v0.16b, v4.16b, #4
-	mov	v4.16b, v7.16b
-	bit	v16.16b, v20.16b, v2.16b
-	sli	v17.16b, v6.16b, #4
-	sri	v6.16b, v21.16b, #4
-	sli	v4.16b, v1.16b, #4
-	sri	v1.16b, v7.16b, #4
-	stp	q18, q4, [x2]
-	stp	q0, q1, [x2, #64]
-	mov	v0.16b, v16.16b
+	add	v24.16b, v5.16b, v5.16b
+	ushr	v25.16b, v4.16b, #1
+	add	v26.16b, v7.16b, v7.16b
+	ushr	v27.16b, v6.16b, #1
+	bit	v24.16b, v4.16b, v3.16b
+	bif	v25.16b, v5.16b, v3.16b
+	bit	v26.16b, v6.16b, v3.16b
+	bif	v27.16b, v7.16b, v3.16b
+	add	v16.16b, v21.16b, v21.16b
+	ushr	v17.16b, v20.16b, #1
+	add	v18.16b, v23.16b, v23.16b
+	ushr	v19.16b, v22.16b, #1
+	bit	v16.16b, v20.16b, v3.16b
+	bif	v17.16b, v21.16b, v3.16b
+	bit	v18.16b, v22.16b, v3.16b
+	bif	v19.16b, v23.16b, v3.16b
+	shl	v4.16b, v26.16b, #2
+	ushr	v6.16b, v24.16b, #2
+	shl	v5.16b, v27.16b, #2
+	ushr	v7.16b, v25.16b, #2
+	bit	v4.16b, v24.16b, v2.16b
+	bif	v6.16b, v26.16b, v2.16b
+	bit	v5.16b, v25.16b, v2.16b
+	bif	v7.16b, v27.16b, v2.16b
+	shl	v20.16b, v18.16b, #2
+	ushr	v22.16b, v16.16b, #2
+	shl	v21.16b, v19.16b, #2
+	ushr	v23.16b, v17.16b, #2
+	bit	v20.16b, v16.16b, v2.16b
+	bif	v22.16b, v18.16b, v2.16b
+	bit	v21.16b, v17.16b, v2.16b
+	bif	v23.16b, v19.16b, v2.16b
+	mov	v24.16b, v4.16b
+	mov	v25.16b, v5.16b
+	mov	v26.16b, v6.16b
+	mov	v27.16b, v7.16b
+	sli	v24.16b, v20.16b, #4
+	sri	v20.16b, v4.16b, #4
+	sli	v25.16b, v21.16b, #4
+	sri	v21.16b, v5.16b, #4
+	sli	v26.16b, v22.16b, #4
+	sri	v22.16b, v6.16b, #4
+	sli	v27.16b, v23.16b, #4
+	sri	v23.16b, v7.16b, #4
+	stp	q24, q25, [x2]
+	stp	q26, q27, [x2, #32]
+	stp	q20, q21, [x2, #64]
+	stp	q22, q23, [x2, #96]
 	add	x2, x2, #128
-	sli	v0.16b, v5.16b, #4
-	sri	v5.16b, v16.16b, #4
-	stp	q17, q0, [x2, #-96]
-	stp	q6, q5, [x2, #-32]
 	cmp	x1, x4
 	b.ne	.Lp10_pat
 	ldp	x1, x3, [sp, #160]
 	add	x6, x1, #2048
-	.p2align 5,,15
+	.p2align 6
 .Lp10_look:
-	ldp	q16, q17, [x1]
-	ldp	q18, q19, [x1, #32]
-	ldp	q20, q21, [x1, #64]
-	ldp	q22, q23, [x1, #96]
+	ldnp	q16, q17, [x1]
+	ldnp	q18, q19, [x1, #32]
+	ldnp	q20, q21, [x1, #64]
+	ldnp	q22, q23, [x1, #96]
 	add	x1, x1, #128
 	ldr	x2, [x3]
 	ldr	x4, [x3, #128]
@@ -181,16 +184,26 @@ labinius_partials_blocks_v1:
 	ubfiz	x30, x24, #4, #8
 	ldr	q6, [x17, x5]
 	ldr	x26, [x3, #1152]
-	add	x3, x3, #8
 	ubfiz	x5, x25, #4, #8
 	ldr	q0, [x18, x30]
+	ldr	x27, [x3, #1280]
 	ubfiz	x30, x26, #4, #8
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #4
+	ldr	x28, [x3, #1408]
+	add	x3, x3, #8
+	ubfiz	x5, x27, #4, #8
 	ldr	q7, [x20, x30]
-	eor3	v16.16b, v16.16b, v7.16b, v4.16b
-	eor3	v16.16b, v16.16b, v5.16b, v6.16b
+	ubfiz	x30, x28, #4, #8
+	ldr	q0, [x21, x5]
+	ldr	q1, [x22, x30]
+	and	x5, x0, x2, lsr #4
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v16.16b, v16.16b, v4.16b
+	eor	v16.16b, v16.16b, v6.16b
 	and	x30, x0, x4, lsr #4
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #4
@@ -212,11 +225,19 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #4
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #12
+	and	x5, x0, x27, lsr #4
 	ldr	q7, [x20, x30]
-	eor3	v17.16b, v17.16b, v7.16b, v4.16b
-	eor3	v17.16b, v17.16b, v5.16b, v6.16b
-	stp	q16, q17, [x1, #-128]
+	and	x30, x0, x28, lsr #4
+	ldr	q0, [x21, x5]
+	and	x5, x0, x2, lsr #12
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v17.16b, v17.16b, v4.16b
+	eor	v17.16b, v17.16b, v6.16b
+	stnp	q16, q17, [x1, #-128]
 	and	x30, x0, x4, lsr #12
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #12
@@ -238,10 +259,18 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #12
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #20
+	and	x5, x0, x27, lsr #12
 	ldr	q7, [x20, x30]
-	eor3	v18.16b, v18.16b, v7.16b, v4.16b
-	eor3	v18.16b, v18.16b, v5.16b, v6.16b
+	and	x30, x0, x28, lsr #12
+	ldr	q0, [x21, x5]
+	and	x5, x0, x2, lsr #20
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v18.16b, v18.16b, v4.16b
+	eor	v18.16b, v18.16b, v6.16b
 	and	x30, x0, x4, lsr #20
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #20
@@ -263,11 +292,19 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #20
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #28
+	and	x5, x0, x27, lsr #20
 	ldr	q7, [x20, x30]
-	eor3	v19.16b, v19.16b, v7.16b, v4.16b
-	eor3	v19.16b, v19.16b, v5.16b, v6.16b
-	stp	q18, q19, [x1, #-96]
+	and	x30, x0, x28, lsr #20
+	ldr	q0, [x21, x5]
+	and	x5, x0, x2, lsr #28
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v19.16b, v19.16b, v4.16b
+	eor	v19.16b, v19.16b, v6.16b
+	stnp	q18, q19, [x1, #-96]
 	and	x30, x0, x4, lsr #28
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #28
@@ -289,10 +326,18 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #28
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #36
+	and	x5, x0, x27, lsr #28
 	ldr	q7, [x20, x30]
-	eor3	v20.16b, v20.16b, v7.16b, v4.16b
-	eor3	v20.16b, v20.16b, v5.16b, v6.16b
+	and	x30, x0, x28, lsr #28
+	ldr	q0, [x21, x5]
+	and	x5, x0, x2, lsr #36
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v20.16b, v20.16b, v4.16b
+	eor	v20.16b, v20.16b, v6.16b
 	and	x30, x0, x4, lsr #36
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #36
@@ -314,11 +359,19 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #36
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #44
+	and	x5, x0, x27, lsr #36
 	ldr	q7, [x20, x30]
-	eor3	v21.16b, v21.16b, v7.16b, v4.16b
-	eor3	v21.16b, v21.16b, v5.16b, v6.16b
-	stp	q20, q21, [x1, #-64]
+	and	x30, x0, x28, lsr #36
+	ldr	q0, [x21, x5]
+	and	x5, x0, x2, lsr #44
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v21.16b, v21.16b, v4.16b
+	eor	v21.16b, v21.16b, v6.16b
+	stnp	q20, q21, [x1, #-64]
 	and	x30, x0, x4, lsr #44
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #44
@@ -340,10 +393,18 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #44
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #52
+	and	x5, x0, x27, lsr #44
 	ldr	q7, [x20, x30]
-	eor3	v22.16b, v22.16b, v7.16b, v4.16b
-	eor3	v22.16b, v22.16b, v5.16b, v6.16b
+	and	x30, x0, x28, lsr #44
+	ldr	q0, [x21, x5]
+	and	x5, x0, x2, lsr #52
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v22.16b, v22.16b, v4.16b
+	eor	v22.16b, v22.16b, v6.16b
 	and	x30, x0, x4, lsr #52
 	ldr	q4, [x11, x5]
 	and	x5, x0, x7, lsr #52
@@ -365,10 +426,18 @@ labinius_partials_blocks_v1:
 	and	x30, x0, x26, lsr #52
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
+	and	x5, x0, x27, lsr #52
 	ldr	q7, [x20, x30]
-	eor3	v23.16b, v23.16b, v7.16b, v4.16b
-	eor3	v23.16b, v23.16b, v5.16b, v6.16b
-	stp	q22, q23, [x1, #-32]
+	and	x30, x0, x28, lsr #52
+	ldr	q0, [x21, x5]
+	ldr	q1, [x22, x30]
+	eor	v7.16b, v7.16b, v0.16b
+	eor	v4.16b, v4.16b, v5.16b
+	eor	v7.16b, v7.16b, v1.16b
+	eor	v6.16b, v6.16b, v7.16b
+	eor	v23.16b, v23.16b, v4.16b
+	eor	v23.16b, v23.16b, v6.16b
+	stnp	q22, q23, [x1, #-32]
 	cmp	x1, x6
 	b.ne	.Lp10_look
 	str	x1, [sp, #160]
@@ -386,6 +455,6 @@ labinius_partials_blocks_v1:
 	ldp	x21, x22, [sp, #32]
 	ldp	x19, x20, [sp, #16]
 	ldp	x29, x30, [sp, #0]
-	add	sp, sp, #1536
+	add	sp, sp, #1792
 	ret
 	.size	labinius_partials_blocks_v1, .-labinius_partials_blocks_v1

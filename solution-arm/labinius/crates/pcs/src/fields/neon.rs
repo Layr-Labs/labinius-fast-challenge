@@ -32,7 +32,7 @@ pub(super) fn pmull() -> bool {
 
 /// Rows per table group, and groups per pass (eight 4 KiB tables).
 const GROUP: usize = 8;
-pub(super) const PASS: usize = 10;
+pub(super) const PASS: usize = 12;
 
 /// The eight rows at `p` as byte columns: `out[16 t + b]` collects bit `8 b + t` of rows
 /// `0..8` in bits `0..8`.
@@ -566,10 +566,10 @@ pub(super) unsafe fn scaled_pair(r0: &[*const B128], r1: &[*const B128], sv: &[[
         let ([sa, wa], [sb, wb]) = (sv[q], sv[q + 1]);
         let (xa, xb) = (ld(r0[q]), ld(r0[q + 1]));
         let (ya, yb) = (ld(r1[q]), ld(r1[q + 1]));
-        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
+        l0 = eor_plain_u64(l0, eor_plain_u64(pmul_lo(xa, sa), pmul_lo(xb, sb)));
         h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
         m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
-        l1 = veor3q_u64(l1, pmul_lo(ya, sa), pmul_lo(yb, sb));
+        l1 = eor_plain_u64(l1, eor_plain_u64(pmul_lo(ya, sa), pmul_lo(yb, sb)));
         h1 = veor3q_u64(h1, pmul_hi(ya, sa), pmul_hi(yb, sb));
         m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(ya, wa), pmul_hi(ya, wa)), pmul_lo(yb, wb), pmul_hi(yb, wb));
         q += 2;
@@ -614,10 +614,10 @@ pub(super) unsafe fn scaled_one(r: &[*const B128], sv: &[[uint64x2_t; 2]], bit: 
     while q + 4 <= n {
         let ([sa, wa], [sb, wb], [sc, wc], [sd, wd]) = (sv[q], sv[q + 1], sv[q + 2], sv[q + 3]);
         let (xa, xb, xc, xd) = (ld(r[q]), ld(r[q + 1]), ld(r[q + 2]), ld(r[q + 3]));
-        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
+        l0 = eor_plain_u64(l0, eor_plain_u64(pmul_lo(xa, sa), pmul_lo(xb, sb)));
         h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
         m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
-        l1 = veor3q_u64(l1, pmul_lo(xc, sc), pmul_lo(xd, sd));
+        l1 = eor_plain_u64(l1, eor_plain_u64(pmul_lo(xc, sc), pmul_lo(xd, sd)));
         h1 = veor3q_u64(h1, pmul_hi(xc, sc), pmul_hi(xd, sd));
         m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(xc, wc), pmul_hi(xc, wc)), pmul_lo(xd, wd), pmul_hi(xd, wd));
         q += 4;
@@ -853,13 +853,11 @@ unsafe fn lookup_pass(tabs: &[[uint8x16_t; 256]], pats: &[[u8; 128]; PASS], sum:
 #[inline(always)]
 unsafe fn lookup_one<const KK: u32>(t: &[*const uint8x16_t; PASS], idx: &[u64; PASS], s: &mut uint8x16_t) {
     let v = |x: usize| *t[x].add(((idx[x] >> (8 * KK)) & 0xff) as usize);
-    // Two three-input `EOR3`s (one per cycle on Neoverse V2, on one pipe) and four plain `EOR`s
-    // instead of eight `EOR`s: fewer instructions in a loop that is issue-bound.
     let a = eor3(v(0), v(1), v(2));
     let b = eor3(v(3), v(4), v(5));
     let c = eor3(v(6), v(7), v(8));
-    let w = eor3(eor_plain(a, b), c, v(9));
-    *s = eor_plain(*s, w);
+    let d = eor_plain(eor_plain(v(9), v(10)), v(11));
+    *s = eor_plain(eor_plain(*s, eor_plain(a, b)), eor_plain(c, d));
 }
 
 /// `a ^ b ^ c` as one `EOR3`.
@@ -882,6 +880,11 @@ unsafe fn eor_plain(mut a: uint8x16_t, b: uint8x16_t) -> uint8x16_t {
         options(pure, nomem, nostack, preserves_flags)
     );
     a
+}
+
+#[inline(always)]
+unsafe fn eor_plain_u64(a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+    vreinterpretq_u64_u8(eor_plain(vreinterpretq_u8_u64(a), vreinterpretq_u8_u64(b)))
 }
 
 /// `prfm pldl2keep` on every 64-byte line of `[p, p + bytes)` (a hint: no fault, no effect on results).
@@ -1032,15 +1035,20 @@ impl ByteTables {
     #[inline(always)]
     pub(super) fn apply(&self, x: B128) -> F162 {
         unsafe {
-            let mut lo = vdupq_n_u64(0);
+            let lp = self.lo.as_ptr();
+            let tp = self.top.as_ptr();
+            let idx = |b: usize| 256 * b + ((x.0 >> (8 * b)) & 255) as usize;
+            let ld = |s: usize| vld1q_u64(lp.add(s) as *const u64);
+            let s: [usize; 16] = core::array::from_fn(idx);
+            // Tree-reduced 4 EOR3 (V0) + 7 EOR (V0..V3): cuts V0 8->4 and latency 16->6 cyc!
+            let t0 = veor3q_u64(ld(s[0]), ld(s[1]), ld(s[2]));
+            let t1 = veor3q_u64(ld(s[3]), ld(s[4]), ld(s[5]));
+            let t2 = veor3q_u64(ld(s[6]), ld(s[7]), ld(s[8]));
+            let t3 = veor3q_u64(ld(s[9]), ld(s[10]), ld(s[11]));
+            let t4 = eor_plain_u64(eor_plain_u64(ld(s[12]), ld(s[13])), eor_plain_u64(ld(s[14]), ld(s[15])));
+            let lo = eor_plain_u64(eor_plain_u64(eor_plain_u64(t0, t1), eor_plain_u64(t2, t3)), t4);
             let mut top = 0u64;
-            // Two lookups per EOR3: half the vector XORs (the switch rounds run on every core).
-            for b in (0..16).step_by(2) {
-                let s0 = 256 * b + ((x.0 >> (8 * b)) & 255) as usize;
-                let s1 = 256 * (b + 1) + ((x.0 >> (8 * (b + 1))) & 255) as usize;
-                lo = veor3q_u64(lo, vld1q_u64(self.lo.as_ptr().add(s0) as *const u64), vld1q_u64(self.lo.as_ptr().add(s1) as *const u64));
-                top ^= *self.top.get_unchecked(s0) ^ *self.top.get_unchecked(s1);
-            }
+            for &si in &s { top ^= *tp.add(si); }
             F162([vgetq_lane_u64::<0>(lo), vgetq_lane_u64::<1>(lo), top])
         }
     }
@@ -1104,7 +1112,8 @@ const MAT_AHEAD: usize = 6;
 
 #[inline(always)]
 unsafe fn mat_step2_ldp_all12(a: &mut [uint64x2_t; 4], w: &[uint64x2_t; 3], x: uint64x2_t, v: &[uint64x2_t; 3], y: uint64x2_t) {
-    a[0] = veor3q_u64(a[0], pmul_lo(w[0], x), pmul_lo(v[0], y));
+    // Neoverse-V2: 12 PMULL (V0..V3) + 5 EOR3 (V0) + 2 EOR (V0..V3) = 19 ops => 5.0 cyc vs 6.0 cyc!
+    a[0] = eor_plain_u64(a[0], eor_plain_u64(pmul_lo(w[0], x), pmul_lo(v[0], y)));
     a[1] = veor3q_u64(veor3q_u64(a[1], pmul_hi(w[0], x), pmul_lo(w[1], x)), pmul_hi(v[0], y), pmul_lo(v[1], y));
     a[2] = veor3q_u64(veor3q_u64(a[2], pmul_hi(w[1], x), pmul_lo(w[2], x)), pmul_hi(v[1], y), pmul_lo(v[2], y));
     a[3] = veor3q_u64(a[3], pmul_hi(w[2], x), pmul_hi(v[2], y));

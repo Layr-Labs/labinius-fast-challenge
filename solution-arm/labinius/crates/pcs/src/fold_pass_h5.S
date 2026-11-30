@@ -1,7 +1,7 @@
 	.arch_extension sha3
 	.text
 	.align	2
-	.p2align 5,,15
+	.p2align 6
 	.global	labinius_fold_pass_h5_half
 	.type	labinius_fold_pass_h5_half, %function
 labinius_fold_pass_h5_half:
@@ -26,55 +26,62 @@ labinius_fold_pass_h5_half:
 	sub	x20, x20, x9
 	lsr	x20, x20, #3
 	add	x19, x2, x9, lsl #1
-	ldp	q0, q1, [x5, #0]
-	ldp	q2, q3, [x5, #32]
-	ldp	q4, q5, [x5, #64]
-	ldp	q6, q7, [x5, #96]
-	ldp	q8, q9, [x5, #128]
-	ldp	q10, q11, [x5, #160]
+	ldnp	q0, q1, [x5, #0]
+	ldnp	q2, q3, [x5, #32]
+	ldnp	q4, q5, [x5, #64]
+	ldnp	q6, q7, [x5, #96]
+	ldnp	q8, q9, [x5, #128]
+	ldnp	q10, q11, [x5, #160]
 	movi	v12.16b, #0
 	movi	v13.16b, #0
-	mov	w21, #0
+	movi	v14.16b, #0
+	movi	v15.16b, #0
+	movi	v16.16b, #0
+	movi	v17.16b, #0
+	movi	v18.16b, #0
+	movi	v19.16b, #0
 	lsr	x17, x16, #3
 	cbz	x17, .Lpos_rem32_labinius_fold_pass_h5_half
-	.p2align 4,,15
+	.p2align 6
 .Lpos64_labinius_fold_pass_h5_half:
 	ldp	x14, x22, [x15, #0]
 	and	x12, x14, #0xffff
 	ubfx	x13, x14, #16, #16
 	ubfx	x8, x14, #32, #16
 	lsr	x9, x14, #48
-	ldr	q20, [x10, x12]
-	ldr	q21, [x11, x12]
-	ldr	q22, [x10, x13]
-	ldr	q23, [x11, x13]
-	eor3	v24.16b, v0.16b, v20.16b, v22.16b
-	eor	v22.16b, v20.16b, v22.16b
-	bit	v20.16b, v0.16b, v22.16b
-	eor3	v25.16b, v6.16b, v21.16b, v23.16b
-	eor	v23.16b, v21.16b, v23.16b
-	bit	v21.16b, v6.16b, v23.16b
+	ldr	q26, [x10, x12]
+	ldr	q27, [x11, x12]
+	ldr	q30, [x10, x13]
+	ldr	q31, [x11, x13]
+	.p2align 6
+.Lpos64_body:
+	eor3	v24.16b, v0.16b, v26.16b, v30.16b
+	eor	v20.16b, v26.16b, v30.16b
+	bsl	v20.16b, v0.16b, v26.16b
+	eor3	v25.16b, v6.16b, v27.16b, v31.16b
+	eor	v21.16b, v27.16b, v31.16b
+	bsl	v21.16b, v6.16b, v27.16b
 	ldr	q26, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q28, [x10, x9]
 	ldr	q29, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #16]
 	eor	v28.16b, v26.16b, v28.16b
 	bit	v26.16b, v12.16b, v28.16b
 	eor	v12.16b, v12.16b, v28.16b
 	eor	v29.16b, v27.16b, v29.16b
 	bit	v27.16b, v13.16b, v29.16b
 	eor	v13.16b, v13.16b, v29.16b
-	eor3	v30.16b, v1.16b, v20.16b, v26.16b
 	eor	v26.16b, v20.16b, v26.16b
 	bit	v20.16b, v1.16b, v26.16b
-	eor3	v31.16b, v7.16b, v21.16b, v27.16b
+	eor	v30.16b, v1.16b, v26.16b
 	eor	v27.16b, v21.16b, v27.16b
 	bit	v21.16b, v7.16b, v27.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #16]
+	eor	v31.16b, v7.16b, v27.16b
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q28, [x10, x13]
@@ -82,35 +89,35 @@ labinius_fold_pass_h5_half:
 	eor3	v0.16b, v24.16b, v22.16b, v28.16b
 	eor	v28.16b, v22.16b, v28.16b
 	bit	v22.16b, v24.16b, v28.16b
-	eor3	v6.16b, v25.16b, v23.16b, v29.16b
 	eor	v29.16b, v23.16b, v29.16b
 	bit	v23.16b, v25.16b, v29.16b
+	eor	v6.16b, v25.16b, v29.16b
 	ldr	q26, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q24, [x10, x9]
 	ldr	q28, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v24.16b, v26.16b, v24.16b
 	bit	v26.16b, v12.16b, v24.16b
 	eor	v12.16b, v12.16b, v24.16b
 	eor	v28.16b, v27.16b, v28.16b
 	bit	v27.16b, v13.16b, v28.16b
 	eor	v13.16b, v13.16b, v28.16b
-	eor3	v1.16b, v30.16b, v22.16b, v26.16b
 	eor	v26.16b, v22.16b, v26.16b
 	bit	v22.16b, v30.16b, v26.16b
+	eor	v1.16b, v30.16b, v26.16b
 	eor3	v7.16b, v31.16b, v23.16b, v27.16b
 	eor	v27.16b, v23.16b, v27.16b
 	bit	v23.16b, v31.16b, v27.16b
-	eor3	v25.16b, v2.16b, v20.16b, v22.16b
 	eor	v22.16b, v20.16b, v22.16b
 	bit	v20.16b, v2.16b, v22.16b
-	eor3	v29.16b, v8.16b, v21.16b, v23.16b
+	eor	v25.16b, v2.16b, v22.16b
 	eor	v23.16b, v21.16b, v23.16b
 	bit	v21.16b, v8.16b, v23.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v29.16b, v8.16b, v23.16b
 	ldr	q24, [x10, x12]
 	ldr	q28, [x11, x12]
 	ldr	q30, [x10, x13]
@@ -118,44 +125,48 @@ labinius_fold_pass_h5_half:
 	eor3	v31.16b, v0.16b, v24.16b, v30.16b
 	eor	v30.16b, v24.16b, v30.16b
 	bit	v24.16b, v0.16b, v30.16b
-	eor3	v27.16b, v6.16b, v28.16b, v26.16b
 	eor	v26.16b, v28.16b, v26.16b
 	bit	v28.16b, v6.16b, v26.16b
+	eor	v27.16b, v6.16b, v26.16b
 	ldr	q22, [x10, x8]
 	ldr	q23, [x11, x8]
 	ldr	q30, [x10, x9]
 	ldr	q26, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #32]
 	eor	v30.16b, v22.16b, v30.16b
 	bit	v22.16b, v12.16b, v30.16b
 	eor	v12.16b, v12.16b, v30.16b
 	eor	v26.16b, v23.16b, v26.16b
 	bit	v23.16b, v13.16b, v26.16b
 	eor	v13.16b, v13.16b, v26.16b
-	eor3	v30.16b, v1.16b, v24.16b, v22.16b
 	eor	v22.16b, v24.16b, v22.16b
 	bit	v24.16b, v1.16b, v22.16b
+	eor	v30.16b, v1.16b, v22.16b
 	eor3	v26.16b, v7.16b, v28.16b, v23.16b
 	eor	v23.16b, v28.16b, v23.16b
 	bit	v28.16b, v7.16b, v23.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #32]
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q2, [x10, x13]
 	ldr	q8, [x11, x13]
-	eor3	v0.16b, v31.16b, v22.16b, v2.16b
 	eor	v2.16b, v22.16b, v2.16b
 	bit	v22.16b, v31.16b, v2.16b
-	eor3	v6.16b, v27.16b, v23.16b, v8.16b
+	eor	v0.16b, v31.16b, v2.16b
 	eor	v8.16b, v23.16b, v8.16b
 	bit	v23.16b, v27.16b, v8.16b
+	eor	v6.16b, v27.16b, v8.16b
 	ldr	q31, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v31.16b, v1.16b
 	bit	v31.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
@@ -165,25 +176,21 @@ labinius_fold_pass_h5_half:
 	eor3	v1.16b, v30.16b, v22.16b, v31.16b
 	eor	v31.16b, v22.16b, v31.16b
 	bit	v22.16b, v30.16b, v31.16b
-	eor3	v7.16b, v26.16b, v23.16b, v27.16b
 	eor	v27.16b, v23.16b, v27.16b
 	bit	v23.16b, v26.16b, v27.16b
-	eor3	v2.16b, v25.16b, v24.16b, v22.16b
+	eor	v7.16b, v26.16b, v27.16b
 	eor	v22.16b, v24.16b, v22.16b
 	bit	v24.16b, v25.16b, v22.16b
+	eor	v2.16b, v25.16b, v22.16b
 	eor3	v8.16b, v29.16b, v28.16b, v23.16b
 	eor	v23.16b, v28.16b, v23.16b
 	bit	v28.16b, v29.16b, v23.16b
-	eor3	v30.16b, v3.16b, v20.16b, v24.16b
 	eor	v24.16b, v20.16b, v24.16b
 	bit	v20.16b, v3.16b, v24.16b
-	eor3	v31.16b, v9.16b, v21.16b, v28.16b
+	eor	v30.16b, v3.16b, v24.16b
 	eor	v28.16b, v21.16b, v28.16b
 	bit	v21.16b, v9.16b, v28.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v31.16b, v9.16b, v28.16b
 	ldr	q26, [x10, x12]
 	ldr	q27, [x11, x12]
 	ldr	q25, [x10, x13]
@@ -191,44 +198,48 @@ labinius_fold_pass_h5_half:
 	eor3	v29.16b, v0.16b, v26.16b, v25.16b
 	eor	v25.16b, v26.16b, v25.16b
 	bit	v26.16b, v0.16b, v25.16b
-	eor3	v23.16b, v6.16b, v27.16b, v22.16b
 	eor	v22.16b, v27.16b, v22.16b
 	bit	v27.16b, v6.16b, v22.16b
+	eor	v23.16b, v6.16b, v22.16b
 	ldr	q24, [x10, x8]
 	ldr	q28, [x11, x8]
 	ldr	q25, [x10, x9]
 	ldr	q22, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #48]
 	eor	v25.16b, v24.16b, v25.16b
 	bit	v24.16b, v12.16b, v25.16b
 	eor	v12.16b, v12.16b, v25.16b
 	eor	v22.16b, v28.16b, v22.16b
 	bit	v28.16b, v13.16b, v22.16b
 	eor	v13.16b, v13.16b, v22.16b
-	eor3	v25.16b, v1.16b, v26.16b, v24.16b
 	eor	v24.16b, v26.16b, v24.16b
 	bit	v26.16b, v1.16b, v24.16b
+	eor	v25.16b, v1.16b, v24.16b
 	eor3	v22.16b, v7.16b, v27.16b, v28.16b
 	eor	v28.16b, v27.16b, v28.16b
 	bit	v27.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #48]
 	ldr	q24, [x10, x12]
 	ldr	q28, [x11, x12]
 	ldr	q3, [x10, x13]
 	ldr	q9, [x11, x13]
-	eor3	v0.16b, v29.16b, v24.16b, v3.16b
 	eor	v3.16b, v24.16b, v3.16b
 	bit	v24.16b, v29.16b, v3.16b
-	eor3	v6.16b, v23.16b, v28.16b, v9.16b
+	eor	v0.16b, v29.16b, v3.16b
 	eor	v9.16b, v28.16b, v9.16b
 	bit	v28.16b, v23.16b, v9.16b
+	eor	v6.16b, v23.16b, v9.16b
 	ldr	q29, [x10, x8]
 	ldr	q23, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v29.16b, v1.16b
 	bit	v29.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
@@ -238,33 +249,34 @@ labinius_fold_pass_h5_half:
 	eor3	v1.16b, v25.16b, v24.16b, v29.16b
 	eor	v29.16b, v24.16b, v29.16b
 	bit	v24.16b, v25.16b, v29.16b
-	eor3	v7.16b, v22.16b, v28.16b, v23.16b
 	eor	v23.16b, v28.16b, v23.16b
 	bit	v28.16b, v22.16b, v23.16b
-	eor3	v25.16b, v2.16b, v26.16b, v24.16b
+	eor	v7.16b, v22.16b, v23.16b
 	eor	v24.16b, v26.16b, v24.16b
 	bit	v26.16b, v2.16b, v24.16b
+	eor	v25.16b, v2.16b, v24.16b
 	eor3	v29.16b, v8.16b, v27.16b, v28.16b
 	eor	v28.16b, v27.16b, v28.16b
 	bit	v27.16b, v8.16b, v28.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q24, [x10, x13]
 	ldr	q28, [x11, x13]
-	eor3	v3.16b, v0.16b, v22.16b, v24.16b
 	eor	v24.16b, v22.16b, v24.16b
 	bit	v22.16b, v0.16b, v24.16b
-	eor3	v24.16b, v6.16b, v23.16b, v28.16b
+	eor	v3.16b, v0.16b, v24.16b
 	eor	v28.16b, v23.16b, v28.16b
 	bit	v23.16b, v6.16b, v28.16b
+	eor	v24.16b, v6.16b, v28.16b
 	ldr	q28, [x10, x8]
 	ldr	q9, [x11, x8]
 	ldr	q2, [x10, x9]
 	ldr	q8, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #64]
 	eor	v2.16b, v28.16b, v2.16b
 	bit	v28.16b, v12.16b, v2.16b
 	eor	v12.16b, v12.16b, v2.16b
@@ -274,19 +286,14 @@ labinius_fold_pass_h5_half:
 	eor3	v2.16b, v1.16b, v22.16b, v28.16b
 	eor	v28.16b, v22.16b, v28.16b
 	bit	v22.16b, v1.16b, v28.16b
-	eor3	v28.16b, v7.16b, v23.16b, v9.16b
 	eor	v9.16b, v23.16b, v9.16b
 	bit	v23.16b, v7.16b, v9.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #64]
+	eor	v28.16b, v7.16b, v9.16b
 	ldr	q9, [x10, x12]
 	ldr	q8, [x10, x13]
-	eor3	v0.16b, v3.16b, v9.16b, v8.16b
 	eor	v8.16b, v9.16b, v8.16b
 	bit	v9.16b, v3.16b, v8.16b
+	eor	v0.16b, v3.16b, v8.16b
 	ldr	q3, [x11, x12]
 	ldr	q1, [x11, x13]
 	eor3	v6.16b, v24.16b, v3.16b, v1.16b
@@ -296,40 +303,40 @@ labinius_fold_pass_h5_half:
 	ldr	q8, [x11, x8]
 	ldr	q7, [x10, x9]
 	ldr	q1, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v7.16b, v24.16b, v7.16b
 	bit	v24.16b, v12.16b, v7.16b
 	eor	v12.16b, v12.16b, v7.16b
 	eor	v1.16b, v8.16b, v1.16b
 	bit	v8.16b, v13.16b, v1.16b
 	eor	v13.16b, v13.16b, v1.16b
-	eor3	v1.16b, v2.16b, v9.16b, v24.16b
 	eor	v24.16b, v9.16b, v24.16b
 	bit	v9.16b, v2.16b, v24.16b
-	eor3	v7.16b, v28.16b, v3.16b, v8.16b
+	eor	v1.16b, v2.16b, v24.16b
 	eor	v8.16b, v3.16b, v8.16b
 	bit	v3.16b, v28.16b, v8.16b
+	eor	v7.16b, v28.16b, v8.16b
 	eor3	v2.16b, v25.16b, v22.16b, v9.16b
 	eor	v9.16b, v22.16b, v9.16b
 	bit	v22.16b, v25.16b, v9.16b
-	eor3	v8.16b, v29.16b, v23.16b, v3.16b
 	eor	v3.16b, v23.16b, v3.16b
 	bit	v23.16b, v29.16b, v3.16b
-	eor3	v3.16b, v30.16b, v26.16b, v22.16b
+	eor	v8.16b, v29.16b, v3.16b
 	eor	v22.16b, v26.16b, v22.16b
 	bit	v26.16b, v30.16b, v22.16b
+	eor	v3.16b, v30.16b, v22.16b
 	eor3	v9.16b, v31.16b, v27.16b, v23.16b
 	eor	v23.16b, v27.16b, v23.16b
 	bit	v27.16b, v31.16b, v23.16b
-	eor3	v24.16b, v4.16b, v20.16b, v26.16b
 	eor	v26.16b, v20.16b, v26.16b
 	bit	v20.16b, v4.16b, v26.16b
-	eor3	v28.16b, v10.16b, v21.16b, v27.16b
+	eor	v24.16b, v4.16b, v26.16b
 	eor	v27.16b, v21.16b, v27.16b
 	bit	v21.16b, v10.16b, v27.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v28.16b, v10.16b, v27.16b
 	ldr	q25, [x10, x12]
 	ldr	q29, [x11, x12]
 	ldr	q30, [x10, x13]
@@ -337,44 +344,48 @@ labinius_fold_pass_h5_half:
 	eor3	v31.16b, v0.16b, v25.16b, v30.16b
 	eor	v30.16b, v25.16b, v30.16b
 	bit	v25.16b, v0.16b, v30.16b
-	eor3	v23.16b, v6.16b, v29.16b, v22.16b
 	eor	v22.16b, v29.16b, v22.16b
 	bit	v29.16b, v6.16b, v22.16b
+	eor	v23.16b, v6.16b, v22.16b
 	ldr	q26, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q30, [x10, x9]
 	ldr	q22, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #80]
 	eor	v30.16b, v26.16b, v30.16b
 	bit	v26.16b, v12.16b, v30.16b
 	eor	v12.16b, v12.16b, v30.16b
 	eor	v22.16b, v27.16b, v22.16b
 	bit	v27.16b, v13.16b, v22.16b
 	eor	v13.16b, v13.16b, v22.16b
-	eor3	v30.16b, v1.16b, v25.16b, v26.16b
 	eor	v26.16b, v25.16b, v26.16b
 	bit	v25.16b, v1.16b, v26.16b
+	eor	v30.16b, v1.16b, v26.16b
 	eor3	v22.16b, v7.16b, v29.16b, v27.16b
 	eor	v27.16b, v29.16b, v27.16b
 	bit	v29.16b, v7.16b, v27.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #80]
 	ldr	q26, [x10, x12]
 	ldr	q27, [x11, x12]
 	ldr	q4, [x10, x13]
 	ldr	q10, [x11, x13]
-	eor3	v0.16b, v31.16b, v26.16b, v4.16b
 	eor	v4.16b, v26.16b, v4.16b
 	bit	v26.16b, v31.16b, v4.16b
-	eor3	v6.16b, v23.16b, v27.16b, v10.16b
+	eor	v0.16b, v31.16b, v4.16b
 	eor	v10.16b, v27.16b, v10.16b
 	bit	v27.16b, v23.16b, v10.16b
+	eor	v6.16b, v23.16b, v10.16b
 	ldr	q31, [x10, x8]
 	ldr	q23, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v31.16b, v1.16b
 	bit	v31.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
@@ -384,33 +395,34 @@ labinius_fold_pass_h5_half:
 	eor3	v1.16b, v30.16b, v26.16b, v31.16b
 	eor	v31.16b, v26.16b, v31.16b
 	bit	v26.16b, v30.16b, v31.16b
-	eor3	v7.16b, v22.16b, v27.16b, v23.16b
 	eor	v23.16b, v27.16b, v23.16b
 	bit	v27.16b, v22.16b, v23.16b
-	eor3	v30.16b, v2.16b, v25.16b, v26.16b
+	eor	v7.16b, v22.16b, v23.16b
 	eor	v26.16b, v25.16b, v26.16b
 	bit	v25.16b, v2.16b, v26.16b
+	eor	v30.16b, v2.16b, v26.16b
 	eor3	v31.16b, v8.16b, v29.16b, v27.16b
 	eor	v27.16b, v29.16b, v27.16b
 	bit	v29.16b, v8.16b, v27.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q26, [x10, x13]
 	ldr	q27, [x11, x13]
-	eor3	v4.16b, v0.16b, v22.16b, v26.16b
 	eor	v26.16b, v22.16b, v26.16b
 	bit	v22.16b, v0.16b, v26.16b
-	eor3	v26.16b, v6.16b, v23.16b, v27.16b
+	eor	v4.16b, v0.16b, v26.16b
 	eor	v27.16b, v23.16b, v27.16b
 	bit	v23.16b, v6.16b, v27.16b
+	eor	v26.16b, v6.16b, v27.16b
 	ldr	q27, [x10, x8]
 	ldr	q10, [x11, x8]
 	ldr	q2, [x10, x9]
 	ldr	q8, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #96]
 	eor	v2.16b, v27.16b, v2.16b
 	bit	v27.16b, v12.16b, v2.16b
 	eor	v12.16b, v12.16b, v2.16b
@@ -420,19 +432,14 @@ labinius_fold_pass_h5_half:
 	eor3	v2.16b, v1.16b, v22.16b, v27.16b
 	eor	v27.16b, v22.16b, v27.16b
 	bit	v22.16b, v1.16b, v27.16b
-	eor3	v27.16b, v7.16b, v23.16b, v10.16b
 	eor	v10.16b, v23.16b, v10.16b
 	bit	v23.16b, v7.16b, v10.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #96]
+	eor	v27.16b, v7.16b, v10.16b
 	ldr	q10, [x10, x12]
 	ldr	q8, [x10, x13]
-	eor3	v0.16b, v4.16b, v10.16b, v8.16b
 	eor	v8.16b, v10.16b, v8.16b
 	bit	v10.16b, v4.16b, v8.16b
+	eor	v0.16b, v4.16b, v8.16b
 	ldr	q4, [x11, x12]
 	ldr	q1, [x11, x13]
 	eor3	v6.16b, v26.16b, v4.16b, v1.16b
@@ -442,48 +449,53 @@ labinius_fold_pass_h5_half:
 	ldr	q8, [x11, x8]
 	ldr	q7, [x10, x9]
 	ldr	q1, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v7.16b, v26.16b, v7.16b
 	bit	v26.16b, v12.16b, v7.16b
 	eor	v12.16b, v12.16b, v7.16b
 	eor	v1.16b, v8.16b, v1.16b
 	bit	v8.16b, v13.16b, v1.16b
 	eor	v13.16b, v13.16b, v1.16b
-	eor3	v1.16b, v2.16b, v10.16b, v26.16b
 	eor	v26.16b, v10.16b, v26.16b
 	bit	v10.16b, v2.16b, v26.16b
-	eor3	v7.16b, v27.16b, v4.16b, v8.16b
+	eor	v1.16b, v2.16b, v26.16b
 	eor	v8.16b, v4.16b, v8.16b
 	bit	v4.16b, v27.16b, v8.16b
+	eor	v7.16b, v27.16b, v8.16b
 	eor3	v2.16b, v30.16b, v22.16b, v10.16b
 	eor	v10.16b, v22.16b, v10.16b
 	bit	v22.16b, v30.16b, v10.16b
-	eor3	v8.16b, v31.16b, v23.16b, v4.16b
 	eor	v4.16b, v23.16b, v4.16b
 	bit	v23.16b, v31.16b, v4.16b
-	eor3	v26.16b, v3.16b, v25.16b, v22.16b
+	eor	v8.16b, v31.16b, v4.16b
 	eor	v22.16b, v25.16b, v22.16b
 	bit	v25.16b, v3.16b, v22.16b
+	eor	v26.16b, v3.16b, v22.16b
 	eor3	v27.16b, v9.16b, v29.16b, v23.16b
 	eor	v23.16b, v29.16b, v23.16b
 	bit	v29.16b, v9.16b, v23.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
 	ldr	q30, [x10, x12]
 	ldr	q31, [x11, x12]
 	ldr	q22, [x10, x13]
 	ldr	q23, [x11, x13]
-	eor3	v10.16b, v0.16b, v30.16b, v22.16b
 	eor	v22.16b, v30.16b, v22.16b
 	bit	v30.16b, v0.16b, v22.16b
-	eor3	v22.16b, v6.16b, v31.16b, v23.16b
+	eor	v10.16b, v0.16b, v22.16b
 	eor	v23.16b, v31.16b, v23.16b
 	bit	v31.16b, v6.16b, v23.16b
+	eor	v22.16b, v6.16b, v23.16b
 	ldr	q23, [x10, x8]
 	ldr	q4, [x11, x8]
 	ldr	q3, [x10, x9]
 	ldr	q9, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x15, #112]
 	eor	v3.16b, v23.16b, v3.16b
 	bit	v23.16b, v12.16b, v3.16b
 	eor	v12.16b, v12.16b, v3.16b
@@ -493,19 +505,14 @@ labinius_fold_pass_h5_half:
 	eor3	v3.16b, v1.16b, v30.16b, v23.16b
 	eor	v23.16b, v30.16b, v23.16b
 	bit	v30.16b, v1.16b, v23.16b
-	eor3	v23.16b, v7.16b, v31.16b, v4.16b
 	eor	v4.16b, v31.16b, v4.16b
 	bit	v31.16b, v7.16b, v4.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x15, #112]
+	eor	v23.16b, v7.16b, v4.16b
 	ldr	q9, [x10, x12]
 	ldr	q1, [x10, x13]
-	eor3	v0.16b, v10.16b, v9.16b, v1.16b
 	eor	v1.16b, v9.16b, v1.16b
 	bit	v9.16b, v10.16b, v1.16b
+	eor	v0.16b, v10.16b, v1.16b
 	ldr	q4, [x11, x12]
 	ldr	q7, [x11, x13]
 	eor3	v6.16b, v22.16b, v4.16b, v7.16b
@@ -515,35 +522,35 @@ labinius_fold_pass_h5_half:
 	ldr	q10, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v22.16b, v1.16b
 	bit	v22.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
 	eor	v7.16b, v10.16b, v7.16b
 	bit	v10.16b, v13.16b, v7.16b
 	eor	v13.16b, v13.16b, v7.16b
-	eor3	v1.16b, v3.16b, v9.16b, v22.16b
 	eor	v22.16b, v9.16b, v22.16b
 	bit	v9.16b, v3.16b, v22.16b
-	eor3	v7.16b, v23.16b, v4.16b, v10.16b
+	eor	v1.16b, v3.16b, v22.16b
 	eor	v10.16b, v4.16b, v10.16b
 	bit	v4.16b, v23.16b, v10.16b
+	eor	v7.16b, v23.16b, v10.16b
 	eor3	v22.16b, v2.16b, v30.16b, v9.16b
 	eor	v9.16b, v30.16b, v9.16b
 	bit	v30.16b, v2.16b, v9.16b
-	eor3	v23.16b, v8.16b, v31.16b, v4.16b
 	eor	v4.16b, v31.16b, v4.16b
 	bit	v31.16b, v8.16b, v4.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v23.16b, v8.16b, v4.16b
 	ldr	q10, [x10, x12]
 	ldr	q4, [x11, x12]
 	ldr	q3, [x10, x13]
 	ldr	q2, [x11, x13]
-	eor3	v9.16b, v0.16b, v10.16b, v3.16b
 	eor	v3.16b, v10.16b, v3.16b
 	bit	v10.16b, v0.16b, v3.16b
+	eor	v9.16b, v0.16b, v3.16b
 	eor3	v8.16b, v6.16b, v4.16b, v2.16b
 	eor	v2.16b, v4.16b, v2.16b
 	bit	v4.16b, v6.16b, v2.16b
@@ -552,27 +559,27 @@ labinius_fold_pass_h5_half:
 	eor	v2.16b, v3.16b, v2.16b
 	bit	v3.16b, v12.16b, v2.16b
 	eor	v12.16b, v12.16b, v2.16b
-	eor3	v2.16b, v1.16b, v10.16b, v3.16b
 	eor	v3.16b, v10.16b, v3.16b
 	bit	v10.16b, v1.16b, v3.16b
+	eor	v2.16b, v1.16b, v3.16b
 	ldr	q3, [x11, x8]
 	ldr	q1, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	add	x15, x15, #128
 	eor	v1.16b, v3.16b, v1.16b
 	bit	v3.16b, v13.16b, v1.16b
 	eor	v13.16b, v13.16b, v1.16b
 	eor	v3.16b, v4.16b, v3.16b
 	bit	v4.16b, v7.16b, v3.16b
 	eor	v7.16b, v7.16b, v3.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	add	x15, x15, #128
 	ldr	q3, [x10, x12]
 	ldr	q1, [x10, x13]
-	eor3	v0.16b, v9.16b, v3.16b, v1.16b
 	eor	v1.16b, v3.16b, v1.16b
 	bit	v3.16b, v9.16b, v1.16b
+	eor	v0.16b, v9.16b, v1.16b
 	ldr	q9, [x11, x12]
 	ldr	q1, [x11, x13]
 	eor3	v6.16b, v8.16b, v9.16b, v1.16b
@@ -583,76 +590,54 @@ labinius_fold_pass_h5_half:
 	eor	v1.16b, v8.16b, v1.16b
 	bit	v8.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v2.16b, v3.16b, v8.16b
 	eor	v8.16b, v3.16b, v8.16b
 	bit	v3.16b, v2.16b, v8.16b
+	eor	v1.16b, v2.16b, v8.16b
 	ldr	q2, [x11, x8]
 	ldr	q8, [x11, x9]
+	subs	x17, x17, #1
+	b.eq	.Lpos64_last
+	cmp	x17, #6
+	b.eq	.Lpos64_flwrap
+	ldp	x14, x22, [x15, #0]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v8.16b, v2.16b, v8.16b
 	bit	v2.16b, v13.16b, v8.16b
 	eor	v13.16b, v13.16b, v8.16b
 	eor	v2.16b, v9.16b, v2.16b
 	bit	v9.16b, v7.16b, v2.16b
 	eor	v7.16b, v7.16b, v2.16b
-	eor3	v2.16b, v22.16b, v10.16b, v3.16b
 	eor	v3.16b, v10.16b, v3.16b
 	bit	v10.16b, v22.16b, v3.16b
-	eor3	v8.16b, v23.16b, v4.16b, v9.16b
+	eor	v2.16b, v22.16b, v3.16b
 	eor	v9.16b, v4.16b, v9.16b
 	bit	v4.16b, v23.16b, v9.16b
+	eor	v8.16b, v23.16b, v9.16b
 	eor3	v3.16b, v26.16b, v30.16b, v10.16b
 	eor	v10.16b, v30.16b, v10.16b
 	bit	v30.16b, v26.16b, v10.16b
-	eor3	v9.16b, v27.16b, v31.16b, v4.16b
 	eor	v4.16b, v31.16b, v4.16b
 	bit	v31.16b, v27.16b, v4.16b
-	eor3	v4.16b, v24.16b, v25.16b, v30.16b
+	eor	v9.16b, v27.16b, v4.16b
 	eor	v30.16b, v25.16b, v30.16b
 	bit	v25.16b, v24.16b, v30.16b
+	eor	v4.16b, v24.16b, v30.16b
 	eor3	v10.16b, v28.16b, v29.16b, v31.16b
 	eor	v31.16b, v29.16b, v31.16b
 	bit	v29.16b, v28.16b, v31.16b
+	ldr	q26, [x10, x12]
+	ldr	q27, [x11, x12]
+	ldr	q30, [x10, x13]
+	ldr	q31, [x11, x13]
 	eor	v25.16b, v20.16b, v25.16b
 	bit	v20.16b, v5.16b, v25.16b
 	eor	v5.16b, v5.16b, v25.16b
 	eor	v29.16b, v21.16b, v29.16b
 	bit	v21.16b, v11.16b, v29.16b
 	eor	v11.16b, v11.16b, v29.16b
-	sub	x17, x17, #1
-	cmp	x21, #3
-	b.hs	.Lpos64_s345_labinius_fold_pass_h5_half
-	cbz	x21, .Lpos64_s0_labinius_fold_pass_h5_half
-	tbnz	x21, #1, .Lpos64_s2_labinius_fold_pass_h5_half
-	mov	v15.16b, v20.16b
-	mov	v18.16b, v21.16b
-	mov	w21, #2
-	cmp	x17, #6
-	b.eq	.Lpos64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lpos64_labinius_fold_pass_h5_half
-	b	.Lpos_rem32_labinius_fold_pass_h5_half
-.Lpos64_s0_labinius_fold_pass_h5_half:
-	mov	v14.16b, v20.16b
-	mov	v17.16b, v21.16b
-	mov	w21, #1
-	cmp	x17, #6
-	b.eq	.Lpos64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lpos64_labinius_fold_pass_h5_half
-	b	.Lpos_rem32_labinius_fold_pass_h5_half
-.Lpos64_s2_labinius_fold_pass_h5_half:
-	eor	v22.16b, v15.16b, v20.16b
-	bit	v15.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	eor	v23.16b, v18.16b, v21.16b
-	bit	v18.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	mov	w21, #3
-	cmp	x17, #6
-	b.eq	.Lpos64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lpos64_labinius_fold_pass_h5_half
-	b	.Lpos_rem32_labinius_fold_pass_h5_half
-.Lpos64_s345_labinius_fold_pass_h5_half:
-	b.eq	.Lpos64_s3_labinius_fold_pass_h5_half
-	tbz	x21, #0, .Lpos64_s4_labinius_fold_pass_h5_half
 	and	v22.16b, v14.16b, v20.16b
 	and	v23.16b, v17.16b, v21.16b
 	eor	v14.16b, v14.16b, v20.16b
@@ -663,33 +648,90 @@ labinius_fold_pass_h5_half:
 	eor	v18.16b, v18.16b, v23.16b
 	eor	v16.16b, v16.16b, v20.16b
 	eor	v19.16b, v19.16b, v21.16b
-	cmp	x17, #6
-	b.eq	.Lpos64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lpos64_labinius_fold_pass_h5_half
-	b	.Lpos_rem32_labinius_fold_pass_h5_half
-.Lpos64_s3_labinius_fold_pass_h5_half:
-	mov	v16.16b, v20.16b
-	mov	v19.16b, v21.16b
-	mov	w21, #4
-	cmp	x17, #6
-	b.eq	.Lpos64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lpos64_labinius_fold_pass_h5_half
-	b	.Lpos_rem32_labinius_fold_pass_h5_half
-.Lpos64_s4_labinius_fold_pass_h5_half:
-	eor	v22.16b, v16.16b, v20.16b
-	bit	v20.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	and	v16.16b, v15.16b, v20.16b
-	eor	v15.16b, v15.16b, v20.16b
-	eor	v23.16b, v19.16b, v21.16b
-	bit	v21.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	and	v19.16b, v18.16b, v21.16b
-	eor	v18.16b, v18.16b, v21.16b
-	mov	w21, #5
-	cmp	x17, #6
-	b.eq	.Lpos64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lpos64_labinius_fold_pass_h5_half
+	b	.Lpos64_body
+.Lpos64_flwrap:
+	eor	v8.16b, v2.16b, v8.16b
+	bit	v2.16b, v13.16b, v8.16b
+	eor	v13.16b, v13.16b, v8.16b
+	eor	v2.16b, v9.16b, v2.16b
+	bit	v9.16b, v7.16b, v2.16b
+	eor	v7.16b, v7.16b, v2.16b
+	eor	v3.16b, v10.16b, v3.16b
+	bit	v10.16b, v22.16b, v3.16b
+	eor	v2.16b, v22.16b, v3.16b
+	eor	v9.16b, v4.16b, v9.16b
+	bit	v4.16b, v23.16b, v9.16b
+	eor	v8.16b, v23.16b, v9.16b
+	eor3	v3.16b, v26.16b, v30.16b, v10.16b
+	eor	v10.16b, v30.16b, v10.16b
+	bit	v30.16b, v26.16b, v10.16b
+	eor	v4.16b, v31.16b, v4.16b
+	bit	v31.16b, v27.16b, v4.16b
+	eor	v9.16b, v27.16b, v4.16b
+	eor	v30.16b, v25.16b, v30.16b
+	bit	v25.16b, v24.16b, v30.16b
+	eor	v4.16b, v24.16b, v30.16b
+	eor3	v10.16b, v28.16b, v29.16b, v31.16b
+	eor	v31.16b, v29.16b, v31.16b
+	bit	v29.16b, v28.16b, v31.16b
+	eor	v25.16b, v20.16b, v25.16b
+	bit	v20.16b, v5.16b, v25.16b
+	eor	v5.16b, v5.16b, v25.16b
+	eor	v29.16b, v21.16b, v29.16b
+	bit	v21.16b, v11.16b, v29.16b
+	eor	v11.16b, v11.16b, v29.16b
+	and	v22.16b, v14.16b, v20.16b
+	and	v23.16b, v17.16b, v21.16b
+	eor	v14.16b, v14.16b, v20.16b
+	eor	v17.16b, v17.16b, v21.16b
+	and	v20.16b, v15.16b, v22.16b
+	and	v21.16b, v18.16b, v23.16b
+	eor	v15.16b, v15.16b, v22.16b
+	eor	v18.16b, v18.16b, v23.16b
+	eor	v16.16b, v16.16b, v20.16b
+	eor	v19.16b, v19.16b, v21.16b
+	b	.Lpos64_flush_labinius_fold_pass_h5_half
+.Lpos64_last:
+	eor	v8.16b, v2.16b, v8.16b
+	bit	v2.16b, v13.16b, v8.16b
+	eor	v13.16b, v13.16b, v8.16b
+	eor	v2.16b, v9.16b, v2.16b
+	bit	v9.16b, v7.16b, v2.16b
+	eor	v7.16b, v7.16b, v2.16b
+	eor	v3.16b, v10.16b, v3.16b
+	bit	v10.16b, v22.16b, v3.16b
+	eor	v2.16b, v22.16b, v3.16b
+	eor	v9.16b, v4.16b, v9.16b
+	bit	v4.16b, v23.16b, v9.16b
+	eor	v8.16b, v23.16b, v9.16b
+	eor3	v3.16b, v26.16b, v30.16b, v10.16b
+	eor	v10.16b, v30.16b, v10.16b
+	bit	v30.16b, v26.16b, v10.16b
+	eor	v4.16b, v31.16b, v4.16b
+	bit	v31.16b, v27.16b, v4.16b
+	eor	v9.16b, v27.16b, v4.16b
+	eor	v30.16b, v25.16b, v30.16b
+	bit	v25.16b, v24.16b, v30.16b
+	eor	v4.16b, v24.16b, v30.16b
+	eor3	v10.16b, v28.16b, v29.16b, v31.16b
+	eor	v31.16b, v29.16b, v31.16b
+	bit	v29.16b, v28.16b, v31.16b
+	eor	v25.16b, v20.16b, v25.16b
+	bit	v20.16b, v5.16b, v25.16b
+	eor	v5.16b, v5.16b, v25.16b
+	eor	v29.16b, v21.16b, v29.16b
+	bit	v21.16b, v11.16b, v29.16b
+	eor	v11.16b, v11.16b, v29.16b
+	and	v22.16b, v14.16b, v20.16b
+	and	v23.16b, v17.16b, v21.16b
+	eor	v14.16b, v14.16b, v20.16b
+	eor	v17.16b, v17.16b, v21.16b
+	and	v20.16b, v15.16b, v22.16b
+	and	v21.16b, v18.16b, v23.16b
+	eor	v15.16b, v15.16b, v22.16b
+	eor	v18.16b, v18.16b, v23.16b
+	eor	v16.16b, v16.16b, v20.16b
+	eor	v19.16b, v19.16b, v21.16b
 .Lpos_rem32_labinius_fold_pass_h5_half:
 	tbz	x16, #2, .Lpos_rem8_labinius_fold_pass_h5_half
 	ldp	x14, x22, [x15, #0]
@@ -978,64 +1020,21 @@ labinius_fold_pass_h5_half:
 	eor	v29.16b, v27.16b, v29.16b
 	bit	v27.16b, v10.16b, v29.16b
 	eor	v10.16b, v10.16b, v29.16b
-	and	v20.16b, v26.16b, v5.16b
-	and	v21.16b, v27.16b, v11.16b
+	and	v28.16b, v26.16b, v5.16b
+	and	v22.16b, v27.16b, v11.16b
 	eor	v5.16b, v5.16b, v26.16b
 	eor	v11.16b, v11.16b, v27.16b
-	add	x15, x15, #64
-	cmp	x21, #3
-	b.hs	.Lpos32_s345_labinius_fold_pass_h5_half
-	cbz	x21, .Lpos32_s0_labinius_fold_pass_h5_half
-	tbnz	x21, #1, .Lpos32_s2_labinius_fold_pass_h5_half
-	mov	v15.16b, v20.16b
-	mov	v18.16b, v21.16b
-	mov	w21, #2
-	b	.Lpos_rem8_labinius_fold_pass_h5_half
-.Lpos32_s0_labinius_fold_pass_h5_half:
-	mov	v14.16b, v20.16b
-	mov	v17.16b, v21.16b
-	mov	w21, #1
-	b	.Lpos_rem8_labinius_fold_pass_h5_half
-.Lpos32_s2_labinius_fold_pass_h5_half:
-	eor	v22.16b, v15.16b, v20.16b
-	bit	v15.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	eor	v23.16b, v18.16b, v21.16b
-	bit	v18.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	mov	w21, #3
-	b	.Lpos_rem8_labinius_fold_pass_h5_half
-.Lpos32_s345_labinius_fold_pass_h5_half:
-	b.eq	.Lpos32_s3_labinius_fold_pass_h5_half
-	tbz	x21, #0, .Lpos32_s4_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v20.16b
-	and	v23.16b, v17.16b, v21.16b
-	eor	v14.16b, v14.16b, v20.16b
-	eor	v17.16b, v17.16b, v21.16b
-	and	v20.16b, v15.16b, v22.16b
-	and	v21.16b, v18.16b, v23.16b
-	eor	v15.16b, v15.16b, v22.16b
+	and	v31.16b, v14.16b, v28.16b
+	and	v23.16b, v17.16b, v22.16b
+	eor	v14.16b, v14.16b, v28.16b
+	eor	v17.16b, v17.16b, v22.16b
+	and	v28.16b, v15.16b, v31.16b
+	and	v22.16b, v18.16b, v23.16b
+	eor	v15.16b, v15.16b, v31.16b
 	eor	v18.16b, v18.16b, v23.16b
-	eor	v16.16b, v16.16b, v20.16b
-	eor	v19.16b, v19.16b, v21.16b
-	b	.Lpos_rem8_labinius_fold_pass_h5_half
-.Lpos32_s3_labinius_fold_pass_h5_half:
-	mov	v16.16b, v20.16b
-	mov	v19.16b, v21.16b
-	mov	w21, #4
-	b	.Lpos_rem8_labinius_fold_pass_h5_half
-.Lpos32_s4_labinius_fold_pass_h5_half:
-	eor	v22.16b, v16.16b, v20.16b
-	bit	v20.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	and	v16.16b, v15.16b, v20.16b
-	eor	v15.16b, v15.16b, v20.16b
-	eor	v23.16b, v19.16b, v21.16b
-	bit	v21.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	and	v19.16b, v18.16b, v21.16b
-	eor	v18.16b, v18.16b, v21.16b
-	mov	w21, #5
+	eor	v16.16b, v16.16b, v28.16b
+	eor	v19.16b, v19.16b, v22.16b
+	add	x15, x15, #64
 .Lpos_rem8_labinius_fold_pass_h5_half:
 	movi	v22.16b, #0
 	movi	v23.16b, #0
@@ -1355,103 +1354,47 @@ labinius_fold_pass_h5_half:
 	ubfx	x9, x20, #2, #1
 	add	x8, x8, x9
 	cmp	x8, #6
-	b.le	.Lmid_norm_labinius_fold_pass_h5_half
-	cmp	x21, #3
-	b.lo	.Lmid_f012_labinius_fold_pass_h5_half
-	b.eq	.Lmid_f3_labinius_fold_pass_h5_half
-	tbnz	x21, #0, .Lmid_flush_do_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v16.16b
-	eor	v14.16b, v14.16b, v16.16b
-	and	v16.16b, v15.16b, v22.16b
-	eor	v15.16b, v15.16b, v22.16b
-	and	v23.16b, v17.16b, v19.16b
-	eor	v17.16b, v17.16b, v19.16b
-	and	v19.16b, v18.16b, v23.16b
-	eor	v18.16b, v18.16b, v23.16b
-	b	.Lmid_flush_do_labinius_fold_pass_h5_half
-.Lmid_f012_labinius_fold_pass_h5_half:
-	cbz	x21, .Lskip_mid_flush_labinius_fold_pass_h5_half
-	tbz	x21, #1, .Lmid_f1_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v15.16b
-	eor	v14.16b, v14.16b, v15.16b
-	mov	v15.16b, v22.16b
-	and	v23.16b, v17.16b, v18.16b
-	eor	v17.16b, v17.16b, v18.16b
-	mov	v18.16b, v23.16b
-	b	.Lmid_f3_labinius_fold_pass_h5_half
-.Lmid_f1_labinius_fold_pass_h5_half:
-	movi	v15.16b, #0
-	movi	v18.16b, #0
-.Lmid_f3_labinius_fold_pass_h5_half:
-	movi	v16.16b, #0
-	movi	v19.16b, #0
-.Lmid_flush_do_labinius_fold_pass_h5_half:
-	ldp	q20, q21, [x6, #0]
-	ldp	q22, q23, [x6, #32]
+	b.le	.Lskip_mid_flush_labinius_fold_pass_h5_half
+	ldnp	q20, q21, [x6, #0]
+	ldnp	q22, q23, [x6, #32]
 	ldr	q24, [x6, #64]
 	and	v25.16b, v20.16b, v14.16b
 	eor	v20.16b, v20.16b, v14.16b
 	eor	v26.16b, v21.16b, v15.16b
 	bit	v21.16b, v25.16b, v26.16b
 	eor	v26.16b, v26.16b, v25.16b
-	stp	q20, q26, [x6, #0]
+	stnp	q20, q26, [x6, #0]
 	eor	v26.16b, v22.16b, v16.16b
 	bit	v22.16b, v21.16b, v26.16b
 	eor	v26.16b, v26.16b, v21.16b
 	and	v25.16b, v23.16b, v22.16b
 	eor	v23.16b, v23.16b, v22.16b
-	stp	q26, q23, [x6, #32]
+	stnp	q26, q23, [x6, #32]
 	eor	v24.16b, v24.16b, v25.16b
 	str	q24, [x6, #64]
-	ldp	q27, q28, [x6, #80]
-	ldp	q29, q30, [x6, #112]
+	ldnp	q27, q28, [x6, #80]
+	ldnp	q29, q30, [x6, #112]
 	ldr	q31, [x6, #144]
 	and	v20.16b, v27.16b, v17.16b
 	eor	v27.16b, v27.16b, v17.16b
 	eor	v21.16b, v28.16b, v18.16b
 	bit	v28.16b, v20.16b, v21.16b
 	eor	v21.16b, v21.16b, v20.16b
-	stp	q27, q21, [x6, #80]
+	stnp	q27, q21, [x6, #80]
 	eor	v21.16b, v29.16b, v19.16b
 	bit	v29.16b, v28.16b, v21.16b
 	eor	v21.16b, v21.16b, v28.16b
 	and	v20.16b, v30.16b, v29.16b
 	eor	v30.16b, v30.16b, v29.16b
-	stp	q21, q30, [x6, #112]
+	stnp	q21, q30, [x6, #112]
 	eor	v31.16b, v31.16b, v20.16b
 	str	q31, [x6, #144]
-	mov	w21, #0
-	b	.Lskip_mid_flush_labinius_fold_pass_h5_half
-.Lmid_norm_labinius_fold_pass_h5_half:
-	cmp	x21, #3
-	b.eq	.Lskip_mid_flush_labinius_fold_pass_h5_half
-	b.hi	.Lmid_n45_labinius_fold_pass_h5_half
-	cbz	x21, .Lskip_mid_flush_labinius_fold_pass_h5_half
-	tbz	x21, #1, .Lmid_n1_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v15.16b
-	eor	v14.16b, v14.16b, v15.16b
-	mov	v15.16b, v22.16b
-	and	v23.16b, v17.16b, v18.16b
-	eor	v17.16b, v17.16b, v18.16b
-	mov	v18.16b, v23.16b
-	mov	w21, #3
-	b	.Lskip_mid_flush_labinius_fold_pass_h5_half
-.Lmid_n1_labinius_fold_pass_h5_half:
+	movi	v14.16b, #0
 	movi	v15.16b, #0
+	movi	v16.16b, #0
+	movi	v17.16b, #0
 	movi	v18.16b, #0
-	mov	w21, #3
-	b	.Lskip_mid_flush_labinius_fold_pass_h5_half
-.Lmid_n45_labinius_fold_pass_h5_half:
-	tbnz	x21, #0, .Lskip_mid_flush_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v16.16b
-	eor	v14.16b, v14.16b, v16.16b
-	and	v16.16b, v15.16b, v22.16b
-	eor	v15.16b, v15.16b, v22.16b
-	and	v23.16b, v17.16b, v19.16b
-	eor	v17.16b, v17.16b, v19.16b
-	and	v19.16b, v18.16b, v23.16b
-	eor	v18.16b, v18.16b, v23.16b
-	mov	w21, #5
+	movi	v19.16b, #0
 .Lskip_mid_flush_labinius_fold_pass_h5_half:
 	mvn	v0.16b, v0.16b
 	mvn	v1.16b, v1.16b
@@ -1469,44 +1412,46 @@ labinius_fold_pass_h5_half:
 	mvn	v13.16b, v13.16b
 	lsr	x17, x20, #3
 	cbz	x17, .Lneg_rem32_labinius_fold_pass_h5_half
-	.p2align 4,,15
+	.p2align 6
 .Lneg64_labinius_fold_pass_h5_half:
 	ldp	x14, x22, [x19, #0]
 	and	x12, x14, #0xffff
 	ubfx	x13, x14, #16, #16
 	ubfx	x8, x14, #32, #16
 	lsr	x9, x14, #48
-	ldr	q20, [x10, x12]
-	ldr	q21, [x11, x12]
-	ldr	q22, [x10, x13]
-	ldr	q23, [x11, x13]
-	eor3	v24.16b, v0.16b, v20.16b, v22.16b
-	eor	v22.16b, v20.16b, v22.16b
-	bit	v20.16b, v0.16b, v22.16b
-	eor3	v25.16b, v6.16b, v21.16b, v23.16b
-	eor	v23.16b, v21.16b, v23.16b
-	bit	v21.16b, v6.16b, v23.16b
+	ldr	q26, [x10, x12]
+	ldr	q27, [x11, x12]
+	ldr	q30, [x10, x13]
+	ldr	q31, [x11, x13]
+	.p2align 6
+.Lneg64_body:
+	eor3	v24.16b, v0.16b, v26.16b, v30.16b
+	eor	v20.16b, v26.16b, v30.16b
+	bsl	v20.16b, v0.16b, v26.16b
+	eor3	v25.16b, v6.16b, v27.16b, v31.16b
+	eor	v21.16b, v27.16b, v31.16b
+	bsl	v21.16b, v6.16b, v27.16b
 	ldr	q26, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q28, [x10, x9]
 	ldr	q29, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #16]
 	eor	v28.16b, v26.16b, v28.16b
 	bit	v26.16b, v12.16b, v28.16b
 	eor	v12.16b, v12.16b, v28.16b
 	eor	v29.16b, v27.16b, v29.16b
 	bit	v27.16b, v13.16b, v29.16b
 	eor	v13.16b, v13.16b, v29.16b
-	eor3	v30.16b, v1.16b, v20.16b, v26.16b
 	eor	v26.16b, v20.16b, v26.16b
 	bit	v20.16b, v1.16b, v26.16b
-	eor3	v31.16b, v7.16b, v21.16b, v27.16b
+	eor	v30.16b, v1.16b, v26.16b
 	eor	v27.16b, v21.16b, v27.16b
 	bit	v21.16b, v7.16b, v27.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #16]
+	eor	v31.16b, v7.16b, v27.16b
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q28, [x10, x13]
@@ -1514,35 +1459,35 @@ labinius_fold_pass_h5_half:
 	eor3	v0.16b, v24.16b, v22.16b, v28.16b
 	eor	v28.16b, v22.16b, v28.16b
 	bit	v22.16b, v24.16b, v28.16b
-	eor3	v6.16b, v25.16b, v23.16b, v29.16b
 	eor	v29.16b, v23.16b, v29.16b
 	bit	v23.16b, v25.16b, v29.16b
+	eor	v6.16b, v25.16b, v29.16b
 	ldr	q26, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q24, [x10, x9]
 	ldr	q28, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v24.16b, v26.16b, v24.16b
 	bit	v26.16b, v12.16b, v24.16b
 	eor	v12.16b, v12.16b, v24.16b
 	eor	v28.16b, v27.16b, v28.16b
 	bit	v27.16b, v13.16b, v28.16b
 	eor	v13.16b, v13.16b, v28.16b
-	eor3	v1.16b, v30.16b, v22.16b, v26.16b
 	eor	v26.16b, v22.16b, v26.16b
 	bit	v22.16b, v30.16b, v26.16b
+	eor	v1.16b, v30.16b, v26.16b
 	eor3	v7.16b, v31.16b, v23.16b, v27.16b
 	eor	v27.16b, v23.16b, v27.16b
 	bit	v23.16b, v31.16b, v27.16b
-	eor3	v25.16b, v2.16b, v20.16b, v22.16b
 	eor	v22.16b, v20.16b, v22.16b
 	bit	v20.16b, v2.16b, v22.16b
-	eor3	v29.16b, v8.16b, v21.16b, v23.16b
+	eor	v25.16b, v2.16b, v22.16b
 	eor	v23.16b, v21.16b, v23.16b
 	bit	v21.16b, v8.16b, v23.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v29.16b, v8.16b, v23.16b
 	ldr	q24, [x10, x12]
 	ldr	q28, [x11, x12]
 	ldr	q30, [x10, x13]
@@ -1550,44 +1495,48 @@ labinius_fold_pass_h5_half:
 	eor3	v31.16b, v0.16b, v24.16b, v30.16b
 	eor	v30.16b, v24.16b, v30.16b
 	bit	v24.16b, v0.16b, v30.16b
-	eor3	v27.16b, v6.16b, v28.16b, v26.16b
 	eor	v26.16b, v28.16b, v26.16b
 	bit	v28.16b, v6.16b, v26.16b
+	eor	v27.16b, v6.16b, v26.16b
 	ldr	q22, [x10, x8]
 	ldr	q23, [x11, x8]
 	ldr	q30, [x10, x9]
 	ldr	q26, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #32]
 	eor	v30.16b, v22.16b, v30.16b
 	bit	v22.16b, v12.16b, v30.16b
 	eor	v12.16b, v12.16b, v30.16b
 	eor	v26.16b, v23.16b, v26.16b
 	bit	v23.16b, v13.16b, v26.16b
 	eor	v13.16b, v13.16b, v26.16b
-	eor3	v30.16b, v1.16b, v24.16b, v22.16b
 	eor	v22.16b, v24.16b, v22.16b
 	bit	v24.16b, v1.16b, v22.16b
+	eor	v30.16b, v1.16b, v22.16b
 	eor3	v26.16b, v7.16b, v28.16b, v23.16b
 	eor	v23.16b, v28.16b, v23.16b
 	bit	v28.16b, v7.16b, v23.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #32]
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q2, [x10, x13]
 	ldr	q8, [x11, x13]
-	eor3	v0.16b, v31.16b, v22.16b, v2.16b
 	eor	v2.16b, v22.16b, v2.16b
 	bit	v22.16b, v31.16b, v2.16b
-	eor3	v6.16b, v27.16b, v23.16b, v8.16b
+	eor	v0.16b, v31.16b, v2.16b
 	eor	v8.16b, v23.16b, v8.16b
 	bit	v23.16b, v27.16b, v8.16b
+	eor	v6.16b, v27.16b, v8.16b
 	ldr	q31, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v31.16b, v1.16b
 	bit	v31.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
@@ -1597,25 +1546,21 @@ labinius_fold_pass_h5_half:
 	eor3	v1.16b, v30.16b, v22.16b, v31.16b
 	eor	v31.16b, v22.16b, v31.16b
 	bit	v22.16b, v30.16b, v31.16b
-	eor3	v7.16b, v26.16b, v23.16b, v27.16b
 	eor	v27.16b, v23.16b, v27.16b
 	bit	v23.16b, v26.16b, v27.16b
-	eor3	v2.16b, v25.16b, v24.16b, v22.16b
+	eor	v7.16b, v26.16b, v27.16b
 	eor	v22.16b, v24.16b, v22.16b
 	bit	v24.16b, v25.16b, v22.16b
+	eor	v2.16b, v25.16b, v22.16b
 	eor3	v8.16b, v29.16b, v28.16b, v23.16b
 	eor	v23.16b, v28.16b, v23.16b
 	bit	v28.16b, v29.16b, v23.16b
-	eor3	v30.16b, v3.16b, v20.16b, v24.16b
 	eor	v24.16b, v20.16b, v24.16b
 	bit	v20.16b, v3.16b, v24.16b
-	eor3	v31.16b, v9.16b, v21.16b, v28.16b
+	eor	v30.16b, v3.16b, v24.16b
 	eor	v28.16b, v21.16b, v28.16b
 	bit	v21.16b, v9.16b, v28.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v31.16b, v9.16b, v28.16b
 	ldr	q26, [x10, x12]
 	ldr	q27, [x11, x12]
 	ldr	q25, [x10, x13]
@@ -1623,44 +1568,48 @@ labinius_fold_pass_h5_half:
 	eor3	v29.16b, v0.16b, v26.16b, v25.16b
 	eor	v25.16b, v26.16b, v25.16b
 	bit	v26.16b, v0.16b, v25.16b
-	eor3	v23.16b, v6.16b, v27.16b, v22.16b
 	eor	v22.16b, v27.16b, v22.16b
 	bit	v27.16b, v6.16b, v22.16b
+	eor	v23.16b, v6.16b, v22.16b
 	ldr	q24, [x10, x8]
 	ldr	q28, [x11, x8]
 	ldr	q25, [x10, x9]
 	ldr	q22, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #48]
 	eor	v25.16b, v24.16b, v25.16b
 	bit	v24.16b, v12.16b, v25.16b
 	eor	v12.16b, v12.16b, v25.16b
 	eor	v22.16b, v28.16b, v22.16b
 	bit	v28.16b, v13.16b, v22.16b
 	eor	v13.16b, v13.16b, v22.16b
-	eor3	v25.16b, v1.16b, v26.16b, v24.16b
 	eor	v24.16b, v26.16b, v24.16b
 	bit	v26.16b, v1.16b, v24.16b
+	eor	v25.16b, v1.16b, v24.16b
 	eor3	v22.16b, v7.16b, v27.16b, v28.16b
 	eor	v28.16b, v27.16b, v28.16b
 	bit	v27.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #48]
 	ldr	q24, [x10, x12]
 	ldr	q28, [x11, x12]
 	ldr	q3, [x10, x13]
 	ldr	q9, [x11, x13]
-	eor3	v0.16b, v29.16b, v24.16b, v3.16b
 	eor	v3.16b, v24.16b, v3.16b
 	bit	v24.16b, v29.16b, v3.16b
-	eor3	v6.16b, v23.16b, v28.16b, v9.16b
+	eor	v0.16b, v29.16b, v3.16b
 	eor	v9.16b, v28.16b, v9.16b
 	bit	v28.16b, v23.16b, v9.16b
+	eor	v6.16b, v23.16b, v9.16b
 	ldr	q29, [x10, x8]
 	ldr	q23, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v29.16b, v1.16b
 	bit	v29.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
@@ -1670,33 +1619,34 @@ labinius_fold_pass_h5_half:
 	eor3	v1.16b, v25.16b, v24.16b, v29.16b
 	eor	v29.16b, v24.16b, v29.16b
 	bit	v24.16b, v25.16b, v29.16b
-	eor3	v7.16b, v22.16b, v28.16b, v23.16b
 	eor	v23.16b, v28.16b, v23.16b
 	bit	v28.16b, v22.16b, v23.16b
-	eor3	v25.16b, v2.16b, v26.16b, v24.16b
+	eor	v7.16b, v22.16b, v23.16b
 	eor	v24.16b, v26.16b, v24.16b
 	bit	v26.16b, v2.16b, v24.16b
+	eor	v25.16b, v2.16b, v24.16b
 	eor3	v29.16b, v8.16b, v27.16b, v28.16b
 	eor	v28.16b, v27.16b, v28.16b
 	bit	v27.16b, v8.16b, v28.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q24, [x10, x13]
 	ldr	q28, [x11, x13]
-	eor3	v3.16b, v0.16b, v22.16b, v24.16b
 	eor	v24.16b, v22.16b, v24.16b
 	bit	v22.16b, v0.16b, v24.16b
-	eor3	v24.16b, v6.16b, v23.16b, v28.16b
+	eor	v3.16b, v0.16b, v24.16b
 	eor	v28.16b, v23.16b, v28.16b
 	bit	v23.16b, v6.16b, v28.16b
+	eor	v24.16b, v6.16b, v28.16b
 	ldr	q28, [x10, x8]
 	ldr	q9, [x11, x8]
 	ldr	q2, [x10, x9]
 	ldr	q8, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #64]
 	eor	v2.16b, v28.16b, v2.16b
 	bit	v28.16b, v12.16b, v2.16b
 	eor	v12.16b, v12.16b, v2.16b
@@ -1706,19 +1656,14 @@ labinius_fold_pass_h5_half:
 	eor3	v2.16b, v1.16b, v22.16b, v28.16b
 	eor	v28.16b, v22.16b, v28.16b
 	bit	v22.16b, v1.16b, v28.16b
-	eor3	v28.16b, v7.16b, v23.16b, v9.16b
 	eor	v9.16b, v23.16b, v9.16b
 	bit	v23.16b, v7.16b, v9.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #64]
+	eor	v28.16b, v7.16b, v9.16b
 	ldr	q9, [x10, x12]
 	ldr	q8, [x10, x13]
-	eor3	v0.16b, v3.16b, v9.16b, v8.16b
 	eor	v8.16b, v9.16b, v8.16b
 	bit	v9.16b, v3.16b, v8.16b
+	eor	v0.16b, v3.16b, v8.16b
 	ldr	q3, [x11, x12]
 	ldr	q1, [x11, x13]
 	eor3	v6.16b, v24.16b, v3.16b, v1.16b
@@ -1728,40 +1673,40 @@ labinius_fold_pass_h5_half:
 	ldr	q8, [x11, x8]
 	ldr	q7, [x10, x9]
 	ldr	q1, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v7.16b, v24.16b, v7.16b
 	bit	v24.16b, v12.16b, v7.16b
 	eor	v12.16b, v12.16b, v7.16b
 	eor	v1.16b, v8.16b, v1.16b
 	bit	v8.16b, v13.16b, v1.16b
 	eor	v13.16b, v13.16b, v1.16b
-	eor3	v1.16b, v2.16b, v9.16b, v24.16b
 	eor	v24.16b, v9.16b, v24.16b
 	bit	v9.16b, v2.16b, v24.16b
-	eor3	v7.16b, v28.16b, v3.16b, v8.16b
+	eor	v1.16b, v2.16b, v24.16b
 	eor	v8.16b, v3.16b, v8.16b
 	bit	v3.16b, v28.16b, v8.16b
+	eor	v7.16b, v28.16b, v8.16b
 	eor3	v2.16b, v25.16b, v22.16b, v9.16b
 	eor	v9.16b, v22.16b, v9.16b
 	bit	v22.16b, v25.16b, v9.16b
-	eor3	v8.16b, v29.16b, v23.16b, v3.16b
 	eor	v3.16b, v23.16b, v3.16b
 	bit	v23.16b, v29.16b, v3.16b
-	eor3	v3.16b, v30.16b, v26.16b, v22.16b
+	eor	v8.16b, v29.16b, v3.16b
 	eor	v22.16b, v26.16b, v22.16b
 	bit	v26.16b, v30.16b, v22.16b
+	eor	v3.16b, v30.16b, v22.16b
 	eor3	v9.16b, v31.16b, v27.16b, v23.16b
 	eor	v23.16b, v27.16b, v23.16b
 	bit	v27.16b, v31.16b, v23.16b
-	eor3	v24.16b, v4.16b, v20.16b, v26.16b
 	eor	v26.16b, v20.16b, v26.16b
 	bit	v20.16b, v4.16b, v26.16b
-	eor3	v28.16b, v10.16b, v21.16b, v27.16b
+	eor	v24.16b, v4.16b, v26.16b
 	eor	v27.16b, v21.16b, v27.16b
 	bit	v21.16b, v10.16b, v27.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v28.16b, v10.16b, v27.16b
 	ldr	q25, [x10, x12]
 	ldr	q29, [x11, x12]
 	ldr	q30, [x10, x13]
@@ -1769,44 +1714,48 @@ labinius_fold_pass_h5_half:
 	eor3	v31.16b, v0.16b, v25.16b, v30.16b
 	eor	v30.16b, v25.16b, v30.16b
 	bit	v25.16b, v0.16b, v30.16b
-	eor3	v23.16b, v6.16b, v29.16b, v22.16b
 	eor	v22.16b, v29.16b, v22.16b
 	bit	v29.16b, v6.16b, v22.16b
+	eor	v23.16b, v6.16b, v22.16b
 	ldr	q26, [x10, x8]
 	ldr	q27, [x11, x8]
 	ldr	q30, [x10, x9]
 	ldr	q22, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #80]
 	eor	v30.16b, v26.16b, v30.16b
 	bit	v26.16b, v12.16b, v30.16b
 	eor	v12.16b, v12.16b, v30.16b
 	eor	v22.16b, v27.16b, v22.16b
 	bit	v27.16b, v13.16b, v22.16b
 	eor	v13.16b, v13.16b, v22.16b
-	eor3	v30.16b, v1.16b, v25.16b, v26.16b
 	eor	v26.16b, v25.16b, v26.16b
 	bit	v25.16b, v1.16b, v26.16b
+	eor	v30.16b, v1.16b, v26.16b
 	eor3	v22.16b, v7.16b, v29.16b, v27.16b
 	eor	v27.16b, v29.16b, v27.16b
 	bit	v29.16b, v7.16b, v27.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #80]
 	ldr	q26, [x10, x12]
 	ldr	q27, [x11, x12]
 	ldr	q4, [x10, x13]
 	ldr	q10, [x11, x13]
-	eor3	v0.16b, v31.16b, v26.16b, v4.16b
 	eor	v4.16b, v26.16b, v4.16b
 	bit	v26.16b, v31.16b, v4.16b
-	eor3	v6.16b, v23.16b, v27.16b, v10.16b
+	eor	v0.16b, v31.16b, v4.16b
 	eor	v10.16b, v27.16b, v10.16b
 	bit	v27.16b, v23.16b, v10.16b
+	eor	v6.16b, v23.16b, v10.16b
 	ldr	q31, [x10, x8]
 	ldr	q23, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v31.16b, v1.16b
 	bit	v31.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
@@ -1816,33 +1765,34 @@ labinius_fold_pass_h5_half:
 	eor3	v1.16b, v30.16b, v26.16b, v31.16b
 	eor	v31.16b, v26.16b, v31.16b
 	bit	v26.16b, v30.16b, v31.16b
-	eor3	v7.16b, v22.16b, v27.16b, v23.16b
 	eor	v23.16b, v27.16b, v23.16b
 	bit	v27.16b, v22.16b, v23.16b
-	eor3	v30.16b, v2.16b, v25.16b, v26.16b
+	eor	v7.16b, v22.16b, v23.16b
 	eor	v26.16b, v25.16b, v26.16b
 	bit	v25.16b, v2.16b, v26.16b
+	eor	v30.16b, v2.16b, v26.16b
 	eor3	v31.16b, v8.16b, v29.16b, v27.16b
 	eor	v27.16b, v29.16b, v27.16b
 	bit	v29.16b, v8.16b, v27.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
 	ldr	q22, [x10, x12]
 	ldr	q23, [x11, x12]
 	ldr	q26, [x10, x13]
 	ldr	q27, [x11, x13]
-	eor3	v4.16b, v0.16b, v22.16b, v26.16b
 	eor	v26.16b, v22.16b, v26.16b
 	bit	v22.16b, v0.16b, v26.16b
-	eor3	v26.16b, v6.16b, v23.16b, v27.16b
+	eor	v4.16b, v0.16b, v26.16b
 	eor	v27.16b, v23.16b, v27.16b
 	bit	v23.16b, v6.16b, v27.16b
+	eor	v26.16b, v6.16b, v27.16b
 	ldr	q27, [x10, x8]
 	ldr	q10, [x11, x8]
 	ldr	q2, [x10, x9]
 	ldr	q8, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #96]
 	eor	v2.16b, v27.16b, v2.16b
 	bit	v27.16b, v12.16b, v2.16b
 	eor	v12.16b, v12.16b, v2.16b
@@ -1852,19 +1802,14 @@ labinius_fold_pass_h5_half:
 	eor3	v2.16b, v1.16b, v22.16b, v27.16b
 	eor	v27.16b, v22.16b, v27.16b
 	bit	v22.16b, v1.16b, v27.16b
-	eor3	v27.16b, v7.16b, v23.16b, v10.16b
 	eor	v10.16b, v23.16b, v10.16b
 	bit	v23.16b, v7.16b, v10.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #96]
+	eor	v27.16b, v7.16b, v10.16b
 	ldr	q10, [x10, x12]
 	ldr	q8, [x10, x13]
-	eor3	v0.16b, v4.16b, v10.16b, v8.16b
 	eor	v8.16b, v10.16b, v8.16b
 	bit	v10.16b, v4.16b, v8.16b
+	eor	v0.16b, v4.16b, v8.16b
 	ldr	q4, [x11, x12]
 	ldr	q1, [x11, x13]
 	eor3	v6.16b, v26.16b, v4.16b, v1.16b
@@ -1874,48 +1819,53 @@ labinius_fold_pass_h5_half:
 	ldr	q8, [x11, x8]
 	ldr	q7, [x10, x9]
 	ldr	q1, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v7.16b, v26.16b, v7.16b
 	bit	v26.16b, v12.16b, v7.16b
 	eor	v12.16b, v12.16b, v7.16b
 	eor	v1.16b, v8.16b, v1.16b
 	bit	v8.16b, v13.16b, v1.16b
 	eor	v13.16b, v13.16b, v1.16b
-	eor3	v1.16b, v2.16b, v10.16b, v26.16b
 	eor	v26.16b, v10.16b, v26.16b
 	bit	v10.16b, v2.16b, v26.16b
-	eor3	v7.16b, v27.16b, v4.16b, v8.16b
+	eor	v1.16b, v2.16b, v26.16b
 	eor	v8.16b, v4.16b, v8.16b
 	bit	v4.16b, v27.16b, v8.16b
+	eor	v7.16b, v27.16b, v8.16b
 	eor3	v2.16b, v30.16b, v22.16b, v10.16b
 	eor	v10.16b, v22.16b, v10.16b
 	bit	v22.16b, v30.16b, v10.16b
-	eor3	v8.16b, v31.16b, v23.16b, v4.16b
 	eor	v4.16b, v23.16b, v4.16b
 	bit	v23.16b, v31.16b, v4.16b
-	eor3	v26.16b, v3.16b, v25.16b, v22.16b
+	eor	v8.16b, v31.16b, v4.16b
 	eor	v22.16b, v25.16b, v22.16b
 	bit	v25.16b, v3.16b, v22.16b
+	eor	v26.16b, v3.16b, v22.16b
 	eor3	v27.16b, v9.16b, v29.16b, v23.16b
 	eor	v23.16b, v29.16b, v23.16b
 	bit	v29.16b, v9.16b, v23.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
 	ldr	q30, [x10, x12]
 	ldr	q31, [x11, x12]
 	ldr	q22, [x10, x13]
 	ldr	q23, [x11, x13]
-	eor3	v10.16b, v0.16b, v30.16b, v22.16b
 	eor	v22.16b, v30.16b, v22.16b
 	bit	v30.16b, v0.16b, v22.16b
-	eor3	v22.16b, v6.16b, v31.16b, v23.16b
+	eor	v10.16b, v0.16b, v22.16b
 	eor	v23.16b, v31.16b, v23.16b
 	bit	v31.16b, v6.16b, v23.16b
+	eor	v22.16b, v6.16b, v23.16b
 	ldr	q23, [x10, x8]
 	ldr	q4, [x11, x8]
 	ldr	q3, [x10, x9]
 	ldr	q9, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	ldp	x14, x22, [x19, #112]
 	eor	v3.16b, v23.16b, v3.16b
 	bit	v23.16b, v12.16b, v3.16b
 	eor	v12.16b, v12.16b, v3.16b
@@ -1925,19 +1875,14 @@ labinius_fold_pass_h5_half:
 	eor3	v3.16b, v1.16b, v30.16b, v23.16b
 	eor	v23.16b, v30.16b, v23.16b
 	bit	v30.16b, v1.16b, v23.16b
-	eor3	v23.16b, v7.16b, v31.16b, v4.16b
 	eor	v4.16b, v31.16b, v4.16b
 	bit	v31.16b, v7.16b, v4.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldp	x14, x22, [x19, #112]
+	eor	v23.16b, v7.16b, v4.16b
 	ldr	q9, [x10, x12]
 	ldr	q1, [x10, x13]
-	eor3	v0.16b, v10.16b, v9.16b, v1.16b
 	eor	v1.16b, v9.16b, v1.16b
 	bit	v9.16b, v10.16b, v1.16b
+	eor	v0.16b, v10.16b, v1.16b
 	ldr	q4, [x11, x12]
 	ldr	q7, [x11, x13]
 	eor3	v6.16b, v22.16b, v4.16b, v7.16b
@@ -1947,35 +1892,35 @@ labinius_fold_pass_h5_half:
 	ldr	q10, [x11, x8]
 	ldr	q1, [x10, x9]
 	ldr	q7, [x11, x9]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v1.16b, v22.16b, v1.16b
 	bit	v22.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
 	eor	v7.16b, v10.16b, v7.16b
 	bit	v10.16b, v13.16b, v7.16b
 	eor	v13.16b, v13.16b, v7.16b
-	eor3	v1.16b, v3.16b, v9.16b, v22.16b
 	eor	v22.16b, v9.16b, v22.16b
 	bit	v9.16b, v3.16b, v22.16b
-	eor3	v7.16b, v23.16b, v4.16b, v10.16b
+	eor	v1.16b, v3.16b, v22.16b
 	eor	v10.16b, v4.16b, v10.16b
 	bit	v4.16b, v23.16b, v10.16b
+	eor	v7.16b, v23.16b, v10.16b
 	eor3	v22.16b, v2.16b, v30.16b, v9.16b
 	eor	v9.16b, v30.16b, v9.16b
 	bit	v30.16b, v2.16b, v9.16b
-	eor3	v23.16b, v8.16b, v31.16b, v4.16b
 	eor	v4.16b, v31.16b, v4.16b
 	bit	v31.16b, v8.16b, v4.16b
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
+	eor	v23.16b, v8.16b, v4.16b
 	ldr	q10, [x10, x12]
 	ldr	q4, [x11, x12]
 	ldr	q3, [x10, x13]
 	ldr	q2, [x11, x13]
-	eor3	v9.16b, v0.16b, v10.16b, v3.16b
 	eor	v3.16b, v10.16b, v3.16b
 	bit	v10.16b, v0.16b, v3.16b
+	eor	v9.16b, v0.16b, v3.16b
 	eor3	v8.16b, v6.16b, v4.16b, v2.16b
 	eor	v2.16b, v4.16b, v2.16b
 	bit	v4.16b, v6.16b, v2.16b
@@ -1984,27 +1929,27 @@ labinius_fold_pass_h5_half:
 	eor	v2.16b, v3.16b, v2.16b
 	bit	v3.16b, v12.16b, v2.16b
 	eor	v12.16b, v12.16b, v2.16b
-	eor3	v2.16b, v1.16b, v10.16b, v3.16b
 	eor	v3.16b, v10.16b, v3.16b
 	bit	v10.16b, v1.16b, v3.16b
+	eor	v2.16b, v1.16b, v3.16b
 	ldr	q3, [x11, x8]
 	ldr	q1, [x11, x9]
+	and	x12, x22, #0xffff
+	ubfx	x13, x22, #16, #16
+	ubfx	x8, x22, #32, #16
+	lsr	x9, x22, #48
+	add	x19, x19, #128
 	eor	v1.16b, v3.16b, v1.16b
 	bit	v3.16b, v13.16b, v1.16b
 	eor	v13.16b, v13.16b, v1.16b
 	eor	v3.16b, v4.16b, v3.16b
 	bit	v4.16b, v7.16b, v3.16b
 	eor	v7.16b, v7.16b, v3.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	add	x19, x19, #128
 	ldr	q3, [x10, x12]
 	ldr	q1, [x10, x13]
-	eor3	v0.16b, v9.16b, v3.16b, v1.16b
 	eor	v1.16b, v3.16b, v1.16b
 	bit	v3.16b, v9.16b, v1.16b
+	eor	v0.16b, v9.16b, v1.16b
 	ldr	q9, [x11, x12]
 	ldr	q1, [x11, x13]
 	eor3	v6.16b, v8.16b, v9.16b, v1.16b
@@ -2015,80 +1960,54 @@ labinius_fold_pass_h5_half:
 	eor	v1.16b, v8.16b, v1.16b
 	bit	v8.16b, v12.16b, v1.16b
 	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v2.16b, v3.16b, v8.16b
 	eor	v8.16b, v3.16b, v8.16b
 	bit	v3.16b, v2.16b, v8.16b
+	eor	v1.16b, v2.16b, v8.16b
 	ldr	q2, [x11, x8]
 	ldr	q8, [x11, x9]
+	subs	x17, x17, #1
+	b.eq	.Lneg64_last
+	cmp	x17, #5
+	b.eq	.Lneg64_flwrap
+	ldp	x14, x22, [x19, #0]
+	and	x12, x14, #0xffff
+	ubfx	x13, x14, #16, #16
+	ubfx	x8, x14, #32, #16
+	lsr	x9, x14, #48
 	eor	v8.16b, v2.16b, v8.16b
 	bit	v2.16b, v13.16b, v8.16b
 	eor	v13.16b, v13.16b, v8.16b
 	eor	v2.16b, v9.16b, v2.16b
 	bit	v9.16b, v7.16b, v2.16b
 	eor	v7.16b, v7.16b, v2.16b
-	eor3	v2.16b, v22.16b, v10.16b, v3.16b
 	eor	v3.16b, v10.16b, v3.16b
 	bit	v10.16b, v22.16b, v3.16b
-	eor3	v8.16b, v23.16b, v4.16b, v9.16b
+	eor	v2.16b, v22.16b, v3.16b
 	eor	v9.16b, v4.16b, v9.16b
 	bit	v4.16b, v23.16b, v9.16b
+	eor	v8.16b, v23.16b, v9.16b
 	eor3	v3.16b, v26.16b, v30.16b, v10.16b
 	eor	v10.16b, v30.16b, v10.16b
 	bit	v30.16b, v26.16b, v10.16b
-	eor3	v9.16b, v27.16b, v31.16b, v4.16b
 	eor	v4.16b, v31.16b, v4.16b
 	bit	v31.16b, v27.16b, v4.16b
-	eor3	v4.16b, v24.16b, v25.16b, v30.16b
+	eor	v9.16b, v27.16b, v4.16b
 	eor	v30.16b, v25.16b, v30.16b
 	bit	v25.16b, v24.16b, v30.16b
+	eor	v4.16b, v24.16b, v30.16b
 	eor3	v10.16b, v28.16b, v29.16b, v31.16b
 	eor	v31.16b, v29.16b, v31.16b
 	bit	v29.16b, v28.16b, v31.16b
+	ldr	q26, [x10, x12]
+	ldr	q27, [x11, x12]
+	ldr	q30, [x10, x13]
+	ldr	q31, [x11, x13]
 	eor	v25.16b, v20.16b, v25.16b
 	bit	v20.16b, v5.16b, v25.16b
 	eor	v5.16b, v5.16b, v25.16b
 	eor	v29.16b, v21.16b, v29.16b
 	bit	v21.16b, v11.16b, v29.16b
 	eor	v11.16b, v11.16b, v29.16b
-	sub	x17, x17, #1
-	cmp	x21, #3
-	b.hs	.Lneg64_s345_labinius_fold_pass_h5_half
-	cbz	x21, .Lneg64_s0_labinius_fold_pass_h5_half
-	tbnz	x21, #1, .Lneg64_s2_labinius_fold_pass_h5_half
-	mov	v15.16b, v20.16b
-	mov	v18.16b, v21.16b
-	mov	w21, #2
-	cmp	x17, #5
-	b.eq	.Lneg64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lneg64_labinius_fold_pass_h5_half
-	b	.Lneg_rem32_labinius_fold_pass_h5_half
-.Lneg64_s0_labinius_fold_pass_h5_half:
-	mov	v14.16b, v20.16b
-	mov	v17.16b, v21.16b
-	mov	w21, #1
-	cmp	x17, #5
-	b.eq	.Lneg64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lneg64_labinius_fold_pass_h5_half
-	b	.Lneg_rem32_labinius_fold_pass_h5_half
-.Lneg64_s2_labinius_fold_pass_h5_half:
-	eor	v22.16b, v15.16b, v20.16b
-	bit	v15.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	mvn	v14.16b, v14.16b
-	mvn	v15.16b, v15.16b
-	eor	v23.16b, v18.16b, v21.16b
-	bit	v18.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	mvn	v17.16b, v17.16b
-	mvn	v18.16b, v18.16b
-	mov	w21, #3
-	cmp	x17, #5
-	b.eq	.Lneg64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lneg64_labinius_fold_pass_h5_half
-	b	.Lneg_rem32_labinius_fold_pass_h5_half
-.Lneg64_s345_labinius_fold_pass_h5_half:
-	b.eq	.Lneg64_s3_labinius_fold_pass_h5_half
-	tbz	x21, #0, .Lneg64_s4_labinius_fold_pass_h5_half
 	bic	v22.16b, v14.16b, v20.16b
 	bic	v23.16b, v17.16b, v21.16b
 	eor	v14.16b, v14.16b, v20.16b
@@ -2101,35 +2020,94 @@ labinius_fold_pass_h5_half:
 	eor	v18.16b, v18.16b, v23.16b
 	eor	v16.16b, v16.16b, v20.16b
 	eor	v19.16b, v19.16b, v21.16b
-	cmp	x17, #5
-	b.eq	.Lneg64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lneg64_labinius_fold_pass_h5_half
-	b	.Lneg_rem32_labinius_fold_pass_h5_half
-.Lneg64_s3_labinius_fold_pass_h5_half:
-	mov	v16.16b, v20.16b
-	mov	v19.16b, v21.16b
-	mov	w21, #4
-	cmp	x17, #5
-	b.eq	.Lneg64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lneg64_labinius_fold_pass_h5_half
-	b	.Lneg_rem32_labinius_fold_pass_h5_half
-.Lneg64_s4_labinius_fold_pass_h5_half:
-	eor	v22.16b, v16.16b, v20.16b
-	mvn	v20.16b, v20.16b
-	bit	v20.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	and	v16.16b, v15.16b, v20.16b
-	eor	v15.16b, v15.16b, v20.16b
-	eor	v23.16b, v19.16b, v21.16b
-	mvn	v21.16b, v21.16b
-	bit	v21.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	and	v19.16b, v18.16b, v21.16b
-	eor	v18.16b, v18.16b, v21.16b
-	mov	w21, #5
-	cmp	x17, #5
-	b.eq	.Lneg64_flush_labinius_fold_pass_h5_half
-	cbnz	x17, .Lneg64_labinius_fold_pass_h5_half
+	b	.Lneg64_body
+.Lneg64_flwrap:
+	eor	v8.16b, v2.16b, v8.16b
+	bit	v2.16b, v13.16b, v8.16b
+	eor	v13.16b, v13.16b, v8.16b
+	eor	v2.16b, v9.16b, v2.16b
+	bit	v9.16b, v7.16b, v2.16b
+	eor	v7.16b, v7.16b, v2.16b
+	eor	v3.16b, v10.16b, v3.16b
+	bit	v10.16b, v22.16b, v3.16b
+	eor	v2.16b, v22.16b, v3.16b
+	eor	v9.16b, v4.16b, v9.16b
+	bit	v4.16b, v23.16b, v9.16b
+	eor	v8.16b, v23.16b, v9.16b
+	eor3	v3.16b, v26.16b, v30.16b, v10.16b
+	eor	v10.16b, v30.16b, v10.16b
+	bit	v30.16b, v26.16b, v10.16b
+	eor	v4.16b, v31.16b, v4.16b
+	bit	v31.16b, v27.16b, v4.16b
+	eor	v9.16b, v27.16b, v4.16b
+	eor	v30.16b, v25.16b, v30.16b
+	bit	v25.16b, v24.16b, v30.16b
+	eor	v4.16b, v24.16b, v30.16b
+	eor3	v10.16b, v28.16b, v29.16b, v31.16b
+	eor	v31.16b, v29.16b, v31.16b
+	bit	v29.16b, v28.16b, v31.16b
+	eor	v25.16b, v20.16b, v25.16b
+	bit	v20.16b, v5.16b, v25.16b
+	eor	v5.16b, v5.16b, v25.16b
+	eor	v29.16b, v21.16b, v29.16b
+	bit	v21.16b, v11.16b, v29.16b
+	eor	v11.16b, v11.16b, v29.16b
+	bic	v22.16b, v14.16b, v20.16b
+	bic	v23.16b, v17.16b, v21.16b
+	eor	v14.16b, v14.16b, v20.16b
+	eor	v17.16b, v17.16b, v21.16b
+	mvn	v14.16b, v14.16b
+	mvn	v17.16b, v17.16b
+	and	v20.16b, v15.16b, v22.16b
+	and	v21.16b, v18.16b, v23.16b
+	eor	v15.16b, v15.16b, v22.16b
+	eor	v18.16b, v18.16b, v23.16b
+	eor	v16.16b, v16.16b, v20.16b
+	eor	v19.16b, v19.16b, v21.16b
+	b	.Lneg64_flush_labinius_fold_pass_h5_half
+.Lneg64_last:
+	eor	v8.16b, v2.16b, v8.16b
+	bit	v2.16b, v13.16b, v8.16b
+	eor	v13.16b, v13.16b, v8.16b
+	eor	v2.16b, v9.16b, v2.16b
+	bit	v9.16b, v7.16b, v2.16b
+	eor	v7.16b, v7.16b, v2.16b
+	eor	v3.16b, v10.16b, v3.16b
+	bit	v10.16b, v22.16b, v3.16b
+	eor	v2.16b, v22.16b, v3.16b
+	eor	v9.16b, v4.16b, v9.16b
+	bit	v4.16b, v23.16b, v9.16b
+	eor	v8.16b, v23.16b, v9.16b
+	eor3	v3.16b, v26.16b, v30.16b, v10.16b
+	eor	v10.16b, v30.16b, v10.16b
+	bit	v30.16b, v26.16b, v10.16b
+	eor	v4.16b, v31.16b, v4.16b
+	bit	v31.16b, v27.16b, v4.16b
+	eor	v9.16b, v27.16b, v4.16b
+	eor	v30.16b, v25.16b, v30.16b
+	bit	v25.16b, v24.16b, v30.16b
+	eor	v4.16b, v24.16b, v30.16b
+	eor3	v10.16b, v28.16b, v29.16b, v31.16b
+	eor	v31.16b, v29.16b, v31.16b
+	bit	v29.16b, v28.16b, v31.16b
+	eor	v25.16b, v20.16b, v25.16b
+	bit	v20.16b, v5.16b, v25.16b
+	eor	v5.16b, v5.16b, v25.16b
+	eor	v29.16b, v21.16b, v29.16b
+	bit	v21.16b, v11.16b, v29.16b
+	eor	v11.16b, v11.16b, v29.16b
+	bic	v22.16b, v14.16b, v20.16b
+	bic	v23.16b, v17.16b, v21.16b
+	eor	v14.16b, v14.16b, v20.16b
+	eor	v17.16b, v17.16b, v21.16b
+	mvn	v14.16b, v14.16b
+	mvn	v17.16b, v17.16b
+	and	v20.16b, v15.16b, v22.16b
+	and	v21.16b, v18.16b, v23.16b
+	eor	v15.16b, v15.16b, v22.16b
+	eor	v18.16b, v18.16b, v23.16b
+	eor	v16.16b, v16.16b, v20.16b
+	eor	v19.16b, v19.16b, v21.16b
 .Lneg_rem32_labinius_fold_pass_h5_half:
 	tbz	x20, #2, .Lneg_rem8_labinius_fold_pass_h5_half
 	ldp	x14, x22, [x19, #0]
@@ -2418,74 +2396,23 @@ labinius_fold_pass_h5_half:
 	eor	v27.16b, v21.16b, v27.16b
 	bit	v21.16b, v10.16b, v27.16b
 	eor	v10.16b, v10.16b, v27.16b
-	orr	v24.16b, v20.16b, v5.16b
-	orr	v28.16b, v21.16b, v11.16b
+	mvn	v20.16b, v20.16b
+	mvn	v21.16b, v21.16b
+	bic	v24.16b, v20.16b, v5.16b
+	bic	v28.16b, v21.16b, v11.16b
 	eor	v5.16b, v5.16b, v20.16b
 	eor	v11.16b, v11.16b, v21.16b
-	mvn	v5.16b, v5.16b
-	mvn	v11.16b, v11.16b
-	add	x19, x19, #64
-	cmp	x21, #3
-	b.hs	.Lneg32_s345_labinius_fold_pass_h5_half
-	cbz	x21, .Lneg32_s0_labinius_fold_pass_h5_half
-	tbnz	x21, #1, .Lneg32_s2_labinius_fold_pass_h5_half
-	mov	v15.16b, v24.16b
-	mov	v18.16b, v28.16b
-	mov	w21, #2
-	b	.Lneg_rem8_labinius_fold_pass_h5_half
-.Lneg32_s0_labinius_fold_pass_h5_half:
-	mov	v14.16b, v24.16b
-	mov	v17.16b, v28.16b
-	mov	w21, #1
-	b	.Lneg_rem8_labinius_fold_pass_h5_half
-.Lneg32_s2_labinius_fold_pass_h5_half:
-	eor	v22.16b, v15.16b, v24.16b
-	bit	v15.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	mvn	v14.16b, v14.16b
-	mvn	v15.16b, v15.16b
-	eor	v23.16b, v18.16b, v28.16b
-	bit	v18.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	mvn	v17.16b, v17.16b
-	mvn	v18.16b, v18.16b
-	mov	w21, #3
-	b	.Lneg_rem8_labinius_fold_pass_h5_half
-.Lneg32_s345_labinius_fold_pass_h5_half:
-	b.eq	.Lneg32_s3_labinius_fold_pass_h5_half
-	tbz	x21, #0, .Lneg32_s4_labinius_fold_pass_h5_half
-	bic	v22.16b, v14.16b, v24.16b
-	bic	v23.16b, v17.16b, v28.16b
+	and	v25.16b, v14.16b, v24.16b
+	and	v29.16b, v17.16b, v28.16b
 	eor	v14.16b, v14.16b, v24.16b
 	eor	v17.16b, v17.16b, v28.16b
-	mvn	v14.16b, v14.16b
-	mvn	v17.16b, v17.16b
-	and	v24.16b, v15.16b, v22.16b
-	and	v28.16b, v18.16b, v23.16b
-	eor	v15.16b, v15.16b, v22.16b
-	eor	v18.16b, v18.16b, v23.16b
+	and	v24.16b, v15.16b, v25.16b
+	and	v28.16b, v18.16b, v29.16b
+	eor	v15.16b, v15.16b, v25.16b
+	eor	v18.16b, v18.16b, v29.16b
 	eor	v16.16b, v16.16b, v24.16b
 	eor	v19.16b, v19.16b, v28.16b
-	b	.Lneg_rem8_labinius_fold_pass_h5_half
-.Lneg32_s3_labinius_fold_pass_h5_half:
-	mov	v16.16b, v24.16b
-	mov	v19.16b, v28.16b
-	mov	w21, #4
-	b	.Lneg_rem8_labinius_fold_pass_h5_half
-.Lneg32_s4_labinius_fold_pass_h5_half:
-	eor	v22.16b, v16.16b, v24.16b
-	mvn	v24.16b, v24.16b
-	bit	v24.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	and	v16.16b, v15.16b, v24.16b
-	eor	v15.16b, v15.16b, v24.16b
-	eor	v23.16b, v19.16b, v28.16b
-	mvn	v28.16b, v28.16b
-	bit	v28.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	and	v19.16b, v18.16b, v28.16b
-	eor	v18.16b, v18.16b, v28.16b
-	mov	w21, #5
+	add	x19, x19, #64
 .Lneg_rem8_labinius_fold_pass_h5_half:
 	movi	v22.16b, #0xff
 	movi	v23.16b, #0xff
@@ -2798,70 +2725,6 @@ labinius_fold_pass_h5_half:
 	eor	v21.16b, v25.16b, v21.16b
 	bit	v25.16b, v11.16b, v21.16b
 	eor	v11.16b, v11.16b, v21.16b
-	cmp	x21, #3
-	b.lo	.Lntail_s012_labinius_fold_pass_h5_half
-	b.hi	.Lntail_s45_labinius_fold_pass_h5_half
-	bic	v20.16b, v14.16b, v24.16b
-	bic	v21.16b, v17.16b, v25.16b
-	eor	v14.16b, v14.16b, v24.16b
-	eor	v17.16b, v17.16b, v25.16b
-	mvn	v14.16b, v14.16b
-	mvn	v17.16b, v17.16b
-	and	v16.16b, v15.16b, v20.16b
-	and	v19.16b, v18.16b, v21.16b
-	eor	v15.16b, v15.16b, v20.16b
-	eor	v18.16b, v18.16b, v21.16b
-	b	.Lntail_flush_labinius_fold_pass_h5_half
-.Lntail_s012_labinius_fold_pass_h5_half:
-	cbz	x21, .Lntail_s0_labinius_fold_pass_h5_half
-	tbz	x21, #1, .Lntail_s1_labinius_fold_pass_h5_half
-	eor	v22.16b, v15.16b, v24.16b
-	bit	v15.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	mvn	v14.16b, v14.16b
-	mvn	v15.16b, v15.16b
-	eor	v23.16b, v18.16b, v25.16b
-	bit	v18.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	mvn	v17.16b, v17.16b
-	mvn	v18.16b, v18.16b
-	movi	v16.16b, #0
-	movi	v19.16b, #0
-	b	.Lntail_flush_labinius_fold_pass_h5_half
-.Lntail_s0_labinius_fold_pass_h5_half:
-	mvn	v14.16b, v24.16b
-	mvn	v17.16b, v25.16b
-	movi	v15.16b, #0
-	movi	v16.16b, #0
-	movi	v18.16b, #0
-	movi	v19.16b, #0
-	b	.Lntail_flush_labinius_fold_pass_h5_half
-.Lntail_s1_labinius_fold_pass_h5_half:
-	orr	v22.16b, v14.16b, v24.16b
-	eor	v14.16b, v14.16b, v24.16b
-	mvn	v15.16b, v22.16b
-	orr	v23.16b, v17.16b, v25.16b
-	eor	v17.16b, v17.16b, v25.16b
-	mvn	v18.16b, v23.16b
-	movi	v16.16b, #0
-	movi	v19.16b, #0
-	b	.Lntail_flush_labinius_fold_pass_h5_half
-.Lntail_s45_labinius_fold_pass_h5_half:
-	tbnz	x21, #0, .Lntail_s5_labinius_fold_pass_h5_half
-	eor	v22.16b, v16.16b, v24.16b
-	mvn	v24.16b, v24.16b
-	bit	v24.16b, v14.16b, v22.16b
-	eor	v14.16b, v14.16b, v22.16b
-	and	v16.16b, v15.16b, v24.16b
-	eor	v15.16b, v15.16b, v24.16b
-	eor	v23.16b, v19.16b, v25.16b
-	mvn	v25.16b, v25.16b
-	bit	v25.16b, v17.16b, v23.16b
-	eor	v17.16b, v17.16b, v23.16b
-	and	v19.16b, v18.16b, v25.16b
-	eor	v18.16b, v18.16b, v25.16b
-	b	.Lntail_flush_labinius_fold_pass_h5_half
-.Lntail_s5_labinius_fold_pass_h5_half:
 	bic	v20.16b, v14.16b, v24.16b
 	bic	v21.16b, v17.16b, v25.16b
 	eor	v14.16b, v14.16b, v24.16b
@@ -2874,39 +2737,38 @@ labinius_fold_pass_h5_half:
 	eor	v18.16b, v18.16b, v21.16b
 	eor	v16.16b, v16.16b, v24.16b
 	eor	v19.16b, v19.16b, v25.16b
-.Lntail_flush_labinius_fold_pass_h5_half:
-	ldp	q20, q21, [x6, #0]
-	ldp	q22, q23, [x6, #32]
+	ldnp	q20, q21, [x6, #0]
+	ldnp	q22, q23, [x6, #32]
 	ldr	q24, [x6, #64]
 	and	v25.16b, v20.16b, v14.16b
 	eor	v20.16b, v20.16b, v14.16b
 	eor	v26.16b, v21.16b, v15.16b
 	bit	v21.16b, v25.16b, v26.16b
 	eor	v26.16b, v26.16b, v25.16b
-	stp	q20, q26, [x6, #0]
+	stnp	q20, q26, [x6, #0]
 	eor	v26.16b, v22.16b, v16.16b
 	bit	v22.16b, v21.16b, v26.16b
 	eor	v26.16b, v26.16b, v21.16b
 	and	v25.16b, v23.16b, v22.16b
 	eor	v23.16b, v23.16b, v22.16b
-	stp	q26, q23, [x6, #32]
+	stnp	q26, q23, [x6, #32]
 	eor	v24.16b, v24.16b, v25.16b
 	str	q24, [x6, #64]
-	ldp	q27, q28, [x6, #80]
-	ldp	q29, q30, [x6, #112]
+	ldnp	q27, q28, [x6, #80]
+	ldnp	q29, q30, [x6, #112]
 	ldr	q31, [x6, #144]
 	and	v20.16b, v27.16b, v17.16b
 	eor	v27.16b, v27.16b, v17.16b
 	eor	v21.16b, v28.16b, v18.16b
 	bit	v28.16b, v20.16b, v21.16b
 	eor	v21.16b, v21.16b, v20.16b
-	stp	q27, q21, [x6, #80]
+	stnp	q27, q21, [x6, #80]
 	eor	v21.16b, v29.16b, v19.16b
 	bit	v29.16b, v28.16b, v21.16b
 	eor	v21.16b, v21.16b, v28.16b
 	and	v20.16b, v30.16b, v29.16b
 	eor	v30.16b, v30.16b, v29.16b
-	stp	q21, q30, [x6, #112]
+	stnp	q21, q30, [x6, #112]
 	eor	v31.16b, v31.16b, v20.16b
 	str	q31, [x6, #144]
 	mvn	v0.16b, v0.16b
@@ -2921,12 +2783,12 @@ labinius_fold_pass_h5_half:
 	mvn	v9.16b, v9.16b
 	mvn	v10.16b, v10.16b
 	mvn	v11.16b, v11.16b
-	stp	q0, q1, [x5, #0]
-	stp	q2, q3, [x5, #32]
-	stp	q4, q5, [x5, #64]
-	stp	q6, q7, [x5, #96]
-	stp	q8, q9, [x5, #128]
-	stp	q10, q11, [x5, #160]
+	stnp	q0, q1, [x5, #0]
+	stnp	q2, q3, [x5, #32]
+	stnp	q4, q5, [x5, #64]
+	stnp	q6, q7, [x5, #96]
+	stnp	q8, q9, [x5, #128]
+	stnp	q10, q11, [x5, #160]
 	add	x0, x0, #32
 	add	x4, x4, #32
 	add	x5, x5, #192
@@ -2942,139 +2804,87 @@ labinius_fold_pass_h5_half:
 	ldp	d8, d9, [sp], #128
 	ret
 .Lpos64_flush_labinius_fold_pass_h5_half:
-	cmp	x21, #3
-	b.eq	.Lp64f_3_labinius_fold_pass_h5_half
-	b.hi	.Lp64f_45_labinius_fold_pass_h5_half
-	tbz	x21, #1, .Lp64f_1_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v15.16b
-	eor	v14.16b, v14.16b, v15.16b
-	mov	v15.16b, v22.16b
-	and	v23.16b, v17.16b, v18.16b
-	eor	v17.16b, v17.16b, v18.16b
-	mov	v18.16b, v23.16b
-	b	.Lp64f_3_labinius_fold_pass_h5_half
-.Lp64f_1_labinius_fold_pass_h5_half:
-	movi	v15.16b, #0
-	movi	v18.16b, #0
-.Lp64f_3_labinius_fold_pass_h5_half:
-	movi	v16.16b, #0
-	movi	v19.16b, #0
-	b	.Lp64f_do_labinius_fold_pass_h5_half
-.Lp64f_45_labinius_fold_pass_h5_half:
-	tbnz	x21, #0, .Lp64f_do_labinius_fold_pass_h5_half
-	and	v22.16b, v14.16b, v16.16b
-	eor	v14.16b, v14.16b, v16.16b
-	and	v16.16b, v15.16b, v22.16b
-	eor	v15.16b, v15.16b, v22.16b
-	and	v23.16b, v17.16b, v19.16b
-	eor	v17.16b, v17.16b, v19.16b
-	and	v19.16b, v18.16b, v23.16b
-	eor	v18.16b, v18.16b, v23.16b
-.Lp64f_do_labinius_fold_pass_h5_half:
-	ldp	q20, q21, [x6, #0]
-	ldp	q22, q23, [x6, #32]
+	ldnp	q20, q21, [x6, #0]
+	ldnp	q22, q23, [x6, #32]
 	ldr	q24, [x6, #64]
 	and	v25.16b, v20.16b, v14.16b
 	eor	v20.16b, v20.16b, v14.16b
 	eor	v26.16b, v21.16b, v15.16b
 	bit	v21.16b, v25.16b, v26.16b
 	eor	v26.16b, v26.16b, v25.16b
-	stp	q20, q26, [x6, #0]
+	stnp	q20, q26, [x6, #0]
 	eor	v26.16b, v22.16b, v16.16b
 	bit	v22.16b, v21.16b, v26.16b
 	eor	v26.16b, v26.16b, v21.16b
 	and	v25.16b, v23.16b, v22.16b
 	eor	v23.16b, v23.16b, v22.16b
-	stp	q26, q23, [x6, #32]
+	stnp	q26, q23, [x6, #32]
 	eor	v24.16b, v24.16b, v25.16b
 	str	q24, [x6, #64]
-	ldp	q27, q28, [x6, #80]
-	ldp	q29, q30, [x6, #112]
+	ldnp	q27, q28, [x6, #80]
+	ldnp	q29, q30, [x6, #112]
 	ldr	q31, [x6, #144]
 	and	v20.16b, v27.16b, v17.16b
 	eor	v27.16b, v27.16b, v17.16b
 	eor	v21.16b, v28.16b, v18.16b
 	bit	v28.16b, v20.16b, v21.16b
 	eor	v21.16b, v21.16b, v20.16b
-	stp	q27, q21, [x6, #80]
+	stnp	q27, q21, [x6, #80]
 	eor	v21.16b, v29.16b, v19.16b
 	bit	v29.16b, v28.16b, v21.16b
 	eor	v21.16b, v21.16b, v28.16b
 	and	v20.16b, v30.16b, v29.16b
 	eor	v30.16b, v30.16b, v29.16b
-	stp	q21, q30, [x6, #112]
+	stnp	q21, q30, [x6, #112]
 	eor	v31.16b, v31.16b, v20.16b
 	str	q31, [x6, #144]
-	mov	w21, #0
+	movi	v14.16b, #0
+	movi	v15.16b, #0
+	movi	v16.16b, #0
+	movi	v17.16b, #0
+	movi	v18.16b, #0
+	movi	v19.16b, #0
 	b	.Lpos64_labinius_fold_pass_h5_half
 .Lneg64_flush_labinius_fold_pass_h5_half:
-	cmp	x21, #3
-	b.eq	.Ln64f_3_labinius_fold_pass_h5_half
-	b.hi	.Ln64f_45_labinius_fold_pass_h5_half
-	tbz	x21, #1, .Ln64f_1_labinius_fold_pass_h5_half
-	orr	v22.16b, v14.16b, v15.16b
-	eor	v14.16b, v14.16b, v15.16b
-	mvn	v15.16b, v22.16b
-	orr	v23.16b, v17.16b, v18.16b
-	eor	v17.16b, v17.16b, v18.16b
-	mvn	v18.16b, v23.16b
-	b	.Ln64f_3_labinius_fold_pass_h5_half
-.Ln64f_1_labinius_fold_pass_h5_half:
-	mvn	v14.16b, v14.16b
-	mvn	v17.16b, v17.16b
-	movi	v15.16b, #0
-	movi	v18.16b, #0
-.Ln64f_3_labinius_fold_pass_h5_half:
-	movi	v16.16b, #0
-	movi	v19.16b, #0
-	b	.Ln64f_do_labinius_fold_pass_h5_half
-.Ln64f_45_labinius_fold_pass_h5_half:
-	tbnz	x21, #0, .Ln64f_do_labinius_fold_pass_h5_half
-	bic	v22.16b, v14.16b, v16.16b
-	eor	v14.16b, v14.16b, v16.16b
-	mvn	v14.16b, v14.16b
-	and	v16.16b, v15.16b, v22.16b
-	eor	v15.16b, v15.16b, v22.16b
-	bic	v23.16b, v17.16b, v19.16b
-	eor	v17.16b, v17.16b, v19.16b
-	mvn	v17.16b, v17.16b
-	and	v19.16b, v18.16b, v23.16b
-	eor	v18.16b, v18.16b, v23.16b
-.Ln64f_do_labinius_fold_pass_h5_half:
-	ldp	q20, q21, [x6, #0]
-	ldp	q22, q23, [x6, #32]
+	ldnp	q20, q21, [x6, #0]
+	ldnp	q22, q23, [x6, #32]
 	ldr	q24, [x6, #64]
 	and	v25.16b, v20.16b, v14.16b
 	eor	v20.16b, v20.16b, v14.16b
 	eor	v26.16b, v21.16b, v15.16b
 	bit	v21.16b, v25.16b, v26.16b
 	eor	v26.16b, v26.16b, v25.16b
-	stp	q20, q26, [x6, #0]
+	stnp	q20, q26, [x6, #0]
 	eor	v26.16b, v22.16b, v16.16b
 	bit	v22.16b, v21.16b, v26.16b
 	eor	v26.16b, v26.16b, v21.16b
 	and	v25.16b, v23.16b, v22.16b
 	eor	v23.16b, v23.16b, v22.16b
-	stp	q26, q23, [x6, #32]
+	stnp	q26, q23, [x6, #32]
 	eor	v24.16b, v24.16b, v25.16b
 	str	q24, [x6, #64]
-	ldp	q27, q28, [x6, #80]
-	ldp	q29, q30, [x6, #112]
+	ldnp	q27, q28, [x6, #80]
+	ldnp	q29, q30, [x6, #112]
 	ldr	q31, [x6, #144]
 	and	v20.16b, v27.16b, v17.16b
 	eor	v27.16b, v27.16b, v17.16b
 	eor	v21.16b, v28.16b, v18.16b
 	bit	v28.16b, v20.16b, v21.16b
 	eor	v21.16b, v21.16b, v20.16b
-	stp	q27, q21, [x6, #80]
+	stnp	q27, q21, [x6, #80]
 	eor	v21.16b, v29.16b, v19.16b
 	bit	v29.16b, v28.16b, v21.16b
 	eor	v21.16b, v21.16b, v28.16b
 	and	v20.16b, v30.16b, v29.16b
 	eor	v30.16b, v30.16b, v29.16b
-	stp	q21, q30, [x6, #112]
+	stnp	q21, q30, [x6, #112]
 	eor	v31.16b, v31.16b, v20.16b
 	str	q31, [x6, #144]
-	mov	w21, #0
+	movi	v14.16b, #0
+	movi	v15.16b, #0
+	movi	v16.16b, #0
+	movi	v17.16b, #0
+	movi	v18.16b, #0
+	movi	v19.16b, #0
 	b	.Lneg64_labinius_fold_pass_h5_half
 	.size	labinius_fold_pass_h5_half, .-labinius_fold_pass_h5_half

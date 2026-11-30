@@ -2715,12 +2715,14 @@ pub mod neon {
         let out_addr = out_i32 as usize;
         let words_addr = words.as_ptr() as usize;
         let (groups, bias) = (&groups, &bias);
-        pool.run(workers, |w| {
+        let next_blk = core::sync::atomic::AtomicUsize::new(0);
+        let next_blk_ref = &next_blk;
+        pool.run(workers, |_w| {
             let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
-            let start = w * blocks / workers;
-            let end = (w + 1) * blocks / workers;
-            for b in start..end {
-                let wp = words_addr as *const u128;
+            let wp = words_addr as *const u128;
+            loop {
+                let b = next_blk_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if b >= blocks { break; }
                 let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
                 if let Some(cps) = checkpoints {
                     let ok = fold_block_static_i32::<5, 16>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp);

@@ -1602,8 +1602,11 @@ unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
     }
 }
 
-/// [`flush16_nozero`]'s prefetch distance in `dev` vectors (4 KiB).
-const FLUSH_AHEAD: usize = 256;
+/// [`flush16_nozero`]'s prefetch distance in `dev` vectors (2 KiB, 32 lines). The warm-up issues
+/// one store prefetch per line of this window in a burst, and the main loop's last
+/// `FLUSH_AHEAD` vectors of prefetches land past the end of `dev`: a shorter window keeps the
+/// burst nearer the core's outstanding-miss capacity and wastes half as many requests.
+const FLUSH_AHEAD: usize = 128;
 
 /// What [`repair`] needs at a chunk end: the batch's column words, the matrix and the chunk.
 struct Repair<'a> {

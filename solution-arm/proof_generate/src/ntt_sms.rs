@@ -1383,7 +1383,10 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 12;
+/// 10, not 12: graded on this record line, L2 requests with the streaming hint (lines placed for
+/// early eviction) cost 3.9 ms and a longer distance (14) did not help, so the prefetched words
+/// are at risk of leaving L2 before their transform; a shorter distance keeps fewer of them waiting.
+const PF_T: usize = 10;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table

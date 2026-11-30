@@ -3021,6 +3021,11 @@ impl<'a> LeanSwitch<'a> {
             unsafe { *self.p[2].as_ptr() },
         ])
     }
+
+    /// Return the three plane buffers for reuse across diagnostic rounds.
+    pub fn into_planes(self) -> [HugeBuf<u64>; 3] {
+        self.p
+    }
 }
 
 // `Src` holds raw pointers into buffers that outlive every pass and are only written through

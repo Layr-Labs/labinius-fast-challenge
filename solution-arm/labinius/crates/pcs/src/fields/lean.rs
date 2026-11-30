@@ -89,7 +89,8 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
-        Self::with_prefix(words, r, PREFIX)
+        let pref = if std::env::var("LABINIUS_DIAG_PREFIX7").ok().as_deref() == Some("1") { 7 } else { PREFIX };
+        Self::with_prefix(words, r, pref)
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {
@@ -104,17 +105,28 @@ impl Prepared {
         let scale = r[..prefix].iter().fold(B128::ONE, |a, &x| a * (B128::ONE + x));
         let eq = EqFactors::new(&r[prefix..], scale);
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
-        // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
-        // sums are added up per block afterwards, on the workers.
-        let step = 8 * neon::PASS;
-        let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
-            let mut at = start;
-            neon::partial_evals_sums(words, eq.len(), end, || {
-                let base = at;
-                at += step;
-                (base < end).then_some(base)
-            }, |base, tile| eq.fill(base, tile))
-        });
+        let use_p12 = std::env::var("LABINIUS_DIAG_PASS12").ok().as_deref() == Some("1");
+        let parts = if use_p12 {
+            let step = 8 * neon::PASS12;
+            par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
+                let mut at = start;
+                neon::partial_evals_sums_p12(words, eq.len(), end, || {
+                    let base = at;
+                    at += step;
+                    (base < end).then_some(base)
+                }, |base, tile| eq.fill(base, tile))
+            })
+        } else {
+            let step = 8 * neon::PASS;
+            par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
+                let mut at = start;
+                neon::partial_evals_sums(words, eq.len(), end, || {
+                    let base = at;
+                    at += step;
+                    (base < end).then_some(base)
+                }, |base, tile| eq.fill(base, tile))
+            })
+        };
         let parts = &parts;
         let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
         Some(Self { eq, sets, inverses, ratios, prefix })

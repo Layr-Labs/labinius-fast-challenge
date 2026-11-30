@@ -33,6 +33,7 @@ pub(super) fn pmull() -> bool {
 /// Rows per table group, and groups per pass (eight 4 KiB tables).
 const GROUP: usize = 8;
 pub(super) const PASS: usize = 10;
+pub(super) const PASS12: usize = 12;
 
 /// The eight rows at `p` as byte columns: `out[16 t + b]` collects bit `8 b + t` of rows
 /// `0..8` in bits `0..8`.
@@ -806,10 +807,14 @@ fn align64(p: *mut [uint8x16_t; 4]) -> *mut [uint8x16_t; 4] {
 #[cfg(target_os = "linux")]
 core::arch::global_asm!(include_str!("partials_blocks.S"));
 #[cfg(target_os = "linux")]
+core::arch::global_asm!(include_str!("partials_blocks_p12.S"));
+#[cfg(target_os = "linux")]
 extern "C" {
     /// `partials_blocks.c`: for every block, the L2 prefetch two blocks ahead, the eight byte
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_p12(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
 }
 
@@ -927,6 +932,58 @@ pub(super) fn partial_evals_sums(
     }
 }
 
+/// `partial_evals_sums` with `PASS12 = 12` (48 KiB LUT, pure EOR3 assembly on Linux).
+pub(super) fn partial_evals_sums_p12(
+    words: &[B128], stride: usize, end: usize,
+    mut next: impl FnMut() -> Option<usize>,
+    mut fill: impl FnMut(usize, &mut [B128]),
+) -> Sums {
+    assert_eq!(words.len() % stride, 0);
+    assert!(end <= stride && end % GROUP == 0);
+    let blocks = words.len() / stride;
+    unsafe {
+        let mut sums_buf = vec![[vdupq_n_u8(0); 4]; 32 * blocks + 1];
+        let sums_at = (align64(sums_buf.as_mut_ptr()) as usize - sums_buf.as_ptr() as usize) / 16;
+        let mut tabs_buf = vec![[vdupq_n_u8(0); 4]; 64 * PASS12 + 1];
+        let sums: &mut [[uint8x16_t; 128]] = core::slice::from_raw_parts_mut(align64(sums_buf.as_mut_ptr()) as *mut [uint8x16_t; 128], blocks);
+        let tabs: &mut [[uint8x16_t; 256]] = core::slice::from_raw_parts_mut(align64(tabs_buf.as_mut_ptr()) as *mut [uint8x16_t; 256], PASS12);
+        let mut pats = [[0u8; 128]; PASS12];
+        let mut tile = [B128::ZERO; GROUP * PASS12];
+        while let Some(base) = next() {
+            debug_assert!(base % GROUP == 0 && base < end);
+            let count = ((end - base) / GROUP).min(PASS12);
+            fill(base, &mut tile[..GROUP * count]);
+            for x in 0..count {
+                combinations(tile.as_ptr().add(GROUP * x), &mut tabs[x]);
+            }
+            #[cfg(target_os = "linux")]
+            if count == PASS12 {
+                labinius_partials_blocks_p12(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                continue;
+            }
+            for (q, sum) in sums.iter_mut().enumerate() {
+                let (ahead, at) = if q + 2 < blocks { (q + 2, base) } else { (q + 2 - blocks, base + GROUP * PASS12) };
+                if ahead < blocks && ahead != q && at + GROUP * PASS12 <= end {
+                    prefetch_l2(words.as_ptr().wrapping_add(ahead * stride + at) as *const u8, 16 * GROUP * PASS12);
+                }
+                for x in 0..count {
+                    patterns(words.as_ptr().add(q * stride + base + GROUP * x), &mut pats[x]);
+                }
+                for k in 0..128 {
+                    let mut a = sum[k];
+                    for x in 0..count {
+                        a = veorq_u8(a, tabs[x][pats[x][k] as usize]);
+                    }
+                    sum[k] = a;
+                }
+            }
+        }
+        let _ = sums;
+        Sums { buf: sums_buf, at: sums_at, blocks }
+    }
+}
+
 impl ByteTables {
     #[inline(always)]
     pub(super) fn apply(&self, x: B128) -> F162 {
@@ -1001,8 +1058,180 @@ const MAT_GROUP: usize = 32;
 /// L2 prefetch distance, in 64-byte lines along each row of the group.
 const MAT_AHEAD: usize = 6;
 
+
+/// Zero-spill weight-by-weight Karatsuba step across two pairs (`a` and `b`) and two rows (`w` and `v`):
+/// `ws` stores `[w0, w1, w0^w2, w1^w2, w0^w1]` (indices 0,1,2,3,4).
+/// Accumulator layout matches `dot_lifted2_pre`:
+/// `[w0*p0, w1*p1, (w0^w1)*(p0^p1), (w0^w2)*p0, (w1^w2)*p1]`.
+/// Holding 20 accumulators + 8 input halves + 2 weights + 2 PMULL temps = 32 NEON registers (0 spills).
+#[inline(always)]
+unsafe fn mat_step2_kara_zspill(
+    a: &mut [[uint64x2_t; 5]; 2],
+    b: &mut [[uint64x2_t; 5]; 2],
+    w: &[uint64x2_t; 5],
+    v: &[uint64x2_t; 5],
+    pa: uint64x2x2_t,
+    qa: uint64x2x2_t,
+    pb: uint64x2x2_t,
+    qb: uint64x2x2_t,
+) {
+    // Step 0: w0, v0 against .0
+    let w0 = whole(w[0]);
+    let v0 = whole(v[0]);
+    a[0][0] = veor3q_u64(a[0][0], pmul_lo(w0, pa.0), pmul_lo(v0, qa.0));
+    a[1][0] = veor3q_u64(a[1][0], pmul_hi(w0, pa.0), pmul_hi(v0, qa.0));
+    b[0][0] = veor3q_u64(b[0][0], pmul_lo(w0, pb.0), pmul_lo(v0, qb.0));
+    b[1][0] = veor3q_u64(b[1][0], pmul_hi(w0, pb.0), pmul_hi(v0, qb.0));
+    // Step 1: w1, v1 against .1
+    let w1 = whole(w[1]);
+    let v1 = whole(v[1]);
+    a[0][1] = veor3q_u64(a[0][1], pmul_lo(w1, pa.1), pmul_lo(v1, qa.1));
+    a[1][1] = veor3q_u64(a[1][1], pmul_hi(w1, pa.1), pmul_hi(v1, qa.1));
+    b[0][1] = veor3q_u64(b[0][1], pmul_lo(w1, pb.1), pmul_lo(v1, qb.1));
+    b[1][1] = veor3q_u64(b[1][1], pmul_hi(w1, pb.1), pmul_hi(v1, qb.1));
+    // Step 2: w0^w2, v0^v2 against .0
+    let w02 = whole(w[2]);
+    let v02 = whole(v[2]);
+    a[0][3] = veor3q_u64(a[0][3], pmul_lo(w02, pa.0), pmul_lo(v02, qa.0));
+    a[1][3] = veor3q_u64(a[1][3], pmul_hi(w02, pa.0), pmul_hi(v02, qa.0));
+    b[0][3] = veor3q_u64(b[0][3], pmul_lo(w02, pb.0), pmul_lo(v02, qb.0));
+    b[1][3] = veor3q_u64(b[1][3], pmul_hi(w02, pb.0), pmul_hi(v02, qb.0));
+    // Step 3: w1^w2, v1^v2 against .1
+    let w12 = whole(w[3]);
+    let v12 = whole(v[3]);
+    a[0][4] = veor3q_u64(a[0][4], pmul_lo(w12, pa.1), pmul_lo(v12, qa.1));
+    a[1][4] = veor3q_u64(a[1][4], pmul_hi(w12, pa.1), pmul_hi(v12, qa.1));
+    b[0][4] = veor3q_u64(b[0][4], pmul_lo(w12, pb.1), pmul_lo(v12, qb.1));
+    b[1][4] = veor3q_u64(b[1][4], pmul_hi(w12, pb.1), pmul_hi(v12, qb.1));
+    // Step 4: w0^w1, v0^v1 against (.0 ^ .1) — input halves are dead after XORs!
+    let pa01 = x2(pa.0, pa.1);
+    let qa01 = x2(qa.0, qa.1);
+    let pb01 = x2(pb.0, pb.1);
+    let qb01 = x2(qb.0, qb.1);
+    let w01 = whole(w[4]);
+    let v01 = whole(v[4]);
+    a[0][2] = veor3q_u64(a[0][2], pmul_lo(w01, pa01), pmul_lo(v01, qa01));
+    a[1][2] = veor3q_u64(a[1][2], pmul_hi(w01, pa01), pmul_hi(v01, qa01));
+    b[0][2] = veor3q_u64(b[0][2], pmul_lo(w01, pb01), pmul_lo(v01, qb01));
+    b[1][2] = veor3q_u64(b[1][2], pmul_hi(w01, pb01), pmul_hi(v01, qb01));
+}
+
+#[inline(always)]
+unsafe fn mat_step1_kara(acc: &mut [[uint64x2_t; 5]; 2], w: &[uint64x2_t; 5], p: uint64x2x2_t) {
+    let p01 = x2(p.0, p.1);
+    let ks = [p.0, p.1, p01, p.0, p.1];
+    let ws = [w[0], w[1], w[4], w[2], w[3]];
+    for k in 0..5 {
+        acc[0][k] = x2(acc[0][k], pmul_lo(ws[k], ks[k]));
+        acc[1][k] = x2(acc[1][k], pmul_hi(ws[k], ks[k]));
+    }
+}
+
+#[target_feature(enable = "aes,sha3")]
+#[inline(never)]
+pub(super) unsafe fn materialize_prefix_kara(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    let stride = words.len() / weights.len();
+    let [o0, o1, o2] = out;
+    let len = o0.len();
+    assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
+    let wk: Vec<[uint64x2_t; 5]> = weights.iter().map(|w| {
+        let [w0, w1, w2] = w.0;
+        [
+            vdupq_n_u64(w0),
+            vdupq_n_u64(w1),
+            vdupq_n_u64(w0 ^ w2),
+            vdupq_n_u64(w1 ^ w2),
+            vdupq_n_u64(w0 ^ w1),
+        ]
+    }).collect();
+    const PAIRS: usize = 74;
+    let z = vdupq_n_u64(0);
+    let mut scratch = vec![[[z; 5]; 2]; PAIRS];
+    for first in (0..len).step_by(2 * PAIRS) {
+        let pairs = ((len - first) / 2).min(PAIRS);
+        for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
+            for g in 0..ws.len() {
+                let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
+                prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
+            }
+            let mut i = 0;
+            while i + 2 <= pairs {
+                let mut a = if group == 0 { [[z; 5]; 2] } else { scratch[i] };
+                let mut b = if group == 0 { [[z; 5]; 2] } else { scratch[i + 1] };
+                let base = words.as_ptr().add(MAT_GROUP * group * stride + start + first + 2 * i) as *const u64;
+                macro_rules! two_rows_k {
+                    ($g:expr, $pf:expr) => {{
+                        let g = $g;
+                        let row = base.add(2 * g * stride);
+                        let next = row.add(2 * stride);
+                        if $pf {
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                        }
+                        mat_step2_kara_zspill(
+                            &mut a, &mut b, &ws[g], &ws[g + 1],
+                            vld2q_u64(row), vld2q_u64(next),
+                            vld2q_u64(row.add(4)), vld2q_u64(next.add(4)),
+                        );
+                    }};
+                }
+                if ws.len() == MAT_GROUP {
+                    if i + 2 * MAT_AHEAD + 2 <= pairs {
+                        for g in (0..MAT_GROUP).step_by(2) { two_rows_k!(g, true); }
+                    } else {
+                        for g in (0..MAT_GROUP).step_by(2) { two_rows_k!(g, false); }
+                    }
+                } else {
+                    let even = ws.len() & !1;
+                    let do_pf = i + 2 * MAT_AHEAD + 2 <= pairs;
+                    if do_pf {
+                        for g in (0..even).step_by(2) { two_rows_k!(g, true); }
+                    } else {
+                        for g in (0..even).step_by(2) { two_rows_k!(g, false); }
+                    }
+                    if even < ws.len() {
+                        let row = base.add(2 * even * stride);
+                        mat_step1_kara(&mut a, &ws[even], vld2q_u64(row));
+                        mat_step1_kara(&mut b, &ws[even], vld2q_u64(row.add(4)));
+                    }
+                }
+                scratch[i] = a;
+                scratch[i + 1] = b;
+                i += 2;
+            }
+            if i < pairs {
+                let mut acc = if group == 0 { [[z; 5]; 2] } else { scratch[i] };
+                for (g, w) in ws.iter().enumerate() {
+                    let q = MAT_GROUP * group + g;
+                    mat_step1_kara(&mut acc, w, vld2q_u64(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
+                }
+                scratch[i] = acc;
+            }
+        }
+        let finish = |a: [uint64x2_t; 5]| {
+            reduce(assemble([to_u128(a[0]), to_u128(a[1]), 0, to_u128(a[2]), to_u128(a[3]), to_u128(a[4])]))
+        };
+        for (i, acc) in scratch[..pairs].iter().enumerate() {
+            let a = finish(acc[0]);
+            let b = finish(acc[1]);
+            let j = first + 2 * i;
+            for (dst, k) in [(&mut *o0, 0), (&mut *o1, 1), (&mut *o2, 2)] {
+                dst[j] = a.0[k]; dst[j + 1] = b.0[k];
+            }
+        }
+    }
+}
+
+fn diag_mat_kara() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LABINIUS_DIAG_MKARA").ok().as_deref() == Some("1"))
+}
+
 #[target_feature(enable = "aes,sha3")]
 pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    if diag_mat_kara() {
+        return materialize_prefix_kara(words, weights, start, out);
+    }
     let stride = words.len() / weights.len();
     let [o0, o1, o2] = out;
     let len = o0.len();
@@ -1299,6 +1528,65 @@ mod tests {
         }
     }
 
+
+
+    #[test]
+    fn materialize_prefix_kara_matches_schoolbook() {
+        let mut st = 0x1234_5678_9abc_def0u128;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for &(rows, stride, start, len) in &[(64usize, 200usize, 0usize, 180usize), (33, 160, 12, 148), (128, 300, 4, 296)] {
+            let words: Vec<B128> = (0..rows * stride).map(|_| B128(next())).collect();
+            let weights: Vec<F162> = (0..rows).map(|_| F162([next() as u64, next() as u64, next() as u64 & ((1 << 34) - 1)])).collect();
+            let (mut a0, mut a1, mut a2) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+            let (mut b0, mut b1, mut b2) = (vec![0u64; len], vec![0u64; len], vec![0u64; len]);
+            unsafe {
+                materialize_prefix(&words, &weights, start, [&mut a0, &mut a1, &mut a2]);
+                materialize_prefix_kara(&words, &weights, start, [&mut b0, &mut b1, &mut b2]);
+            }
+            assert_eq!(a0, b0);
+            assert_eq!(a1, b1);
+            assert_eq!(a2, b2);
+        }
+    }
+
+    #[test]
+    fn partial_evals_sums_p12_matches_p10() {
+        let mut st = 0xfedc_ba98_7654_3210u128;
+        let mut next = || {
+            st ^= st << 13;
+            st ^= st >> 7;
+            st ^= st << 17;
+            st
+        };
+        for &(blocks, stride) in &[(4usize, 256usize), (7, 512), (16, 1024)] {
+            let words: Vec<B128> = (0..blocks * stride).map(|_| B128(next())).collect();
+            let eq: Vec<B128> = (0..stride).map(|_| B128(next())).collect();
+            let mut at10 = 0usize;
+            let s10 = partial_evals_sums(&words, stride, stride, || {
+                let b = at10;
+                at10 += GROUP * PASS;
+                (b < stride).then_some(b)
+            }, |base, tile| tile.copy_from_slice(&eq[base..base + tile.len()]));
+            let mut at12 = 0usize;
+            let s12 = partial_evals_sums_p12(&words, stride, stride, || {
+                let b = at12;
+                at12 += GROUP * PASS12;
+                (b < stride).then_some(b)
+            }, |base, tile| tile.copy_from_slice(&eq[base..base + tile.len()]));
+            for g in 0..blocks {
+                assert_eq!(
+                    reduce_sums(core::slice::from_ref(&s10), g),
+                    reduce_sums(core::slice::from_ref(&s12), g),
+                    "p12 mismatch blocks={blocks} stride={stride} g={g}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn lifted_eq_from_point_par_matches_eq_table() {

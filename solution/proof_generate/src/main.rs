@@ -600,6 +600,25 @@ fn point(t: &mut Transcript) -> (Vec<B128>, Vec<B128>) {
         t.sample_b128(b"r-hi", LOG_PACKED),
     )
 }
+/// Evaluate the 128 partials by binding the most-significant index bit first.
+fn packed_claim(partials: &[B128], lo: &[B128]) -> B128 {
+    let partials: &[B128; cf::PACK] = partials.try_into().expect("128 bit partials");
+    let coords: &[B128; cf::LOG_PACK] = lo.try_into().expect("seven low coordinates");
+    let (left, right) = partials.split_at(cf::PACK / 2);
+    let mut layer: [B128; cf::PACK / 2] =
+        std::array::from_fn(|i| left[i] + coords[0] * (left[i] + right[i]));
+    let mut active = layer.as_mut_slice();
+    for &r in &coords[1..] {
+        let (left, right) = active.split_at_mut(active.len() / 2);
+        for (a, &b) in left.iter_mut().zip(right.iter()) {
+            *a = *a + r * (*a + b);
+        }
+        active = left;
+    }
+    active[0]
+}
+
+#[cfg(test)]
 fn claim(partials: &[B128], lo: &[B128]) -> B128 {
     partials
         .iter()
@@ -1723,17 +1742,12 @@ impl Output {
         // transcript's window, the one chunk ends during the partials' dynamic rows, which
         // absorb a runner's absence (~0.3 ms). Then the switch's pages and the key image's
         // release.
+        // Only populate `first` (the switch's 6 MiB planes) before `partials`; the 10.6 MiB
+        // proof-file tail is populated during `row_evaluate_words` (inside `pre_fold`) so all 8
+        // workers stay dedicated to compute-bound `partials`.
+        let _ = (chunks, worker_state);
         let rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(nr));
-        let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
-            if i == 0 {
-                worker_state.chunk(0);
-                let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
-                for k in first_k..=chunks {
-                    worker_state.chunk(k);
-                }
-                return;
-            }
-            let j = i - 1;
+        let job = labinius::par::pool().idle(nf + nr, move |j| {
             if let Some(&(addr, len)) = first.get(j) {
                 #[cfg(target_os = "linux")]
                 unsafe {
@@ -2061,9 +2075,13 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     }
     let recombine_time = clock.elapsed();
-    // Huge pages: a few page-table entries to drop. (A thread of its own to free it, as the
-    // baseline did, is a ninth runnable thread beside eight busy ones.)
-    drop(rows);
+    // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
+    // keep normal drop in unit tests where output is None.
+    if output.is_some() {
+        std::mem::forget(rows);
+    } else {
+        drop(rows);
+    }
     if let Some(output) = output {
         // The pages of the switch's binding pass first: they are written ~10 ms from here,
         // and faulting them in there stalls the pass's runners.
@@ -2072,10 +2090,11 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
             let (addr, _) = p.region();
             (0..bound).step_by(POPULATE_CHUNK).map(move |o| (addr + o, POPULATE_CHUNK.min(bound - o)))
         });
-        let at = image.as_ptr() as usize;
-        let (lo, hi) = ((at + 4095) & !4095, (at + image.len()) & !4095);
-        let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
-        output.populate(first.collect(), release.collect(), workers);
+        // Defer releasing the 37 MiB embedded key image (`MADV_DONTNEED`) to `DEFERRED_RELEASE`
+        // inside `encode_into` rather than firing 19 mid-run 8-CPU TLB shootdowns during
+        // `partials`, `switch`, and `row_evaluate_words`.
+        let _ = image;
+        output.populate(first.collect(), Vec::new(), workers);
     }
     let mut t = transcript(seed, modulus, commitment.bytes());
     let (lo, hi) = point(&mut t);
@@ -2094,7 +2113,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
             ws.partial_evals(0, values, &hi)
         }
     };
-    let value = claim(&partials, &lo);
+    let value = packed_claim(&partials, &lo);
     t.absorb_b128(&[value]);
     t.absorb_b128(&partials);
     let partials_time = clock.elapsed();
@@ -2104,7 +2123,13 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         cf::LeanSwitch::with_sets_factored(values, eq, &hi, &batch, workers, planes, sets.into())
     });
     let (rounds, coords, opened) = match lean {
-        Some(mut sw) => switch_rounds(&mut sw, &mut t),
+        Some(mut sw) => {
+            let res = switch_rounds(&mut sw, &mut t);
+            if output.is_some() {
+                std::mem::forget(sw);
+            }
+            res
+        }
         None => {
             // The baseline's prover, whose workspace holds its own full expansion.
             let mut ws = cf::Workspace::new(LOG_PACKED, 1);
@@ -2115,9 +2140,18 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     };
     let switch_time = clock.elapsed();
+    let tail_state = output.map(|o| o.state.clone());
     let pre_fold = labinius::par::pool().idle(1, move |_| {
         labinius::challenge::warm();
         labinius::fold::prewarm(COLUMNS, workers);
+        if let Some(st) = &tail_state {
+            st.chunk(0);
+            let chunks = st.layout.len().div_ceil(POPULATE_CHUNK);
+            let first_k = (st.layout.commitment_at() + st.layout.commitment_bytes) / POPULATE_CHUNK + 1;
+            for k in first_k..=chunks {
+                st.chunk(k);
+            }
+        }
     });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
@@ -2273,6 +2307,17 @@ mod tests {
     use super::*;
     use labinius::eval::eq_table;
     use labinius::ring::Representation;
+
+    #[test]
+    fn packed_claim_preserves_index_bit_order() {
+        let values: [B128; cf::PACK] = std::array::from_fn(|i| B128(1u128 << i));
+        for (index, &expected) in values.iter().enumerate() {
+            let coords: [B128; cf::LOG_PACK] = std::array::from_fn(|i| {
+                B128(((index >> (cf::LOG_PACK - 1 - i)) & 1) as u128)
+            });
+            assert_eq!(packed_claim(&values, &coords), expected);
+        }
+    }
 
     fn checked_f162(x: [u64; 3]) -> F162 {
         assert_eq!(x[2] >> 34, 0, "noncanonical F162 element");

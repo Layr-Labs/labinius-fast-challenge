@@ -570,6 +570,109 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
     unsafe fn rows_inline(&self, blk: usize, w0: *const i16, r0: usize, r1: usize) {
         let fold_m = if RED { _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i) } else { _mm512_setzero_si512() };
         let fold_x = if RED { _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i) } else { _mm512_setzero_si512() };
+        if LOCK == 8 {
+            let cnt = r1.saturating_sub(r0);
+            if cnt == 0 {
+                return;
+            }
+            let j0 = 27 * blk + r0;
+            let a = self.acc.add(j0 * STREAMS * 16);
+            let k = self.k.add(j0 * STREAMS * LOCK);
+            let k2 = k.add(N * STREAMS * LOCK);
+            let wl = w0.add(32 * r0 + 4 * 27 * 32);
+            let wh = w0.add(32 * r0 + 12 * 27 * 32);
+            macro_rules! call2 {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            macro_rules! call2_red {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        in("zmm27") fold_m,
+                        in("zmm28") fold_x,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            macro_rules! call2_first {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        b = inout(reg) self.b.add(j0 * DIGITS) => _,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            macro_rules! call2_red_first {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        b = inout(reg) self.b.add(j0 * DIGITS) => _,
+                        in("zmm27") fold_m,
+                        in("zmm28") fold_x,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            if RED && FIRST { call2_red_first!(reduce_first); }
+            else if FIRST { call2_first!(plain_first); }
+            else if RED { call2_red!(reduce); }
+            else { call2!(plain); }
+            return;
+        }
         for i in r0..r1 {
             let j = 27 * blk + i;
             let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
@@ -578,46 +681,13 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
 
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
+                    core::arch::asm!(concat!($m!($mode), "/* {f} */"), a = in(reg) a, k = in(reg) k, f = in(reg) FOLD.0.as_ptr(),
                         $($xn = inout(zmm_reg) x[$xi] => _,)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
             }
-            macro_rules! call_red {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
-                        in("zmm27") fold_m, in("zmm28") fold_x,
-                        $($xn = inout(zmm_reg) x[$xi] => _,)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            macro_rules! call_first {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
-                        b = in(reg) self.b.add(j * DIGITS),
-                        $($xn = inout(zmm_reg) x[$xi] => _,)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            macro_rules! call_red_first {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
-                        b = in(reg) self.b.add(j * DIGITS),
-                        in("zmm27") fold_m, in("zmm28") fold_x,
-                        $($xn = inout(zmm_reg) x[$xi] => _,)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            if LOCK == 8 {
-                if RED && FIRST { call_red_first!(sms_wide16, reduce_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if FIRST { call_first!(sms_wide16, plain_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if RED { call_red!(sms_wide16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else { call!(sms_wide16, plain, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-            } else if LOCK == 16 {
+            if LOCK == 16 {
                 call!(sms_slot16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK,
                     x8 = 8 % LOCK, x9 = 9 % LOCK, x10 = 10 % LOCK, x11 = 11 % LOCK, x12 = 12 % LOCK, x13 = 13 % LOCK, x14 = 14 % LOCK, x15 = 15 % LOCK)
             } else {

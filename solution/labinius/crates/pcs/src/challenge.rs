@@ -279,7 +279,28 @@ impl Transcript {
     }
 
     pub fn absorb_f162(&mut self, xs: &[F162]) {
-        self.state.update(&(xs.len() as u64).to_le_bytes());
+        self.absorb_u64(xs.len() as u64);
+        self.update_f162_limbs(xs);
+    }
+
+    /// Row evaluations frame the same limbs with a byte count.
+    pub(crate) fn absorb_f162_bytes(&mut self, xs: &[F162]) {
+        self.absorb_u64(xs.len() as u64 * 24);
+        self.update_f162_limbs(xs);
+    }
+
+    fn update_f162_limbs(&mut self, xs: &[F162]) {
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(core::mem::size_of::<F162>() == 24) };
+            // F162 is repr(C) with one [u64; 3] field, so every byte belongs to
+            // an initialized limb. The shared byte view lasts only for this update.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs))
+            };
+            self.state.update(bytes);
+        }
+        #[cfg(target_endian = "big")]
         for x in xs {
             for limb in x.0 {
                 self.state.update(&limb.to_le_bytes());
@@ -804,6 +825,28 @@ pub fn sample_short_challenges_parallel(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn row_absorb_and_element_count_have_distinct_framing() {
+        let xs = [F162([1, 0, u64::MAX]), F162([0, 1 << 63, 7])];
+        let bytes: Vec<u8> = xs.iter().flat_map(|x| x.0).flat_map(u64::to_le_bytes).collect();
+        for byte_count in [false, true] {
+            let mut expected = Transcript::new(b"framing");
+            let mut actual = expected.clone();
+            if byte_count {
+                expected.absorb_bytes(&bytes);
+                actual.absorb_f162_bytes(&xs);
+            } else {
+                expected.absorb_u64(xs.len() as u64);
+                expected.state.update(&bytes);
+                actual.absorb_f162(&xs);
+            }
+            let (mut a, mut b) = ([0; 64], [0; 64]);
+            expected.fill(b"next", &mut a);
+            actual.fill(b"next", &mut b);
+            assert_eq!(a, b);
+        }
+    }
 
     /// The tree-parallel absorb leaves the transcript a sequential absorb leaves: every later
     /// absorb and sample agrees, across prefix lengths, input lengths at and around chunk and

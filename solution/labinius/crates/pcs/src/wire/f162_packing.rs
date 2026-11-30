@@ -1,27 +1,42 @@
 //! Little-endian 162-bit field elements with no gaps between adjacent elements.
 
-pub(super) fn pack(values: impl ExactSizeIterator<Item = [u64; 3]>) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity((values.len() * 162).div_ceil(8));
-    let mut offset = 0;
-    let mut carry = 0u8;
-    for [low, mid, high] in values {
-        // Each element contributes 20 full bytes plus two bits. The previous
-        // element's 0, 2, 4 or 6 leftover bits occupy the bottom of the first byte.
-        let low128 = (u128::from(mid) << 64) | u128::from(low);
-        let upper = (u128::from(high & ((1 << 34) - 1)) << 64) | u128::from(mid);
-        let tail = (upper >> (64u32 - offset)) as u64;
-        bytes.extend_from_slice(&((low128 << offset) | u128::from(carry)).to_le_bytes());
-        bytes.extend_from_slice(&(tail as u32).to_le_bytes());
-        carry = (tail >> 32) as u8;
-        offset += 2;
-        if offset == 8 {
-            bytes.push(carry);
-            offset = 0;
-            carry = 0;
-        }
+/// Four 162-bit values fill ten 64-bit words and one byte. Their first bits
+/// land at positions 0, 34, 4 and 38 within the respective output words.
+#[inline]
+fn quartet(values: [[u64; 3]; 4]) -> [u8; 81] {
+    const HIGH_MASK: u64 = (1 << 34) - 1;
+    let [a, b, c, d] = values;
+    let words = [
+        a[0],
+        a[1],
+        (a[2] & HIGH_MASK) | (b[0] << 34),
+        (b[0] >> 30) | (b[1] << 34),
+        (b[1] >> 30) | (b[2] << 34),
+        ((b[2] & HIGH_MASK) >> 30) | (c[0] << 4),
+        (c[0] >> 60) | (c[1] << 4),
+        (c[1] >> 60) | ((c[2] & HIGH_MASK) << 4) | (d[0] << 38),
+        (d[0] >> 26) | (d[1] << 38),
+        (d[1] >> 26) | (d[2] << 38),
+    ];
+    let mut bytes = [0; 81];
+    for (slot, word) in bytes.chunks_exact_mut(8).zip(words) {
+        slot.copy_from_slice(&word.to_le_bytes());
     }
-    if offset != 0 {
-        bytes.push(carry);
+    bytes[80] = (d[2] >> 26) as u8;
+    bytes
+}
+
+pub(super) fn pack(mut values: impl ExactSizeIterator<Item = [u64; 3]>) -> Vec<u8> {
+    let count = values.len();
+    let mut bytes = Vec::with_capacity((count * 162).div_ceil(8));
+    for _ in 0..count / 4 {
+        let group = core::array::from_fn(|_| values.next().expect("four complete elements"));
+        bytes.extend_from_slice(&quartet(group));
+    }
+    let tail = count % 4;
+    if tail != 0 {
+        let group = core::array::from_fn(|_| values.next().unwrap_or_default());
+        bytes.extend_from_slice(&quartet(group)[..(tail * 162).div_ceil(8)]);
     }
     bytes
 }

@@ -108,6 +108,14 @@ impl Mul for F162 {
                 p[i + j + 1] ^= (t >> 64) as u64;
             }
         }
+        Self::reduce_product(p)
+    }
+}
+
+impl F162 {
+    /// Reduce a polynomial of degree at most 322 modulo x^162 + x^81 + 1.
+    #[inline]
+    pub(super) fn reduce_product(p: [u64; 6]) -> Self {
         let h00 = (p[2] >> 34) | (p[3] << 30);
         let h01 = (p[3] >> 34) & ((1 << 17) - 1);
         let h10 = (p[3] >> 51) | (p[4] << 13);

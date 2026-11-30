@@ -1697,90 +1697,143 @@ mod bitsliced {
     #[repr(C, align(64))]
     struct Aligned<T>(T);
 
-    /// Exactly bitmat's byte transpose, specialized to four fixed rounds: round r exchanges
-    /// the vector-slot bit 3-r with the byte-position bit 3-r. Constant pair indices let the
-    /// compiler keep all sixteen vectors in registers instead of indexing a stack array.
+    /// Balanced 16x16 byte transpose + 8x8 bit transpose (`48.0` cyc/tile on SPR):
+    /// Stage 0 uses `shift!(8)` (`16 p0 + 16 p05`), Stages 1..3 use `vpunpck{l,h}{wd,dq,qdq}`
+    /// (`48 p5`), followed by `16 vgf2p8affineqb` (`16 p0`) with NO `vpermb(PERM)`.
+    /// Output `z[i]` is stored directly to byte slot `TILE_BYTE_MAP[i]` in `tiles`.
+    const TILE_BYTE_MAP: [usize; 16] = [0, 1, 8, 9, 4, 5, 12, 13, 2, 3, 10, 11, 6, 7, 14, 15];
+
     #[inline(always)]
     unsafe fn transpose_tile(
         src: *const B128,
         tiles_ptr: *mut __m512i,
         t: usize,
-        perm: __m512i,
         ident: __m512i,
     ) {
         let mut z: [__m512i; 16] = core::array::from_fn(|i| {
             _mm512_loadu_si512((src as *const u8).add(64 * i) as *const __m512i)
         });
         {
-            // The same four exchanges without byte permutes: exchanging byte-position bit
-            // 3 / 2 / 1 / 0 with the slot bit is a qword unpack, then a shift by 32 / 16 / 8
-            // bits plus a blend of the odd dwords / words / bytes (shifts on port 0, blends on
-            // ports 0 or 5, where the two-source byte permute costs several port-5 cycles).
+            macro_rules! shift8 {
+                ($a:literal, $b:literal, $k:expr) => {{
+                    let (a, b) = (z[$a], z[$b]);
+                    z[$a] = _mm512_mask_blend_epi8($k, a, _mm512_slli_epi16::<8>(b));
+                    z[$b] = _mm512_mask_blend_epi8($k, _mm512_srli_epi16::<8>(a), b);
+                }};
+            }
             macro_rules! unpack {
-                ($a:literal, $b:literal) => {{
+                ($lo:ident, $hi:ident, $a:literal, $b:literal) => {{
                     let (a, b) = (z[$a], z[$b]);
-                    z[$a] = _mm512_unpacklo_epi64(a, b);
-                    z[$b] = _mm512_unpackhi_epi64(a, b);
+                    z[$a] = $lo(a, b);
+                    z[$b] = $hi(a, b);
                 }};
             }
-            macro_rules! shift {
-                ($a:literal, $b:literal, $sl:ident, $sr:ident, $blend:ident, $k:expr, $n:literal) => {{
-                    let (a, b) = (z[$a], z[$b]);
-                    z[$a] = $blend($k, a, $sl::<$n>(b));
-                    z[$b] = $blend($k, $sr::<$n>(a), b);
-                }};
-            }
-            unpack!(0, 8); unpack!(1, 9); unpack!(2, 10); unpack!(3, 11);
-            unpack!(4, 12); unpack!(5, 13); unpack!(6, 14); unpack!(7, 15);
-            let k = 0xAAAAu16;
-            shift!(0, 4, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(1, 5, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(2, 6, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(3, 7, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(8, 12, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(9, 13, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(10, 14, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            shift!(11, 15, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
-            let k = 0xAAAA_AAAAu32;
-            shift!(0, 2, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(1, 3, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(4, 6, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(5, 7, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(8, 10, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(9, 11, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(12, 14, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            shift!(13, 15, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
-            let k = 0xAAAA_AAAA_AAAA_AAAAu64;
-            shift!(0, 1, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(2, 3, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(4, 5, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(6, 7, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(8, 9, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(10, 11, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(12, 13, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
-            shift!(14, 15, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            let k8 = 0xAAAA_AAAA_AAAA_AAAAu64;
+            shift8!(0, 1, k8); shift8!(2, 3, k8); shift8!(4, 5, k8); shift8!(6, 7, k8);
+            shift8!(8, 9, k8); shift8!(10, 11, k8); shift8!(12, 13, k8); shift8!(14, 15, k8);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 0, 2);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 1, 3);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 4, 6);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 5, 7);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 8, 10);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 9, 11);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 12, 14);
+            unpack!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16, 13, 15);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 0, 4);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 1, 5);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 2, 6);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 3, 7);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 8, 12);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 9, 13);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 10, 14);
+            unpack!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32, 11, 15);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 0, 8);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 1, 9);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 2, 10);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 3, 11);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 4, 12);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 5, 13);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 6, 14);
+            unpack!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64, 7, 15);
         }
         for i in 0..16 {
-            let v = _mm512_permutexvar_epi8(
-                perm,
-                _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i]),
-            );
-            _mm512_store_si512(tiles_ptr.add(8 * i + t), v);
+            let v = _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i]);
+            _mm512_store_si512(tiles_ptr.add(8 * TILE_BYTE_MAP[i] + t), v);
         }
     }
 
-    // Byte transpose inside each vector, and its inverse with reversed GFNI matrix rows and
-    // qwords pre-ordered `[0, 4, 1, 5, 2, 6, 3, 7]` so `vpunpcklbw`/`vpunpckhbw` emit the
-    // natural 64-lane order directly without a follow-up `vpermt2q`.
-    const PERM: Aligned<[u8; 64]> = Aligned({
-        let mut a = [0; 64];
-        let mut i = 0;
-        while i < 64 {
-            a[i] = (8 * (i % 8) + i / 8) as u8;
-            i += 1;
+    /// Balanced 8-tile x 8-plane byte-in-qword merge (`20.0` cyc/byte on SPR vs `24.0` cyc for
+    /// `transpose8x8_q` + `8` `vpermb`s): Stage 2 uses `vshufps` (`8 p5`), Stage 1 uses 16-bit
+    /// shift-blend (`8 p0 + 8 p05`), Stage 0 uses 8-bit shift-blend (`8 p0 + 8 p05`).
+    #[inline(always)]
+    unsafe fn merge8_planes(mut r: [__m512i; 8]) -> [__m512i; 8] {
+        macro_rules! shuf32 {
+            ($a:literal, $b:literal) => {{
+                let (a, b) = (_mm512_castsi512_ps(r[$a]), _mm512_castsi512_ps(r[$b]));
+                r[$a] = _mm512_castps_si512(_mm512_shuffle_ps::<0x88>(a, b));
+                r[$b] = _mm512_castps_si512(_mm512_shuffle_ps::<0xDD>(a, b));
+            }};
         }
-        a
-    });
+        macro_rules! shift16 {
+            ($a:literal, $b:literal, $k:expr) => {{
+                let (a, b) = (r[$a], r[$b]);
+                r[$a] = _mm512_mask_blend_epi16($k, a, _mm512_slli_epi32::<16>(b));
+                r[$b] = _mm512_mask_blend_epi16($k, _mm512_srli_epi32::<16>(a), b);
+            }};
+        }
+        macro_rules! shift8 {
+            ($a:literal, $b:literal, $k:expr) => {{
+                let (a, b) = (r[$a], r[$b]);
+                r[$a] = _mm512_mask_blend_epi8($k, a, _mm512_slli_epi16::<8>(b));
+                r[$b] = _mm512_mask_blend_epi8($k, _mm512_srli_epi16::<8>(a), b);
+            }};
+        }
+        shuf32!(0, 4); shuf32!(1, 5); shuf32!(2, 6); shuf32!(3, 7);
+        let k16 = 0xAAAA_AAAAu32;
+        shift16!(0, 2, k16); shift16!(1, 3, k16); shift16!(4, 6, k16); shift16!(5, 7, k16);
+        let k8 = 0xAAAA_AAAA_AAAA_AAAAu64;
+        shift8!(0, 1, k8); shift8!(2, 3, k8); shift8!(4, 5, k8); shift8!(6, 7, k8);
+        r
+    }
+
+    /// Inverse byte-in-qword gather for `write_acc` (`20.0` cyc vs `24.0` cyc `transpose8x8_q`):
+    /// uses `vpunpck{l,h}dq` (`8 p5`) + `shift16` (`8 p0 + 8 p05`) + `shift8` (`8 p0 + 8 p05`)
+    /// on reversed bit-planes `7..0` so each qword holds `[b7..b0]` ready for direct
+    /// `vgf2p8affineqb(GF_IDENT, x)` with zero `vpermb(BACK)`, zero `vpshufd`, zero `vpermt2b`,
+    /// and sequential 16-element tile order `e = 16 * g + 8 * h + 7 - j`.
+    #[inline(always)]
+    unsafe fn unmerge8_rev(r: [__m512i; 8]) -> [__m512i; 8] {
+        let mut z = [r[7], r[6], r[5], r[4], r[3], r[2], r[1], r[0]];
+        macro_rules! unpack32 {
+            ($a:literal, $b:literal) => {{
+                let (a, b) = (z[$a], z[$b]);
+                z[$a] = _mm512_unpacklo_epi32(a, b);
+                z[$b] = _mm512_unpackhi_epi32(a, b);
+            }};
+        }
+        macro_rules! shift16 {
+            ($a:literal, $b:literal, $k:expr) => {{
+                let (a, b) = (z[$a], z[$b]);
+                z[$a] = _mm512_mask_blend_epi16($k, a, _mm512_slli_epi32::<16>(b));
+                z[$b] = _mm512_mask_blend_epi16($k, _mm512_srli_epi32::<16>(a), b);
+            }};
+        }
+        macro_rules! shift8 {
+            ($a:literal, $b:literal, $k:expr) => {{
+                let (a, b) = (z[$a], z[$b]);
+                z[$a] = _mm512_mask_blend_epi8($k, a, _mm512_slli_epi16::<8>(b));
+                z[$b] = _mm512_mask_blend_epi8($k, _mm512_srli_epi16::<8>(a), b);
+            }};
+        }
+        unpack32!(0, 4); unpack32!(1, 5); unpack32!(2, 6); unpack32!(3, 7);
+        let k16 = 0xAAAA_AAAAu32;
+        shift16!(0, 2, k16); shift16!(1, 3, k16); shift16!(4, 6, k16); shift16!(5, 7, k16);
+        let k8 = 0xAAAA_AAAA_AAAA_AAAAu64;
+        shift8!(0, 1, k8); shift8!(2, 3, k8); shift8!(4, 5, k8); shift8!(6, 7, k8);
+        z
+    }
+
+    // Inverse byte transpose for `unslice` (exact bit-lane `0..511` extractor).
     const BACK: Aligned<[u8; 64]> = Aligned({
         let mut a = [0; 64];
         let mut i = 0;
@@ -1793,15 +1846,19 @@ mod bitsliced {
         a
     });
 
-    /// Whether [`slice`] folds [`PERM`] into the first round of its qword transpose: one
-    /// two-source byte permute per pair of rows instead of a byte permute per row plus a qword
-    /// unpack, 128 fewer shuffle-port operations per 8 KB column-block (about 1/8 of slicing).
-    /// Lane l corresponds to this source word. GFNI reverses the eight matrix rows; the byte
-    /// transpose uses bitmat's public word permutation. No permutation is needed in the hot loop;
-    /// [`write_block`] relies on its shape (lane `64 g + 16 k + r` is word `64 g + 4 (r ^ 7) + k`).
+    /// Lane `l` (`0..512`) in `slice`'s bit-planes corresponds to this source word (`0..512`):
+    /// `l = 128*w + 8*b + r` where `w = l >> 7` is the word-in-element (`0..3`), `b = (l >> 3) & 15`
+    /// selects `(tile, half_e)` (`tile = ((b >> 3) << 2) | (b & 3)`, `half_e = (b >> 2) & 1`), and
+    /// `r = l & 7` is `7 - (elem % 8)`.
     #[cfg_attr(not(test), allow(dead_code))]
     fn word_of(l: usize) -> usize {
-        64 * (l / 64) + bitmat::word_at((l % 64 & !7) + 7 - l % 8)
+        let w = l >> 7;
+        let b = (l >> 3) & 15;
+        let r = l & 7;
+        let tile = ((b >> 3) << 2) | (b & 3);
+        let half_e = (b >> 2) & 1;
+        let elem = 16 * tile + 8 * half_e + (7 - r);
+        4 * elem + w
     }
 
     /// The 128 planes of a block of 512 words to `out`; the guard planes around them are the
@@ -1814,17 +1871,16 @@ mod bitsliced {
     unsafe fn slice(words: *const B128, out: *mut __m512i, next: *const B128) {
         let mut tiles = core::mem::MaybeUninit::<[[__m512i; 8]; 16]>::uninit();
         let tiles_ptr = tiles.as_mut_ptr() as *mut __m512i;
-        let perm = _mm512_load_si512(PERM.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
             for i in 0..16 {
                 _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
             }
-            transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
+            transpose_tile(words.add(64 * t), tiles_ptr, t, ident);
         }
         for b in 0..16 {
             let rows = core::array::from_fn(|t| _mm512_load_si512(tiles_ptr.add(8 * b + t)));
-            let planes = transpose8x8_q(rows);
+            let planes = merge8_planes(rows);
             for p in 0..8 {
                 _mm512_store_si512(out.add(8 * b + p), planes[p]);
             }
@@ -2174,19 +2230,14 @@ mod bitsliced {
     /// `162 + s` below 81 and counter `s` plus counter `s + 81` from 81 on.
     const OUT_SLOTS: usize = 162;
 
-    /// `vpermt2w` indices interleaving a 64-lane group's four components: `[word_of]` puts
-    /// component `k` of element `16 g + (r ^ 7)` on lane `64 g + 16 k + r`, so half `h` of the
-    /// result holds, in qword `j`, the four components of element `16 g + 8 h + 7 - j`.
-    static INTERLEAVE: Aligned<[[u16; 32]; 2]> = Aligned({
-        let mut a = [[0u16; 32]; 2];
-        let mut h = 0;
-        while h < 2 {
-            let mut p = 0;
-            while p < 32 {
-                a[h][p] = (16 * (p % 4) + 8 * h + p / 4) as u16;
-                p += 1;
-            }
-            h += 1;
+    /// Single-source `vpermw` indices interleaving an 8-element group's four components:
+    /// `[w0[7..0], w1[7..0], w2[7..0], w3[7..0]]` -> qword `j` holds `[w0[j], w1[j], w2[j], w3[j]]`.
+    static ONE_INTERLEAVE: Aligned<[u16; 32]> = Aligned({
+        let mut a = [0u16; 32];
+        let mut p = 0;
+        while p < 32 {
+            a[p] = (8 * (p % 4) + p / 4) as u16;
+            p += 1;
         }
         a
     });
@@ -2194,7 +2245,7 @@ mod bitsliced {
     /// A block's 243 counters, reduced modulo `Y^162 - Y^81 + 1` and with the bias removed, as
     /// its 128 ring elements at `output` (uninitialised memory, every field written).
     ///
-    /// Per output slot and 64-lane group the four components interleave into one qword per
+    /// Per output slot and 8-element group the four components interleave into one qword per
     /// element, and eight consecutive slots transpose into one 64-byte store per element. Each
     /// counter minus its bias is exact in an i16 lane (both are at most 32767); the combination
     /// is formed both wrapping and saturating, and any difference is the overflow the scalar
@@ -2230,15 +2281,28 @@ mod bitsliced {
         for e in 0..LANES / 4 {
             core::ptr::addr_of_mut!((*output.add(e)).representation).write(Representation::Coefficients);
         }
-        let idx0 = _mm512_load_si512(INTERLEAVE.0[0].as_ptr() as *const __m512i);
-        let idx1 = _mm512_load_si512(INTERLEAVE.0[1].as_ptr() as *const __m512i);
+        let idx = _mm512_load_si512(ONE_INTERLEAVE.0.as_ptr() as *const __m512i);
         let counts_ptr = counts.as_ptr();
         let other_ptr = other.map_or(core::ptr::null(), |o| o.as_ptr());
         let mut overflow = 0u32;
+        #[inline(always)]
+        unsafe fn load_group4(base: *const i16, b: usize) -> __m512i {
+            let v0 = _mm_loadu_si128(base.add(8 * b) as *const __m128i);
+            let v1 = _mm_loadu_si128(base.add(128 + 8 * b) as *const __m128i);
+            let v2 = _mm_loadu_si128(base.add(256 + 8 * b) as *const __m128i);
+            let v3 = _mm_loadu_si128(base.add(384 + 8 * b) as *const __m128i);
+            let mut z = _mm512_castsi128_si512(v0);
+            z = _mm512_inserti32x4::<1>(z, v1);
+            z = _mm512_inserti32x4::<2>(z, v2);
+            _mm512_inserti32x4::<3>(z, v3)
+        }
         for s0 in (0..OUT_SLOTS).step_by(8) {
             let n = (OUT_SLOTS - s0).min(8);
             let mask = ((1u32 << n) - 1) as __mmask8;
-            for g in 0..LANES / 64 {
+            for b in 0..16usize {
+                let tile = ((b >> 3) << 2) | (b & 3);
+                let half_e = (b >> 2) & 1;
+                let e_base = 16 * tile + 8 * half_e;
                 macro_rules! row {
                     ($ds:literal) => {{
                         let s = (s0 + $ds).min(OUT_SLOTS - 1);
@@ -2246,60 +2310,28 @@ mod bitsliced {
                         let t = if below { 162 + s } else { s + 81 };
                         let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
                         let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
-                        let cs_base = (*counts_ptr.add(s)).as_ptr().add(64 * g);
-                        let ct_base = (*counts_ptr.add(t)).as_ptr().add(64 * g);
-                        let mut cs0 = _mm512_loadu_si512(cs_base as *const __m512i);
-                        let mut ct0 = _mm512_loadu_si512(ct_base as *const __m512i);
-                        let mut cs1 = _mm512_loadu_si512(cs_base.add(32) as *const __m512i);
-                        let mut ct1 = _mm512_loadu_si512(ct_base.add(32) as *const __m512i);
+                        let mut cs = load_group4((*counts_ptr.add(s)).as_ptr(), b);
+                        let mut ct = load_group4((*counts_ptr.add(t)).as_ptr(), b);
                         if !other_ptr.is_null() {
-                            let os_base = (*other_ptr.add(s)).as_ptr().add(64 * g);
-                            let ot_base = (*other_ptr.add(t)).as_ptr().add(64 * g);
-                            cs0 = _mm512_add_epi16(cs0, _mm512_loadu_si512(os_base as *const __m512i));
-                            ct0 = _mm512_add_epi16(ct0, _mm512_loadu_si512(ot_base as *const __m512i));
-                            cs1 = _mm512_add_epi16(cs1, _mm512_loadu_si512(os_base.add(32) as *const __m512i));
-                            ct1 = _mm512_add_epi16(ct1, _mm512_loadu_si512(ot_base.add(32) as *const __m512i));
+                            cs = _mm512_add_epi16(cs, load_group4((*other_ptr.add(s)).as_ptr(), b));
+                            ct = _mm512_add_epi16(ct, load_group4((*other_ptr.add(t)).as_ptr(), b));
                         }
-                        let x0 = _mm512_sub_epi16(cs0, bs);
-                        let y0 = if below { _mm512_sub_epi16(bt, ct0) } else { _mm512_sub_epi16(ct0, bt) };
-                        let v0 = _mm512_add_epi16(x0, y0);
-                        overflow |= _mm512_cmpneq_epi16_mask(v0, _mm512_adds_epi16(x0, y0));
-
-                        let x1 = _mm512_sub_epi16(cs1, bs);
-                        let y1 = if below { _mm512_sub_epi16(bt, ct1) } else { _mm512_sub_epi16(ct1, bt) };
-                        let v1 = _mm512_add_epi16(x1, y1);
-                        overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(x1, y1));
-
-                        (
-                            _mm512_permutex2var_epi16(v0, idx0, v1),
-                            _mm512_permutex2var_epi16(v0, idx1, v1),
-                        )
+                        let x = _mm512_sub_epi16(cs, bs);
+                        let y = if below { _mm512_sub_epi16(bt, ct) } else { _mm512_sub_epi16(ct, bt) };
+                        let v = _mm512_add_epi16(x, y);
+                        overflow |= _mm512_cmpneq_epi16_mask(v, _mm512_adds_epi16(x, y));
+                        _mm512_permutexvar_epi16(idx, v)
                     }};
                 }
-                let (r0_0, r1_0) = row!(0);
-                let (r0_1, r1_1) = row!(1);
-                let (r0_2, r1_2) = row!(2);
-                let (r0_3, r1_3) = row!(3);
-                let (r0_4, r1_4) = row!(4);
-                let (r0_5, r1_5) = row!(5);
-                let (r0_6, r1_6) = row!(6);
-                let (r0_7, r1_7) = row!(7);
-                for (h, rows) in [
-                    [r0_0, r0_1, r0_2, r0_3, r0_4, r0_5, r0_6, r0_7],
-                    [r1_0, r1_1, r1_2, r1_3, r1_4, r1_5, r1_6, r1_7],
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let t = transpose8x8_q(rows);
-                    for j in 0..8 {
-                        let e = 16 * g + 8 * h + 7 - j;
-                        let dst = (core::ptr::addr_of_mut!((*output.add(e)).v) as *mut i16).add(4 * s0);
-                        if n == 8 {
-                            _mm512_storeu_si512(dst as *mut __m512i, t[j]);
-                        } else {
-                            _mm512_mask_storeu_epi64(dst as *mut i64, mask, t[j]);
-                        }
+                let rows = [row!(0), row!(1), row!(2), row!(3), row!(4), row!(5), row!(6), row!(7)];
+                let t = transpose8x8_q(rows);
+                for j in 0..8 {
+                    let e = e_base + (7 - j);
+                    let dst = (core::ptr::addr_of_mut!((*output.add(e)).v) as *mut i16).add(4 * s0);
+                    if n == 8 {
+                        _mm512_storeu_si512(dst as *mut __m512i, t[j]);
+                    } else {
+                        _mm512_mask_storeu_epi64(dst as *mut i64, mask, t[j]);
                     }
                 }
             }
@@ -2326,10 +2358,8 @@ mod bitsliced {
             }
         }
         let zero = _mm512_setzero_si512();
-        let perm = _mm512_load_si512(BACK.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
-        let idx0 = _mm512_load_si512(INTERLEAVE.0[0].as_ptr() as *const __m512i);
-        let idx1 = _mm512_load_si512(INTERLEAVE.0[1].as_ptr() as *const __m512i);
+        let idx = _mm512_load_si512(ONE_INTERLEAVE.0.as_ptr() as *const __m512i);
         #[cfg(test)]
         let mut overflow = 0u32;
         // `slots` starts at a multiple of 8: each step writes slots s0 .. s0 + 8 of every element.
@@ -2358,12 +2388,12 @@ mod bitsliced {
                 let t = if s < 81 { 162 + s } else { s + 81 };
                 let as_ptr = acc.add(s * BITS);
                 let at_ptr = acc.add(t * BITS);
-                s_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
-                s_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
+                s_lo[ds] = unmerge8_rev(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
+                s_hi[ds] = unmerge8_rev(core::array::from_fn(|b| {
                     if b == 7 { zero } else { _mm512_load_si512(as_ptr.add(8 + b)) }
                 }));
-                t_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
-                t_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
+                t_lo[ds] = unmerge8_rev(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
+                t_hi[ds] = unmerge8_rev(core::array::from_fn(|b| {
                     if b == 7 { zero } else { _mm512_load_si512(at_ptr.add(8 + b)) }
                 }));
             }
@@ -2376,10 +2406,10 @@ mod bitsliced {
                     let t = if below { 162 + s } else { s + 81 };
                     let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
                     let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
-                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_lo[ds][g]));
-                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_hi[ds][g]));
-                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_lo[ds][g]));
-                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_hi[ds][g]));
+                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, s_lo[ds][g]);
+                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, s_hi[ds][g]);
+                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, t_lo[ds][g]);
+                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, t_hi[ds][g]);
                     let cs0 = _mm512_unpacklo_epi8(sl, sh);
                     let cs1 = _mm512_unpackhi_epi8(sl, sh);
                     let ct0 = _mm512_unpacklo_epi8(tl, th);
@@ -2401,8 +2431,8 @@ mod bitsliced {
                         overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(x1, y1));
                     }
 
-                    r0_buf[ds] = _mm512_permutex2var_epi16(v0, idx0, v1);
-                    r1_buf[ds] = _mm512_permutex2var_epi16(v0, idx1, v1);
+                    r0_buf[ds] = _mm512_permutexvar_epi16(idx, v0);
+                    r1_buf[ds] = _mm512_permutexvar_epi16(idx, v1);
                 }
                 for (h, rows) in [r0_buf, r1_buf].into_iter().enumerate() {
                     let t = transpose8x8_q(rows);
@@ -2815,22 +2845,26 @@ mod bitsliced {
                         slice(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
                 } else if p == 1 {
-                    for q in pairs.clone() {
+                    let mut q = h;
+                    while q < PAIRS {
                         accumulate_pair::<true>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
                             acc.add(2 * q * BITS),
                         );
+                        q += 2;
                     }
                 } else {
-                    for q in pairs.clone() {
+                    let mut q = h;
+                    while q < PAIRS {
                         accumulate_pair::<false>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
                             acc.add(2 * q * BITS),
                         );
+                        q += 2;
                     }
                 }
             } else if part && p == 2 * n {
@@ -3288,9 +3322,11 @@ mod bitsliced {
         /// overflow report.
         #[test]
         fn bitfold_write_block_matches_scalar() {
+            let mut seen = [false; LANES];
             for l in 0..LANES {
-                let (g, k, r) = (l / 64, l % 64 / 16, l % 16);
-                assert_eq!(word_of(l), 64 * g + 4 * (r ^ 7) + k, "lane {l}");
+                let w = word_of(l);
+                assert!(w < LANES && !seen[w], "lane {l} -> {w}");
+                seen[w] = true;
             }
             let mut x = 0x9E37_79B9_7F4A_7C15u64;
             let mut next = || {

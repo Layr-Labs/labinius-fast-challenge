@@ -38,18 +38,27 @@ fn inverses(xs: &[B128]) -> Vec<B128> {
     out
 }
 
+/// `scales[q]` = the product of `ratios[i]` over the set bits `len - 1 - i` of `q`, built by
+/// doubling (each ratio in turn appends one low index bit): one product per entry instead of
+/// `len` per entry. Field products are exact, so the values are the ones the per-entry fold gives.
 fn scales(ratios: &[B128]) -> Vec<B128> {
-    (0..1usize << ratios.len())
-        .map(|q| {
-            ratios.iter().enumerate().fold(B128::ONE, |a, (i, &r)| {
-                if q & (1 << (ratios.len() - 1 - i)) != 0 { a * r } else { a }
-            })
-        })
-        .collect()
+    let mut out = vec![B128::ONE];
+    for &r in ratios {
+        out = out.iter().flat_map(|&e| [e, e * r]).collect();
+    }
+    out
 }
 
+/// `compose[i] = map(x^i d)`: the monomial multiples by repeated doubling in GF(2^128)
+/// (`x^{i+1} d = (x^i d) << 1`, reduced by the GHASH polynomial), the same elements as
+/// `B128(1 << i) * d`.
 fn compose(map: &ByteTables, d: B128) -> Vec<F162> {
-    (0..PACK).map(|i| map.apply(B128(1u128 << i) * d)).collect()
+    let mut m = d.0;
+    (0..PACK).map(|_| {
+        let y = map.apply(B128(m));
+        m = (m << 1) ^ (((m >> 127) as u128).wrapping_neg() & 0x87);
+        y
+    }).collect()
 }
 
 struct EqFactors {
@@ -120,14 +129,22 @@ impl Prepared {
         Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
+    /// `sum_g scale_g sets[g]`, bit by bit on the workers: each bit's products left unreduced and
+    /// reduced once (GF(2^128) products are linear in the reduction), the sum the per-set
+    /// products give.
     pub fn partials(&self) -> Vec<B128> {
-        let mut out = vec![B128::ZERO; PACK];
-        for (set, scale) in self.sets.iter().zip(scales(&self.ratios[..self.prefix])) {
-            for (o, &s) in out.iter_mut().zip(set) {
-                *o = *o + s * scale;
-            }
-        }
-        out
+        let scale = scales(&self.ratios[..self.prefix]);
+        debug_assert_eq!(scale.len(), self.sets.len());
+        let sv = neon::scale_vectors(&scale);
+        let rows: Vec<usize> = self.sets.iter().map(|s| s.as_ptr() as usize).collect();
+        let (sv, rows) = (&sv, &rows);
+        par::map_blocks(PACK, par::workers(PACK, 16), 16, |_, start, end| {
+            let r: Vec<*const B128> = rows.iter().map(|&p| p as *const B128).collect();
+            (start..end).map(|bit| unsafe { neon::scaled_one(&r, sv, bit) }).collect::<Vec<_>>()
+        })
+        .into_iter()
+        .flatten()
+        .collect()
     }
 }
 
@@ -190,8 +207,9 @@ impl<'a> Switch<'a> {
         let suffix = prefix - k - 1;
         let scale = scales(&self.prepared.ratios[k + 1..prefix]);
         let weights = eq_expand_f162(&self.prefix_r[..k]);
-        let l = &self.lt;
-        let lp = ByteTables::new(&self.lp);
+        // The maps' images of the basis: `l(x) = sum_b x_b l[b]`, the vectors the byte tables
+        // `lt` (and the tables of `lp`) are built from.
+        let (lv, lpv) = (&self.l, &self.lp);
         let tasks = weights.len() * PACK;
         // Scale 0 is one; the others multiply through `scaled_pair` with one reduction per sum.
         let sv = neon::scale_vectors(&scale[1..]);
@@ -213,9 +231,11 @@ impl<'a> Switch<'a> {
                     r0.push(self.prepared.sets[g0 | q].as_ptr());
                     r1.push(self.prepared.sets[g1 | q].as_ptr());
                 }
-                let mut a = [F162::ZERO; PACK];
-                let mut d = a;
-                let mut basis = [B128::ZERO; PACK];
+                // `sum_j l(s0_j) x^j = sum_b l[b] T_b` with `T_b = sum_j bit_b(s0_j) x^j`: the bit
+                // transpose of the rows `s0_j`, then one dot product against the basis images, in
+                // place of an `l` lookup per row (rows outside this task's bits are zero).
+                let mut rows0 = [B128::ZERO; PACK];
+                let mut rows1 = [B128::ZERO; PACK];
                 for j in 0..count {
                     let bit = first + j;
                     let mut s0 = self.prepared.sets[g0][bit];
@@ -225,12 +245,12 @@ impl<'a> Switch<'a> {
                         s0 = s0 + t0;
                         s1 = s1 + t1;
                     }
-                    a[j] = l.apply(s0);
-                    d[j] = lp.apply(s0 + s1);
-                    basis[j] = B128(1u128 << bit);
+                    rows0[bit] = s0;
+                    rows1[bit] = s0 + s1;
                 }
-                msg[0] += weights[z] * neon::dot_lifted(&a[..count], &basis[..count]);
-                msg[1] += weights[z] * neon::dot_lifted(&d[..count], &basis[..count]);
+                let (t0, t1) = unsafe { (neon::transpose128(&rows0), neon::transpose128(&rows1)) };
+                msg[0] += weights[z] * neon::dot_lifted(lv, &t0);
+                msg[1] += weights[z] * neon::dot_lifted(lpv, &t1);
                 task += count;
             }
             msg

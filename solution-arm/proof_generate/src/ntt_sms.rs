@@ -1353,7 +1353,7 @@ unsafe fn chunk_row(acc: &[int64x2_t], r: usize, mr: &[i16], dev: &mut [int32x4_
 
 // Each degree-324 coefficient pair represents one point of the Eisenstein lattice.
 // Every coordinate of its nearest representative has magnitude at most 6480.
-const FLUSH: usize = 5;
+const FLUSH: usize = 4;
 const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 
 /// Out-of-line fallback for uncertified/non-phase chunk_row2 so `sums_k` keeps zero vector spills.

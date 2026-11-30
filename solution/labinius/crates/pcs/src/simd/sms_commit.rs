@@ -1125,7 +1125,11 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                     _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
                 }
             }
-            crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+            if _h & 1 == 1 {
+                crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, out.sub(1), &mut *out);
+            } else {
+                crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+            }
             for p in &mut cols16 { *p = p.add(8); }
         };
         let k = kbase.add((b / LOCK) * LOCK_WORDS);
@@ -1142,7 +1146,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         if mode == 1 {
             struct Nop;
             impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_prepacked::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
         } else if mode == 2 {
             let mut sk = Sink::<false> { k, acc, b: bias };
             for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
@@ -1153,15 +1157,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 (true, false) => wide_sink_rows::<true, false>,
                 (false, false) => wide_sink_rows::<false, false>,
             };
-            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_prepacked::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source);
         } else if first && fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_prepacked::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
         } else if first {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_prepacked::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
         } else if fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_prepacked::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
         } else {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_prepacked::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
         }
         sync(b + step);
         // Chunk ends: every CHUNK_PAIRS pair batches into a half, and the half's end.
@@ -1695,6 +1699,19 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
 /// The commitment's rows: `rows[2c]` is column `c` modulo 9721 in the NTT domain (canonical),
 /// `rows[2c + 1]` its coefficients modulo TAIL_MODULUS.
 pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) -> Vec<[u32; N]> {
+    commit_columns_rows_into(keys, columns, workers, Vec::with_capacity(columns.len() * 2), false)
+}
+
+/// [`commit_columns_rows`] using a caller-provided `rows` buffer (with capacity at least
+/// `2 * columns.len()`). When `pre_faulted` is true, its 2 MiB huge pages have already been
+/// touched so the synchronous pre-fault pass before `commit_paired` is skipped.
+pub fn commit_columns_rows_into(
+    keys: &SmsKeys,
+    columns: &[&[B128]],
+    workers: usize,
+    mut rows: Vec<[u32; N]>,
+    pre_faulted: bool,
+) -> Vec<[u32; N]> {
     assert!((DIGITS/2*chunk_count(keys.elements))as i64*HIGH_UPDATE_BOUND<HIGH_LIMIT,"split-total bound");
     assert!(!columns.is_empty(), "at least one witness column");
     let len = columns[0].len();
@@ -1707,27 +1724,33 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     assert_eq!(keys.pairs.len(), (np / LOCK) * LOCK_WORDS);
     let g = 16usize;
     let groups = columns.len().div_ceil(g);
-    let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
-    let dst = rows.as_mut_ptr() as usize;
-    // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
-    // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
-    // on the main thread before commit_paired starts.
-    let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
-    let pages = total_bytes.div_ceil(2 << 20);
-    if pages > 1 && workers > 1 {
-        let runners = pages.min(workers);
-        crate::par::pool().run(runners, |p| {
-            let mut idx = p;
-            while idx < pages {
-                unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
-                idx += runners;
-            }
-        });
+    if rows.capacity() < columns.len() * 2 {
+        rows = Vec::with_capacity(columns.len() * 2);
     } else {
-        let mut off = 0usize;
-        while off < total_bytes {
-            unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
-            off += 2 << 20;
+        rows.clear();
+    }
+    let dst = rows.as_mut_ptr() as usize;
+    if !pre_faulted {
+        // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
+        // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
+        // on the main thread before commit_paired starts.
+        let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
+        let pages = total_bytes.div_ceil(2 << 20);
+        if pages > 1 && workers > 1 {
+            let runners = pages.min(workers);
+            crate::par::pool().run(runners, |p| {
+                let mut idx = p;
+                while idx < pages {
+                    unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
+                    idx += runners;
+                }
+            });
+        } else {
+            let mut off = 0usize;
+            while off < total_bytes {
+                unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+                off += 2 << 20;
+            }
         }
     }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };

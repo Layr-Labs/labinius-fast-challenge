@@ -553,12 +553,32 @@ static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
     (re, im)
 });
 
+/// `PHASE_F32[p * LANES32 + k] = exp(2 pi i p u_k / 243)` in `f32` (6 ZMMs = 96 lanes, pad lanes 0):
+/// ~124 KiB total, letting `within_blocks` evaluate all 81 roots in one 6-vector pass and fall back
+/// to exact `f64` only within a conservative `+-0.02` guard band around `bound_sq`.
+const LANES32: usize = 96;
+const VECS32: usize = LANES32 / 16;
+
+static PHASE_F32: LazyLock<(Vec<f32>, Vec<f32>)> = LazyLock::new(|| {
+    let (re64, im64) = &*PHASE;
+    let mut re = vec![0.0f32; N162 * LANES32];
+    let mut im = vec![0.0f32; N162 * LANES32];
+    for p in 0..N162 {
+        for k in 0..HALF {
+            re[p * LANES32 + k] = re64[p * LANES + k] as f32;
+            im[p * LANES32 + k] = im64[p * LANES + k] as f32;
+        }
+    }
+    (re, im)
+});
+
 /// Build the sampler's lazily computed tables (the phase table, the sign key) now, on this
 /// thread. Left to the first sample, the 26k-entry phase table is built by one thread of the
 /// parallel sampler while the others block on it.
 pub fn warm() {
     LazyLock::force(&UNITS);
     LazyLock::force(&PHASE);
+    LazyLock::force(&PHASE_F32);
     LazyLock::force(&SIGN_KEY);
 }
 
@@ -604,7 +624,7 @@ unsafe fn norm_sq_blocks(c: &ShortChallenge) -> f64 {
 }
 
 #[target_feature(enable = "avx512f")]
-unsafe fn within_blocks(c: &ShortChallenge, bound_sq: f64) -> bool {
+unsafe fn within_blocks_f64(c: &ShortChallenge, bound_sq: f64) -> bool {
     let b = _mm512_set1_pd(bound_sq);
     let (vr, vi) = accumulate::<VECS>(c, 0);
     let mut over = 0u8;
@@ -619,6 +639,43 @@ unsafe fn within_blocks(c: &ShortChallenge, bound_sq: f64) -> bool {
         over |= _mm512_cmp_pd_mask::<_CMP_GT_OQ>(x, b);
     }
     over == 0
+}
+
+#[target_feature(enable = "avx512f")]
+unsafe fn within_blocks(c: &ShortChallenge, bound_sq: f64) -> bool {
+    // Each of the at most MAX_WEIGHT=32 unit-circle terms has |err| <= 2^-23 in f32, so
+    // |vr_f32^2 + vi_f32^2 - exact| < 0.002; +-0.02 is a >10x conservative guard band.
+    const EPS: f32 = 0.02;
+    let (re, im) = &*PHASE_F32;
+    let (mut vr, mut vi) = ([_mm512_setzero_ps(); VECS32], [_mm512_setzero_ps(); VECS32]);
+    let rp = re.as_ptr();
+    let ip = im.as_ptr();
+    for i in 0..c.weight {
+        let b = c.positions[i] as usize * LANES32;
+        let s = _mm512_castsi512_ps(_mm512_set1_epi32((((c.signs >> i) & 1) << 31) as i32));
+        for k in 0..VECS32 {
+            let pr = _mm512_loadu_ps(rp.add(b + 16 * k));
+            let pi = _mm512_loadu_ps(ip.add(b + 16 * k));
+            vr[k] = _mm512_add_ps(vr[k], _mm512_xor_ps(s, pr));
+            vi[k] = _mm512_add_ps(vi[k], _mm512_xor_ps(s, pi));
+        }
+    }
+    let b_hi = _mm512_set1_ps(bound_sq as f32 + EPS);
+    let b_lo = _mm512_set1_ps(bound_sq as f32 - EPS);
+    let mut definitely_over = 0u16;
+    let mut near = 0u16;
+    for k in 0..VECS32 {
+        let sq = _mm512_fmadd_ps(vr[k], vr[k], _mm512_mul_ps(vi[k], vi[k]));
+        definitely_over |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(sq, b_hi);
+        near |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(sq, b_lo);
+    }
+    if definitely_over != 0 {
+        return false;
+    }
+    if near == 0 {
+        return true;
+    }
+    within_blocks_f64(c, bound_sq)
 }
 
 /// `max_u |c(zeta^u)|^2` over the 162 primitive 243-rd roots of unity — the squared sup norm of

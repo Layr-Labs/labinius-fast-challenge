@@ -11,7 +11,16 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
 ) {
     // Emit rows 0..27 as 16-bit byte-split indices and paired rows 27..81 as compact 8-bit
     // 6-bit indices (256-bit YMM pairing), shrinking SmsR3PairIndex32 from 5184 B to 3456 B.
-    slice_b128_cols16_sms_r3pair_compact_into(cols, out);
+    slice_b128_cols16_sms_r3pair_compact_into(cols, out, core::ptr::null_mut());
+}
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    prev: *mut SmsR3PairIndex32,
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_r3pair_compact_into(cols, out, prev);
 }
 #[cfg(test)]
 mod r3pair_index_guard {

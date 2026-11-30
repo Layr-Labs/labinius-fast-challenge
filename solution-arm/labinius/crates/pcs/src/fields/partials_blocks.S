@@ -1,6 +1,8 @@
 // Neoverse-V2 PASS=10 (40 KiB LUT) partial-evaluations block loop:
 // pure EOR3 (5/vec), ubfiz + unscaled ldr q, interleaved ldr x, immediate prfm pldl2strm,
 // and 4x add v,x,x in .pat (replacing V13-only shl #1 with 4-pipe V0123 add).
+// Look loop: table byte k > 0 indexed by ubfx (I pipes) + `ldr q, [t, i, lsl #4]` in place of
+// `and i, x0, w, lsr #s` (shifted-register logical: M pipes only on Neoverse V2). Same addresses.
 	.arch_extension sha3
 	.text
 	.align	2
@@ -187,185 +189,185 @@ labinius_partials_blocks_v1:
 	ubfiz	x30, x26, #4, #8
 	ldr	q1, [x19, x5]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #4
+	ubfx	x5, x2, #8, #8
 	ldr	q7, [x20, x30]
 	eor3	v16.16b, v16.16b, v7.16b, v4.16b
 	eor3	v16.16b, v16.16b, v5.16b, v6.16b
-	and	x30, x0, x4, lsr #4
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #4
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #4
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #8, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #8, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #8, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #4
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #4
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #4
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #8, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #8, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #8, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #4
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #4
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #4
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #8, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #8, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #8, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #12
-	ldr	q7, [x20, x30]
+	ubfx	x5, x2, #16, #8
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v17.16b, v17.16b, v7.16b, v4.16b
 	eor3	v17.16b, v17.16b, v5.16b, v6.16b
 	stp	q16, q17, [x1, #-128]
-	and	x30, x0, x4, lsr #12
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #12
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #12
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #16, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #16, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #16, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #12
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #12
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #12
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #16, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #16, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #16, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #12
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #12
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #12
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #16, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #16, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #16, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #20
-	ldr	q7, [x20, x30]
+	ubfx	x5, x2, #24, #8
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v18.16b, v18.16b, v7.16b, v4.16b
 	eor3	v18.16b, v18.16b, v5.16b, v6.16b
-	and	x30, x0, x4, lsr #20
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #20
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #20
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #24, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #24, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #24, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #20
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #20
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #20
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #24, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #24, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #24, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #20
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #20
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #20
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #24, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #24, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #24, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #28
-	ldr	q7, [x20, x30]
+	ubfx	x5, x2, #32, #8
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v19.16b, v19.16b, v7.16b, v4.16b
 	eor3	v19.16b, v19.16b, v5.16b, v6.16b
 	stp	q18, q19, [x1, #-96]
-	and	x30, x0, x4, lsr #28
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #28
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #28
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #32, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #32, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #32, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #28
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #28
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #28
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #32, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #32, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #32, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #28
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #28
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #28
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #32, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #32, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #32, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #36
-	ldr	q7, [x20, x30]
+	ubfx	x5, x2, #40, #8
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v20.16b, v20.16b, v7.16b, v4.16b
 	eor3	v20.16b, v20.16b, v5.16b, v6.16b
-	and	x30, x0, x4, lsr #36
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #36
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #36
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #40, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #40, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #40, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #36
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #36
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #36
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #40, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #40, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #40, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #36
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #36
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #36
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #40, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #40, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #40, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #44
-	ldr	q7, [x20, x30]
+	ubfx	x5, x2, #48, #8
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v21.16b, v21.16b, v7.16b, v4.16b
 	eor3	v21.16b, v21.16b, v5.16b, v6.16b
 	stp	q20, q21, [x1, #-64]
-	and	x30, x0, x4, lsr #44
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #44
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #44
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #48, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #48, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #48, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #44
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #44
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #44
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #48, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #48, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #48, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #44
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #44
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #44
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #48, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #48, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #48, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	and	x5, x0, x2, lsr #52
-	ldr	q7, [x20, x30]
+	ubfx	x5, x2, #56, #8
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v22.16b, v22.16b, v7.16b, v4.16b
 	eor3	v22.16b, v22.16b, v5.16b, v6.16b
-	and	x30, x0, x4, lsr #52
-	ldr	q4, [x11, x5]
-	and	x5, x0, x7, lsr #52
-	ldr	q0, [x12, x30]
-	and	x30, x0, x8, lsr #52
-	ldr	q1, [x13, x5]
+	ubfx	x30, x4, #56, #8
+	ldr	q4, [x11, x5, lsl #4]
+	ubfx	x5, x7, #56, #8
+	ldr	q0, [x12, x30, lsl #4]
+	ubfx	x30, x8, #56, #8
+	ldr	q1, [x13, x5, lsl #4]
 	eor3	v4.16b, v4.16b, v0.16b, v1.16b
-	and	x5, x0, x9, lsr #52
-	ldr	q5, [x14, x30]
-	and	x30, x0, x10, lsr #52
-	ldr	q0, [x15, x5]
-	and	x5, x0, x23, lsr #52
-	ldr	q1, [x16, x30]
+	ubfx	x5, x9, #56, #8
+	ldr	q5, [x14, x30, lsl #4]
+	ubfx	x30, x10, #56, #8
+	ldr	q0, [x15, x5, lsl #4]
+	ubfx	x5, x23, #56, #8
+	ldr	q1, [x16, x30, lsl #4]
 	eor3	v5.16b, v5.16b, v0.16b, v1.16b
-	and	x30, x0, x24, lsr #52
-	ldr	q6, [x17, x5]
-	and	x5, x0, x25, lsr #52
-	ldr	q0, [x18, x30]
-	and	x30, x0, x26, lsr #52
-	ldr	q1, [x19, x5]
+	ubfx	x30, x24, #56, #8
+	ldr	q6, [x17, x5, lsl #4]
+	ubfx	x5, x25, #56, #8
+	ldr	q0, [x18, x30, lsl #4]
+	ubfx	x30, x26, #56, #8
+	ldr	q1, [x19, x5, lsl #4]
 	eor3	v6.16b, v6.16b, v0.16b, v1.16b
-	ldr	q7, [x20, x30]
+	ldr	q7, [x20, x30, lsl #4]
 	eor3	v23.16b, v23.16b, v7.16b, v4.16b
 	eor3	v23.16b, v23.16b, v5.16b, v6.16b
 	stp	q22, q23, [x1, #-32]

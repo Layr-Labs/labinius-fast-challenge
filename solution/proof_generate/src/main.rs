@@ -1255,7 +1255,7 @@ unsafe fn lift_sms_column(_: &[i16], _: &[u32; N], _: &mut [u8]) {
 
 /// Prefix blocks of the partials pass: their sets supply the switch's first `log2` messages,
 /// and the switch's binding pass then binds that many coordinates at once.
-const PREFIX_SETS: usize = 64;
+const PREFIX_SETS: usize = 128;
 const COMMIT_GROUP: usize = 8;
 const COMMIT_WORKERS: usize = 4;
 /// Columns per worker of the hybrid commitment (12 KB of accumulators per column and prime). On
@@ -2152,33 +2152,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
-    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
-    // the challenges (the main thread used to issue them itself, before the sampling).
-    #[cfg(target_arch = "x86_64")]
-    let fold_prefetch = {
-        const PF_BLOCKS: usize = 16;
-        const PF_CHUNKS: usize = 16;
-        let at = values.as_ptr() as usize;
-        let col_words = COLUMN_LEN / 128;
-        let blocks = col_words / 512;
-        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
-            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
-            let lo = blocks.saturating_sub(PF_BLOCKS);
-            let per = (blocks - lo).div_ceil(PF_CHUNKS);
-            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
-            for b in b0..b1 {
-                for j in 0..32usize {
-                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
-                    for k in 0..128 {
-                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
-                    }
-                }
-            }
-        })
-    };
     let challenges = folding_challenges(&mut t, &row);
-    #[cfg(target_arch = "x86_64")]
-    labinius::par::pool().quiesce(fold_prefetch);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
         FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(

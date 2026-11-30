@@ -122,6 +122,9 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_rows_into(
     slice_b128_cols16_sms_body::<true>(cols, out);
 }
 
+static SMS_PAIR_Q_LO: A64<[i64; 8]> = A64([0, 8, 1, 9, 2, 10, 3, 11]);
+static SMS_PAIR_Q_HI: A64<[i64; 8]> = A64([4, 12, 5, 13, 6, 14, 7, 15]);
+
 /// Compact variant emitting paired rows `27..81` directly into `out.r12` (`[[u8; 32]; 54]`)
 /// using 256-bit YMM pairing, halving store/reload traffic for the 6-bit pair indices.
 #[inline(never)]
@@ -130,7 +133,20 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
     cols: &[*const crate::fields::scalar::B128; 16],
     out: &mut SmsR3PairIndex32,
 ) {
-    slice_b128_cols16_sms_body_compact(cols, out);
+    slice_b128_cols16_sms_body_compact::<false>(cols, core::ptr::null_mut(), out);
+}
+
+/// Fused second-of-pair compact emitter: interleaves `(prev.r12, out.r12)` in-place using the
+/// freshly computed YMM `(p, q)` registers, eliminating `out.r12` store-reload STLF stalls and
+/// the separate `pack_r12_pair` pass.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_pair_second_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    prev: &mut SmsR3PairIndex32,
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_body_compact::<true>(cols, prev as *mut SmsR3PairIndex32, out);
 }
 
 #[inline(always)]
@@ -364,8 +380,9 @@ unsafe fn uv_b128_to_sms_rows<const R3: bool>(u: *const u64, v: *const u64, out:
     uv_sms_step::<3, 16, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
 }
 #[inline(always)]
-unsafe fn slice_b128_cols16_sms_body_compact(
+unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
     cols: &[*const crate::fields::scalar::B128; 16],
+    prev: *mut SmsR3PairIndex32,
     out: &mut SmsR3PairIndex32,
 ) {
     let mut work: MaybeUninit<SmsWork> = MaybeUninit::uninit();
@@ -437,6 +454,8 @@ unsafe fn slice_b128_cols16_sms_body_compact(
     let raw_b = raw_p as *const u8;
     let mask = _mm256_set1_epi8(0x15);
     let swap = _mm256_set1_epi64x(0x0201080420108040u64 as i64);
+    let iq_lo = if PAIR_SECOND { _mm512_load_si512(SMS_PAIR_Q_LO.0.as_ptr().cast()) } else { zero };
+    let iq_hi = if PAIR_SECOND { _mm512_load_si512(SMS_PAIR_Q_HI.0.as_ptr().cast()) } else { zero };
     for g in 0..core::hint::black_box(9usize) {
         let base = 3 * g;
         for d in 0..3 {
@@ -447,8 +466,15 @@ unsafe fn slice_b128_cols16_sms_body_compact(
             let q = _mm256_ternarylogic_epi64::<0xe4>(a, b, mask);
             let w = _mm256_ternarylogic_epi64::<0xe4>(b, a, mask);
             let p = _mm256_gf2p8affine_epi64_epi8::<0>(w, swap);
-            _mm256_store_si256(out.r12[slot][0].as_mut_ptr().cast(), p);
-            _mm256_store_si256(out.r12[slot][1].as_mut_ptr().cast(), q);
+            if PAIR_SECOND {
+                let va = _mm512_load_si512((*prev).r12[slot].as_ptr().cast());
+                let vb = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p), q);
+                _mm512_store_si512((*prev).r12[slot].as_mut_ptr().cast(), _mm512_permutex2var_epi64(va, iq_lo, vb));
+                _mm512_store_si512(out.r12[slot].as_mut_ptr().cast(), _mm512_permutex2var_epi64(va, iq_hi, vb));
+            } else {
+                _mm256_store_si256(out.r12[slot][0].as_mut_ptr().cast(), p);
+                _mm256_store_si256(out.r12[slot][1].as_mut_ptr().cast(), q);
+            }
         }
     }
 }

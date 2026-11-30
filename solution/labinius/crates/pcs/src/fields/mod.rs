@@ -11,5 +11,6 @@
 pub mod bitmat;
 pub mod crossfield;
 pub mod f162;
+mod inversion;
 pub mod scalar;
 pub mod sumcheck;

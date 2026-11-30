@@ -1337,13 +1337,6 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
                 pf = pf.add(128);
 
                 let nslot = slot ^ 1;
-                if g + 8 < total_groups {
-                    let p0 = w_blk.add(8 * (g + 8)) as *const i8;
-                    _mm_prefetch::<_MM_HINT_T0>(p0);
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(64));
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(128));
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(192));
-                }
                 let ns0 = slice_group(w_blk.add(8 * (g + 2)), &idx, ident);
                 let ns1 = slice_group(w_blk.add(8 * (g + 3)), &idx, ident);
                 *lo_base.add(nslot) = [ns0[0], ns1[0]];
@@ -2154,7 +2147,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 30;
+const MATERIALIZE_AHEAD: usize = 48;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {
@@ -2249,8 +2242,8 @@ unsafe fn materialize_prefix_range(
 /// long sequential reads. On the 64-block path, a 32-word prefetch lead keeps the
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
-/// Outputs per sweep of the binding pass.
-const BIND_STRETCH: usize = 4096;
+/// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
+const BIND_STRETCH: usize = 2048;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -2811,42 +2804,6 @@ impl<'a> LeanSwitch<'a> {
             // that starts late or shares its core takes fewer of them.
             let chunk = (half / (16 * self.threads)).clamp(8, 1 << 12) & !7;
             let chunks = half.div_ceil(chunk);
-            // The next round's message in the same pass: a task binds the chunk at `j` and the
-            // one at `j + hh` and sums the message over the first while both are still in L2,
-            // instead of a separate pass reading the 6 MB of planes back. F162 addition is exact
-            // and order-free, so the message is the one the separate pass computes.
-            if hh >= TILE && hh % chunk == 0 && chunk % TILE == 0 && hh >= PAR_FROM {
-                let ml = eq_matrices(&self.l);
-                let mlp = eq_matrices(&self.lp);
-                let eq = self.eq.src();
-                let lo_chunks = hh / chunk;
-                let ways = if lo_chunks % 2 == 0 { 2 } else { 1 };
-                let next = std::sync::atomic::AtomicUsize::new(0);
-                let parts: Vec<[F162; 2]> = crate::par::pool().map(self.threads.min(lo_chunks), |_| {
-                    let mut m = [F162::ZERO; 2];
-                    loop {
-                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                        if k >= lo_chunks {
-                            break m;
-                        }
-                        let c = (k % ways) * (lo_chunks / ways) + k / ways;
-                        let lo = c * chunk..(c + 1) * chunk;
-                        let hi = hh + lo.start..hh + lo.end;
-                        unsafe {
-                            materialize_prefix_range(words as *const B128, half, &weights,
-                                dst.map(|p| p as *mut u64), lo.clone());
-                            materialize_prefix_range(words as *const B128, half, &weights,
-                                dst.map(|p| p as *mut u64), hi);
-                            let r = message_range(eq, Src::Planes(dst.map(|p| p as *const u64)), hh, &ml, &mlp, lo);
-                            m[0] += r[0];
-                            m[1] += r[1];
-                        }
-                    }
-                });
-                self.pending = Some(parts.into_iter().fold([F162::ZERO; 2], |a, p| [a[0] + p[0], a[1] + p[1]]));
-                self.round += 1;
-                return;
-            }
             let next = std::sync::atomic::AtomicUsize::new(0);
             // Consecutive chunks are a quarter of the output apart, so that the runners write
             // to different huge pages and a page's first-touch fault holds up one or two of

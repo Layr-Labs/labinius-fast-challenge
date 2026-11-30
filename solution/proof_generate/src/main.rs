@@ -1728,7 +1728,8 @@ impl Output {
             if i == 0 {
                 worker_state.chunk(0);
                 let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
-                for k in first_k..=chunks {
+                let split_k = (first_k + 2).min(chunks + 1);
+                for k in first_k..split_k {
                     worker_state.chunk(k);
                 }
                 return;
@@ -2061,13 +2062,9 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     }
     let recombine_time = clock.elapsed();
-    // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
-    // keep normal drop in unit tests where output is None.
-    if output.is_some() {
-        std::mem::forget(rows);
-    } else {
-        drop(rows);
-    }
+    // Huge pages: a few page-table entries to drop. (A thread of its own to free it, as the
+    // baseline did, is a ninth runnable thread beside eight busy ones.)
+    drop(rows);
     if let Some(output) = output {
         // The pages of the switch's binding pass first: they are written ~10 ms from here,
         // and faulting them in there stalls the pass's runners.
@@ -2108,13 +2105,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         cf::LeanSwitch::with_sets_factored(values, eq, &hi, &batch, workers, planes, sets.into())
     });
     let (rounds, coords, opened) = match lean {
-        Some(mut sw) => {
-            let res = switch_rounds(&mut sw, &mut t);
-            if output.is_some() {
-                std::mem::forget(sw);
-            }
-            res
-        }
+        Some(mut sw) => switch_rounds(&mut sw, &mut t),
         None => {
             // The baseline's prover, whose workspace holds its own full expansion.
             let mut ws = cf::Workspace::new(LOG_PACKED, 1);
@@ -2125,9 +2116,18 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     };
     let switch_time = clock.elapsed();
+    let tail_state = output.map(|o| o.state.clone());
     let pre_fold = labinius::par::pool().idle(1, move |_| {
         labinius::challenge::warm();
         labinius::fold::prewarm(COLUMNS, workers);
+        if let Some(st) = &tail_state {
+            let chunks = st.layout.len().div_ceil(POPULATE_CHUNK);
+            let first_k = (st.layout.commitment_at() + st.layout.commitment_bytes) / POPULATE_CHUNK + 1;
+            let split_k = (first_k + 2).min(chunks + 1);
+            for k in split_k..=chunks {
+                st.chunk(k);
+            }
+        }
     });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));

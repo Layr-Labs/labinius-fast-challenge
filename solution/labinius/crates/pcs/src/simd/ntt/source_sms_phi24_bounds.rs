@@ -296,8 +296,8 @@ mod sms_phi24_source_interval_guards {
                     r12: [[[0x31; 32]; 2]; 27],
                 })
                 .collect();
-            let mut wb = vec![poison; 6 * r3pair_blk_vecs(H) + 2];
-            let mut wj = vec![poison; 6 * r3pair_blk_vecs(H) + 2];
+            let mut wb = vec![poison; 6 * H * 27 + 2];
+            let mut wj = vec![poison; 6 * H * 27 + 2];
             let mut expected = Collect::<H> {
                 output: (0..H).map(|_| Out([0; 648 * 32])).collect(),
                 next: 0,

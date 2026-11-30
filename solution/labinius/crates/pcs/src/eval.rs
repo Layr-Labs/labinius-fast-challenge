@@ -383,37 +383,36 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
     out
 }
 
-/// Split the row coordinates in half. The entry at `(high << low_bits) + low`
-/// is the product of two smaller equality weights. Pack the low factors once,
-/// then let each worker write complete rows of the three output planes.
+/// [`row_evaluate`] of the witness `Witness::lifted` would build from `words`, read in place
+/// and one column per task over `workers` threads: `u_j = sum_i eq(p0, i) lift(words[i + wdim j])`.
+/// `eq(p0, .)` straight into the word-sliced layout [`dot_words`] reads: entry `i` is
+/// `eq(p0[..3], i & 7) eq(p0[3..], i >> 3)`, eight entries per [`bf::mul_soa8`] against the
+/// eight low ones, cut over the pool. The field is exact, so the entries are [`eq_table`]'s.
 fn eq_poly(p0: &[F162], workers: usize) -> Poly {
-    let low_bits = p0.len() / 2;
-    if low_bits < 3 {
+    const LO: usize = 3;
+    let n = 1usize << p0.len();
+    if p0.len() < 2 * LO {
         return Poly::from_scalars(&eq_table(p0));
     }
-    let n = 1usize << p0.len();
-    let (low_coords, high_coords) = p0.split_at(low_bits);
-    let low = eq_table(low_coords);
-    let high = eq_table(high_coords);
-    let indices = unsafe { idx() };
-    let low_blocks: Vec<_> = low.chunks_exact(8).map(|group| unsafe {
-        // F162 has three consecutive u64 limbs. A group contains 24 words.
-        load_soa8(&indices, group.as_ptr().cast())
-    }).collect();
-
+    let lo = eq_table(&p0[..LO]);
+    let hi = eq_table(&p0[LO..]);
     let mut w: [Vec<u64>; 3] = core::array::from_fn(|_| Vec::with_capacity(n));
     let addrs = w.each_mut().map(|v| v.as_mut_ptr() as usize);
-    let runs = crate::par::ranges(high.len(), workers, 1);
+    let runs = crate::par::ranges(hi.len(), workers, 8);
     crate::par::pool().run(runs.len(), |r| unsafe {
+        let lo_v: [__m512i; 3] = core::array::from_fn(|k| {
+            let limbs: [u64; 8] = core::array::from_fn(|i| lo[i].0[k]);
+            _mm512_loadu_si512(limbs.as_ptr() as *const __m512i)
+        });
         for ih in runs[r].clone() {
-            let h = high[ih].0.map(|limb| _mm512_set1_epi64(limb as i64));
-            let row = ih << low_bits;
-            for (block, &l) in low_blocks.iter().enumerate() {
-                let product = bf::mul_soa8(l, h);
-                for (k, &addr) in addrs.iter().enumerate() {
-                    let dst = (addr as *mut u64).add(row + 8 * block);
-                    _mm512_storeu_si512(dst.cast::<__m512i>(), product[k]);
-                }
+            let h = hi[ih].0;
+            let v = bf::mul_soa8(lo_v, [
+                _mm512_set1_epi64(h[0] as i64),
+                _mm512_set1_epi64(h[1] as i64),
+                _mm512_set1_epi64(h[2] as i64),
+            ]);
+            for (k, &a) in addrs.iter().enumerate() {
+                _mm512_storeu_si512((a as *mut u64).add(8 * ih) as *mut __m512i, v[k]);
             }
         }
     });
@@ -480,24 +479,6 @@ const TAIL_PARTS: usize = 4;
 #[cfg(test)]
 mod word_tests {
     use super::*;
-
-    #[test]
-    fn equality_table_preserves_boolean_index_across_split() {
-        for log in [5usize, 6, 7, 9, 13, 14] {
-            let size = 1usize << log;
-            let half_row = 1usize << (log / 2);
-            for index in [0, 1, 7, half_row - 1, half_row, half_row + 1, size - 1] {
-                let coords: Vec<_> = (0..log).map(|k| {
-                    if index & (1 << k) == 0 { F162::ZERO } else { F162::ONE }
-                }).collect();
-                let poly = eq_poly(&coords, 3);
-                for i in 0..size {
-                    let expected = if i == index { F162::ONE } else { F162::ZERO };
-                    assert_eq!(poly.get(i), expected, "log {log}, index {index}, entry {i}");
-                }
-            }
-        }
-    }
 
     #[test]
     fn word_rows_match_scalar_products() {

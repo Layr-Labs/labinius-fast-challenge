@@ -327,6 +327,122 @@ impl Transcript {
         self.state.update_parallel(bytes, threads);
     }
 
+    /// Prepare a lock-free overlapped parallel absorption for a `total_len`-byte buffer written
+    /// in disjoint contiguous ranges `edges` (one per producer worker). Does not mutate `self`;
+    /// call [`finish_bytes_parallel`](Self::finish_bytes_parallel) after all workers join.
+    /// Returns `None` when the buffer is too small or worker count is unsupported, in which case
+    /// the caller falls back to [`absorb_bytes_parallel`](Self::absorb_bytes_parallel).
+    pub fn prepare_bytes_parallel(&self, total_len: usize, edges: &[(usize, usize)]) -> Option<ParallelAbsorb> {
+        const PIECE: u64 = 64 * CHUNK_LEN;
+        let nw = edges.len();
+        if self.state.depth != 0 || nw <= 1 || nw > 64 {
+            return None;
+        }
+        if edges.first()?.0 != 0 || edges.last()?.1 != total_len {
+            return None;
+        }
+        let mut plain = self.state.tail.clone();
+        plain.update(&(total_len as u64).to_le_bytes());
+        let head = plain.count();
+        if head >= PIECE || (total_len as u64) < 4 * PIECE {
+            return None;
+        }
+        let end = head + total_len as u64;
+        let x = (end - 1) / CHUNK_LEN * CHUNK_LEN;
+        let mut subtrees = Vec::new();
+        let mut pieces = Vec::new();
+        let mut at = 0u64;
+        for bit in (0..64).rev() {
+            let size = 1u64 << bit;
+            if x & size == 0 {
+                continue;
+            }
+            let piece = size.min(PIECE);
+            subtrees.push((pieces.len(), size / piece));
+            for k in 0..size / piece {
+                pieces.push((at + k * piece, piece));
+            }
+            at += size;
+        }
+        debug_assert_eq!(at, x);
+        let mut piece_owners = Vec::with_capacity(pieces.len());
+        for &(start, len) in &pieces {
+            let p_lo = start.saturating_sub(head) as usize;
+            let p_hi = (start + len - head) as usize;
+            let mut mask = 0u64;
+            for (w, &(e_lo, e_hi)) in edges.iter().enumerate() {
+                if e_lo < p_hi && p_lo < e_hi {
+                    mask |= 1u64 << w;
+                }
+            }
+            if mask == 0 {
+                return None;
+            }
+            piece_owners.push(mask);
+        }
+        let worker_starts: Vec<usize> = edges.iter().map(|&(lo, _)| lo).collect();
+        let worker_hints: Vec<usize> = (0..nw)
+            .map(|w| piece_owners.iter().position(|&m| (m & (1u64 << w)) != 0).unwrap_or(0))
+            .collect();
+        let all_mask = if nw == 64 { u64::MAX } else { (1u64 << nw) - 1 };
+        let claimed = (0..pieces.len().div_ceil(64))
+            .map(|_| core::sync::atomic::AtomicU64::new(0))
+            .collect();
+        let cvs = (0..pieces.len())
+            .map(|_| core::cell::UnsafeCell::new([0u8; 32]))
+            .collect();
+        Some(ParallelAbsorb {
+            plain,
+            head,
+            x,
+            total_len,
+            subtrees,
+            pieces,
+            piece_owners,
+            worker_starts,
+            worker_hints,
+            all_mask,
+            done_mask: core::sync::atomic::AtomicU64::new(0),
+            claimed,
+            claimed_count: core::sync::atomic::AtomicUsize::new(0),
+            cvs,
+        })
+    }
+
+    /// Merge the subtree chaining values produced during overlapped hashing and absorb the
+    /// final `1 ..= CHUNK_LEN` tail bytes. Any piece not yet claimed by a worker is hashed here.
+    /// Produces the exact bit-identical transcript state as [`absorb_bytes_parallel`](Self::absorb_bytes_parallel).
+    pub fn finish_bytes_parallel(&mut self, job: ParallelAbsorb, bytes: &[u8]) {
+        assert_eq!(bytes.len(), job.total_len);
+        for i in 0..job.pieces.len() {
+            if job.try_claim(i) {
+                unsafe { job.hash_piece(i, bytes.as_ptr(), bytes.len()); }
+            }
+        }
+        let mut left = [[0u8; 32]; MAX_DEPTH];
+        for (d, &(first, count)) in job.subtrees.iter().enumerate() {
+            let mut level: Vec<ChainingValue> = (first..first + count as usize)
+                .map(|i| unsafe { *job.cvs[i].get() })
+                .collect();
+            while level.len() > 1 {
+                level = level
+                    .chunks_exact(2)
+                    .map(|p| hazmat::merge_subtrees_non_root(&p[0], &p[1], Mode::Hash))
+                    .collect();
+            }
+            left[d] = level[0];
+        }
+        let mut tail = Hasher::new();
+        tail.set_input_offset(job.x);
+        tail.update(&bytes[(job.x - job.head) as usize..]);
+        self.state = Stream {
+            left,
+            depth: job.subtrees.len(),
+            offset: job.x,
+            tail,
+        };
+    }
+
     /// Absorb raw bytes, length-prefixed so that concatenations cannot collide.
     pub fn absorb_bytes(&mut self, bytes: &[u8]) {
         self.state.update(&(bytes.len() as u64).to_le_bytes());
@@ -1179,6 +1295,171 @@ mod parallel_absorb_tests {
                     assert_eq!(u, v, "prefix {prefix} n {n} more {more}");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn overlapped_parallel_absorb_matches_sequential() {
+        let mut x = 0x517c_c1b7_2722_0a95u64;
+        let data: Vec<u8> = (0..3_317_760)
+            .map(|_| {
+                x ^= x << 13;
+                x ^= x >> 7;
+                x ^= x << 17;
+                x as u8
+            })
+            .collect();
+        for &(n, nw) in &[(3_317_760usize, 8usize), (3_317_760, 4), (4 * 65536, 8), (500_000, 3)] {
+            let mut a = Transcript::new(b"labinius-fast/v1");
+            a.absorb_bytes(&[0xAB; 32]);
+            a.absorb_u64(24);
+            a.absorb_u64(10);
+            a.absorb_bytes(&35039150080u128.to_le_bytes());
+            let mut b = a.clone();
+            a.absorb_bytes(&data[..n]);
+
+            let edges: Vec<(usize, usize)> = (0..nw)
+                .map(|w| (n * w / nw, n * (w + 1) / nw))
+                .collect();
+            let job = b.prepare_bytes_parallel(n, &edges).expect("overlapped job");
+            let mut out = vec![0u8; n];
+            let out_addr = out.as_ptr() as usize;
+            let blocks = crate::par::split_mut(&mut out, &edges);
+            crate::par::for_each(blocks.into_iter().zip(edges.iter().copied()), |(blk, (lo, hi))| {
+                blk.copy_from_slice(&data[lo..hi]);
+                unsafe { job.worker_done_and_help(lo, out_addr as *const u8, n); }
+            });
+            b.finish_bytes_parallel(job, &out);
+
+            let (mut u, mut v) = ([0u8; 64], [0u8; 64]);
+            a.fill(b"after-overlap", &mut u);
+            b.fill(b"after-overlap", &mut v);
+            assert_eq!(u, v, "n={n} nw={nw}");
+        }
+    }
+}
+
+/// Lock-free state for overlapping BLAKE3 subtree hashing into the producer workers that write
+/// disjoint contiguous byte slices of a commitment buffer.
+pub struct ParallelAbsorb {
+    plain: Hasher,
+    head: u64,
+    x: u64,
+    total_len: usize,
+    subtrees: Vec<(usize, u64)>,
+    pieces: Vec<(u64, u64)>,
+    piece_owners: Vec<u64>,
+    worker_starts: Vec<usize>,
+    worker_hints: Vec<usize>,
+    all_mask: u64,
+    done_mask: core::sync::atomic::AtomicU64,
+    claimed: Vec<core::sync::atomic::AtomicU64>,
+    claimed_count: core::sync::atomic::AtomicUsize,
+    cvs: Vec<core::cell::UnsafeCell<ChainingValue>>,
+}
+
+// SAFETY: `done_mask` Release/Acquire establishes happens-before from every producer worker's
+// disjoint writes into the output buffer to any worker reading a piece whose `piece_owners`
+// bits are all set. `claimed` `fetch_or` ensures each `cvs[i]` slot is written by at most one
+// worker, and all workers join before `finish_bytes_parallel` reads `cvs`.
+unsafe impl Sync for ParallelAbsorb {}
+
+impl ParallelAbsorb {
+    #[inline(always)]
+    fn try_claim(&self, i: usize) -> bool {
+        use core::sync::atomic::Ordering;
+        let slot = &self.claimed[i / 64];
+        let bit = 1u64 << (i % 64);
+        if slot.load(Ordering::Relaxed) & bit != 0 {
+            return false;
+        }
+        if slot.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+            self.claimed_count.fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            false
+        }
+    }
+
+    #[inline(never)]
+    unsafe fn hash_piece(&self, i: usize, out_ptr: *const u8, out_len: usize) {
+        let (start, len) = self.pieces[i];
+        let cv = if start == 0 {
+            let take = (len - self.head) as usize;
+            debug_assert!(take <= out_len);
+            let slice = core::slice::from_raw_parts(out_ptr, take);
+            let mut h = self.plain.clone();
+            h.update(slice);
+            h.finalize_non_root()
+        } else {
+            let off = (start - self.head) as usize;
+            let take = len as usize;
+            debug_assert!(off + take <= out_len);
+            let slice = core::slice::from_raw_parts(out_ptr.add(off), take);
+            #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+            if len >= 4 * CHUNK_LEN {
+                *self.cvs[i].get() = x4::subtree_cv(slice, start);
+                return;
+            }
+            let mut h = Hasher::new();
+            h.set_input_offset(start);
+            h.update(slice);
+            h.finalize_non_root()
+        };
+        *self.cvs[i].get() = cv;
+    }
+
+    /// Publish that the worker owning the slice starting at `byte_start` has finished all writes
+    /// to its slice, then hash its own L2-hot interior pieces first and steal any other ready
+    /// pieces while slower producer workers finish.
+    ///
+    /// # Safety
+    /// `out_ptr` must be valid for reads of `out_len == self.total_len` bytes for the duration
+    /// of this call, and every worker owning `[edges[w].0, edges[w].1)` must have completed all
+    /// writes to its slice and ceased mutating it before calling this method.
+    pub unsafe fn worker_done_and_help(&self, byte_start: usize, out_ptr: *const u8, out_len: usize) {
+        use core::sync::atomic::Ordering;
+        debug_assert_eq!(out_len, self.total_len);
+        let Some(w) = self.worker_starts.iter().position(|&s| s == byte_start) else {
+            return;
+        };
+        let own = 1u64 << w;
+        let mut done = self.done_mask.fetch_or(own, Ordering::AcqRel) | own;
+        let n_pieces = self.pieces.len();
+        let hint = self.worker_hints[w];
+
+        // Pass 1: hash this worker's own interior pieces first while they are hot in private L2.
+        for k in 0..n_pieces {
+            let i = (hint + k) % n_pieces;
+            if self.piece_owners[i] == own && self.try_claim(i) {
+                self.hash_piece(i, out_ptr, out_len);
+            }
+        }
+
+        // Pass 2: steal any ready pieces (including boundary pieces once both neighbors finish)
+        // while slower producer workers are still running, then drain the final pieces once all
+        // producer workers publish `done == all_mask`.
+        loop {
+            let scan_done = done;
+            let mut did_work = false;
+            for k in 0..n_pieces {
+                let i = (hint + k) % n_pieces;
+                let owners = self.piece_owners[i];
+                if (scan_done & owners) == owners && self.try_claim(i) {
+                    self.hash_piece(i, out_ptr, out_len);
+                    did_work = true;
+                }
+            }
+            if self.claimed_count.load(Ordering::Relaxed) >= n_pieces {
+                break;
+            }
+            if !did_work {
+                if scan_done == self.all_mask {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+            done = self.done_mask.load(Ordering::Acquire);
         }
     }
 }

@@ -1357,9 +1357,9 @@ pub mod neon {
         a
     }
 
-    /// Prefetch one 2 KiB column slice into L2 (streaming) before bit-slicing it.
+
     #[inline(always)]
-    unsafe fn pf_slice_l2strm(p: *const u8) {
+    unsafe fn pf_slice_l2strm_loop(p: *const u8) {
         for off in (0..2048).step_by(64) {
             core::arch::asm!(
                 "prfm pldl2strm, [{p}]",
@@ -1367,6 +1367,40 @@ pub mod neon {
                 options(nostack, preserves_flags, readonly)
             );
         }
+    }
+
+    fn diag_fold_mode() -> u8 {
+        static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *M.get_or_init(|| match std::env::var("LABINIUS_DIAG_FOLD").ok().as_deref() {
+            Some("half_noimmpf") => 1,
+            Some("q_noimmpf") => 2,
+            _ => 0,
+        })
+    }
+
+    /// Prefetch one 2 KiB column slice into L2 (streaming) before bit-slicing it.
+    #[inline(always)]
+    unsafe fn pf_slice_l2strm(p: *const u8) {
+        core::arch::asm!(
+            "prfm pldl2strm, [{p}, #0]",    "prfm pldl2strm, [{p}, #64]",
+            "prfm pldl2strm, [{p}, #128]",  "prfm pldl2strm, [{p}, #192]",
+            "prfm pldl2strm, [{p}, #256]",  "prfm pldl2strm, [{p}, #320]",
+            "prfm pldl2strm, [{p}, #384]",  "prfm pldl2strm, [{p}, #448]",
+            "prfm pldl2strm, [{p}, #512]",  "prfm pldl2strm, [{p}, #576]",
+            "prfm pldl2strm, [{p}, #640]",  "prfm pldl2strm, [{p}, #704]",
+            "prfm pldl2strm, [{p}, #768]",  "prfm pldl2strm, [{p}, #832]",
+            "prfm pldl2strm, [{p}, #896]",  "prfm pldl2strm, [{p}, #960]",
+            "prfm pldl2strm, [{p}, #1024]", "prfm pldl2strm, [{p}, #1088]",
+            "prfm pldl2strm, [{p}, #1152]", "prfm pldl2strm, [{p}, #1216]",
+            "prfm pldl2strm, [{p}, #1280]", "prfm pldl2strm, [{p}, #1344]",
+            "prfm pldl2strm, [{p}, #1408]", "prfm pldl2strm, [{p}, #1472]",
+            "prfm pldl2strm, [{p}, #1536]", "prfm pldl2strm, [{p}, #1600]",
+            "prfm pldl2strm, [{p}, #1664]", "prfm pldl2strm, [{p}, #1728]",
+            "prfm pldl2strm, [{p}, #1792]", "prfm pldl2strm, [{p}, #1856]",
+            "prfm pldl2strm, [{p}, #1920]", "prfm pldl2strm, [{p}, #1984]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
     }
 
     /// Like [`slice`], interleaving streaming L2 prefetches of the next column slice (`pf`)
@@ -1579,7 +1613,7 @@ pub mod neon {
     /// tails; `lo` and `hi` address the pair's `2 LO` and `2 HI` counter planes.
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
-    unsafe fn pass<const HIGH: usize>(
+    unsafe fn pass<const HIGH: usize, const FA_MODE: u8>(
         be: *const u8,
         pos: *const u16,
         pos8: usize,
@@ -1630,7 +1664,11 @@ pub mod neon {
                 let b1 = vld1q_u8(bo.add(o1));
                 // Alternate leaf pairs go to a second bit-0 counter, halving that chain.
                 if ($off / 2) % 2 == 0 {
-                    (fa(&mut s0[0], a0, b0), fa(&mut s1[0], a1, b1))
+                    if FA_MODE == 0 || ($off / 2) % 4 == 0 {
+                        (fa3(&mut s0[0], a0, b0), fa3(&mut s1[0], a1, b1))
+                    } else {
+                        (fa(&mut s0[0], a0, b0), fa(&mut s1[0], a1, b1))
+                    }
                 } else {
                     (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1))
                 }
@@ -2060,7 +2098,7 @@ pub mod neon {
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
-                pass::<HIGH>(
+                pass::<HIGH, 0>(
                     be,
                     g.list[0].as_ptr().add(w[0] as usize),
                     (w[1] - w[0]) as usize / SUB,
@@ -2226,7 +2264,8 @@ pub mod neon {
     }
 
     #[inline(never)]
-    unsafe fn fold_block_static<const HIGH: usize, const WIDTH: i32>(
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fold_block_static<const HIGH: usize, const WIDTH: i32, const IMM_PF: bool, const FA_MODE: u8>(
         words: *const u128,
         column_words: usize,
         groups: &[&Group],
@@ -2249,7 +2288,11 @@ pub mod neon {
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
+                if IMM_PF {
+                    pf_slice_l2strm(src(g.first, block));
+                } else {
+                    pf_slice_l2strm_loop(src(g.first, block));
+                }
                 for jl in 0..g.columns {
                     let dst = planes.add(GUARD + jl * STRIDE);
                     if jl + 1 < g.columns {
@@ -2271,7 +2314,7 @@ pub mod neon {
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
-                pass::<HIGH>(
+                pass::<HIGH, FA_MODE>(
                     be,
                     g.list[0].as_ptr().add(w[0] as usize),
                     (w[1] - w[0]) as usize / SUB,
@@ -2370,16 +2413,20 @@ pub mod neon {
                 unsafe {
                     let wp = words_addr as *const u128;
                     let outp = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
+                    let fmode = diag_fold_mode();
                     if let Some(cps) = checkpoints {
-                        let ok = fold_block_static::<5, 16>(wp, column_words, groups, bias,
-                            cps, bounded, b, &mut ws, outp);
+                        let ok = match fmode {
+                            1 => fold_block_static::<5, 16, false, 0>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp),
+                            2 => fold_block_static::<5, 16, false, 1>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp),
+                            _ => fold_block_static::<5, 16, true, 0>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp),
+                        };
                         if !ok {
-                            let ok2 = fold_block_static::<HI, 1>(wp, column_words, groups, bias,
+                            let ok2 = fold_block_static::<HI, 1, true, 0>(wp, column_words, groups, bias,
                                 &[], bounded, b, &mut ws, outp);
                             debug_assert!(ok2);
                         }
                     } else {
-                        let ok = fold_block_static::<HI, 1>(wp, column_words, groups, bias,
+                        let ok = fold_block_static::<HI, 1, true, 0>(wp, column_words, groups, bias,
                             &[], bounded, b, &mut ws, outp);
                         debug_assert!(ok);
                     }

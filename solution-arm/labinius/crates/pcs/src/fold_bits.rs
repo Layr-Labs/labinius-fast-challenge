@@ -1106,8 +1106,9 @@ pub mod neon {
     pub const GROUP: usize = 44;
     /// Four leading zero planes before column 0 (planes 1..=3 are column 0's 3 leading guards).
     const GUARD: usize = 4;
-    /// Planes per column: 128 bit planes + 3 trailing zero guards (= next column's 3 leading guards).
-    const STRIDE: usize = WORD_BITS + 3;
+    /// Planes per column: 128 bit planes + 4 trailing zero guards (32-byte column stride so
+    /// 16-byte vector stores in `slice_store` stay aligned and never split a 64-byte cache line).
+    const STRIDE: usize = WORD_BITS + 4;
     /// Four zero planes then four all-one planes immediately after this group's columns.
     fn pad_zero(columns: usize) -> usize { GUARD + columns * STRIDE }
     const PLANES: usize = GUARD + GROUP * STRIDE + 8;
@@ -1116,12 +1117,15 @@ pub mod neon {
     const SUB: usize = 8;
     const LO: usize = 6;
     const HI: usize = 9;
-    const BIAS_PLANES: usize = 219;
+    /// 220 + GUARD(4) = 224 planes = 0x700 bytes (64-byte aligned from the 64-byte-aligned halo).
+    const BIAS_PLANES: usize = 220;
     const MIRROR_FROM: usize = OFFSET_PERIOD - BIAS_PLANES;
     const _: () = assert!(PLANES <= OFFSET_PERIOD);
     const _: () = assert!(GUARD + (GROUP - 2) * STRIDE + BIAS_PLANES + WORD_BITS < OFFSET_PERIOD);
     const _: () = assert!(BIAS_PLANES + GUARD + (GROUP - 1) * STRIDE + 7 < OFFSET_PERIOD);
     const _: () = assert!(GUARD + BIAS_PLANES >= Q162);
+    const _: () = assert!((BIAS_PLANES + GUARD) % 8 == 0);
+    const _: () = assert!(STRIDE % 4 == 0);
 
     type V = uint8x16_t;
 
@@ -1282,8 +1286,12 @@ pub mod neon {
         (core::array::from_fn(|i| neg[i / 4]), safe)
     }
 
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct PlaneLine([u64; 8]);
+
     pub struct Workspace {
-        planes: Vec<u64>,
+        planes: Vec<PlaneLine>,
         lo: Vec<V>,
         hi: Vec<V>,
         tmp: Vec<V>,
@@ -1295,7 +1303,8 @@ pub mod neon {
 
         fn width(h: usize) -> Workspace {
             unsafe {
-                let planes = vec![0u64; BIAS_PLANES + PLANES + 1];
+                let plane_lines = (BIAS_PLANES + PLANES + 1).div_ceil(8);
+                let planes = vec![PlaneLine([0u64; 8]); plane_lines];
                 Workspace {
                     planes,
                     lo: vec![vdupq_n_u8(0); PAIRS * LO],
@@ -1378,6 +1387,22 @@ pub mod neon {
     }
 
     #[inline(always)]
+    unsafe fn slice_store(tmp: *const V, dst: *mut u64) {
+        for j in 0..4 {
+            let r0: [V; 8] = core::array::from_fn(|g| *tmp.add(16 * j + g));
+            let r1: [V; 8] = core::array::from_fn(|g| *tmp.add(16 * j + 8 + g));
+            let c0 = t8(r0);
+            let c1 = t8(r1);
+            for k in 0..8 {
+                let u0 = vreinterpretq_u64_u8(c0[k]);
+                let u1 = vreinterpretq_u64_u8(c1[k]);
+                vst1q_u64(dst.add(8 * k + 2 * j), vtrn1q_u64(u0, u1));
+                vst1q_u64(dst.add(8 * (k + 8) + 2 * j), vtrn2q_u64(u0, u1));
+            }
+        }
+    }
+
+    #[inline(always)]
     unsafe fn slice_pf(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
         let m33 = vdupq_n_u8(0x33);
         let m55 = vdupq_n_u8(0x55);
@@ -1410,15 +1435,7 @@ pub mod neon {
                 *tmp.add(8 * i + g) = x;
             }
         }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
-            }
-        }
+        slice_store(tmp, dst);
     }
 
     #[inline(always)]
@@ -1447,15 +1464,7 @@ pub mod neon {
                 *tmp.add(8 * i + g) = x;
             }
         }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
-            }
-        }
+        slice_store(tmp, dst);
     }
 
     #[inline(always)]
@@ -1793,53 +1802,115 @@ pub mod neon {
     }
 
     struct Buckets {
-        cuts: [u8; 33],
-        slots: [u8; SLOTS],
+        cuts: [u8; 97],
+        pairs: [u8; SLOTS],
     }
 
     impl Buckets {
         fn new(lower: &[u16; SLOTS]) -> Self {
-            let mut cuts = [0u8; 33];
-            for &value in lower { cuts[((value & 31) + 1) as usize] += 1; }
-            for k in 1..33 { cuts[k] += cuts[k - 1]; }
-            let mut next = cuts;
-            let mut slots = [0u8; SLOTS];
-            for (s, &value) in lower.iter().enumerate() {
-                let at = &mut next[(value & 31) as usize];
-                slots[*at as usize] = s as u8;
-                *at += 1;
+            let mut cuts = [0u8; 97];
+            for p in 0..SLOTS / 2 {
+                let l0 = (lower[2 * p] & 31) as usize;
+                let l1 = (lower[2 * p + 1] & 31) as usize;
+                if l0 == l1 {
+                    cuts[3 * l0 + 1] += 1;
+                } else {
+                    cuts[3 * l0 + 2] += 1;
+                    cuts[3 * l1 + 3] += 1;
+                }
             }
-            Self { cuts, slots }
+            if SLOTS % 2 == 1 {
+                let l0 = (lower[SLOTS - 1] & 31) as usize;
+                cuts[3 * l0 + 2] += 1;
+            }
+            for k in 1..97 {
+                cuts[k] += cuts[k - 1];
+            }
+            let mut next = cuts;
+            let mut pairs = [0u8; SLOTS];
+            for p in 0..SLOTS / 2 {
+                let l0 = (lower[2 * p] & 31) as usize;
+                let l1 = (lower[2 * p + 1] & 31) as usize;
+                if l0 == l1 {
+                    let at = &mut next[3 * l0];
+                    pairs[*at as usize] = p as u8;
+                    *at += 1;
+                } else {
+                    let a0 = &mut next[3 * l0 + 1];
+                    pairs[*a0 as usize] = p as u8;
+                    *a0 += 1;
+                    let a1 = &mut next[3 * l1 + 2];
+                    pairs[*a1 as usize] = p as u8;
+                    *a1 += 1;
+                }
+            }
+            if SLOTS % 2 == 1 {
+                let l0 = (lower[SLOTS - 1] & 31) as usize;
+                let a0 = &mut next[3 * l0 + 1];
+                pairs[*a0 as usize] = (SLOTS / 2) as u8;
+                *a0 += 1;
+            }
+            Self { cuts, pairs }
         }
     }
 
     #[inline(always)]
-    unsafe fn bucket<const L: u16>(hi: *const V, cp: &Buckets, mut bad: V) -> V {
-        let mask_lo = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(u64::MAX), vdup_n_u64(0)));
-        let mask_hi = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(0), vdup_n_u64(u64::MAX)));
-        let (a, b) = (cp.cuts[L as usize], cp.cuts[L as usize + 1]);
-        for &slot in &cp.slots[a as usize..b as usize] {
-            let pair = (slot as usize) >> 1;
+    unsafe fn bucket_list<const L: u16>(
+        hi: *const V,
+        pairs: *const u8,
+        start: usize,
+        end: usize,
+        mut bad: V,
+    ) -> V {
+        let mut idx = start;
+        while idx < end {
+            let pair = *pairs.add(idx) as usize;
             let ptr = hi.add(pair * 5);
             let borrow = less(ptr, 4, L & 15);
             let bit = veorq_u8(*ptr.add(4), borrow);
-            let failure = if L < 16 { bit } else { vmvnq_u8(bit) };
-            let mask = if (slot & 1) == 0 { mask_lo } else { mask_hi };
-            bad = vorrq_u8(bad, vandq_u8(failure, mask));
+            bad = if L < 16 { vorrq_u8(bad, bit) } else { vornq_u8(bad, bit) };
+            idx += 1;
         }
         bad
+    }
+
+    #[inline(always)]
+    unsafe fn bucket<const L: u16>(
+        hi: *const V,
+        cp: &Buckets,
+        bad_both: &mut V,
+        bad_lo: &mut V,
+        bad_hi: &mut V,
+    ) {
+        let base = 3 * L as usize;
+        let c0 = *cp.cuts.get_unchecked(base) as usize;
+        let c3 = *cp.cuts.get_unchecked(base + 3) as usize;
+        if c0 == c3 {
+            return;
+        }
+        let c1 = *cp.cuts.get_unchecked(base + 1) as usize;
+        let c2 = *cp.cuts.get_unchecked(base + 2) as usize;
+        let pairs = cp.pairs.as_ptr();
+        *bad_both = bucket_list::<L>(hi, pairs, c0, c1, *bad_both);
+        *bad_lo = bucket_list::<L>(hi, pairs, c1, c2, *bad_lo);
+        *bad_hi = bucket_list::<L>(hi, pairs, c2, c3, *bad_hi);
     }
 
     #[inline(never)]
     unsafe fn check<const H: usize, const WIDTH: i32>(hi: *const V, cp: &Checkpoint) -> V {
         debug_assert_eq!((H, WIDTH), (5, 16));
-        let mut bad = vdupq_n_u8(0);
+        let z = vdupq_n_u8(0);
+        let (mut bad_both, mut bad_lo, mut bad_hi) = (z, z, z);
         macro_rules! buckets { ($($lo:literal),*) => {
-            $(bad = bucket::<$lo>(hi, &cp.buckets, bad);)*
+            $(bucket::<$lo>(hi, &cp.buckets, &mut bad_both, &mut bad_lo, &mut bad_hi);)*
         }; }
         buckets!(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
                  16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31);
-        bad
+        let bad_split = vreinterpretq_u8_u64(vcombine_u64(
+            vget_low_u64(vreinterpretq_u64_u8(bad_lo)),
+            vget_high_u64(vreinterpretq_u64_u8(bad_hi)),
+        ));
+        vorrq_u8(bad_both, bad_split)
     }
 
     #[inline(always)]
@@ -1905,40 +1976,63 @@ pub mod neon {
     }
 
     #[inline(always)]
-    unsafe fn write_bounded2<const HIGH: usize>(
+    unsafe fn write_bounded2<const HIGH: usize, const HAS_SECOND: bool>(
         p: [V; 16],
         lower0: i32, adj0: i32,
         lower1: i32, adj1: i32,
-        s0: usize, has_second: bool,
+        s0: usize,
         out: *mut RingElement,
     ) {
         let values = unslice(p);
         let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
         let base0 = vdupq_n_u16(lower0 as u16);
         let a0 = vdupq_n_u16((lower0 + adj0) as u16);
-        for r in 0..8 {
-            let raw = values[r];
-            let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base0), mask) };
-            let value = vreinterpretq_s16_u16(vaddq_u16(offset, a0));
-            let pa = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s0);
-            let pb = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s0);
-            vst1_s16(pa, vget_low_s16(value));
-            vst1_s16(pb, vget_high_s16(value));
-        }
-        if has_second {
-            let s1 = s0 + 1;
+        if HAS_SECOND {
             let base1 = vdupq_n_u16(lower1 as u16);
             let a1 = vdupq_n_u16((lower1 + adj1) as u16);
             for r in 0..8 {
-                let raw = values[8 + r];
-                let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base1), mask) };
-                let value = vreinterpretq_s16_u16(vaddq_u16(offset, a1));
-                let pa = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s1);
-                let pb = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s1);
+                let raw0 = values[r];
+                let off0 = if HIGH == HI { raw0 } else { vandq_u16(vsubq_u16(raw0, base0), mask) };
+                let v0 = vreinterpretq_u64_u16(vaddq_u16(off0, a0));
+                let raw1 = values[8 + r];
+                let off1 = if HIGH == HI { raw1 } else { vandq_u16(vsubq_u16(raw1, base1), mask) };
+                let v1 = vreinterpretq_u64_u16(vaddq_u16(off1, a1));
+                let pa = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s0);
+                let pb = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s0);
+                vst1q_s16(pa, vreinterpretq_s16_u64(vtrn1q_u64(v0, v1)));
+                vst1q_s16(pb, vreinterpretq_s16_u64(vtrn2q_u64(v0, v1)));
+            }
+        } else {
+            for r in 0..8 {
+                let raw = values[r];
+                let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base0), mask) };
+                let value = vreinterpretq_s16_u16(vaddq_u16(offset, a0));
+                let pa = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s0);
+                let pb = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s0);
                 vst1_s16(pa, vget_low_s16(value));
                 vst1_s16(pb, vget_high_s16(value));
             }
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn fold_finish_last<const HIGH: usize>(
+        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
+        lower: &[u16; SLOTS], out: *mut RingElement,
+    ) {
+        let p = 40;
+        let s0 = 80;
+        let (diff, sum) = fold_counter_pair2::<HIGH>(lo, hi, p);
+        let (dlo0, slo0) = if HIGH == HI {
+            (0, 0)
+        } else {
+            let [a0, b0, c0] = [s0, s0 + 81, s0 + 162].map(|slot| i32::from(lower[slot]) << LO);
+            (a0 - c0 - 1024, b0 + c0)
+        };
+        let c0 = bias[s0 + 162];
+        write_bounded2::<HIGH, false>(diff, dlo0, c0 - bias[s0], 0, 0, s0, out);
+        write_bounded2::<HIGH, false>(sum, slo0, -c0 - bias[s0 + 81], 0, 0, s0 + 81, out);
     }
 
     #[inline(never)]
@@ -1949,10 +2043,9 @@ pub mod neon {
         for e in 0..BLOCK_ELEMENTS {
             core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
         }
-        for p in 0..41 {
+        for p in 0..40 {
             let s0 = 2 * p;
-            let has_second = s0 + 1 < 81;
-            let s1 = if has_second { s0 + 1 } else { s0 };
+            let s1 = s0 + 1;
             let (diff, sum) = fold_counter_pair2::<HIGH>(lo, hi, p);
             let (dlo0, slo0, dlo1, slo1) = if HIGH == HI {
                 (0, 0, 0, 0)
@@ -1963,9 +2056,10 @@ pub mod neon {
             };
             let c0 = bias[s0 + 162];
             let c1 = bias[s1 + 162];
-            write_bounded2::<HIGH>(diff, dlo0, c0 - bias[s0], dlo1, c1 - bias[s1], s0, has_second, out);
-            write_bounded2::<HIGH>(sum, slo0, -c0 - bias[s0 + 81], slo1, -c1 - bias[s1 + 81], s0 + 81, has_second, out);
+            write_bounded2::<HIGH, true>(diff, dlo0, c0 - bias[s0], dlo1, c1 - bias[s1], s0, out);
+            write_bounded2::<HIGH, true>(sum, slo0, -c0 - bias[s0 + 81], slo1, -c1 - bias[s1 + 81], s0 + 81, out);
         }
+        fold_finish_last::<HIGH>(lo, hi, bias, lower, out);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1985,7 +2079,7 @@ pub mod neon {
         ws.lo.fill(z);
         if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
         ws.hi[..PAIRS * HIGH].fill(z);
-        let halo = ws.planes.as_mut_ptr();
+        let halo = ws.planes.as_mut_ptr().cast::<u64>();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
@@ -2189,7 +2283,7 @@ pub mod neon {
         ws.lo.fill(z);
         if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
         ws.hi[..PAIRS * HIGH].fill(z);
-        let halo = ws.planes.as_mut_ptr();
+        let halo = ws.planes.as_mut_ptr().cast::<u64>();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
@@ -2536,6 +2630,73 @@ pub mod neon {
         fn neon_fold_full_width() {
             check(1024, 128, |_| 28, 0, 7);
             check(1024, 128, |_| 28, 1, 8);
+        }
+
+        #[test]
+        fn check_5_16_matches_scalar_all_slots_and_limits() {
+            let mut x = 0xDEAD_BEEF_1337u128;
+            let mut lower = [0u16; SLOTS];
+            for (s, v) in lower.iter_mut().enumerate() {
+                *v = if s % 4 < 2 {
+                    ((s / 4) % 32) as u16
+                } else {
+                    (next(&mut x) % 32) as u16
+                };
+            }
+            let cp = Checkpoint { group: 1, lower, buckets: Buckets::new(&lower) };
+            let mut vals = [[0u8; 64]; SLOTS + 1];
+            for s in 0..SLOTS {
+                let lo = (lower[s] & 31) as u8;
+                for lane in 0..64 {
+                    vals[s][lane] = (lo + (lane as u8 & 15)) & 31;
+                }
+            }
+            // Unused odd slot 243 deliberately holds out-of-range values to prove it is ignored.
+            vals[SLOTS].fill(31);
+            let pack = |vals: &[[u8; 64]; SLOTS + 1]| -> Vec<V> {
+                let mut hi = vec![unsafe { vdupq_n_u8(0) }; PAIRS * 5];
+                for p in 0..PAIRS {
+                    for b in 0..5 {
+                        let mut bytes = [0u8; 16];
+                        for lane in 0..64 {
+                            if ((vals[2 * p][lane] >> b) & 1) != 0 {
+                                bytes[lane / 8] |= 1 << (lane % 8);
+                            }
+                            if ((vals[2 * p + 1][lane] >> b) & 1) != 0 {
+                                bytes[8 + lane / 8] |= 1 << (lane % 8);
+                            }
+                        }
+                        hi[p * 5 + b] = unsafe { vld1q_u8(bytes.as_ptr()) };
+                    }
+                }
+                hi
+            };
+            let hi_ok = pack(&vals);
+            let got_ok = unsafe { super::check::<5, 16>(hi_ok.as_ptr(), &cp) };
+            assert_eq!(unsafe { vmaxvq_u8(got_ok) }, 0, "all in-window slots must pass");
+
+            for target_slot in [0usize, 1, 2, 3, 240, 241, 242] {
+                for delta in [16u8, 31u8] {
+                    let mut bad_vals = vals;
+                    let target_lane = (target_slot * 7 + delta as usize) % 64;
+                    bad_vals[target_slot][target_lane] = ((lower[target_slot] as u8) + delta) & 31;
+                    let hi_bad = pack(&bad_vals);
+                    let got_bad = unsafe { super::check::<5, 16>(hi_bad.as_ptr(), &cp) };
+                    let got_bytes: [u8; 16] = unsafe { core::mem::transmute(got_bad) };
+                    let mut want_bytes = [0u8; 16];
+                    let half = (target_slot & 1) * 8;
+                    want_bytes[half + target_lane / 8] = 1 << (target_lane % 8);
+                    assert_eq!(got_bytes, want_bytes, "slot {target_slot} delta {delta}");
+                }
+            }
+
+            let ws = Workspace::width(5);
+            let halo_addr = ws.planes.as_ptr() as usize;
+            assert_eq!(halo_addr % 64, 0, "plane arena must be 64-byte aligned");
+            for jl in 0..GROUP {
+                let col_addr = halo_addr + 8 * (BIAS_PLANES + GUARD + jl * STRIDE);
+                assert_eq!(col_addr % 32, 0, "column {jl} must be 32-byte aligned");
+            }
         }
     }
 }

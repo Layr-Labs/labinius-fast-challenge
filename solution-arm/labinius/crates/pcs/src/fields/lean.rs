@@ -598,14 +598,31 @@ impl<'a> Switch<'a> {
         });
         let weights = eq_expand_f162(&self.prefix_r);
         let words = self.words;
-        let parts = par::workers(n, 1 << 12);
-        let edges: Vec<_> = (0..parts).map(|t| par::block(n, parts, t, 2)).collect();
+        let workers = par::workers(n, 1 << 12);
+        const PAGE_BYTES: usize = 4096;
+        const PAGE_WORDS: usize = PAGE_BYTES / core::mem::size_of::<B128>();
+        let page_tiles = cfg!(target_os = "linux")
+            && workers > 1
+            && n % PAGE_WORDS == 0
+            && (words.as_ptr() as usize) % PAGE_BYTES == 0;
+        // Adjacent claimable slices keep workers closer together in each witness row.
+        // Align the slice boundaries so the inner tiles each stay within one 4 KiB range.
+        let (parts, align) = if page_tiles {
+            ((8 * workers).min(n / PAGE_WORDS), PAGE_WORDS)
+        } else {
+            (workers, 2)
+        };
+        let edges: Vec<_> = (0..parts).map(|t| par::block(n, parts, t, align)).collect();
         let [p0, p1, p2] = &mut self.planes;
         let chunks = par::split_mut(p0, &edges).into_iter()
             .zip(par::split_mut(p1, &edges)).zip(par::split_mut(p2, &edges));
         let weights = &weights;
         par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
-            neon::materialize_prefix(words, weights, start, [a, b, c])
+            if page_tiles {
+                neon::materialize_prefix::<{ PAGE_WORDS / 2 }>(words, weights, start, [a, b, c]);
+            } else {
+                neon::materialize_prefix::<74>(words, weights, start, [a, b, c]);
+            }
         });
         if len != n {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));

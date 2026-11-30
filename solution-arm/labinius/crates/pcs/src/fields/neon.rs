@@ -1193,14 +1193,15 @@ unsafe fn mat_step2_ldp_all12(a: &mut [uint64x2_t; 4], w: &[uint64x2_t; 3], x: u
 }
 
 #[target_feature(enable = "aes,sha3")]
-pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+pub(super) unsafe fn materialize_prefix<const PAIRS: usize>(
+    words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3],
+) {
     let stride = words.len() / weights.len();
     let row_u64 = 2 * stride;
     let [o0, o1, o2] = out;
     let len = o0.len();
     assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
     let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
-    const PAIRS: usize = 74;
     let z = vdupq_n_u64(0);
     let mut scratch = vec![[[z; 4]; 2]; PAIRS];
     for first in (0..len).step_by(2 * PAIRS) {
@@ -1865,13 +1866,19 @@ mod tests {
         let mut rng = Rng(0xCA03_B10C_6F12_ABCD_0123_4567_89AB_CDEF);
         for blocks in [1usize, 2, 8, 16, 64] {
             let weights: Vec<_> = (0..blocks).map(|_| rng.f162()).collect();
-            for (start, n) in [(0, 2usize), (2, 8), (0, 64), (4, 70), (6, 130)] {
+            for (start, n) in [(0, 2usize), (2, 8), (0, 64), (4, 70), (6, 130), (2, 258)] {
                 let words: Vec<_> = (0..blocks * (start + n)).map(|_| B128(rng.next())).collect();
                 let mut got = [vec![0; n], vec![0; n], vec![0; n]];
                 unsafe {
                     let [a, b, c] = &mut got;
-                    materialize_prefix(&words, &weights, start, [a, b, c]);
+                    materialize_prefix::<74>(&words, &weights, start, [a, b, c]);
                 }
+                let mut page = [vec![0; n], vec![0; n], vec![0; n]];
+                unsafe {
+                    let [a, b, c] = &mut page;
+                    materialize_prefix::<128>(&words, &weights, start, [a, b, c]);
+                }
+                assert_eq!(page, got, "different tile sizes for blocks={blocks} start={start} n={n}");
                 let stride = start + n;
                 for j in 0..n {
                     let want = weights.iter().enumerate().fold(F162::ZERO, |a, (q, &w)| {

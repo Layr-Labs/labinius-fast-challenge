@@ -2061,9 +2061,13 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     }
     let recombine_time = clock.elapsed();
-    // Huge pages: a few page-table entries to drop. (A thread of its own to free it, as the
-    // baseline did, is a ninth runnable thread beside eight busy ones.)
-    drop(rows);
+    // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
+    // keep normal drop in unit tests where output is None.
+    if output.is_some() {
+        std::mem::forget(rows);
+    } else {
+        drop(rows);
+    }
     if let Some(output) = output {
         // The pages of the switch's binding pass first: they are written ~10 ms from here,
         // and faulting them in there stalls the pass's runners.
@@ -2072,10 +2076,11 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
             let (addr, _) = p.region();
             (0..bound).step_by(POPULATE_CHUNK).map(move |o| (addr + o, POPULATE_CHUNK.min(bound - o)))
         });
-        let at = image.as_ptr() as usize;
-        let (lo, hi) = ((at + 4095) & !4095, (at + image.len()) & !4095);
-        let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
-        output.populate(first.collect(), release.collect(), workers);
+        // Defer releasing the 37 MiB embedded key image (`MADV_DONTNEED`) to `DEFERRED_RELEASE`
+        // inside `encode_into` rather than firing 19 mid-run 8-CPU TLB shootdowns during
+        // `partials`, `switch`, and `row_evaluate_words`.
+        let _ = image;
+        output.populate(first.collect(), Vec::new(), workers);
     }
     let mut t = transcript(seed, modulus, commitment.bytes());
     let (lo, hi) = point(&mut t);
@@ -2104,7 +2109,13 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         cf::LeanSwitch::with_sets_factored(values, eq, &hi, &batch, workers, planes, sets.into())
     });
     let (rounds, coords, opened) = match lean {
-        Some(mut sw) => switch_rounds(&mut sw, &mut t),
+        Some(mut sw) => {
+            let res = switch_rounds(&mut sw, &mut t);
+            if output.is_some() {
+                std::mem::forget(sw);
+            }
+            res
+        }
         None => {
             // The baseline's prover, whose workspace holds its own full expansion.
             let mut ws = cf::Workspace::new(LOG_PACKED, 1);

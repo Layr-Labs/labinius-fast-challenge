@@ -248,12 +248,18 @@ fn load_table(path: &str, n: usize) -> Table {
     })
 }
 
-fn transcript(seed: &[u8; 32], modulus: u128, commitment: &[u8]) -> Transcript {
+fn transcript_prefix(seed: &[u8; 32], modulus: u128) -> Transcript {
     let mut t = Transcript::new(b"labinius-fast/v1");
     t.absorb_bytes(seed);
     t.absorb_u64(LOG_VARS as u64);
     t.absorb_u64(COLUMN_LOG as u64);
     t.absorb_bytes(&modulus.to_le_bytes());
+    t
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn transcript(seed: &[u8; 32], modulus: u128, commitment: &[u8]) -> Transcript {
+    let mut t = transcript_prefix(seed, modulus);
     t.absorb_bytes_parallel(commitment, labinius::par::threads());
     t
 }
@@ -376,6 +382,20 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
+fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript) -> bool {
+    #[cfg(target_arch = "aarch64")]
+    if modulus == ntt::neon::sms::MODULUS {
+        use ntt::neon::sms;
+        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+            .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
+        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t);
+    }
+    commit(values, modulus, out);
+    let _ = t;
+    false
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
 fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
@@ -928,13 +948,16 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
 fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
-    commit(values, modulus, &mut commitment);
+    let mut t = transcript_prefix(seed, modulus);
+    let absorbed = commit_with_transcript(values, modulus, &mut commitment, &mut t);
     labinius::par::pool();
     timer.lap("commit");
     // No output prefault here: the switch that follows runs on every core from its first
     // round, and idle population workers measurably slowed it. The final encode faults the
     // file pages itself, in parallel.
-    let mut t = transcript(seed, modulus, &commitment);
+    if !absorbed {
+        t.absorb_bytes_parallel(&commitment, labinius::par::threads());
+    }
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
     let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);

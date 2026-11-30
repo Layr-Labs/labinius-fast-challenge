@@ -2234,6 +2234,7 @@ unsafe fn seed_base_compact(base_acc: &mut [int64x2_t; 4 * N], seed: &[i64; N]) 
 }
 
 /// Commit with the weighted forward transform and four C64 digit rows.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8]) {
     if a.gauged {
         commit_v::<18>(values, a, workers, q, out, true)
@@ -2242,9 +2243,57 @@ pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut
     }
 }
 
+/// [`commit`], overlapping the transcript's BLAKE3 subtree hashing into early-finishing commit
+/// workers (while each worker's commitment slice is still hot in private L2). Returns `true`
+/// when `t` has already absorbed `out`; returns `false` if the caller should absorb `out` itself.
+pub fn commit_with_transcript(
+    values: &[B128],
+    a: &SmsMatrix,
+    workers: usize,
+    q: u128,
+    out: &mut [u8],
+    t: &mut labinius::challenge::Transcript,
+) -> bool {
+    const W: usize = 5;
+    let len = 4 * a.elements;
+    let columns = values.len() / len;
+    let unit = N * W;
+    let actual_workers = workers.clamp(1, columns.div_ceil(LANES).max(1));
+    let edges: Vec<(usize, usize)> = (0..actual_workers)
+        .map(|w| {
+            let (s, e) = labinius::par::block(columns, actual_workers, w, LANES);
+            (s * unit, e * unit)
+        })
+        .collect();
+    let job = t.prepare_bytes_parallel(out.len(), &edges);
+    if a.gauged {
+        commit_v_with::<18>(values, a, workers, q, out, true, job.as_ref());
+    } else {
+        commit_v_with::<17>(values, a, workers, q, out, true, job.as_ref());
+    }
+    if let Some(job) = job {
+        t.finish_bytes_parallel(job, out);
+        true
+    } else {
+        false
+    }
+}
+
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    commit_v_with::<V>(values, a, workers, q, out, hook, None)
+}
+
+fn commit_v_with<const V: u8>(
+    values: &[B128],
+    a: &SmsMatrix,
+    workers: usize,
+    q: u128,
+    out: &mut [u8],
+    hook: bool,
+    prehash: Option<&labinius::challenge::ParallelAbsorb>,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
@@ -2265,6 +2314,8 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     let slab_layout = std::alloc::Layout::from_size_align(stride * workers.max(1), core::mem::align_of::<Scratch>()).expect("slab layout");
     let slab_ptr = unsafe { std::alloc::alloc_zeroed(slab_layout) };
     if slab_ptr.is_null() { std::alloc::handle_alloc_error(slab_layout); }
+    let out_addr = out.as_ptr() as usize;
+    let out_len = out.len();
     let slab = Slab { ptr: slab_ptr, layout: slab_layout };
     let slab_base = slab.ptr as usize;
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
@@ -2404,6 +2455,10 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                     finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
                 }
             }
+        }
+        drop(targets);
+        if let Some(job) = prehash {
+            job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
         }
     });
 }

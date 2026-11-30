@@ -1257,6 +1257,10 @@ pub struct LazyInverse {
     l3210_t3: [[i16; 8]; 4],
     /// Packed `[v_t1, v_t2, v_kuv]` constants (48 bytes) for zero-spill `inv_l3210_odd_pair`.
     l3210_c: [[i16; 8]; 3],
+    /// Packed diagonal-input L5 twiddles (6 vectors = 24 twiddles per node) for `inv_l654_diag_nofpsr`.
+    l654_diag_c: [[i16; 48]; 24],
+    /// Hoisted L6 fixed twiddles `[tw(432), tw(1728), 0, 0, 0, 0]` for `inv_l654_diag_nofpsr`.
+    l654_diag_fixed: [i16; 8],
 }
 
 impl LazyInverse {
@@ -1320,7 +1324,30 @@ impl LazyInverse {
             [r2[0][0], r2[0][1], r2[1][0], r2[1][1], r2[2][0], r2[2][1], r2[3][0], r2[3][1]],
             [p as i16, u[0], 2162, (2 * p) as i16, eps_inv[0], eps_inv[1], 0, 0],
         ];
-        LazyInverse { r3, r2, u, l654_c, l654_kc, l3210_t3, l3210_c }
+        let mut l654_diag_c = [[0i16; 48]; 24];
+        let mut l654_diag_fixed = [0i16; 8];
+        if p == 9721 {
+            let tw_inv = |e: usize| twiddle(p, plan.root(e % ORDER));
+            l654_diag_fixed[0..2].copy_from_slice(&tw_inv(432));
+            l654_diag_fixed[2..4].copy_from_slice(&tw_inv(1728));
+            for n in 0..24 {
+                for m in 0..3 {
+                    let e5 = plan.exps[4][3 * n + m] as usize / 3;
+                    let dexp = |idx: usize| -> usize {
+                        let kk = idx / 3;
+                        let j = idx % 3;
+                        let extra = if idx == 5 { 1296 } else if idx == 8 { 648 } else { 0 };
+                        (ORDER - (e5 * kk + (e5 / 3) * j + 432 * usize::from(j == 2)) % ORDER + extra) % ORDER
+                    };
+                    let order = [3usize, 6, 1, 4, 7, 2, 5, 8];
+                    for (slot_i, &idx) in order.iter().enumerate() {
+                        l654_diag_c[n][16 * m + 2 * slot_i..16 * m + 2 * slot_i + 2]
+                            .copy_from_slice(&tw_inv(dexp(idx)));
+                    }
+                }
+            }
+        }
+        LazyInverse { r3, r2, u, l654_c, l654_kc, l3210_t3, l3210_c, l654_diag_c, l654_diag_fixed }
     }
 }
 
@@ -1672,7 +1699,54 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair(
             }
         }
     }
-    inv_asm::inv_l3210_odd_pair(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+}
+
+/// Un-gauge one `narrowed` row (multiply by `KEY_RECIPROCAL[s % 9]`) for rare cold replay.
+#[cold]
+#[inline(never)]
+unsafe fn ungauge_narrowed_row(src: &[int16x8_t; N], dst: &mut [int16x8_t; N]) {
+    const KR_TW: [(i16, i16); 9] = [
+        (1, 3), (1924, 6486), (-1925, -6489),
+        (1, 3), (-1925, -6489), (1924, 6486),
+        (-4332, -14602), (-4332, -14602), (-4332, -14602),
+    ];
+    let p = vdupq_n_s16(9721);
+    for (s, (&v, out)) in src.iter().zip(dst.iter_mut()).enumerate() {
+        let (c, tw) = KR_TW[s % 9];
+        if c == 1 {
+            *out = v;
+        } else {
+            *out = vmlsq_s16(vmulq_n_s16(v, c), vqrdmulhq_n_s16(v, tw), p);
+        }
+    }
+}
+
+/// Production pair inverse for ungauged `seq_keys` digit rows (`inv_l654_diag_nofpsr` + `inv_l3210_odd_pair_opt`).
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
+    narrowed: [&[int16x8_t; N]; 2],
+    x: [&mut [int16x8_t; N]; 2],
+    inv: &LazyInverse,
+) {
+    let [x0, x1] = x;
+    let xs = [x0.as_mut_ptr(), x1.as_mut_ptr()];
+    let (ldc, lkc) = (inv.l654_diag_c.as_ptr(), inv.l654_kc.as_ptr());
+    let ldf = &inv.l654_diag_fixed as *const [i16; 8];
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+    inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    let status: u64;
+    core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+    if status & (1 << 27) != 0 {
+        let lc = inv.l654_c.as_ptr();
+        let mut tmp = [vdupq_n_s16(0); N];
+        for h in 0..2 {
+            ungauge_narrowed_row(narrowed[h], &mut tmp);
+            inv_asm::inv_l654_exact(tmp.as_ptr(), xs[h], lc, lkc);
+        }
+    }
+    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
 }
 
 /// The last inverse outputs reach the callback as four degree-324 pairs.
@@ -1902,6 +1976,54 @@ pub mod sms;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn inv_diag_and_l3210_opt_match_exact() {
+        unsafe {
+            let inv = lazy_inverse(1);
+            let p = 9721i32;
+            const KR_INV: [i64; 9] = [1, 7796, 1924, 1, 1924, 7796, 4580, 4580, 4580];
+            let mut state = 0xfeed_beef_cafe_1234u64;
+            let mut n0 = [vdupq_n_s16(0); N];
+            let mut n1 = [vdupq_n_s16(0); N];
+            let mut g0 = [vdupq_n_s16(0); N];
+            let mut g1 = [vdupq_n_s16(0); N];
+            for s in 0..N {
+                let mut a0 = [0i16; 8]; let mut a1 = [0i16; 8];
+                let mut b0 = [0i16; 8]; let mut b1 = [0i16; 8];
+                for l in 0..8 {
+                    let v0 = ((crate::ntt::tests::xorshift(&mut state) % 12601) as i32 - 6300) as i16;
+                    let v1 = ((crate::ntt::tests::xorshift(&mut state) % 12601) as i32 - 6300) as i16;
+                    a0[l] = v0; a1[l] = v1;
+                    b0[l] = crate::ntt::centered(i64::from(v0) * KR_INV[s % 9], p as u32);
+                    b1[l] = crate::ntt::centered(i64::from(v1) * KR_INV[s % 9], p as u32);
+                }
+                n0[s] = vld1q_s16(a0.as_ptr()); n1[s] = vld1q_s16(a1.as_ptr());
+                g0[s] = vld1q_s16(b0.as_ptr()); g1[s] = vld1q_s16(b1.as_ptr());
+            }
+            let mut ref0 = [vdupq_n_s16(0); N]; let mut ref1 = [vdupq_n_s16(0); N];
+            let (lc, lkc) = (inv.l654_c.as_ptr(), inv.l654_kc.as_ptr());
+            inv_asm::inv_l654_exact(n0.as_ptr(), ref0.as_mut_ptr(), lc, lkc);
+            inv_asm::inv_l654_exact(n1.as_ptr(), ref1.as_mut_ptr(), lc, lkc);
+            inv_asm::inv_l3210_odd_pair(ref0.as_mut_ptr(), ref1.as_mut_ptr(), inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+            let mut o0 = [vdupq_n_s16(0); N]; let mut o1 = [vdupq_n_s16(0); N];
+            inverse_lazy_digit_phase_pair([&n0, &n1], [&mut o0, &mut o1], inv);
+            let mut d0 = [vdupq_n_s16(0); N]; let mut d1 = [vdupq_n_s16(0); N];
+            inverse_lazy_digit_phase_pair_diag([&g0, &g1], [&mut d0, &mut d1], inv);
+            for (label, got) in [("l3210_opt", [&o0, &o1]), ("diag+l3210_opt", [&d0, &d1])] {
+                for (rx, ox) in [(&ref0, got[0]), (&ref1, got[1])] {
+                    for s in 0..N {
+                        let ra: [i16; 8] = core::mem::transmute(rx[s]);
+                        let oa: [i16; 8] = core::mem::transmute(ox[s]);
+                        for l in 0..8 {
+                            assert!(oa[l].unsigned_abs() <= 16384, "{label} bound: {}", oa[l]);
+                            assert_eq!((i32::from(ra[l]) - i32::from(oa[l])).rem_euclid(p), 0,
+                                "{label} mismatch s={s} l={l}: ref={} got={}", ra[l], oa[l]);
+                        }
+                    }
+                }
+            }
+        }
+    }
     use super::super::{product_bound, reduced_bound, tests::xorshift};
     use super::*;
 

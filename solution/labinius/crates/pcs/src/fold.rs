@@ -1593,10 +1593,29 @@ mod bitsliced {
     /// Entries the pair-major fill may store past the schedule's end: one vector of offsets.
     const FILL_SLACK: usize = 32;
 
+    // A direct run and its wrapped suffix have opposite signs. Each sign therefore
+    // needs at most one lane per original term. Unused lanes have the empty range [0, 0).
+    #[derive(Clone)]
+    #[repr(C, align(64))]
+    struct RunBatch {
+        bounds: [u8; 64], // 32 starts followed by their 32 exclusive ends
+        bases: [u16; 32],
+    }
+
+    impl RunBatch {
+        #[inline(always)]
+        unsafe fn active(&self, pair: __m512i) -> u32 {
+            let bounds = _mm512_loadu_si512(self.bounds.as_ptr().cast());
+            let passed = _mm512_cmple_epu8_mask(bounds, pair);
+            // A lane has passed the start but not the end exactly inside [start, end).
+            (passed as u32) ^ ((passed >> 32) as u32)
+        }
+    }
+
     /// The schedule's entries written pair by pair instead of term by term. Every term's run (and
     /// its wrap) is a range `[qa, qb)` of slot pairs with entry `c + 16 q` (mod 2^16) at pair `q`:
-    /// per pair and sign, the runs meeting it are selected by two compares, packed by a compress
-    /// and stored as a whole vector at the range's next free entry. A store's tail past the
+    /// per pair and sign, one byte comparison selects the active runs. Their offsets are
+    /// compressed and stored as a whole vector at the range's next free entry. A store's tail past the
     /// range lands where a later range (written later, in address order) or the slack goes, and
     /// the odd range's padding entry is written last. Each range holds exactly the entries the
     /// term-by-term fill puts there, in another order; the accumulation only counts them. (The
@@ -1610,17 +1629,18 @@ mod bitsliced {
         terms: *mut u16,
     ) {
         let n: usize = cs.iter().map(|c| c.weight).sum();
-        let cap = (2 * n).next_multiple_of(32) + 32;
-        // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
-        let mut qa = [vec![0u16; cap], vec![0u16; cap]];
-        let mut qb = [vec![0u16; cap], vec![0u16; cap]];
-        let mut cc = [vec![0u16; cap], vec![0u16; cap]];
+        const { assert!(PAIRS <= u8::MAX as usize); }
+        let mut runs: [Vec<RunBatch>; 2] = core::array::from_fn(|_| {
+            vec![RunBatch { bounds: [0; 64], bases: [0; 32] }; n.div_ceil(32)]
+        });
         let mut len = [0usize; 2];
         let mut push = |sign: bool, a: usize, b: usize, c: u16| {
             let s = sign as usize;
-            qa[s][len[s]] = a as u16;
-            qb[s][len[s]] = b as u16;
-            cc[s][len[s]] = c;
+            let lane = len[s] % 32;
+            let batch = &mut runs[s][len[s] / 32];
+            batch.bounds[lane] = a as u8;
+            batch.bounds[32 + lane] = b as u8;
+            batch.bases[lane] = c;
             len[s] += 1;
         };
         for (j, c) in cs.iter().enumerate() {
@@ -1642,22 +1662,19 @@ mod bitsliced {
                 }
             }
         }
-        let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
+        let used = [&runs[0][..len[0].div_ceil(32)], &runs[1][..len[1].div_ceil(32)]];
         for q in 0..PAIRS {
-            let qv = _mm512_set1_epi16(q as i16);
+            let qv = _mm512_set1_epi8(q as i8);
             let add = _mm512_set1_epi16((16 * q) as i16);
             for s in 0..2 {
                 let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
                 let mut dst = terms.add(start);
-                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
-                for k in 0..vecs[s] {
-                    let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
-                    let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
-                    let hit = _mm512_mask_cmplt_epu16_mask(_mm512_cmple_epu16_mask(a, qv), qv, b);
+                for batch in used[s] {
+                    let hit = batch.active(qv);
                     if hit == 0 {
                         continue;
                     }
-                    let v = _mm512_add_epi16(_mm512_loadu_si512(pc.add(32 * k) as *const __m512i), add);
+                    let v = _mm512_add_epi16(_mm512_loadu_si512(batch.bases.as_ptr().cast()), add);
                     _mm512_storeu_si512(dst as *mut __m512i, _mm512_maskz_compress_epi16(hit, v));
                     dst = dst.add(hit.count_ones() as usize);
                 }
@@ -3177,6 +3194,25 @@ mod bitsliced {
         fn challenges(n: usize) -> Vec<ShortChallenge> {
             let mut t = Transcript::new(b"labinius/test/bitfold");
             (0..n).map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0).collect()
+        }
+
+        #[test]
+        fn packed_endpoints_match_half_open_intervals() {
+            let mut batch = RunBatch { bounds: [0; 64], bases: [0; 32] };
+            for start in 0..=PAIRS {
+                for first_end in (start..=PAIRS).step_by(32) {
+                    for lane in 0..32 {
+                        batch.bounds[lane] = start as u8;
+                        batch.bounds[32 + lane] = (first_end + lane).min(PAIRS) as u8;
+                    }
+                    for q in 0..PAIRS {
+                        let expected = (0..32).fold(0u32, |mask, lane| {
+                            mask | (u32::from(start <= q && q < first_end + lane) << lane)
+                        });
+                        assert_eq!(unsafe { batch.active(_mm512_set1_epi8(q as i8)) }, expected);
+                    }
+                }
+            }
         }
 
         #[test]

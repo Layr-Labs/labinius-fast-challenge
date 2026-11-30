@@ -570,6 +570,109 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
     unsafe fn rows_inline(&self, blk: usize, w0: *const i16, r0: usize, r1: usize) {
         let fold_m = if RED { _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i) } else { _mm512_setzero_si512() };
         let fold_x = if RED { _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i) } else { _mm512_setzero_si512() };
+        if LOCK == 8 {
+            let cnt = r1.saturating_sub(r0);
+            if cnt == 0 {
+                return;
+            }
+            let j0 = 27 * blk + r0;
+            let a = self.acc.add(j0 * STREAMS * 16);
+            let k = self.k.add(j0 * STREAMS * LOCK);
+            let k2 = k.add(N * STREAMS * LOCK);
+            let wl = w0.add(32 * r0 + 4 * 27 * 32);
+            let wh = w0.add(32 * r0 + 12 * 27 * 32);
+            macro_rules! call2 {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            macro_rules! call2_red {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        in("zmm27") fold_m,
+                        in("zmm28") fold_x,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            macro_rules! call2_first {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        b = inout(reg) self.b.add(j0 * DIGITS) => _,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            macro_rules! call2_red_first {
+                ($mode:ident) => {
+                    core::arch::asm!(
+                        sms_wide16!($mode),
+                        a = inout(reg) a => _,
+                        k = inout(reg) k => _,
+                        k2 = inout(reg) k2 => _,
+                        wl = inout(reg) wl => _,
+                        wh = inout(reg) wh => _,
+                        cnt = inout(reg) cnt => _,
+                        b = inout(reg) self.b.add(j0 * DIGITS) => _,
+                        in("zmm27") fold_m,
+                        in("zmm28") fold_x,
+                        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                        out("zmm20") _, out("zmm21") _,
+                        options(nostack)
+                    )
+                };
+            }
+            if RED && FIRST { call2_red_first!(reduce_first); }
+            else if FIRST { call2_first!(plain_first); }
+            else if RED { call2_red!(reduce); }
+            else { call2!(plain); }
+            return;
+        }
         for i in r0..r1 {
             let j = 27 * blk + i;
             let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
@@ -578,46 +681,13 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
 
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
+                    core::arch::asm!(concat!($m!($mode), "/* {f} */"), a = in(reg) a, k = in(reg) k, f = in(reg) FOLD.0.as_ptr(),
                         $($xn = inout(zmm_reg) x[$xi] => _,)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
             }
-            macro_rules! call_red {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
-                        in("zmm27") fold_m, in("zmm28") fold_x,
-                        $($xn = inout(zmm_reg) x[$xi] => _,)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            macro_rules! call_first {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
-                        b = in(reg) self.b.add(j * DIGITS),
-                        $($xn = inout(zmm_reg) x[$xi] => _,)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            macro_rules! call_red_first {
-                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
-                    core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
-                        b = in(reg) self.b.add(j * DIGITS),
-                        in("zmm27") fold_m, in("zmm28") fold_x,
-                        $($xn = inout(zmm_reg) x[$xi] => _,)*
-                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
-                        out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
-                };
-            }
-            if LOCK == 8 {
-                if RED && FIRST { call_red_first!(sms_wide16, reduce_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if FIRST { call_first!(sms_wide16, plain_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if RED { call_red!(sms_wide16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else { call!(sms_wide16, plain, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-            } else if LOCK == 16 {
+            if LOCK == 16 {
                 call!(sms_slot16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK,
                     x8 = 8 % LOCK, x9 = 9 % LOCK, x10 = 10 % LOCK, x11 = 11 % LOCK, x12 = 12 % LOCK, x13 = 13 % LOCK, x14 = 14 % LOCK, x15 = 15 % LOCK)
             } else {
@@ -1051,6 +1121,43 @@ enum RowsOut<'a> {
     Part(&'a std::sync::Mutex<usize>),
 }
 
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn source_slice_edge(
+    cols16: &mut [*const B128; 16],
+    out: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    h: usize,
+    g: usize,
+    step: usize,
+    has_next: bool,
+) {
+    if h == 0 && 1 < step {
+        for l in 0..g {
+            let p = cols16[l].wrapping_add(8).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T1>(p);
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+        }
+    }
+    if h + 2 < step {
+        for l in 0..g {
+            let p = cols16[l].wrapping_add(16).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T1>(p);
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+        }
+    } else if h + 1 == step && has_next {
+        for l in 0..g {
+            let p = cols16[l].wrapping_add(8).cast::<i8>();
+            _mm_prefetch::<_MM_HINT_T1>(p);
+            _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+        }
+    }
+    crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *out);
+    for p in cols16.iter_mut() {
+        *p = p.add(8);
+    }
+}
+
 /// Commits a group of up to 16 columns across the pair batches `range` and writes its `2 g` rows
 /// to `dst`. `sync(b_done)` is called at every [`PP`] boundary so hyperthread siblings can share
 /// the key stream in L2. `claim(b)` is called at every chunk boundary `b` inside the range before
@@ -1100,33 +1207,142 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let mut cols16: [*const B128; 16] = core::array::from_fn(|l| {
             if l < g { cols[l].as_ptr().add(8 * b) } else { ZERO64.as_ptr() }
         });
+        // On the first step of a full 16-column range, prime batch 1 once; every subsequent step
+        // starts with batches 0 and 1 already prefetched by `_h == step - 2` and `_h == step - 1`.
+        let fast_pf = g == 16 && b + step < end;
+        if b == range.start && fast_pf {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(8).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
         // The producer requests each h once, in order. Partial groups use
         // enough zero words for all LOCK pointer advances.
         let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-            // Two-batch L2 lookahead before slicing overlaps DRAM fetch with ~800 cycles of
-            // AVX-512 transpose compute and primes the next step's first batch on `_h == step - 1`.
-            if _h == 0 && 1 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
+            if fast_pf {
+                // Split 16+16 paced L2 prefetch for `_h + 2` (wrapping cleanly into next step's
+                // batches 0 and 1 on `_h == step - 2, step - 1`): issue line 0 (`+0x100`, 16 LFBs)
+                // before slicing (also engaging SPR's adjacent-line spatial prefetcher for `+0x140`),
+                // then issue line 1 (`+0x140`) while advancing `cols16[0..16]` by `+0x80` in one
+                // compact disp32-free, branch-free, vzeroupper-free scalar pass.
+                let cp = cols16.as_mut_ptr();
+                let stride: usize = 0x80;
+                core::arch::asm!(
+                    "mov {p0}, [{c}]",
+                    "mov {p1}, [{c} + 8]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 16]",
+                    "mov {p1}, [{c} + 24]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 32]",
+                    "mov {p1}, [{c} + 40]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 48]",
+                    "mov {p1}, [{c} + 56]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 64]",
+                    "mov {p1}, [{c} + 72]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 80]",
+                    "mov {p1}, [{c} + 88]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 96]",
+                    "mov {p1}, [{c} + 104]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    "mov {p0}, [{c} + 112]",
+                    "mov {p1}, [{c} + 120]",
+                    "prefetcht1 [{p0} + {s}*2]",
+                    "prefetcht1 [{p1} + {s}*2]",
+                    c = in(reg) cp,
+                    s = in(reg) stride,
+                    p0 = out(reg) _,
+                    p1 = out(reg) _,
+                    options(nostack, readonly, preserves_flags),
+                );
+                crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+                let cp = cols16.as_mut_ptr();
+                core::arch::asm!(
+                    "mov {p0}, [{c}]",
+                    "mov {p1}, [{c} + 8]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c}], {p0}",
+                    "mov [{c} + 8], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 16]",
+                    "mov {p1}, [{c} + 24]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 16], {p0}",
+                    "mov [{c} + 24], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 32]",
+                    "mov {p1}, [{c} + 40]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 32], {p0}",
+                    "mov [{c} + 40], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 48]",
+                    "mov {p1}, [{c} + 56]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 48], {p0}",
+                    "mov [{c} + 56], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 64]",
+                    "mov {p1}, [{c} + 72]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 64], {p0}",
+                    "mov [{c} + 72], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 80]",
+                    "mov {p1}, [{c} + 88]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 80], {p0}",
+                    "mov [{c} + 88], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 96]",
+                    "mov {p1}, [{c} + 104]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 96], {p0}",
+                    "mov [{c} + 104], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    "mov {p0}, [{c} + 112]",
+                    "mov {p1}, [{c} + 120]",
+                    "add {p0}, {s}",
+                    "add {p1}, {s}",
+                    "mov [{c} + 112], {p0}",
+                    "mov [{c} + 120], {p1}",
+                    "prefetcht1 [{p0} + {s}*2 - 0x40]",
+                    "prefetcht1 [{p1} + {s}*2 - 0x40]",
+                    c = in(reg) cp,
+                    s = in(reg) stride,
+                    p0 = out(reg) _,
+                    p1 = out(reg) _,
+                    options(nostack),
+                );
+            } else {
+                source_slice_edge(&mut cols16, out, _h, g, step, b + step < end);
             }
-            if _h + 2 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(16).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            } else if _h + 1 == step && b + step < end {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            }
-            crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
-            for p in &mut cols16 { *p = p.add(8); }
         };
         let k = kbase.add((b / LOCK) * LOCK_WORDS);
         // A chunk's first step cancels its public mean in the NTT domain.

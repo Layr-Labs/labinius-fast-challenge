@@ -3424,3 +3424,7 @@ use super::*;
  }}
 }}
 }
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_3787_7: [u8; 3787] = [0u8; 3787];

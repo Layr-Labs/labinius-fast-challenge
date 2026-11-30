@@ -973,6 +973,8 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "subs {n}, {groups}, #4",
         "b.mi 5f",
         "3:",
+        // Each group keeps one transformed-input base for all eight lookahead rows.
+        // Group 0: Cyc-11 ultra-early ldp q0,q1 (9 cyc cover) + Cyc-17 ldp q2,q3
         "ldr q30, [{zp}]",
         "ldr q31, [{zp}, #{xs1}]",
         "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
@@ -982,31 +984,30 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
         "ldr q6, [{zp}, #{xs2}]",
         "ldr q7, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
         "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
         "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
+        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
+        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
+        "ldp q0, q1, [{kp}, #80]",
         "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
         "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
         "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
-        "ldr q28, [{zp}]",
-        "ldr q29, [{zp}, #{xs1}]",
-        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
-        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "ldr q28, [{zp}, #{xs4i}]",
+        "ldr q29, [{zp}, #{xs5}]",
         "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
         "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
-        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
-        "ldr q30, [{zp}, #{xs2}]",
-        "ldr q31, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
-        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
-        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
-        "ldp q0, q1, [{kp}]",
         "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
         "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
-        "ldp q2, q3, [{kp}, #32]",
+        "ldp q2, q3, [{kp}, #112]",
+        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
+        "ldr q30, [{zp}, #{xs6}]",
+        "ldr q31, [{zp}, {xs7}]",
+        "add {zp}, {zp}, {xs4}, lsl #1",
         "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
-        "ldr q4, [{kp}, #64]",
+        "ldr q4, [{kp}, #144]",
+        // Group 1: Cyc-11 ultra-early ldp q0,q1 + Cyc-17 ldp q2,q3
         "ldr q6, [{zp}]",
         "ldr q7, [{zp}, #{xs1}]",
         "sdot z8.d, z28.h, z0.h[0]",  "sdot z9.d, z29.h, z0.h[0]",
@@ -1016,31 +1017,30 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sdot z24.d, z28.h, z4.h[0]", "sdot z25.d, z29.h, z4.h[0]",
         "ldr q28, [{zp}, #{xs2}]",
         "ldr q29, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
         "sdot z10.d, z30.h, z0.h[0]", "sdot z11.d, z31.h, z0.h[0]",
         "sdot z14.d, z30.h, z1.h[0]", "sdot z15.d, z31.h, z1.h[0]",
+        "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
+        "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
+        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
+        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
+        "ldp q0, q1, [{kp}, #160]",
         "sdot z18.d, z30.h, z2.h[0]", "sdot z19.d, z31.h, z2.h[0]",
         "sdot z22.d, z30.h, z3.h[0]", "sdot z23.d, z31.h, z3.h[0]",
         "sdot z26.d, z30.h, z4.h[0]", "sdot z27.d, z31.h, z4.h[0]",
-        "ldr q30, [{zp}]",
-        "ldr q31, [{zp}, #{xs1}]",
-        "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
-        "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
+        "ldr q30, [{zp}, #{xs4i}]",
+        "ldr q31, [{zp}, #{xs5}]",
         "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
         "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
-        "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
-        "ldr q6, [{zp}, #{xs2}]",
-        "ldr q7, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
-        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
-        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
-        "ldp q0, q1, [{kp}]",
         "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
         "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
-        "ldp q2, q3, [{kp}, #32]",
+        "ldp q2, q3, [{kp}, #192]",
+        "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
+        "ldr q6, [{zp}, #{xs6}]",
+        "ldr q7, [{zp}, {xs7}]",
+        "add {zp}, {zp}, {xs4}, lsl #1",
         "sdot z26.d, z28.h, z4.h[1]", "sdot z27.d, z29.h, z4.h[1]",
-        "ldr q4, [{kp}, #64]",
+        "ldr q4, [{kp}, #224]",
+        // Group 2: single kp+=240 + Cyc-11 ultra-early ldp q0,q1 + Cyc-17 ldp q2,q3
         "ldr q28, [{zp}]",
         "ldr q29, [{zp}, #{xs1}]",
         "sdot z8.d, z30.h, z0.h[0]",  "sdot z9.d, z31.h, z0.h[0]",
@@ -1050,29 +1050,28 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sdot z24.d, z30.h, z4.h[0]", "sdot z25.d, z31.h, z4.h[0]",
         "ldr q30, [{zp}, #{xs2}]",
         "ldr q31, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
+        "add {kp}, {kp}, #240",
         "sdot z10.d, z6.h, z0.h[0]", "sdot z11.d, z7.h, z0.h[0]",
         "sdot z14.d, z6.h, z1.h[0]", "sdot z15.d, z7.h, z1.h[0]",
-        "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
-        "sdot z22.d, z6.h, z3.h[0]", "sdot z23.d, z7.h, z3.h[0]",
-        "sdot z26.d, z6.h, z4.h[0]", "sdot z27.d, z7.h, z4.h[0]",
-        "ldr q6, [{zp}]",
-        "ldr q7, [{zp}, #{xs1}]",
         "sdot z8.d, z28.h, z0.h[1]",  "sdot z9.d, z29.h, z0.h[1]",
         "sdot z12.d, z28.h, z1.h[1]", "sdot z13.d, z29.h, z1.h[1]",
-        "sdot z16.d, z28.h, z2.h[1]", "sdot z17.d, z29.h, z2.h[1]",
-        "sdot z20.d, z28.h, z3.h[1]", "sdot z21.d, z29.h, z3.h[1]",
-        "sdot z24.d, z28.h, z4.h[1]", "sdot z25.d, z29.h, z4.h[1]",
-        "ldr q28, [{zp}, #{xs2}]",
-        "ldr q29, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
         "sdot z10.d, z30.h, z0.h[1]", "sdot z11.d, z31.h, z0.h[1]",
         "sdot z14.d, z30.h, z1.h[1]", "sdot z15.d, z31.h, z1.h[1]",
         "ldp q0, q1, [{kp}]",
+        "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
+        "sdot z22.d, z6.h, z3.h[0]", "sdot z23.d, z7.h, z3.h[0]",
+        "sdot z26.d, z6.h, z4.h[0]", "sdot z27.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}, #{xs4i}]",
+        "ldr q7, [{zp}, #{xs5}]",
+        "sdot z16.d, z28.h, z2.h[1]", "sdot z17.d, z29.h, z2.h[1]",
+        "sdot z20.d, z28.h, z3.h[1]", "sdot z21.d, z29.h, z3.h[1]",
         "sdot z18.d, z30.h, z2.h[1]", "sdot z19.d, z31.h, z2.h[1]",
         "sdot z22.d, z30.h, z3.h[1]", "sdot z23.d, z31.h, z3.h[1]",
         "ldp q2, q3, [{kp}, #32]",
+        "sdot z24.d, z28.h, z4.h[1]", "sdot z25.d, z29.h, z4.h[1]",
+        "ldr q28, [{zp}, #{xs6}]",
+        "ldr q29, [{zp}, {xs7}]",
+        "add {zp}, {zp}, {xs4}, lsl #1",
         "sdot z26.d, z30.h, z4.h[1]", "sdot z27.d, z31.h, z4.h[1]",
         "ldr q4, [{kp}, #64]",
         "subs {n}, {n}, #3",
@@ -1123,20 +1122,20 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "b.eq 6f",
         "add {z}, {z}, #16",
         "add {a}, {a}, #64",
-        "sqrdmulh v13.4s, v12.4s, v5.s[1]", "sqrdmulh v15.4s, v14.4s, v5.s[1]",
+        "ldp q0, q1, [{kp}]",
+        "ldp q8, q9, [{a}, #0]",
         "ldr q6, [{z}]",
         "ldr q7, [{z}, #{xs1}]",
-        "ldp q0, q1, [{kp}]",
-        "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
+        "ldp q2, q3, [{kp}, #32]",
+        "ldp q10, q11, [{a}, #32]",
         "ldr q28, [{z}, #{xs2}]",
         "ldr q29, [{z}, #{xs3}]",
-        "ldp q2, q3, [{kp}, #32]",
-        "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
         "ldr q4, [{kp}, #64]",
-        "ldp q8, q9, [{a}, #0]",
-        "ldp q10, q11, [{a}, #32]",
-        "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
         "add {zp}, {z}, {xs4}",
+        "sqrdmulh v13.4s, v12.4s, v5.s[1]", "sqrdmulh v15.4s, v14.4s, v5.s[1]",
+        "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
+        "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
+        "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
         "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
         "movi v13.16b, #0",                 "movi v15.16b, #0",
         "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
@@ -1234,6 +1233,10 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         xs1 = const XS,
         xs2 = const 2 * XS,
         xs3 = const 3 * XS,
+        xs4i = const 4 * XS,
+        xs5 = const 5 * XS,
+        xs6 = const 6 * XS,
+        xs7 = in(reg) 7 * XS,
         zp = out(reg) _,
         n = out(reg) _,
         saved = out(reg) _,
@@ -1596,14 +1599,25 @@ unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
 #[inline(never)]
 unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
     debug_assert_eq!(dev.len(), 2 * dev16.len());
+    debug_assert_eq!(dev16.len() % 2, 0);
+    let dp = dev.as_mut_ptr();
+    let sp = dev16.as_ptr();
+    let n = dev16.len();
     let ahead = dev.as_ptr().wrapping_add(FLUSH_AHEAD) as *const u8;
     for s in 0..FLUSH_AHEAD.min(dev.len()) / 4 {
         core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) (dev.as_ptr() as *const u8).wrapping_add(64 * s), options(nostack, preserves_flags, readonly));
     }
-    for (s, v) in dev16.iter().enumerate() {
+    let mut s = 0usize;
+    while s < n {
         core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ahead.wrapping_add(32 * s), options(nostack, preserves_flags, readonly));
-        *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
-        *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
+        let v0 = *sp.add(s);
+        let v1 = *sp.add(s + 1);
+        let d0 = dp.add(2 * s);
+        *d0 = vaddw_s16(*d0, vget_low_s16(v0));
+        *d0.add(1) = vaddw_high_s16(*d0.add(1), v0);
+        *d0.add(2) = vaddw_s16(*d0.add(2), vget_low_s16(v1));
+        *d0.add(3) = vaddw_high_s16(*d0.add(3), v1);
+        s += 2;
     }
 }
 
@@ -2309,7 +2323,44 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 const COL_STRIDE: usize = N * W;
                 const HALF_OFF: usize = (N / 2) * W;
                 let n_cols = if FULL { LANES } else { cols };
-                for kk in 0..N / 2 {
+                // Overlapping 8-byte unaligned u64 wire stores on kk=0..N/2-1 stay strictly inside
+                // [0, COL_STRIDE) (at kk=322: off_hi+8 = 3238 <= 3240) and upper 3 bytes are overwritten
+                // by kk+1 (and exact 5-byte store_5b on kk=323).
+                for kk in 0..N / 2 - 1 {
+                    let h = kk + N / 2;
+                    let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
+                    let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
+                    for d in 0..DIGITS {
+                        let (u, v) = lattice::WEIGHTS[d];
+                        let (u, v) = (u as i32, v as i32);
+                        let w = u + v;
+                        for half in 0..2 {
+                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
+                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                            let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
+                            let (i, j) = (2 * half, 2 * half + 1);
+                            lo[i] = vmlal_n_s32(lo[i], xl, u);
+                            lo[j] = vmlal_high_n_s32(lo[j], x, u);
+                            lo[i] = vmlsl_n_s32(lo[i], yl, v);
+                            lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
+                            hi[i] = vmlal_n_s32(hi[i], xl, v);
+                            hi[j] = vmlal_high_n_s32(hi[j], x, v);
+                            hi[i] = vmlal_n_s32(hi[i], yl, w);
+                            hi[j] = vmlal_high_n_s32(hi[j], yv, w);
+                        }
+                    }
+                    let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
+                    let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+                    let off_lo = kk * W;
+                    let off_hi = off_lo + HALF_OFF;
+                    for c in 0..n_cols {
+                        let col = base_ptr.add(c * COL_STRIDE);
+                        (col.add(off_lo) as *mut u64).write_unaligned(out_lo[c].to_le());
+                        (col.add(off_hi) as *mut u64).write_unaligned(out_hi[c].to_le());
+                    }
+                }
+                {
+                    let kk = N / 2 - 1;
                     let h = kk + N / 2;
                     let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
                     let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];

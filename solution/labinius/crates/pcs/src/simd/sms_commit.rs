@@ -1057,7 +1057,7 @@ enum RowsOut<'a> {
 /// that chunk starts: `false` ends the group there (another runner took the rest). Returns the
 /// end reached.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], mut sync: F, mut claim: C) -> usize {
+unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool, E: FnMut()>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], mut sync: F, mut claim: C, mut ensure_dst: E) -> usize {
     let g = cols.len();
     let mut repair_flags=Vec::<RepairFlag>::new();
     assert!(g >= 1 && g <= 16 && (np / 2) % LOCK == 0 && ((np / 2) % CHUNK_PAIRS) % LOCK == 0 && 2 * np == keys.elements);
@@ -1191,6 +1191,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     }
     // Stream 0 started from the bias of the whole range's folds; a range cut short took fewer.
     let corr = (P as i32 - fold_bias(folds_in_range(np, end..range.end))) % P as i32;
+    ensure_dst();
     match out {
         RowsOut::Full => write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, RowsMode::Full, corr),
         RowsOut::Part(state) => {
@@ -1384,7 +1385,7 @@ fn thread_usage() -> (u64, u64, u64, u64) {
 /// of the two claims units on its own, so a slowed CPU does less of the work instead of holding
 /// up the commitment's end. The two parts of a column group may run on different workers; the
 /// second to finish writes its rows.
-fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, placement: Option<&crate::par::CorePlacement>, dst: usize) {
+fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, placement: Option<&crate::par::CorePlacement>, dst: usize, rows_pages: usize) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let g = 16usize;
     let pairs = workers / 2;
@@ -1450,6 +1451,26 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let t0 = std::time::Instant::now();
     let taken: Vec<AtomicBool> = (0..2 * pairs).map(|_| AtomicBool::new(false)).collect();
     let started = AtomicUsize::new(0);
+    // Fault the output `rows` huge pages opportunistically during initial sibling waits (e.g.
+    // while one worker finishes Output::populate_commitment) instead of blocking all workers
+    // before `commit_paired` begins; `ensure_rows_faulted` guarantees completion before any
+    // `write_rows` touches `dst`.
+    let rows_fault_next = AtomicUsize::new(0);
+    let rows_fault_done = AtomicUsize::new(0);
+    let ensure_rows_faulted = || {
+        if rows_fault_done.load(Ordering::Acquire) < rows_pages {
+            while rows_fault_next.load(Ordering::Relaxed) < rows_pages {
+                let p = rows_fault_next.fetch_add(1, Ordering::Relaxed);
+                if p < rows_pages {
+                    unsafe { core::ptr::write_volatile((dst + (p << 21)) as *mut u8, 0) };
+                    rows_fault_done.fetch_add(1, Ordering::Release);
+                }
+            }
+            while rows_fault_done.load(Ordering::Acquire) < rows_pages {
+                core::hint::spin_loop();
+            }
+        }
+    };
     let dispatched = crate::par::pool().try_run_parallel(2 * pairs, |task| {
         // Slots by the CPU each runner finds itself on, so that pinning moves nothing; a runner
         // whose CPU's slot is taken takes one left over.
@@ -1510,7 +1531,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                             Err(x) => s = x,
                         }
                     }
-                })
+                }, &ensure_rows_faulted)
             };
             if steal {
                 span.store(0, Ordering::Release);
@@ -1559,6 +1580,14 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 let mut start: Option<std::time::Instant> = None;
                 let mut spins = 0u32;
                 while other.load(Ordering::Acquire) + PAIR_LEAD < d {
+                    if rows_fault_next.load(Ordering::Relaxed) < rows_pages {
+                        let p = rows_fault_next.fetch_add(1, Ordering::Relaxed);
+                        if p < rows_pages {
+                            unsafe { core::ptr::write_volatile((dst + (p << 21)) as *mut u8, 0) };
+                            rows_fault_done.fetch_add(1, Ordering::Release);
+                            continue;
+                        }
+                    }
                     if sleep {
                         unsafe { umwait_on(other as *const AtomicUsize as *const u8, || other.load(Ordering::Acquire) + PAIR_LEAD >= d) };
                     } else {
@@ -1676,12 +1705,13 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     if !dispatched {
         // A busy or single-thread pool cannot run the coupled runner state machine.
         // The original independent full-group algorithm needs no sibling progress.
+        ensure_rows_faulted();
         let mut ws = SmsWorker::new();
         for gi in 0..groups {
             let c0 = gi * g;
             let gc = g.min(columns.len() - c0);
             unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full,
-                &mut ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true) };
+                &mut ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true, || {}) };
         }
     }
     if let Some(sys0) = sys0 {
@@ -1709,31 +1739,28 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     let groups = columns.len().div_ceil(g);
     let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
     let dst = rows.as_mut_ptr() as usize;
-    // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
-    // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
-    // on the main thread before commit_paired starts.
     let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
     let pages = total_bytes.div_ceil(2 << 20);
-    if pages > 1 && workers > 1 {
-        let runners = pages.min(workers);
-        crate::par::pool().run(runners, |p| {
-            let mut idx = p;
-            while idx < pages {
-                unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
-                idx += runners;
-            }
-        });
-    } else {
-        let mut off = 0usize;
-        while off < total_bytes {
-            unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
-            off += 2 << 20;
-        }
-    }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };
     if let Some(placement) = paired {
-        commit_paired(keys, columns, np, workers, Some(&placement), dst);
+        commit_paired(keys, columns, np, workers, Some(&placement), dst, pages);
     } else {
+        if pages > 1 && workers > 1 {
+            let runners = pages.min(workers);
+            crate::par::pool().run(runners, |p| {
+                let mut idx = p;
+                while idx < pages {
+                    unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
+                    idx += runners;
+                }
+            });
+        } else {
+            let mut off = 0usize;
+            while off < total_bytes {
+                unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+                off += 2 << 20;
+            }
+        }
         let workers = workers.clamp(1, groups);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let placement = crate::par::CorePlacement::for_logical(workers).or_else(|| crate::par::CorePlacement::for_workers(workers));
@@ -1748,7 +1775,7 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
                 let c0 = gi * g;
                 let gc = g.min(columns.len() - c0);
                 let ws = ws.get_or_insert_with(SmsWorker::new);
-                unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full, ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true) };
+                unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full, ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true, || {}) };
             }
         });
     }
@@ -1991,7 +2018,7 @@ mod tests {
         let cols: Vec<&[B128]> = words.chunks_exact(len).collect();
         let mut ws = SmsWorker::new();
         let mut want = vec![[0u32; N]; 2 * g];
-        unsafe { group(&cols, &keys, np, 0..np, RowsOut::Full, &mut ws, want.as_mut_ptr(), |_| {}, |_| true) };
+        unsafe { group(&cols, &keys, np, 0..np, RowsOut::Full, &mut ws, want.as_mut_ptr(), |_| {}, |_| true, || {}) };
         let bounds: Vec<usize> = (0..chunk_count(elements)).map(|c| chunk_range(np, c).start).chain([np]).collect();
         let hl = np / 2;
         for &cut in bounds.iter().filter(|&&b| b != 0 && b != hl && b != np) {
@@ -2003,7 +2030,7 @@ mod tests {
                 let pieces = [(h0.clone(), cut), (cut..h0.end, np), (h1.clone(), np)];
                 for i in 0..3 {
                     let (r, stop) = pieces[(i + order) % 3].clone();
-                    let end = unsafe { group(&cols, &keys, np, r.clone(), RowsOut::Part(&lock), &mut ws, got.as_mut_ptr(), |_| {}, |e| e < stop) };
+                    let end = unsafe { group(&cols, &keys, np, r.clone(), RowsOut::Part(&lock), &mut ws, got.as_mut_ptr(), |_| {}, |e| e < stop, || {}) };
                     assert_eq!(end, if stop < r.end { stop } else { r.end });
                 }
                 for c in 0..g {
@@ -2150,6 +2177,8 @@ unsafe fn reduce_hi55(x:__m512i)->__m512i {
 }
 
 pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,0);for(stripe,p)in pairs.chunks_exact(LOCK).enumerate(){let coefficient=(stripe/STREAMS)%N;let bound=source_bounds::BOUNDS[coefficient];assert!(bound>0&&bound<=vb::SMS_SOURCE_BOUND);let norm=p.iter().map(|&x|(x as i16 as i64).abs()+((x>>16)as i16 as i64).abs()).sum::<i64>();assert!(bound*norm+acc_after_reduce_c(P)+32768<=bias(P),"public key exceeds relocated 8-pair step range: coefficient={coefficient} bound={bound} norm={norm}");}}
+
+include!("sms_diag_wave4.rs");
 
 #[cfg(test)]mod fold_window_tests {
  use super::*;

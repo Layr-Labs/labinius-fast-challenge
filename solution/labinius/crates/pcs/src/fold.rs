@@ -1386,6 +1386,16 @@ pub fn fold_witness_bitsliced_into(
     true
 }
 
+// WAVE4-DIAG: parameterized bitsliced fold entrypoint for Xeon A/B sweeps.
+pub fn fold_witness_bitsliced_into_diag<const PF: usize, const NOSPILL: bool>(
+    words: &[B128], columns: usize, challenges: &[ShortChallenge], bpc: usize,
+    workers: usize, dst: &mut [i32],
+) {
+    assert_eq!(challenges.len(), columns);
+    assert_eq!(dst.len(), bpc * 32 * N);
+    bitsliced::fold_words_into_diag::<PF, NOSPILL>(words, challenges, 128 * bpc, workers, dst);
+}
+
 // Exact fold of the binary witness, independent of commitment-modulus arithmetic.
 mod bitsliced {
     //! Integer convolution in Z[Y]/(Y^243 + 1), followed by reduction modulo
@@ -2957,6 +2967,8 @@ mod bitsliced {
         let empty = fold_config::<COL_GROUP, true, true>(words, challenges, column_words, workers, Some(dst));
         debug_assert!(empty.is_empty());
     }
+
+    include!("fold_diag_wave4.rs");
 
     fn fold_config<const GROUP: usize, const FUSED: bool, const WIRE: bool>(
         words: &[B128],

@@ -1411,14 +1411,17 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 const PF_L1: usize = 1;
 
 #[inline(always)]
+/// Streaming (`STRM`) hints: every table word feeds exactly one forward transform and is never
+/// read again in the commit, so its lines should not displace the transforms' reused LUTs, keys
+/// and scratch from L2 the way `KEEP` (temporal) fills do.
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
     let (h, q) = (t / 4, t % 4);
     for l in 0..2 {
         let (w, stride) = words[2 * q + l];
         let p = w.wrapping_add((e + 4 * h) * stride);
         core::arch::asm!(
-            "prfm pldl2keep, [{p}]", "prfm pldl2keep, [{p}, #64]",
-            "prfm pldl2keep, [{p}, #128]", "prfm pldl2keep, [{p}, #192]",
+            "prfm pldl2strm, [{p}]", "prfm pldl2strm, [{p}, #64]",
+            "prfm pldl2strm, [{p}, #128]", "prfm pldl2strm, [{p}, #192]",
             p = in(reg) p, options(nostack, preserves_flags, readonly)
         );
     }
@@ -1830,10 +1833,10 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
     for l in 0..2 {
         let p = ptrs[q + l].wrapping_add(off);
         core::arch::asm!(
-            "prfm pldl2keep, [{p}]",
-            "prfm pldl2keep, [{p}, #64]",
-            "prfm pldl2keep, [{p}, #128]",
-            "prfm pldl2keep, [{p}, #192]",
+            "prfm pldl2strm, [{p}]",
+            "prfm pldl2strm, [{p}, #64]",
+            "prfm pldl2strm, [{p}, #128]",
+            "prfm pldl2strm, [{p}, #192]",
             p = in(reg) p,
             options(nostack, preserves_flags, readonly)
         );

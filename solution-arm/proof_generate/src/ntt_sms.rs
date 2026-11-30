@@ -948,75 +948,77 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "movi v24.16b, #0", "movi v25.16b, #0",
         "movi v26.16b, #0", "movi v27.16b, #0",
         "mov {zp}, {z}",
+        "ldp q0, q1, [{kp}]",
+        "ldp q2, q3, [{kp}, #32]",
+        "ldr q4, [{kp}, #64]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
         "subs {n}, {groups}, #1",
         "b.eq 4f",
         "3:",
-        "ldp q0, q1, [{kp}]",
-        "ldp q2, q3, [{kp}, #32]",
-        "ldr q4, [{kp}, #64]",
-        "ldr q6, [{zp}]",
-        "ldr q7, [{zp}, #{xs1}]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
         "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
         "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
         "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
         "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
         "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
-        "ldr q6, [{zp}, #{xs2}]",
-        "ldr q7, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "sdot z10.d, z6.h, z0.h[0]", "sdot z11.d, z7.h, z0.h[0]",
-        "sdot z14.d, z6.h, z1.h[0]", "sdot z15.d, z7.h, z1.h[0]",
-        "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
-        "sdot z22.d, z6.h, z3.h[0]", "sdot z23.d, z7.h, z3.h[0]",
-        "sdot z26.d, z6.h, z4.h[0]", "sdot z27.d, z7.h, z4.h[0]",
         "ldr q6, [{zp}]",
         "ldr q7, [{zp}, #{xs1}]",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "add {kp}, {kp}, #80",
         "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
         "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
         "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
         "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
         "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
-        "ldr q6, [{zp}, #{xs2}]",
-        "ldr q7, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
-        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
-        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
-        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
-        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
-        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
+        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
+        "ldp q0, q1, [{kp}]",
+        "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
+        "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #32]",
+        "sdot z26.d, z28.h, z4.h[1]", "sdot z27.d, z29.h, z4.h[1]",
+        "ldr q4, [{kp}, #64]",
         "subs {n}, {n}, #1",
         "b.ne 3b",
-        // Peeled final group: overlap all 16 sqxtn/sqxtn2 (V1/V3) with final 4th-quarter sdots (V0/V2)
+        // Peeled final group: q0..q4 and q6, q7 are already loaded.
         "4:",
-        "ldp q0, q1, [{kp}]",
-        "ldp q2, q3, [{kp}, #32]",
-        "ldr q4, [{kp}, #64]",
-        "ldr q6, [{zp}]",
-        "ldr q7, [{zp}, #{xs1}]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
         "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
         "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
         "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
         "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
         "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
-        "ldr q6, [{zp}, #{xs2}]",
-        "ldr q7, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "sdot z10.d, z6.h, z0.h[0]", "sdot z11.d, z7.h, z0.h[0]",
-        "sdot z14.d, z6.h, z1.h[0]", "sdot z15.d, z7.h, z1.h[0]",
-        "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
-        "sdot z22.d, z6.h, z3.h[0]", "sdot z23.d, z7.h, z3.h[0]",
-        "sdot z26.d, z6.h, z4.h[0]", "sdot z27.d, z7.h, z4.h[0]",
         "ldr q6, [{zp}]",
         "ldr q7, [{zp}, #{xs1}]",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {kp}, {kp}, #80",
         "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
         "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
         "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
         "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
         "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
-        "ldr q6, [{zp}, #{xs2}]",
-        "ldr q7, [{zp}, #{xs3}]",
-        "add {kp}, {kp}, #80",
+        "mov v6.16b, v28.16b",
+        "mov v7.16b, v29.16b",
         "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
         "sqxtn v28.2s, v12.2d",      "sqxtn2 v28.4s, v13.2d",
         "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
@@ -1404,10 +1406,34 @@ unsafe fn chunk_row2(
 #[inline(never)]
 unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
     debug_assert_eq!(dev.len(), 2 * dev16.len());
-    for (s, v) in dev16.iter_mut().enumerate() {
-        *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
-        *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
-        *v = vdupq_n_s16(0);
+    let z = vdupq_n_s16(0);
+    let rows = dev16.len() / N;
+    for d in 0..rows {
+        let base_dev = dev.as_mut_ptr().add(d * 2 * N);
+        let base_d16 = dev16.as_mut_ptr().add(d * N);
+        let c0 = base_d16;
+        let c1 = base_d16.add(N / 4);
+        let c2 = base_d16.add(2 * (N / 4));
+        let c3 = base_d16.add(3 * (N / 4));
+        for i in 0..N / 4 {
+            let s = 4 * i;
+            let v0 = *c0.add(i);
+            let v1 = *c1.add(i);
+            let v2 = *c2.add(i);
+            let v3 = *c3.add(i);
+            *base_dev.add(2 * s) = vaddw_s16(*base_dev.add(2 * s), vget_low_s16(v0));
+            *base_dev.add(2 * s + 1) = vaddw_high_s16(*base_dev.add(2 * s + 1), v0);
+            *base_dev.add(2 * (s + 1)) = vaddw_s16(*base_dev.add(2 * (s + 1)), vget_low_s16(v1));
+            *base_dev.add(2 * (s + 1) + 1) = vaddw_high_s16(*base_dev.add(2 * (s + 1) + 1), v1);
+            *base_dev.add(2 * (s + 2)) = vaddw_s16(*base_dev.add(2 * (s + 2)), vget_low_s16(v2));
+            *base_dev.add(2 * (s + 2) + 1) = vaddw_high_s16(*base_dev.add(2 * (s + 2) + 1), v2);
+            *base_dev.add(2 * (s + 3)) = vaddw_s16(*base_dev.add(2 * (s + 3)), vget_low_s16(v3));
+            *base_dev.add(2 * (s + 3) + 1) = vaddw_high_s16(*base_dev.add(2 * (s + 3) + 1), v3);
+            *c0.add(i) = z;
+            *c1.add(i) = z;
+            *c2.add(i) = z;
+            *c3.add(i) = z;
+        }
     }
 }
 

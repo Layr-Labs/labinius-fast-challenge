@@ -600,6 +600,25 @@ fn point(t: &mut Transcript) -> (Vec<B128>, Vec<B128>) {
         t.sample_b128(b"r-hi", LOG_PACKED),
     )
 }
+/// Evaluate the 128 partials by binding the most-significant index bit first.
+fn packed_claim(partials: &[B128], lo: &[B128]) -> B128 {
+    let partials: &[B128; cf::PACK] = partials.try_into().expect("128 bit partials");
+    let coords: &[B128; cf::LOG_PACK] = lo.try_into().expect("seven low coordinates");
+    let (left, right) = partials.split_at(cf::PACK / 2);
+    let mut layer: [B128; cf::PACK / 2] =
+        std::array::from_fn(|i| left[i] + coords[0] * (left[i] + right[i]));
+    let mut active = layer.as_mut_slice();
+    for &r in &coords[1..] {
+        let (left, right) = active.split_at_mut(active.len() / 2);
+        for (a, &b) in left.iter_mut().zip(right.iter()) {
+            *a = *a + r * (*a + b);
+        }
+        active = left;
+    }
+    active[0]
+}
+
+#[cfg(test)]
 fn claim(partials: &[B128], lo: &[B128]) -> B128 {
     partials
         .iter()
@@ -2098,7 +2117,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
             ws.partial_evals(0, values, &hi)
         }
     };
-    let value = claim(&partials, &lo);
+    let value = packed_claim(&partials, &lo);
     t.absorb_b128(&[value]);
     t.absorb_b128(&partials);
     let partials_time = clock.elapsed();
@@ -2283,6 +2302,17 @@ mod tests {
     use super::*;
     use labinius::eval::eq_table;
     use labinius::ring::Representation;
+
+    #[test]
+    fn packed_claim_preserves_index_bit_order() {
+        let values: [B128; cf::PACK] = std::array::from_fn(|i| B128(1u128 << i));
+        for (index, &expected) in values.iter().enumerate() {
+            let coords: [B128; cf::LOG_PACK] = std::array::from_fn(|i| {
+                B128(((index >> (cf::LOG_PACK - 1 - i)) & 1) as u128)
+            });
+            assert_eq!(packed_claim(&values, &coords), expected);
+        }
+    }
 
     fn checked_f162(x: [u64; 3]) -> F162 {
         assert_eq!(x[2] >> 34, 0, "noncanonical F162 element");

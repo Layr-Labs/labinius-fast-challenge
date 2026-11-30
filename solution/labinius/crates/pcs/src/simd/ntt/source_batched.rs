@@ -167,7 +167,7 @@ _=>unreachable!(),}
             let kk = 6 * k + j;
             let os = buf(kk);
             let (t4, t5, t6) = if Q == 9721 {
-                (SMS_BAND_T4.0.as_ptr().add(4 * kk).cast::<u32>(),
+                (SMS_BAND_T4.band_ptr(j),
                 SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
                 SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>())
             } else { (

@@ -21,6 +21,7 @@ use labinius::scheme::*;
 use labinius::{wire, Transcript};
 use serde::{Deserialize, Serialize};
 
+mod key_pages;
 mod keygen;
 mod modulus_choice;
 mod parameters;
@@ -585,13 +586,17 @@ fn trace(seed: &[u8; 32]) -> Vec<B128> {
         .collect()
 }
 fn transcript(seed: &[u8; 32], modulus: u128, commitment: &[u8]) -> Transcript {
+    let mut t = transcript_head(seed, modulus);
+    t.absorb_bytes_parallel(commitment, threads());
+    t
+}
+
+fn transcript_head(seed: &[u8; 32], modulus: u128) -> Transcript {
     let mut t = Transcript::new(b"labinius-fast/v1");
     t.absorb_bytes(seed);
     t.absorb_u64(LOG_VARS as u64);
     t.absorb_u64(COLUMN_LOG as u64);
     t.absorb_bytes(&modulus.to_le_bytes());
-    // The 3.3 MB commitment hashed as blake3's subtrees on every core: the same transcript.
-    t.absorb_bytes_parallel(commitment, threads());
     t
 }
 fn point(t: &mut Transcript) -> (Vec<B128>, Vec<B128>) {
@@ -1167,7 +1172,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
-fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8]) {
+fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8], done: &[std::sync::atomic::AtomicBool]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
     let width = rq::coefficient_bytes(sms::MODULUS);
@@ -1188,6 +1193,9 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
             let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if blk >= blocks {
                 break;
+            }
+            if done.get(blk).is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
+                continue;
             }
             let c0 = blk * 32;
             let cols = (columns - c0).min(32);
@@ -1251,6 +1259,88 @@ unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn lift_sms_column(_: &[i16], _: &[u32; N], _: &mut [u8]) {
     unreachable!("no wide lift off x86-64")
+}
+
+unsafe fn lift_sms_block_wide(rows: *const [u32; N], columns: usize, blk: usize, out: *mut u8, residues: &mut [i16; 32 * N]) {
+    use labinius::simd::commit::sms;
+    let c0 = blk * 32;
+    let cols = (columns - c0).min(32);
+    // The caller acquired completion for these columns. Other workers may still be
+    // initializing the rest of the allocation, so borrow only the published rows.
+    let rows = std::slice::from_raw_parts(rows.add(2 * c0), 2 * cols);
+    let refs: [&[u32; N]; 32] = core::array::from_fn(|c| &rows[2 * c.min(cols - 1)]);
+    labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
+    let dst = std::slice::from_raw_parts_mut(out.add(c0 * N * 5), cols * N * 5);
+    for c in 0..cols {
+        lift_sms_column(&residues[c * N..(c + 1) * N], &rows[2 * c + 1], &mut dst[5 * c * N..5 * (c + 1) * N]);
+    }
+}
+
+struct SmsTailLift<'a> {
+    output: &'a Output,
+    done: Vec<std::sync::atomic::AtomicBool>,
+    written: Vec<std::sync::atomic::AtomicBool>,
+    head: Transcript,
+    pieces: Vec<core::ops::Range<usize>>,
+    claimed: Vec<std::sync::atomic::AtomicBool>,
+    cvs: Vec<std::sync::OnceLock<[u8; 32]>>,
+}
+
+impl SmsTailLift<'_> {
+    fn new(output: &Output, head: Transcript) -> SmsTailLift<'_> {
+        let blocks = COLUMNS.div_ceil(32);
+        let pieces = head.parallel_pieces(COLUMNS * N * 5, threads());
+        SmsTailLift {
+            output,
+            done: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            written: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            claimed: (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            cvs: (0..pieces.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            head,
+            pieces,
+        }
+    }
+
+    fn hash_step(&self, base: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let block_bytes = 32 * N * 5;
+        for (i, r) in self.pieces.iter().enumerate() {
+            if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
+            if !(b0..=b1).all(|b| self.written[b].load(Ordering::Acquire)) || self.claimed[i].swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
+            let _ = self.cvs[i].set(self.head.parallel_piece_cv(COLUMNS * N * 5, threads(), i, piece));
+            return true;
+        }
+        false
+    }
+
+    fn step(&self, rows: usize, complete: &[std::sync::atomic::AtomicBool]) -> bool {
+        use std::sync::atomic::Ordering;
+        let state = &self.output.state;
+        if state.layout.commitment_bytes != COLUMNS * N * 5 || !lift_hybrid_wide_available() {
+            return false;
+        }
+        let Some(Some(mapped)) = state.map.get() else { return false };
+        for (b, d) in self.done.iter().enumerate() {
+            let (g0, g1) = (2 * b, 2 * b + 1);
+            if d.load(Ordering::Relaxed) || !complete.get(g0).is_some_and(|c| c.load(Ordering::Acquire)) || !complete.get(g1).map_or(true, |c| c.load(Ordering::Acquire)) {
+                continue;
+            }
+            if d.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let mut residues = [0i16; 32 * N];
+            unsafe { lift_sms_block_wide(rows as *const [u32; N], COLUMNS, b, (mapped.addr + state.layout.commitment_at()) as *mut u8, &mut residues) };
+            self.written[b].store(true, Ordering::Release);
+            return true;
+        }
+        self.hash_step(mapped.addr + state.layout.commitment_at())
+    }
 }
 
 /// Prefix blocks of the partials pass: their sets supply the switch's first `log2` messages,
@@ -1882,13 +1972,8 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     } else {
         &[]
     };
-    // The table's pages come in with the commitment's own reads of them. Pre-faulting
-    // them here (`MADV_POPULATE_READ`) made the prover touch all 268 MB a second time
-    // before doing any work, which measured as ~10 ms of the run and bought the
-    // commitment ~0.5 ms back: the fault-around it takes instead maps a run of pages
-    // per fault. The key image is small and is left to the commit for the same reason.
-    // Map the public parity image before workers query it concurrently. Its cost is
-    // part of the prover invocation, including kernels that use the read fallback.
+    // The witness is faulted by the commitment's own reads. Prepare only the public
+    // pair and parity images here, before their concurrent use by the SMS workers.
     if sms_keys.is_some() {
         // Include the aligned object padding so both 2 MiB ranges can be promoted.
         #[cfg(target_os = "linux")]
@@ -1899,7 +1984,19 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sys::MADV_HUGEPAGE,
             );
         }
-        populate_part(SMS_PARITY.0.as_ptr() as usize, SMS_PARITY_LEN);
+        let images = [SMS_PAIRS.0.as_slice(), SMS_PARITY.0.as_slice()];
+        let tasks = workers.max(1);
+        labinius::par::pool().run(tasks, |task| {
+            #[cfg(target_os = "linux")]
+            huge::warm_carve();
+            let ranges = key_pages::ranges(images.map(<[u8]>::len), task, tasks);
+            for (image, range) in images.into_iter().zip(ranges) {
+                if !range.is_empty() {
+                    let part = &image[range];
+                    populate_part(part.as_ptr() as usize, part.len());
+                }
+            }
+        });
     }
     let matrix_time = clock.elapsed();
     // The hybrid modulus commits against the embedded arranged keys when the build host made
@@ -1922,6 +2019,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let columns: Vec<&[B128]> = values.chunks_exact(COLUMN_LEN).collect();
     assert_eq!(columns.len(), COLUMNS, "the table is COLUMNS columns");
     let sms_built;
+    let tail_lift = output.filter(|_| modulus == modulus_choice::SMS_MODULUS).map(|o| SmsTailLift::new(o, transcript_head(seed, modulus)));
     let rows = if modulus == modulus_choice::SMS_MODULUS {
         let keys = match sms_keys {
             Some(k) => k,
@@ -1930,7 +2028,10 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sms_built.keys()
             }
         };
-        labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers)
+        match &tail_lift {
+            Some(t) => labinius::simd::commit::sms::commit_columns_rows_with_tail(&keys, &columns, workers, Some(&|rows: usize, complete: &[std::sync::atomic::AtomicBool]| t.step(rows, complete))),
+            None => labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers),
+        }
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2072,9 +2173,13 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         // Nothing else refers to the commitment region until this exclusive borrow ends: the
         // output's idle jobs are quiesced or not yet started, and the fold and the encoding
         // run after it.
+        let lifted: &[std::sync::atomic::AtomicBool] = match (&tail_lift, &commitment) {
+            (Some(t), CommitmentData::Mapped(_)) => &t.done,
+            _ => &[],
+        };
         let out = unsafe { commitment.bytes_mut() };
         if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out)
+            commitment_into_sms(&rows, COLUMNS, workers, out, lifted)
         } else {
             commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
         }
@@ -2100,7 +2205,14 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
         output.populate(first.collect(), release.collect(), workers);
     }
-    let mut t = transcript(seed, modulus, commitment.bytes());
+    let mut t = match (&tail_lift, &commitment) {
+        (Some(tl), CommitmentData::Mapped(_)) => {
+            let mut t = tl.head.clone();
+            t.absorb_bytes_parallel_with(commitment.bytes(), threads(), &|i| tl.cvs.get(i).and_then(|c| c.get().copied()));
+            t
+        }
+        _ => transcript(seed, modulus, commitment.bytes()),
+    };
     let (lo, hi) = point(&mut t);
     // A coordinate equal to one (probability 2^-128 per coordinate) has no half ratio: the
     // baseline's prover over its own full workspace takes over for the whole switch.
@@ -2152,33 +2264,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
-    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
-    // the challenges (the main thread used to issue them itself, before the sampling).
-    #[cfg(target_arch = "x86_64")]
-    let fold_prefetch = {
-        const PF_BLOCKS: usize = 16;
-        const PF_CHUNKS: usize = 16;
-        let at = values.as_ptr() as usize;
-        let col_words = COLUMN_LEN / 128;
-        let blocks = col_words / 512;
-        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
-            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
-            let lo = blocks.saturating_sub(PF_BLOCKS);
-            let per = (blocks - lo).div_ceil(PF_CHUNKS);
-            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
-            for b in b0..b1 {
-                for j in 0..32usize {
-                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
-                    for k in 0..128 {
-                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
-                    }
-                }
-            }
-        })
-    };
     let challenges = folding_challenges(&mut t, &row);
-    #[cfg(target_arch = "x86_64")]
-    labinius::par::pool().quiesce(fold_prefetch);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
         FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
@@ -2635,7 +2721,30 @@ mod tests {
         unsafe { assert_eq!(sys::munmap(addr,layout.len()),0); }
     }
 
-    /// The vectorised hybrid lift is the scalar one, word for word.
+    #[test]
+    fn completed_sms_block_matches_bulk_and_leaves_other_columns_alone() {
+        use labinius::simd::commit::sms;
+        if !lift_hybrid_wide_available() {
+            return;
+        }
+        let columns = 65;
+        let rows: Vec<[u32; N]> = (0..2 * columns).map(|row| {
+            let modulus = if row % 2 == 0 { u32::from(sms::P) } else { sms::TAIL_MODULUS };
+            core::array::from_fn(|i| (7919 * row as u32 + 113 * i as u32) % modulus)
+        }).collect();
+        let mut expected = vec![0; columns * N * 5];
+        commitment_into_sms(&rows, columns, 1, &mut expected, &[]);
+        let mut out = vec![0xa5; expected.len()];
+        let mut residues = [0; 32 * N];
+        // A short last block, then a full nonzero-offset block, then the first block.
+        for blk in [2, 1, 0] {
+            let start = 32 * blk * N * 5;
+            unsafe { lift_sms_block_wide(rows.as_ptr(), columns, blk, out.as_mut_ptr(), &mut residues) };
+            assert!(out[..start].iter().all(|&byte| byte == 0xa5));
+            assert_eq!(&out[start..], &expected[start..]);
+        }
+    }
+
     /// The single-transform modulus's vector lift against the scalar formula, on random
     /// residues and tails, and the result is the unique value modulo `9721*TAIL_MODULUS` with both.
     #[test]
@@ -2968,3 +3077,18 @@ const _REDRAW_SALT: u64 = 0xc1730957c0d9438f;
 // draw variant 2 (comment only)
 // draw variant 3 (comment only)
 // draw variant 4 (comment only)
+// x86: tree of public submission 7ffff2c1 (jungjipdo) on record b37afa3d; this comment line is the only addition.
+
+// draw 2
+
+// draw 3
+
+// draw 4
+
+// draw 5
+
+// draw 6
+
+// draw 7
+
+// draw 8

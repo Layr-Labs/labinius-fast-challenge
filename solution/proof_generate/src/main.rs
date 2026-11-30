@@ -1840,7 +1840,8 @@ impl Output {
 
 fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Output>) -> ProofParts {
     let load_clock = std::time::Instant::now();
-    let table = Table::load(table_path);
+    let early = EARLY_TABLE.lock().ok().and_then(|mut t| t.take());
+    let table = early.unwrap_or_else(|| Table::load(table_path));
     let values = table.words();
     let load_time = load_clock.elapsed();
     let workers = threads();
@@ -1850,7 +1851,8 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     // The switch's buffers: huge pages requested, faulted in by their first writers on every
     // core. (A thread touching them during the commitment ran on a hyperthread sibling of a
     // commitment worker and cost the commitment more than it saved the expansion.)
-    let planes = cf::LeanSwitch::planes(1 << LOG_PACKED);
+    let planes = EARLY_PLANES.lock().ok().and_then(|mut p| p.take()).unwrap_or_else(|| cf::LeanSwitch::planes(1 << LOG_PACKED));
+    let advised = EARLY_ADVICE.load(std::sync::atomic::Ordering::Relaxed);
     let primes = modulus_choice::limbs(modulus).expect("invalid commitment modulus");
     let p = params(&primes);
     // The table's pages come in on every core; the key is the embedded one when the modulus
@@ -1862,7 +1864,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     // The 37 MB embedded key image is read once per group by every worker. Ask for 2 MiB
     // pages; kernels without read-only file THP ignore the advice.
     #[cfg(target_os = "linux")]
-    if sms_keys.is_some() {
+    if sms_keys.is_some() && !advised {
         unsafe {
             sys::madvise(
                 SMS_PAIRS.0.as_ptr() as *mut core::ffi::c_void,
@@ -1892,12 +1894,14 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     if sms_keys.is_some() {
         // Include the aligned object padding so both 2 MiB ranges can be promoted.
         #[cfg(target_os = "linux")]
-        unsafe {
-            sys::madvise(
-                SMS_PARITY.0.as_ptr() as *mut core::ffi::c_void,
-                std::mem::size_of_val(&SMS_PARITY),
-                sys::MADV_HUGEPAGE,
-            );
+        if !advised {
+            unsafe {
+                sys::madvise(
+                    SMS_PARITY.0.as_ptr() as *mut core::ffi::c_void,
+                    std::mem::size_of_val(&SMS_PARITY),
+                    sys::MADV_HUGEPAGE,
+                );
+            }
         }
         populate_part(SMS_PARITY.0.as_ptr() as usize, SMS_PARITY_LEN);
     }
@@ -2248,8 +2252,58 @@ fn yield_to_everything_else() {
     unsafe { sched_setscheduler(0, SCHED_IDLE, &SchedParam { priority: 0 }) };
 }
 
+/// Extend the main thread's stack to the depth `prove` reaches (its own frame is ~280 KB, and
+/// the stack peaks at ~410 KB) before any other thread exists: one store at the bottom grows
+/// the mapping in a single fault, and one `MADV_POPULATE_WRITE` faults the pages in. Left to
+/// `prove`'s entry, its stack probe took ~100 faults that each extend the mapping under the
+/// address-space write lock, queued behind the setup's idle jobs (the proof file's mapping
+/// and population, the workers' huge-page faults): 0.2-0.8 ms there.
+#[cfg(target_os = "linux")]
+#[inline(never)]
+fn grow_stack() {
+    const BYTES: usize = 448 << 10;
+    let here = 0u8;
+    let top = core::hint::black_box(&here as *const u8 as usize) & !4095;
+    let low = top - BYTES;
+    // The kernel grows the stack mapping down to a faulting address within its limit.
+    unsafe { core::arch::asm!("mov byte ptr [{0}], 0", in(reg) low, options(nostack, preserves_flags)) };
+    if unsafe { sys::madvise(low as *mut core::ffi::c_void, top - low, sys::MADV_POPULATE_WRITE) } != 0 {
+        let mut a = top;
+        while a > low {
+            a -= 4096;
+            unsafe { core::arch::asm!("mov byte ptr [{0}], 0", in(reg) a, options(nostack, preserves_flags)) };
+        }
+    }
+}
+
+/// The witness table, mapped by `main` before the setup's idle jobs start (whose `mmap`s and
+/// page population hold the address-space lock that the table's `mmap` needs); `prove` takes it.
+static EARLY_TABLE: std::sync::Mutex<Option<Table>> = std::sync::Mutex::new(None);
+/// The switch's buffers, mapped by `main` with the table, for the same reason.
+static EARLY_PLANES: std::sync::Mutex<Option<[cf::HugeBuf<u64>; 3]>> = std::sync::Mutex::new(None);
+/// The embedded key and parity images got their huge-page advice in `main` (each advice splits
+/// a mapping, under the address-space write lock).
+static EARLY_ADVICE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// The address-space changes `prove` would make first, made before any other thread exists:
+/// the table's mapping, the switch's buffers and the embedded images' huge-page advice.
+fn early_setup(table_path: &str, modulus: u128) {
+    *EARLY_TABLE.lock().unwrap() = Some(Table::load(table_path));
+    *EARLY_PLANES.lock().unwrap() = Some(cf::LeanSwitch::planes(1 << LOG_PACKED));
+    #[cfg(target_os = "linux")]
+    if modulus == modulus_choice::SMS_MODULUS && modulus == MODULUS && sms_embedded().is_some() {
+        unsafe {
+            sys::madvise(SMS_PAIRS.0.as_ptr() as *mut core::ffi::c_void, SMS_PAIRS.0.len(), sys::MADV_HUGEPAGE);
+            sys::madvise(SMS_PARITY.0.as_ptr() as *mut core::ffi::c_void, std::mem::size_of_val(&SMS_PARITY), sys::MADV_HUGEPAGE);
+        }
+        EARLY_ADVICE.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 fn main() {
     let main_ns = monotonic_ns();
+    #[cfg(target_os = "linux")]
+    grow_stack();
     #[cfg(target_os = "linux")]
     huge::reserve();
     #[cfg(target_os = "linux")]
@@ -2271,6 +2325,7 @@ fn main() {
         MODULUS
     };
     let output_clock = std::time::Instant::now();
+    early_setup(&args[4], modulus);
     let output = Output::start(&args[2], modulus);
     let proof = prove(&seed, modulus, &args[4], Some(&output));
     let prove_return = output_clock.elapsed();

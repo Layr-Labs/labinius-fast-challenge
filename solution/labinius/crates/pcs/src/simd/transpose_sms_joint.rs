@@ -133,6 +133,132 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
     slice_b128_cols16_sms_body_compact(cols, out);
 }
 
+#[repr(C, align(64))]
+struct QInterleave([i64; 8]);
+static PAIR512_INTERLEAVE_Q: QInterleave = QInterleave([0, 4, 1, 5, 2, 6, 3, 7]);
+
+/// Helper producing `out.r0[0..27]` and the 30 raw 6-bit vectors `raw_p[0..30]` while keeping
+/// the second half `g[1]` in registers (eliminating 32 ZMM stack accesses per slice).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+unsafe fn slice_to_raw_n_fast(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+    raw_p: *mut __m512i,
+) {
+    let mut work: MaybeUninit<SmsWork> = MaybeUninit::uninit();
+    let wk = work.as_mut_ptr();
+    let u = core::ptr::addr_of_mut!((*wk).u).cast::<u64>();
+    let v = core::ptr::addr_of_mut!((*wk).v).cast::<u64>();
+    macro_rules! unpack_half {
+        ($h:literal) => {{
+            let mut r: [__m512i; 16] = core::array::from_fn(|row| {
+                let lane = 16 * $h + ROW_LANE[row];
+                _mm512_loadu_si512(cols[lane >> 1].add(4 * (lane & 1)) as *const __m512i)
+            });
+            macro_rules! stage {
+                ($lo:ident, $hi:ident) => {{
+                    let n: [__m512i; 16] = core::array::from_fn(|j| {
+                        let (x, y) = (r[j / 2], r[j / 2 + 8]);
+                        if j % 2 == 0 { $lo(x, y) } else { $hi(x, y) }
+                    });
+                    r = n;
+                }};
+            }
+            stage!(_mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
+            stage!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
+            stage!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
+            stage!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
+            r
+        }};
+    }
+    let g0 = unpack_half!(0);
+    let g1 = unpack_half!(1);
+    let ident = _mm512_set1_epi64(GF_IDENT);
+    let qt = _mm512_load_si512(BYTE_TR.0.as_ptr() as *const __m512i);
+    let iu = _mm512_load_si512(LANE_IU.0.as_ptr() as *const __m512i);
+    let iv = _mm512_load_si512(LANE_IV.0.as_ptr() as *const __m512i);
+    for b in 0..16 {
+        let tu = _mm512_permutex2var_epi64(g0[b], iu, g1[b]);
+        let tv = _mm512_permutex2var_epi64(g0[b], iv, g1[b]);
+        let mu = _mm512_permutexvar_epi8(qt, _mm512_gf2p8affine_epi64_epi8::<0>(ident, tu));
+        let mv = _mm512_permutexvar_epi8(qt, _mm512_gf2p8affine_epi64_epi8::<0>(ident, tv));
+        _mm512_store_si512(u.add(8 * b) as *mut __m512i, mu);
+        _mm512_store_si512(v.add(8 * b) as *mut __m512i, mv);
+    }
+    let zero = _mm512_setzero_si512();
+    let perm_s_even = _mm512_load_si512(SMS_JOINT_PERM_S_EVEN.0.as_ptr().cast());
+    let perm_s_odd = _mm512_load_si512(SMS_JOINT_PERM_S_ODD.0.as_ptr().cast());
+    let dup0 = _mm512_load_si512(SMS_JOINT_DUP0.0.as_ptr().cast());
+    let dup1 = _mm512_load_si512(SMS_JOINT_DUP1.0.as_ptr().cast());
+    let tag_or = _mm512_set1_epi16(0x8000u16 as i16);
+    let matrix = _mm512_set1_epi64(0x0104104080020820u64 as i64);
+    uv_sms_step_compact_base0::<0>(u, v, out, raw_p, zero, ident, perm_s_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact_base0::<1>(u, v, out, raw_p, zero, ident, perm_s_odd, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact_base0::<2>(u, v, out, raw_p, zero, ident, perm_s_even, dup0, dup1, tag_or, matrix);
+    uv_sms_step_compact_base0::<3>(u, v, out, raw_p, zero, ident, perm_s_odd, dup0, dup1, tag_or, matrix);
+
+    let perm_s1_even = _mm512_load_si512(SMS_JOINT_PERM_S1_EVEN.0.as_ptr().cast());
+    let perm_s1_odd = _mm512_load_si512(SMS_JOINT_PERM_S1_ODD.0.as_ptr().cast());
+    let mut k_nod: __mmask64 = 0xFCFC_FCFC_FCFC_FCFCu64;
+    core::arch::asm!("/* {0} */", inout(kreg) k_nod, options(pure, nomem, nostack, preserves_flags));
+    uv_sms_step_compact_hi::<0, 8>(u, v, raw_p, ident, perm_s_even, perm_s1_even, k_nod);
+    uv_sms_step_compact_hi::<1, 8>(u, v, raw_p, ident, perm_s_odd, perm_s1_odd, k_nod);
+    uv_sms_step_compact_hi::<2, 8>(u, v, raw_p, ident, perm_s_even, perm_s1_even, k_nod);
+    uv_sms_step_compact_hi::<3, 8>(u, v, raw_p, ident, perm_s_odd, perm_s1_odd, k_nod);
+    uv_sms_step_compact_hi::<0, 16>(u, v, raw_p, ident, perm_s_even, perm_s1_even, k_nod);
+    uv_sms_step_compact_hi::<1, 16>(u, v, raw_p, ident, perm_s_odd, perm_s1_odd, k_nod);
+    uv_sms_step_compact_hi::<2, 16>(u, v, raw_p, ident, perm_s_even, perm_s1_even, k_nod);
+    uv_sms_step_compact_hi::<3, 16>(u, v, raw_p, ident, perm_s_odd, perm_s1_odd, k_nod);
+}
+
+/// Fused 512-bit batch-pair slicer: slices two consecutive batches `(cols_a, cols_b)` into
+/// `(out_a, out_b)` and pairs their 6-bit indices at full 512-bit ZMM width directly into the
+/// qword-interleaved layout `pack_r12_pair` produces (single-source `vpermq`, zero `pack_r12_pair`
+/// reload/rewrite, zero 32B->64B store-forwarding stalls).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_pair512_into(
+    cols_a: &[*const crate::fields::scalar::B128; 16],
+    cols_b: &[*const crate::fields::scalar::B128; 16],
+    out_a: &mut SmsR3PairIndex32,
+    out_b: &mut SmsR3PairIndex32,
+) {
+    let mut raw_a: MaybeUninit<[__m512i; 30]> = MaybeUninit::uninit();
+    let mut raw_b: MaybeUninit<[__m512i; 30]> = MaybeUninit::uninit();
+    slice_to_raw_n_fast(cols_a, out_a, raw_a.as_mut_ptr() as *mut __m512i);
+    slice_to_raw_n_fast(cols_b, out_b, raw_b.as_mut_ptr() as *mut __m512i);
+    let ra = raw_a.as_ptr() as *const u8;
+    let rb = raw_b.as_ptr() as *const u8;
+    let mask = _mm512_set1_epi8(0x15);
+    let swap = _mm512_set1_epi64(0x0201080420108040u64 as i64);
+    let iq = _mm512_load_si512(PAIR512_INTERLEAVE_Q.0.as_ptr().cast());
+    let pa = out_a.r12.as_mut_ptr().cast::<__m512i>();
+    let pb = out_b.r12.as_mut_ptr().cast::<__m512i>();
+    for g in 0..core::hint::black_box(9usize) {
+        let base = 3 * g;
+        for d in 0..3 {
+            let slot = base + d;
+            let pair = *PAIR_RAW_OFF.get_unchecked(slot);
+            let o0 = pair[0] as usize;
+            let o1 = pair[1] as usize;
+            let va = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(_mm256_load_si256(ra.add(o0).cast())),
+                _mm256_load_si256(rb.add(o0).cast()),
+            );
+            let vb = _mm512_inserti64x4::<1>(
+                _mm512_castsi256_si512(_mm256_load_si256(ra.add(o1).cast())),
+                _mm256_load_si256(rb.add(o1).cast()),
+            );
+            let vq = _mm512_ternarylogic_epi64::<0xe4>(va, vb, mask);
+            let vw = _mm512_ternarylogic_epi64::<0xe4>(vb, va, mask);
+            let vp = _mm512_gf2p8affine_epi64_epi8::<0>(vw, swap);
+            _mm512_store_si512(pa.add(slot), _mm512_permutexvar_epi64(iq, vp));
+            _mm512_store_si512(pb.add(slot), _mm512_permutexvar_epi64(iq, vq));
+        }
+    }
+}
+
 #[inline(always)]
 unsafe fn slice_b128_cols16_sms_body<const R3: bool>(
     cols: &[*const crate::fields::scalar::B128; 16],

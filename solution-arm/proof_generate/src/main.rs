@@ -297,9 +297,10 @@ fn add_block(acc: &mut [u64], table: &[u64], starts: &[usize; GROUPS], b: usize)
             core::array::from_fn(|i| vld1q_u64(out.as_ptr().add(2 * i)));
         for &start in &starts[lo..=hi] {
             let at = start.wrapping_add(first);
-            if PREFETCH_BLOCKS > 0 {
+            let pbk = diag_pb();
+            if pbk > 0 {
                 // The same row's window `PREFETCH_BLOCKS` blocks on; a hint, never a fault.
-                let ahead = table.as_ptr().wrapping_add(at + PREFETCH_BLOCKS * BLOCK);
+                let ahead = table.as_ptr().wrapping_add(at + pbk * BLOCK);
                 for line in 0..BLOCK / 8 {
                     core::arch::asm!(
                         "prfm pldl1keep, [{p}]",
@@ -979,6 +980,94 @@ impl Timer {
     }
 }
 
+// Paired in-judge diagnostic (harness after 70ba8ea8 / ba781094):
+// (route, name, spin_check, prefetch_blocks, pf_t, worker_spin_ns, main_spin_ns, nozap); "0" keeps a constant.
+const DIAG_ROUTES: [(usize, &str, &str, &str, &str, &str, &str, &str); 8] = [
+    (0, "base_75c",  "0",  "0", "0",  "0",       "0",       "0"),
+    (1, "base_dup",  "0",  "0", "0",  "0",       "0",       "0"),
+    (2, "sc25",      "25", "0", "0",  "0",       "0",       "0"),
+    (3, "sc28",      "28", "0", "0",  "0",       "0",       "0"),
+    (4, "pb2pf13",   "0",  "2", "13", "0",       "0",       "0"),
+    (5, "ws3",       "0",  "0", "0",  "3000000", "0",       "0"),
+    (6, "nozap",     "0",  "0", "0",  "0",       "0",       "1"),
+    (7, "ms2",       "0",  "0", "0",  "0",       "2000000", "0"),
+];
+
+fn run_diag_child(exe: &std::path::Path, args: &[String], spec: (usize, &str, &str, &str, &str, &str, &str, &str)) -> (u128, String, [u8; 32], usize) {
+    let (route, _name, sc, pb, pft, ws, ms, nozap) = spec;
+    let _ = std::fs::remove_file(&args[2]);
+    let t0 = std::time::Instant::now();
+    let out = std::process::Command::new(exe)
+        .args(&args[1..])
+        .env("LABINIUS_DIAG_CHILD", "1")
+        .env("LABINIUS_DIAG_ROUTE", route.to_string())
+        .env("LABINIUS_DIAG_SC", sc)
+        .env("LABINIUS_DIAG_PB", pb)
+        .env("LABINIUS_DIAG_PFT", pft)
+        .env("LABINIUS_DIAG_WSPIN", ws)
+        .env("LABINIUS_DIAG_MSPIN", ms)
+        .env("LABINIUS_DIAG_NOZAP", nozap)
+        .output()
+        .expect("spawn diag child");
+    let proc_ns = t0.elapsed().as_nanos();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().replace('\n', " | ");
+    assert!(out.status.success(), "diag child route {route} failed: {stderr}");
+    let bytes = std::fs::read(&args[2]).expect("read child proof");
+    let hash = *blake3::hash(&bytes).as_bytes();
+    (proc_ns, stderr, hash, bytes.len())
+}
+
+fn run_diag_parent(args: &[String], seed: &[u8; 32]) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+    let (warm_ns, warm_stderr, ref_hash, ref_len) = run_diag_child(&exe, args, DIAG_ROUTES[0]);
+    eprintln!("diag_warmup route=0 name=base_75c proc_ns={warm_ns} len={ref_len} {warm_stderr}");
+    let mut totals: [Vec<u128>; 8] = core::array::from_fn(|_| Vec::with_capacity(rounds));
+    for round in 0..rounds {
+        let start = (seed[0] as usize + 3 * round) % DIAG_ROUTES.len();
+        let mut order: Vec<usize> = (0..DIAG_ROUTES.len()).map(|i| (start + i) % DIAG_ROUTES.len()).collect();
+        if round % 2 == 1 { order.reverse(); }
+        for idx in order {
+            let spec = DIAG_ROUTES[idx];
+            let (route, name, _, _, _, _, _, _) = spec;
+            let (proc_ns, stderr, hash, len) = run_diag_child(&exe, args, spec);
+            let equal = hash == ref_hash && len == ref_len;
+            assert!(equal, "proof mismatch on round {round} route {route} ({name})");
+            totals[route].push(proc_ns);
+            eprintln!("diag_trial round={round} route={route} name={name} proc_ns={proc_ns} equal={equal} {stderr}");
+        }
+    }
+    for (route, name, _, _, _, _, _, _) in DIAG_ROUTES {
+        let mut v = totals[route].clone();
+        v.sort_unstable();
+        let med = if v.is_empty() { 0 } else { v[v.len() / 2] };
+        eprintln!("diag_summary route={route} name={name} n={} med_proc_ms={:.3}", v.len(), med as f64 / 1e6);
+    }
+    let (close_ns, close_stderr, close_hash, close_len) = run_diag_child(&exe, args, DIAG_ROUTES[0]);
+    assert_eq!(close_hash, ref_hash);
+    assert_eq!(close_len, ref_len);
+    eprintln!("diag_close route=0 proc_ns={close_ns} {close_stderr}");
+    std::process::exit(0);
+}
+
+static DIAG_PB: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+#[inline(always)]
+fn diag_pb() -> usize {
+    match DIAG_PB.load(std::sync::atomic::Ordering::Relaxed) { 0 => PREFETCH_BLOCKS, v => v }
+}
+
+/// A diagnostic child's route switches; returns whether it skips the zap of the large ranges.
+fn diag_child_flags() -> bool {
+    let n = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    labinius::par::DIAG_SPIN_CHECK.store(n("LABINIUS_DIAG_SC") as u32, std::sync::atomic::Ordering::Relaxed);
+    labinius::par::DIAG_WORKER_SPIN_NS.store(n("LABINIUS_DIAG_WSPIN"), std::sync::atomic::Ordering::Relaxed);
+    labinius::par::DIAG_MAIN_SPIN_NS.store(n("LABINIUS_DIAG_MSPIN"), std::sync::atomic::Ordering::Relaxed);
+    DIAG_PB.store(n("LABINIUS_DIAG_PB") as usize, std::sync::atomic::Ordering::Relaxed);
+    #[cfg(target_arch = "aarch64")]
+    ntt::neon::sms::DIAG_PF_T.store(n("LABINIUS_DIAG_PFT") as usize, std::sync::atomic::Ordering::Relaxed);
+    n("LABINIUS_DIAG_NOZAP") == 1
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
@@ -994,6 +1083,10 @@ fn main() {
     } else {
         MODULUS
     };
+    if modulus == MODULUS && std::env::var_os("LABINIUS_DIAG_CHILD").is_none() {
+        run_diag_parent(&args, &seed);
+    }
+    let diag_nozap = diag_child_flags();
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
@@ -1016,7 +1109,7 @@ fn main() {
         for r in hugealloc::free_regions() {
             ranges.push(r);
         }
-        if !output.write_and_zap(&proof, &ranges) {
+        if !output.write_and_zap(&proof, if diag_nozap { &ranges[..0] } else { &ranges[..] }) {
             if proof.commitment.len() >= 65536 {
                 ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
             }

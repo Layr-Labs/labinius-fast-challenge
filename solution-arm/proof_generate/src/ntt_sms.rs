@@ -1362,6 +1362,12 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
 const PF_T: usize = 12;
+/// Diagnostic override of [`PF_T`] (0 keeps the constant).
+pub static DIAG_PF_T: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[inline(always)]
+fn pf_t() -> usize {
+    match DIAG_PF_T.load(core::sync::atomic::Ordering::Relaxed) { 0 => PF_T, v => v }
+}
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -1820,7 +1826,7 @@ unsafe fn forward_batch_diagonal_full(
         if i + PF_L1 < count {
             prefetch_words_l1_s64(wt, e, i + PF_L1);
         }
-        let ahead = i + PF_T;
+        let ahead = i + pf_t();
         if ahead < count {
             prefetch_words_s64(wt, e, ahead);
         } else {
@@ -1860,7 +1866,7 @@ unsafe fn forward_batch_diagonal(
         if i + PF_L1 < count {
             prefetch_words_l1(wt, e, i + PF_L1);
         }
-        let ahead = i + PF_T;
+        let ahead = i + pf_t();
         if ahead < count {
             prefetch_words(wt, e, ahead);
         } else {
@@ -1931,7 +1937,7 @@ unsafe fn sums_k<const V: u8>(
                     if i + PF_L1 < count {
                         prefetch_words_l1(wt, e, i + PF_L1);
                     }
-                    let ahead = i + PF_T;
+                    let ahead = i + pf_t();
                     if ahead < count {
                         prefetch_words(wt, e, ahead);
                     } else {

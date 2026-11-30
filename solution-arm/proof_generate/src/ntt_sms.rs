@@ -1608,7 +1608,7 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
 
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
 /// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
-const K: usize = 16;
+const K: usize = 8;
 
 /// Single-sweep commitment over `k <= K` batches using compact 64-byte-stride base accumulators
 /// and immediate L1-hot per-batch chunk-end inversion.

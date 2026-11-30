@@ -8,6 +8,10 @@ const PREFIX: usize = 8;
 const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
 const DENSE_HALF: usize = 2048;
+/// Fewest items per worker in the linear rounds' message and fused fold-message dispatches. At 512
+/// (the record) a round of half 4096 gave eight workers about 1 us of work each behind a whole pool
+/// dispatch; 2048 runs such rounds on two workers and keeps all eight from half 16384 up.
+const MSG_MIN: usize = 1 << 11;
 
 fn inverse(x: B128) -> B128 {
     assert_ne!(x, B128::ZERO);
@@ -378,7 +382,7 @@ impl<'a> Switch<'a> {
         let l = self.lt.as_ref().unwrap();
         let lp = ByteTables::new(&self.lp);
         let p = &self.planes;
-        let parts = par::workers(half, 1 << 9);
+        let parts = par::workers(half, MSG_MIN);
         let sums = par::map_blocks(half, parts, 64.min(half), |_, start, end| unsafe {
             let mut out = [F162::ZERO; 2];
             let mut eq = [B128::ZERO; 64];
@@ -447,7 +451,7 @@ impl<'a> Switch<'a> {
         let l = self.lt.as_ref().unwrap();
         let lp = ByteTables::new(&self.lp);
         let eq = &self.prepared.eq;
-        let parts = par::workers(hh, 1 << 9);
+        let parts = par::workers(hh, MSG_MIN);
         let edges: Vec<_> = (0..parts).map(|t| par::block(hh, parts, t, 64.min(hh))).collect();
         let [p0, p1, p2] = &mut self.planes;
         fn split(p: &mut [u64], hh: usize) -> (&mut [u64], &mut [u64], &[u64], &[u64]) {

@@ -1270,7 +1270,7 @@ pub mod neon {
                 let [p0, p1, n0, n1] = win[q];
                 [p1 - p0 - guard(0), n1 - n0 - guard(1), guard(1)]
             }).collect();
-            let fasm_ok = win.iter().all(|w| (w[1] - w[0]) as usize / SUB < 112 && (w[3] - w[2]) as usize / SUB < 104);
+            let fasm_ok = win.iter().all(|w| (w[1] - w[0]) as usize / SUB < 56 && (w[3] - w[2]) as usize / SUB < 48);
             Group { first, columns: cs.len(), leaves, list, win, tail, fasm_ok }
         }
     }

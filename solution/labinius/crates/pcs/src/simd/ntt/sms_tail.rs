@@ -740,7 +740,7 @@ macro_rules! bfly_ip {
 
 macro_rules! pfw1 {
     ($off:literal) => {
-        concat!("prefetcht0 [{i}+", $off, "]\n")
+        concat!("prefetchw [{i}+", $off, "]\n")
     };
 }
 

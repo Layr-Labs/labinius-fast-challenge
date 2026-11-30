@@ -2061,13 +2061,9 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     }
     let recombine_time = clock.elapsed();
-    // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
-    // keep normal drop in unit tests where output is None.
-    if output.is_some() {
-        std::mem::forget(rows);
-    } else {
-        drop(rows);
-    }
+    // Huge pages: a few page-table entries to drop. (A thread of its own to free it, as the
+    // baseline did, is a ninth runnable thread beside eight busy ones.)
+    drop(rows);
     if let Some(output) = output {
         // The pages of the switch's binding pass first: they are written ~10 ms from here,
         // and faulting them in there stalls the pass's runners.
@@ -2108,13 +2104,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         cf::LeanSwitch::with_sets_factored(values, eq, &hi, &batch, workers, planes, sets.into())
     });
     let (rounds, coords, opened) = match lean {
-        Some(mut sw) => {
-            let res = switch_rounds(&mut sw, &mut t);
-            if output.is_some() {
-                std::mem::forget(sw);
-            }
-            res
-        }
+        Some(mut sw) => switch_rounds(&mut sw, &mut t),
         None => {
             // The baseline's prover, whose workspace holds its own full expansion.
             let mut ws = cf::Workspace::new(LOG_PACKED, 1);

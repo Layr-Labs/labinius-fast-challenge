@@ -2177,7 +2177,7 @@ impl Drop for Arena {
 /// buffer is not needed.
 /// Pins the calling commit worker to the `w`-th CPU it may run on, so the scheduler does not move it,
 /// and its L1/L2 working set, to another core mid-commit. A hint: on any error it changes nothing.
-fn pin_worker(w: usize) {
+fn pin_worker(w: usize) -> Pinned {
     #[cfg(target_os = "linux")]
     unsafe {
         extern "C" {
@@ -2186,19 +2186,47 @@ fn pin_worker(w: usize) {
         }
         let mut set = [0u64; 16];
         if sched_getaffinity(0, core::mem::size_of_val(&set), set.as_mut_ptr()) != 0 {
-            return;
+            return Pinned { saved: None };
         }
         let cpus: Vec<usize> = (0..1024).filter(|&c| set[c / 64] >> (c % 64) & 1 == 1).collect();
         if cpus.is_empty() {
-            return;
+            return Pinned { saved: None };
         }
         let c = cpus[w % cpus.len()];
         let mut one = [0u64; 16];
         one[c / 64] = 1 << (c % 64);
         let _ = sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr());
+        return Pinned { saved: Some(set) };
     }
     #[cfg(not(target_os = "linux"))]
-    let _ = w;
+    {
+        let _ = w;
+        Pinned {}
+    }
+}
+
+/// The calling thread's affinity mask from before [`pin_worker`], restored when the commit block
+/// that pinned it ends. The pin is for the commitment's per-worker key and scratch locality only:
+/// left in place, it held the pool threads (and `main`, when it ran a commit block) on one CPU
+/// each through the switch, fold and write phases, where the output thread and kernel work share
+/// the eight vCPUs and a pinned thread cannot move off a busy one.
+struct Pinned {
+    #[cfg(target_os = "linux")]
+    saved: Option<[u64; 16]>,
+}
+
+impl Drop for Pinned {
+    fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if let Some(set) = &self.saved {
+            extern "C" {
+                fn sched_setaffinity(pid: i32, size: usize, mask: *const u64) -> i32;
+            }
+            unsafe {
+                let _ = sched_setaffinity(0, core::mem::size_of_val(set), set.as_ptr());
+            }
+        }
+    }
 }
 
 #[inline]
@@ -2244,7 +2272,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     let slab_base = slab.ptr as usize;
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
-        pin_worker(worker);
+        let _pin = pin_worker(worker);
         let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, .. } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);

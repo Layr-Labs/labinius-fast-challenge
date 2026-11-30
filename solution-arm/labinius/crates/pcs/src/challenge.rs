@@ -178,27 +178,20 @@ impl Stream {
         }
         debug_assert_eq!(at, x);
         let plain = &self.tail;
-        let cvs: Vec<ChainingValue> = crate::par::map_blocks(pieces.len(), threads.min(pieces.len()), 1, |_t, lo, hi| {
-            (lo..hi)
-                .map(|i| {
-                    let (start, len) = pieces[i];
-                    if start == 0 {
-                        // The first piece continues the stream absorbed so far.
-                        let mut h = plain.clone();
-                        h.update(&bytes[..(len - head) as usize]);
-                        h.finalize_non_root()
-                    } else {
-                        let mut h = Hasher::new();
-                        h.set_input_offset(start);
-                        h.update(&bytes[(start - head) as usize..(start + len - head) as usize]);
-                        h.finalize_non_root()
-                    }
-                })
-                .collect::<Vec<_>>()
-        })
-        .into_iter()
-        .flatten()
-        .collect();
+        let cvs = crate::par::pool().map(pieces.len(), |i| {
+            let (start, len) = pieces[i];
+            if start == 0 {
+                // The first piece continues the stream absorbed so far.
+                let mut h = plain.clone();
+                h.update(&bytes[..(len - head) as usize]);
+                h.finalize_non_root()
+            } else {
+                let mut h = Hasher::new();
+                h.set_input_offset(start);
+                h.update(&bytes[(start - head) as usize..(start + len - head) as usize]);
+                h.finalize_non_root()
+            }
+        });
         let mut left = [[0u8; 32]; MAX_DEPTH];
         for (d, &(first, count)) in subtrees.iter().enumerate() {
             // Aligned siblings merge pairwise up to the subtree's root; more input follows.
@@ -285,19 +278,27 @@ impl Transcript {
         self.reader(label).fill(out);
     }
 
-    pub fn absorb_f162_bytes(&mut self, xs: &[F162]) {
-        self.state.update(&((xs.len() as u64 * 24).to_le_bytes()));
+    pub fn absorb_f162(&mut self, xs: &[F162]) {
+        self.absorb_u64(xs.len() as u64);
+        self.update_f162_limbs(xs);
+    }
+
+    /// Row evaluations frame the same limbs with a byte count.
+    pub(crate) fn absorb_f162_bytes(&mut self, xs: &[F162]) {
+        self.absorb_u64(xs.len() as u64 * 24);
+        self.update_f162_limbs(xs);
+    }
+
+    fn update_f162_limbs(&mut self, xs: &[F162]) {
         #[cfg(target_endian = "little")]
         {
             const { assert!(core::mem::size_of::<F162>() == 24) };
-            let bytes = unsafe { core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs)) };
+            let bytes = unsafe {
+                core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs))
+            };
             self.state.update(bytes);
         }
         #[cfg(target_endian = "big")]
-        for x in xs { for limb in x.0 { self.state.update(&limb.to_le_bytes()); } }
-    }
-    pub fn absorb_f162(&mut self, xs: &[F162]) {
-        self.state.update(&(xs.len() as u64).to_le_bytes());
         for x in xs {
             for limb in x.0 {
                 self.state.update(&limb.to_le_bytes());
@@ -344,10 +345,50 @@ impl Transcript {
 }
 
 fn derive(state: &Stream, counter: u64, label: &[u8]) -> blake3::OutputReader {
+    let suffix_len = 16 + label.len();
+    let mut stack = [0u8; 64];
+    let packed = if suffix_len <= stack.len() {
+        stack[..8].copy_from_slice(&counter.to_le_bytes());
+        stack[8..16].copy_from_slice(&(label.len() as u64).to_le_bytes());
+        stack[16..suffix_len].copy_from_slice(label);
+        Some(&stack[..suffix_len])
+    } else {
+        None
+    };
+    if state.depth == 0 {
+        let mut tail = state.tail.clone();
+        if let Some(buf) = packed {
+            tail.update(buf);
+        } else {
+            tail.update(&counter.to_le_bytes());
+            tail.update(&(label.len() as u64).to_le_bytes());
+            tail.update(label);
+        }
+        return tail.finalize_xof();
+    }
+    if (suffix_len as u64) <= state.lowest() - state.tail.count() {
+        let mut tail = state.tail.clone();
+        if let Some(buf) = packed {
+            tail.update(buf);
+        } else {
+            tail.update(&counter.to_le_bytes());
+            tail.update(&(label.len() as u64).to_le_bytes());
+            tail.update(label);
+        }
+        let mut right = tail.finalize_non_root();
+        for i in (1..state.depth).rev() {
+            right = hazmat::merge_subtrees_non_root(&state.left[i], &right, Mode::Hash);
+        }
+        return hazmat::merge_subtrees_root_xof(&state.left[0], &right, Mode::Hash);
+    }
     let mut state = state.clone();
-    state.update(&counter.to_le_bytes());
-    state.update(&(label.len() as u64).to_le_bytes());
-    state.update(label);
+    if let Some(buf) = packed {
+        state.update(buf);
+    } else {
+        state.update(&counter.to_le_bytes());
+        state.update(&(label.len() as u64).to_le_bytes());
+        state.update(label);
+    }
     state.finalize_xof()
 }
 
@@ -423,8 +464,13 @@ pub struct ShortChallenge {
     pub weight: usize,
 }
 
-static SIGN_KEY: LazyLock<Hasher> =
-    LazyLock::new(|| Hasher::new_derive_key("labinius 2026 challenge signs v1"));
+static SIGN_KEY: LazyLock<([u32; 8], blake3::platform::Platform)> = LazyLock::new(|| {
+    let key = hazmat::hash_derive_key_context("labinius 2026 challenge signs v1");
+    (
+        blake3::platform::words_from_le_bytes_32(&key),
+        blake3::platform::Platform::detect(),
+    )
+});
 
 impl ShortChallenge {
     /// The zero element (weight 0).
@@ -446,13 +492,15 @@ impl ShortChallenge {
     }
 
     pub fn signed(&self) -> Self {
-        let mut h = SIGN_KEY.clone();
-        h.update(&(self.weight as u64).to_le_bytes());
-        h.update(&self.positions[..self.weight]);
-        let bits = u32::from_le_bytes(h.finalize().as_bytes()[..4].try_into().unwrap());
+        let &(mut cv, platform) = &*SIGN_KEY;
+        let mut block = [0u8; 64];
+        block[..8].copy_from_slice(&(self.weight as u64).to_le_bytes());
+        block[8..8 + self.weight].copy_from_slice(&self.positions[..self.weight]);
+        // Single-block derive-key material: CHUNK_START(1) | CHUNK_END(2) | ROOT(8) | DERIVE_KEY_MATERIAL(64) = 75.
+        platform.compress_in_place(&mut cv, &block, (8 + self.weight) as u8, 0, 75);
         let mask = ((1u64 << self.weight) - 1) as u32;
         ShortChallenge {
-            signs: bits & mask,
+            signs: cv[0] & mask,
             ..*self
         }
     }
@@ -535,17 +583,57 @@ pub static UNITS: LazyLock<[u16; N162]> = LazyLock::new(|| {
 /// and the first [`HALF`] units: 162 x 88 f64 each, ~228 KB together.
 static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
     let units = &*UNITS;
+    let roots: [(f64, f64); CONDUCTOR243] = core::array::from_fn(|m| {
+        let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
+        (angle.cos(), angle.sin())
+    });
     let mut re = vec![0.0f64; N162 * LANES];
     let mut im = vec![0.0f64; N162 * LANES];
     for p in 0..N162 {
         for k in 0..HALF {
-            let m = (p * units[k] as usize) % CONDUCTOR243;
-            let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
-            re[p * LANES + k] = angle.cos();
-            im[p * LANES + k] = angle.sin();
+            let (r, i) = roots[(p * units[k] as usize) % CONDUCTOR243];
+            re[p * LANES + k] = r;
+            im[p * LANES + k] = i;
         }
     }
     (re, im)
+});
+
+/// Block-major signed f32 phase table for fast exact screening on AArch64 NEON:
+/// 6 blocks of 16 roots (96 lanes >= HALF=81, zero-padded), 324 signed rows (`2*pos + sign_bit`)
+/// per block, each row `[re[0..16], im[0..16]]` (128B = 2 cache lines; 41.5 KiB per block fits L1D).
+#[cfg(target_arch = "aarch64")]
+const F32_STEP: usize = 16;
+#[cfg(target_arch = "aarch64")]
+const F32_BLOCKS: usize = HALF.div_ceil(F32_STEP);
+#[cfg(target_arch = "aarch64")]
+#[repr(align(64))]
+struct PhaseF32Row([f32; 2 * F32_STEP]);
+#[cfg(target_arch = "aarch64")]
+static PHASE_F32: LazyLock<Vec<PhaseF32Row>> = LazyLock::new(|| {
+    let (re, im) = &*PHASE;
+    let mut rows = Vec::with_capacity(F32_BLOCKS * 2 * N162);
+    for b in 0..F32_BLOCKS {
+        let off = b * F32_STEP;
+        for p in 0..N162 {
+            let mut pos = [0.0f32; 2 * F32_STEP];
+            let mut neg = [0.0f32; 2 * F32_STEP];
+            for k in 0..F32_STEP {
+                let idx = off + k;
+                if idx < HALF {
+                    let r = re[p * LANES + idx] as f32;
+                    let i = im[p * LANES + idx] as f32;
+                    pos[k] = r;
+                    pos[F32_STEP + k] = i;
+                    neg[k] = -r;
+                    neg[F32_STEP + k] = -i;
+                }
+            }
+            rows.push(PhaseF32Row(pos));
+            rows.push(PhaseF32Row(neg));
+        }
+    }
+    rows
 });
 
 #[inline(always)]
@@ -624,84 +712,8 @@ pub fn canonical_inf_norm_sq(c: &ShortChallenge) -> f64 {
 pub fn warm() {
     LazyLock::force(&PHASE);
     #[cfg(target_arch = "aarch64")]
-    LazyLock::force(&PHASE32);
+    LazyLock::force(&PHASE_F32);
     LazyLock::force(&SIGN_KEY);
-}
-
-/// Roots per row of [`PHASE32`]: the [`HALF`] roots padded with zeros to six blocks of sixteen.
-#[cfg(target_arch = "aarch64")]
-const LANES32: usize = 96;
-
-/// [`PHASE`] rounded to `f32`, both signs: row `(s * N162 + p)` holds `(-1)^s exp(2 pi i p u_k / 243)`
-/// as [`LANES32`] real parts then [`LANES32`] imaginary parts (pad lanes zero), so a term's sign
-/// picks its row instead of costing a vector op per lane.
-#[cfg(target_arch = "aarch64")]
-static PHASE32: LazyLock<Vec<f32>> = LazyLock::new(|| {
-    let (re, im) = &*PHASE;
-    let mut t = vec![0.0f32; 2 * N162 * 2 * LANES32];
-    for sign in 0..2 {
-        for p in 0..N162 {
-            let row = &mut t[(sign * N162 + p) * 2 * LANES32..][..2 * LANES32];
-            for k in 0..HALF {
-                let (r, i) = (re[p * LANES + k] as f32, im[p * LANES + k] as f32);
-                row[k] = if sign == 0 { r } else { -r };
-                row[LANES32 + k] = if sign == 0 { i } else { -i };
-            }
-        }
-    }
-    t
-});
-
-/// Slack of the `f32` screen in [`within_neon`], in units of `|c(zeta^u)|^2`. A root's `f32` sum
-/// of 28 or fewer rounded phase terms is within `28 * 2^-24 + 28 * 28 * 2^-24 < 5e-5` of the exact
-/// sum in each of the real and imaginary parts (every term and partial sum is at most 28 in
-/// modulus), and the `f64` sum `within_blocks` uses is within `1e-12` of it, so the two squared
-/// moduli differ by less than `2 * 2 * 28 * 5e-5 + 784 * 2^-23 < 0.006`; outside this band the
-/// screen decides as the `f64` comparison does, inside it the `f64` kernel decides.
-#[cfg(target_arch = "aarch64")]
-const SCREEN_SLACK: f64 = 0.0625;
-
-/// The `f32` screen of [`within_neon`]: `Some(false)` once a root is clearly over the bound,
-/// `Some(true)` when every root is clearly within it, `None` when some root lies in the slack band
-/// and none is clearly over (then the exact `f64` evaluation decides).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
-    use core::arch::aarch64::*;
-    let t = PHASE32.as_ptr();
-    let hi = vdupq_n_f32((bound_sq + SCREEN_SLACK) as f32);
-    let lo = vdupq_n_f32((bound_sq - SCREEN_SLACK) as f32);
-    let mut unsure = vdupq_n_u32(0);
-    let mut rows = [t; MAX_WEIGHT];
-    for i in 0..c.weight {
-        let sign = ((c.signs >> i) & 1) as usize;
-        rows[i] = t.add((sign * N162 + c.positions[i] as usize) * 2 * LANES32);
-    }
-    let mut off = 0;
-    while off < LANES32 {
-        let z = vdupq_n_f32(0.0);
-        let (mut r0, mut r1, mut r2, mut r3) = (z, z, z, z);
-        let (mut i0, mut i1, mut i2, mut i3) = (z, z, z, z);
-        for &row in &rows[..c.weight] {
-            let r = vld1q_f32_x4(row.add(off));
-            let m = vld1q_f32_x4(row.add(LANES32 + off));
-            r0 = vaddq_f32(r0, r.0); r1 = vaddq_f32(r1, r.1); r2 = vaddq_f32(r2, r.2); r3 = vaddq_f32(r3, r.3);
-            i0 = vaddq_f32(i0, m.0); i1 = vaddq_f32(i1, m.1); i2 = vaddq_f32(i2, m.2); i3 = vaddq_f32(i3, m.3);
-        }
-        let sq = [
-            vaddq_f32(vmulq_f32(r0, r0), vmulq_f32(i0, i0)),
-            vaddq_f32(vmulq_f32(r1, r1), vmulq_f32(i1, i1)),
-            vaddq_f32(vmulq_f32(r2, r2), vmulq_f32(i2, i2)),
-            vaddq_f32(vmulq_f32(r3, r3), vmulq_f32(i3, i3)),
-        ];
-        let over = vorrq_u32(vorrq_u32(vcgtq_f32(sq[0], hi), vcgtq_f32(sq[1], hi)), vorrq_u32(vcgtq_f32(sq[2], hi), vcgtq_f32(sq[3], hi)));
-        if vmaxvq_u32(over) != 0 {
-            return Some(false);
-        }
-        unsure = vorrq_u32(unsure, vorrq_u32(vorrq_u32(vcgtq_f32(sq[0], lo), vcgtq_f32(sq[1], lo)), vorrq_u32(vcgtq_f32(sq[2], lo), vcgtq_f32(sq[3], lo))));
-        off += 16;
-    }
-    if vmaxvq_u32(unsure) != 0 { None } else { Some(true) }
 }
 
 /// `canonical_inf_norm_sq(c) <= bound_sq`, one block of roots at a time so that a rejection stops
@@ -709,16 +721,7 @@ unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
 /// bound the great majority of attempts die in the first block.
 fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
     #[cfg(target_arch = "aarch64")]
-    return unsafe {
-        // The f32 screen decides every attempt away from the bound (sixteen roots per block, half
-        // the vector work of f64 and no sign ops); the f64 kernel decides the rest exactly.
-        if c.weight <= 28 && bound_sq < 4096.0 {
-            if let Some(d) = screen_f32(c, bound_sq) {
-                return d;
-            }
-        }
-        within_neon(c, bound_sq)
-    };
+    return unsafe { within_neon(c, bound_sq) };
     #[cfg(not(target_arch = "aarch64"))]
     unsafe { within_blocks(c, bound_sq) }
 }
@@ -729,30 +732,28 @@ fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
 /// eight with a root over the bound. Each root's value is bit-identical to the AVX-512 kernel's,
 /// so the decision is too (eight at a time measured faster than sixteen or twenty-four).
 #[cfg(target_arch = "aarch64")]
-unsafe fn within_neon(c: &ShortChallenge, bound_sq: f64) -> bool {
+unsafe fn within_neon_f64(c: &ShortChallenge, bound_sq: f64) -> bool {
     use core::arch::aarch64::*;
     const STEP: usize = 8;
+    const _: () = assert!(LANES % STEP == 0);
     let (re, im) = &*PHASE;
     let b = vdupq_n_f64(bound_sq);
     let mut off = 0;
     while off < LANES {
-        let pairs = (LANES - off).min(STEP) / 2;
         let mut vr = [vdupq_n_f64(0.0); STEP / 2];
         let mut vi = [vdupq_n_f64(0.0); STEP / 2];
         for i in 0..c.weight {
             let row = c.positions[i] as usize * LANES + off;
             let s = vdupq_n_u64((((c.signs >> i) & 1) as u64) << 63);
             for k in 0..STEP / 2 {
-                if k < pairs {
-                    let pr = vreinterpretq_u64_f64(vld1q_f64(re.as_ptr().add(row + 2 * k)));
-                    let pi = vreinterpretq_u64_f64(vld1q_f64(im.as_ptr().add(row + 2 * k)));
-                    vr[k] = vaddq_f64(vr[k], vreinterpretq_f64_u64(veorq_u64(s, pr)));
-                    vi[k] = vaddq_f64(vi[k], vreinterpretq_f64_u64(veorq_u64(s, pi)));
-                }
+                let pr = vreinterpretq_u64_f64(vld1q_f64(re.as_ptr().add(row + 2 * k)));
+                let pi = vreinterpretq_u64_f64(vld1q_f64(im.as_ptr().add(row + 2 * k)));
+                vr[k] = vaddq_f64(vr[k], vreinterpretq_f64_u64(veorq_u64(s, pr)));
+                vi[k] = vaddq_f64(vi[k], vreinterpretq_f64_u64(veorq_u64(s, pi)));
             }
         }
         let mut over = vdupq_n_u64(0);
-        for k in 0..pairs {
+        for k in 0..STEP / 2 {
             let sq = vaddq_f64(vmulq_f64(vr[k], vr[k]), vmulq_f64(vi[k], vi[k]));
             over = vorrq_u64(over, vcgtq_f64(sq, b));
         }
@@ -762,6 +763,62 @@ unsafe fn within_neon(c: &ShortChallenge, bound_sq: f64) -> bool {
         off += STEP;
     }
     true
+}
+
+/// Exact f32-screened NEON norm check: for `weight <= 28` and `0.125 < bound_sq < 4096.0`,
+/// worst-case `|sq_f32 - sq_f64| < 0.004 << 0.0625`. Any root with `sq_f32 > bound_sq + 0.0625`
+/// rejects immediately; any block with a root in `[bound_sq - 0.0625, bound_sq + 0.0625]`
+/// defers to `within_neon_f64`, guaranteeing 100% bit-identical accept/reject decisions.
+#[cfg(target_arch = "aarch64")]
+unsafe fn within_neon(c: &ShortChallenge, bound_sq: f64) -> bool {
+    use core::arch::aarch64::*;
+    if c.weight > 28 || !(bound_sq > 0.125 && bound_sq < 4096.0) {
+        return within_neon_f64(c, bound_sq);
+    }
+    let table = &*PHASE_F32;
+    let mut idx = [0usize; 28];
+    let w = c.weight;
+    let signs = c.signs;
+    for i in 0..w {
+        idx[i] = ((c.positions[i] as usize) << 1) | (((signs >> i) & 1) as usize);
+    }
+    let hi = vdupq_n_f32((bound_sq + 0.0625) as f32);
+    let lo = vdupq_n_f32((bound_sq - 0.0625) as f32);
+    let mut need_exact = false;
+    for blk in 0..F32_BLOCKS {
+        let base = table.as_ptr().add(blk * 2 * N162);
+        let mut vr = [vdupq_n_f32(0.0); 4];
+        let mut vi = [vdupq_n_f32(0.0); 4];
+        for i in 0..w {
+            let p = (*base.add(*idx.get_unchecked(i))).0.as_ptr();
+            vr[0] = vaddq_f32(vr[0], vld1q_f32(p));
+            vr[1] = vaddq_f32(vr[1], vld1q_f32(p.add(4)));
+            vr[2] = vaddq_f32(vr[2], vld1q_f32(p.add(8)));
+            vr[3] = vaddq_f32(vr[3], vld1q_f32(p.add(12)));
+            vi[0] = vaddq_f32(vi[0], vld1q_f32(p.add(16)));
+            vi[1] = vaddq_f32(vi[1], vld1q_f32(p.add(20)));
+            vi[2] = vaddq_f32(vi[2], vld1q_f32(p.add(24)));
+            vi[3] = vaddq_f32(vi[3], vld1q_f32(p.add(28)));
+        }
+        let mut over_hi = vdupq_n_u32(0);
+        let mut over_lo = vdupq_n_u32(0);
+        for k in 0..4 {
+            let sq = vfmaq_f32(vmulq_f32(vr[k], vr[k]), vi[k], vi[k]);
+            over_hi = vorrq_u32(over_hi, vcgtq_f32(sq, hi));
+            over_lo = vorrq_u32(over_lo, vcgeq_f32(sq, lo));
+        }
+        if vmaxvq_u32(over_hi) != 0 {
+            return false;
+        }
+        if vmaxvq_u32(over_lo) != 0 {
+            need_exact = true;
+        }
+    }
+    if need_exact {
+        within_neon_f64(c, bound_sq)
+    } else {
+        true
+    }
 }
 
 /// The same quantity by Horner's rule in complex f64 over all 162 roots and all 162 coefficients —
@@ -854,16 +911,17 @@ pub fn sample_short_challenges(
     let base = t.counter;
     let state = &t.state;
     let bound_sq = bound * bound + 1e-12;
+    let threads = crate::par::workers(n, 32);
     let mut out = vec![ShortChallenge::zero(); n];
     if n > 0 {
-        let threads = crate::par::workers(n, 32);
-        let tasks = (threads * 32).min(n);
+        warm();
+        // Dynamic short runs (4 samples/run for 1024 on 8 threads) eliminate geometric stragglers.
+        let runs = (threads * 32).min(n);
         let out_addr = out.as_mut_ptr() as usize;
-        crate::par::pool().run(tasks, |w| {
-            let s = w * n / tasks;
-            let e = (w + 1) * n / tasks;
+        crate::par::pool().run(runs, |w| {
+            let s = n * w / runs;
+            let e = n * (w + 1) / runs;
             let mut perm = [0u8; N162];
-            let ptr = out_addr as *mut ShortChallenge;
             for i in s..e {
                 let mut x = Xof::new(derive(state, base + i as u64, LABEL));
                 let c = loop {
@@ -872,7 +930,7 @@ pub fn sample_short_challenges(
                         break c;
                     }
                 };
-                unsafe { ptr.add(i).write(c); }
+                unsafe { (out_addr as *mut ShortChallenge).add(i).write(c) };
             }
         });
     }
@@ -913,8 +971,88 @@ mod batch_tests {
                 .collect();
             let par = sample_short_challenges(&mut b, n, DEFAULT_WEIGHT, DEFAULT_BOUND);
             assert_eq!(seq, par);
+            for c in &par {
+                let mut h = Hasher::new_derive_key("labinius 2026 challenge signs v1");
+                h.update(&(c.weight as u64).to_le_bytes());
+                h.update(&c.positions[..c.weight]);
+                let bits = u32::from_le_bytes(h.finalize().as_bytes()[..4].try_into().unwrap());
+                assert_eq!(c.signs, bits & (((1u64 << c.weight) - 1) as u32));
+            }
             assert_eq!(a.sample_b128(b"after", 1), b.sample_b128(b"after", 1));
         }
+    }
+
+    #[test]
+    fn row_absorb_and_element_count_have_distinct_framing() {
+        let xs = [F162([1, 0, u64::MAX]), F162([0, 1 << 63, 7])];
+        let bytes: Vec<u8> = xs.iter().flat_map(|x| x.0).flat_map(u64::to_le_bytes).collect();
+        for byte_count in [false, true] {
+            let mut expected = Transcript::new(b"framing");
+            if byte_count {
+                expected.absorb_bytes(&bytes);
+            } else {
+                expected.absorb_u64(xs.len() as u64);
+                expected.state.update(&bytes);
+            }
+            let mut actual = Transcript::new(b"framing");
+            if byte_count {
+                actual.absorb_f162_bytes(&xs);
+            } else {
+                actual.absorb_f162(&xs);
+            }
+            let (mut u, mut v) = ([0u8; 32], [0u8; 32]);
+            expected.fill(b"out", &mut u);
+            actual.fill(b"out", &mut v);
+            assert_eq!(u, v);
+        }
+    }
+
+    #[test]
+    fn derive_fast_paths_and_boundary_crossing_match_sequential() {
+        let big = vec![0x5au8; 300_000];
+        let long_label = [b'L'; 80];
+        let labels: [&[u8]; 3] = [b"short-challenge", b"k", &long_label];
+        // Test across tail offsets near the 1024-byte subtree carry boundary (exact fit, +1 overflow, far).
+        for extra in [0usize, 1024 - 40, 1024 - 31, 1024 - 30, 1024 - 16, 1024 - 1, 1024] {
+            let mut seq = Transcript::new(b"derive-boundary");
+            let mut par = Transcript::new(b"derive-boundary");
+            seq.absorb_bytes(&big);
+            par.absorb_bytes_parallel(&big, 8);
+            let pad = vec![0xa5u8; extra];
+            seq.absorb_bytes(&pad);
+            par.absorb_bytes(&pad);
+            for label in labels {
+                let (mut u, mut v) = ([0u8; 64], [0u8; 64]);
+                seq.fill(label, &mut u);
+                par.fill(label, &mut v);
+                assert_eq!(u, v, "extra={extra} label_len={}", label.len());
+            }
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn f32_screen_matches_exact_f64_across_attempts_and_boundaries() {
+        warm();
+        let mut t = Transcript::new(b"f32-screen-check");
+        let mut perm = [0u8; N162];
+        let mut x = Xof::new(t.reader(b"attempts"));
+        let default_bound_sq = 144.0 + 1e-12;
+        let mut accepted = 0usize;
+        for _ in 0..2000 {
+            let c = attempt(&mut x, 28, &mut perm).signed();
+            let exact = unsafe { within_neon_f64(&c, default_bound_sq) };
+            let fast = unsafe { within_neon(&c, default_bound_sq) };
+            assert_eq!(fast, exact, "mismatch at default bound");
+            if exact { accepted += 1; }
+            // Also test right on the exact true norm boundary (inside the +-0.0625 fallback band).
+            let norm_sq = canonical_inf_norm_sq(&c);
+            for delta in [-1e-9, -1e-6, 0.0, 1e-6, 1e-9] {
+                let b = norm_sq + delta;
+                assert_eq!(unsafe { within_neon(&c, b) }, unsafe { within_neon_f64(&c, b) });
+            }
+        }
+        assert!(accepted > 0 && accepted < 2000);
     }
 }
 

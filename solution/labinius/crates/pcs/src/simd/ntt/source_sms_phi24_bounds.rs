@@ -206,7 +206,7 @@ mod phi24_source_bounds16752_proof {
     }
 
 
-    #[test]fn phi24_proved_source_intervals_match_constants(){let sets=words_seen();assert_eq!((sets[0].len(),sets[1].len(),sets[2].len()),(128,64,64));let t=tables::<9721>();let mut all=Vec::new();let mut peak=0;for k in 0..4{let rr:Vec<_>=(0..3).map(|b|prefix_raw_red(b,k,&sets)).collect();for j in 0..6{let kk=6*k+j;let mut ptrs:HashMap<&str,*const u8>=HashMap::new();ptrs.insert("t4",SMS_BAND_T4.0.as_ptr().wrapping_add(4*kk).cast());ptrs.insert("t5",SMS_TWIDDLES.t5.as_ptr().wrapping_add(12*kk).cast());ptrs.insert("t6",SMS_TWIDDLES.t6.as_ptr().wrapping_add(36*kk).cast());ptrs.insert("c",t.cv.as_ptr().cast());let rows:[(i64,i64);27]=core::array::from_fn(|r|{let b=r/9;if prefix_reduces(j,b,k,r%9){rr[b].1[j]}else{rr[b].0[j]}});let text=match j{0=>tail27_sms_band0_held!(),4=>tail27_sms_band4_held!(),_=>TAIL};let(w,o,bounds)=run_leaf(text,&rows,&ptrs);assert!(w<=32767&&o<=SMS_SOURCE_BOUND);peak=peak.max(o);for (lo,hi)in bounds{assert!(lo<=hi&&lo>=-SMS_SOURCE_BOUND&&hi<=SMS_SOURCE_BOUND);let coefficient=all.len();assert_eq!((lo,hi),crate::simd::commit::sms::source_bounds::INTERVALS[coefficient]);assert_eq!((-lo).max(hi),crate::simd::commit::sms::source_bounds::BOUNDS[coefficient]);all.push(format!("[{lo},{hi}]"));}}}assert_eq!(all.len(),648);let text=format!("{{\"scope\":\"Exact per-coefficient integer source intervals from canonical actual asm and complete slicer domains; no kernel change\",\"global_peak\":{peak},\"intervals\":[{}]}}\n",all.join(","));let _ = text;println!("PUBLIC SOURCE INTERVAL PROOF PASS coefficients=648 exact_global_peak={peak}");}
+    #[test]fn phi24_proved_source_intervals_match_constants(){let sets=words_seen();assert_eq!((sets[0].len(),sets[1].len(),sets[2].len()),(128,64,64));let t=tables::<9721>();let mut all=Vec::new();let mut peak=0;for k in 0..4{let rr:Vec<_>=(0..3).map(|b|prefix_raw_red(b,k,&sets)).collect();for j in 0..6{let kk=6*k+j;let mut ptrs:HashMap<&str,*const u8>=HashMap::new();ptrs.insert("t4",SMS_BAND_T4.band_ptr(j).cast());ptrs.insert("t5",SMS_TWIDDLES.t5.as_ptr().wrapping_add(12*kk).cast());ptrs.insert("t6",SMS_TWIDDLES.t6.as_ptr().wrapping_add(36*kk).cast());ptrs.insert("c",t.cv.as_ptr().cast());let rows:[(i64,i64);27]=core::array::from_fn(|r|{let b=r/9;if prefix_reduces(j,b,k,r%9){rr[b].1[j]}else{rr[b].0[j]}});let text=match j{0=>tail27_sms_band0_held!(),4=>tail27_sms_band4_held!(),_=>TAIL};let(w,o,bounds)=run_leaf(text,&rows,&ptrs);assert!(w<=32767&&o<=SMS_SOURCE_BOUND);peak=peak.max(o);for (lo,hi)in bounds{assert!(lo<=hi&&lo>=-SMS_SOURCE_BOUND&&hi<=SMS_SOURCE_BOUND);let coefficient=all.len();assert_eq!((lo,hi),crate::simd::commit::sms::source_bounds::INTERVALS[coefficient]);assert_eq!((-lo).max(hi),crate::simd::commit::sms::source_bounds::BOUNDS[coefficient]);all.push(format!("[{lo},{hi}]"));}}}assert_eq!(all.len(),648);let text=format!("{{\"scope\":\"Exact per-coefficient integer source intervals from canonical actual asm and complete slicer domains; no kernel change\",\"global_peak\":{peak},\"intervals\":[{}]}}\n",all.join(","));let _ = text;println!("PUBLIC SOURCE INTERVAL PROOF PASS coefficients=648 exact_global_peak={peak}");}
 }
 
 #[cfg(test)]
@@ -296,8 +296,8 @@ mod sms_phi24_source_interval_guards {
                     r12: [[[0x31; 32]; 2]; 27],
                 })
                 .collect();
-            let mut wb = vec![poison; 6 * H * 27 + 2];
-            let mut wj = vec![poison; 6 * H * 27 + 2];
+            let mut wb = vec![poison; 6 * r3pair_blk_vecs(H) + 2];
+            let mut wj = vec![poison; 6 * r3pair_blk_vecs(H) + 2];
             let mut expected = Collect::<H> {
                 output: (0..H).map(|_| Out([0; 648 * 32])).collect(),
                 next: 0,

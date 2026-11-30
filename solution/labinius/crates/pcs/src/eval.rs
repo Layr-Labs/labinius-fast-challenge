@@ -318,7 +318,7 @@ unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162
     for t in 0..blocks {
         // The words' lines 1 KB ahead, requested explicitly: with eight runners streaming the
         // table the hardware prefetcher alone leaves the clmul work waiting (6.6 -> 5.9 ms for
-        let ahead = b.wrapping_add(8 * (t + 8).min(last)) as *const i8;
+        let ahead = b.wrapping_add(8 * (t + 4).min(last)) as *const i8;
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead);
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead.wrapping_add(64));
         let x = [
@@ -354,7 +354,7 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
     let blocks = n / 8;
     let last = blocks.saturating_sub(1);
     for t in 0..blocks {
-        let at = 8 * (t + 8).min(last);
+        let at = 8 * (t + 4).min(last);
         let ahead0 = b0.wrapping_add(at) as *const i8;
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead0);
         core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead0.wrapping_add(64));
@@ -439,43 +439,38 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
     // Columns handed out in even-sized chunks from a shared counter: a runner that starts late
     // or shares its core with another process takes fewer of them instead of holding the phase
     // up, and each pair of columns in a chunk shares one pass over `eq` via `dot_words2`.
-    let chunk = columns.div_ceil(32 * workers.max(1)).max(2).next_multiple_of(2);
+    let chunk = 4usize;
     let chunks = columns.div_ceil(chunk);
     let out_addr = out.as_mut_ptr() as usize;
-    let split = (wdim - wdim / TAIL_PARTS) & !7;
-    for (from, n, add) in [(0, split, false), (split, wdim - split, true)] {
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        let put = |j: usize, v: F162| unsafe {
-            let p = (out_addr as *mut F162).add(j);
-            if add { *p += v } else { p.write(v) }
-        };
-        crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
-            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k >= chunks {
-                break;
-            }
-            // Chunk `k` owns `out[k * chunk ..]`.
-            let end = ((k + 1) * chunk).min(columns);
-            let mut j = k * chunk;
-            while j + 1 < end {
-                let [v0, v1] = unsafe {
-                    dot_words2(
-                        &eq,
-                        from,
-                        words.as_ptr().add(j * wdim + from),
-                        words.as_ptr().add((j + 1) * wdim + from),
-                        n,
-                    )
-                };
-                put(j, v0);
-                put(j + 1, v1);
-                j += 2;
-            }
-            if j < end {
-                put(j, unsafe { dot_words(&eq, from, words.as_ptr().add(j * wdim + from), n) });
-            }
-        });
-    }
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let put = |j: usize, v: F162| unsafe {
+        (out_addr as *mut F162).add(j).write(v);
+    };
+    crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
+        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if k >= chunks {
+            break;
+        }
+        let end = ((k + 1) * chunk).min(columns);
+        let mut j = k * chunk;
+        while j + 1 < end {
+            let [v0, v1] = unsafe {
+                dot_words2(
+                    &eq,
+                    0,
+                    words.as_ptr().add(j * wdim),
+                    words.as_ptr().add((j + 1) * wdim),
+                    wdim,
+                )
+            };
+            put(j, v0);
+            put(j + 1, v1);
+            j += 2;
+        }
+        if j < end {
+            put(j, unsafe { dot_words(&eq, 0, words.as_ptr().add(j * wdim), wdim) });
+        }
+    });
     out
 }
 

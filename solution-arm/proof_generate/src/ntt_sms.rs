@@ -1383,7 +1383,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 12;
+const PF_T: usize = 14;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -1873,10 +1873,31 @@ unsafe fn forward_batch_diagonal_full(
         let off = (e + 4 * (i / 4)) * 64;
         let q = 2 * (i % 4);
         indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        // Read FPSR.QC for transform i-1 after indices(i) (>480 non-saturating insns
+        // > 320-entry ROB, while `sc` still holds lut(i-1) intact). On i == 0 FPSR
+        // was just cleared by `msr fpsr, xzr` so bit 27 is guaranteed 0.
+        let status: u64;
+        core::arch::asm!(
+            "mrs {status}, fpsr",
+            status = lateout(reg) status,
+            options(nostack, preserves_flags)
+        );
+        if status & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+        }
         let x = xs.get_unchecked_mut(i);
         lut_pass_packed_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, x, kern);
+        pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
+    }
+    if count > 0 {
+        let status: u64;
+        core::arch::asm!(
+            "mrs {status}, fpsr",
+            status = lateout(reg) status,
+            options(nostack, preserves_flags)
+        );
+        if status & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, xs.get_unchecked_mut(count - 1), kern);
         }
     }
 }

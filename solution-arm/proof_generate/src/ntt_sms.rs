@@ -1451,20 +1451,27 @@ unsafe fn narrow(acc: &[int64x2_t], r: usize, out: &mut [int16x8_t; N]) {
     }
 }
 
-/// Compact 64-byte-stride base accumulator narrowing (`base_acc[4*s .. 4*s+4]`).
+/// Narrow four adjacent lane pairs per base slot with a bit-23 range fold.
+/// The larger shift keeps the full column's sum in the range of the digit Barrett step.
 #[inline(always)]
 unsafe fn narrow_base_compact(base_acc: &[int64x2_t], out: &mut [int16x8_t; N]) {
-    for (s, o) in out.iter_mut().enumerate() {
-        let at = 4 * s;
-        let lo = vcombine_s32(narrow_sum(*base_acc.get_unchecked(at)), narrow_sum(*base_acc.get_unchecked(at + 1)));
-        let hi = vcombine_s32(narrow_sum(*base_acc.get_unchecked(at + 2)), narrow_sum(*base_acc.get_unchecked(at + 3)));
-        *o = vcombine_s16(vmovn_s32(lo), vmovn_s32(hi));
+    for (slot, result) in out.iter_mut().enumerate() {
+        let at = 4 * slot;
+        let words = [
+            *base_acc.get_unchecked(at),
+            *base_acc.get_unchecked(at + 1),
+            *base_acc.get_unchecked(at + 2),
+            *base_acc.get_unchecked(at + 3),
+        ];
+        *result = narrow_wide::<BASE_FOLD_SHIFT>(&words);
     }
 }
 
 /// A key slot is centered. The guarded tail can return any signed halfword.
 const PRODUCT: u64 = (P1 as u64 - 1) / 2 * i16::MIN.unsigned_abs() as u64;
-const _: () = assert!(PRODUCT * (crate::RING_ELEMENTS as u64) + (P1 as u64 / 2) < 1 << 42);
+const BASE_SUM_LIMIT: u64 = PRODUCT * crate::RING_ELEMENTS as u64 + P1 as u64 / 2;
+const BASE_FOLD_SHIFT: i32 = 23;
+const _: () = assert!(BASE_SUM_LIMIT < 1 << 42);
 // Preserve the previous base reduction's certified element counts.
 const _: () = assert!(PRODUCT < (P1 as u64 - 1) * crate::ntt::lut_transform_bound(P1, SCHEDULES[PB]) as u64);
 /// `2^16 mod p`, centered.
@@ -1475,6 +1482,14 @@ const V31: i32 = ((1u64 << 32) / P1 as u64).div_ceil(2) as i32;
 const _: () = {
     let fold = ((CHUNK as u64 * PRODUCT >> 16) + 1) * C16.unsigned_abs() as u64 + 65535;
     let error = (P1 as i64 * V31 as i64 - (1i64 << 31)).unsigned_abs();
+    assert!(fold < i32::MAX as u64);
+    assert!(P1 as u64 * (1 << 30) + fold * error <= P1 as u64 * (1 << 31));
+
+    let half = 1u64 << (BASE_FOLD_SHIFT - 1);
+    let hi = (BASE_SUM_LIMIT + half) >> BASE_FOLD_SHIFT;
+    let reduced_radix = centered(1 << BASE_FOLD_SHIFT, P1);
+    assert!(reduced_radix == -615);
+    let fold = half + hi * reduced_radix.unsigned_abs() as u64;
     assert!(fold < i32::MAX as u64);
     assert!(P1 as u64 * (1 << 30) + fold * error <= P1 as u64 * (1 << 31));
 };
@@ -1500,9 +1515,18 @@ unsafe fn narrow_digit(acc: &[int64x2_t], s: usize, r: usize) -> int16x8_t {
 #[inline(always)]
 #[cfg_attr(target_feature = "sve", allow(dead_code))]
 unsafe fn narrow_digit_slice(v: &[int64x2_t; 4]) -> int16x8_t {
-    let c = vdupq_n_s32(C16 - (1 << 16));
+    narrow_wide::<16>(v)
+}
+
+/// For `h = round(v / 2^SHIFT)`, replace `h * 2^SHIFT` by
+/// `h * (2^SHIFT mod P1)`. The certified result fits in i32, so the
+/// wrapped multiply-add recovers it even though `v` itself is wider.
+#[inline(always)]
+unsafe fn narrow_wide<const SHIFT: i32>(v: &[int64x2_t; 4]) -> int16x8_t {
+    let fold = const { centered(1 << SHIFT, P1) as i32 - (1 << SHIFT) };
+    let c = vdupq_n_s32(fold);
     let half = |a: int64x2_t, b: int64x2_t| -> int32x4_t {
-        let h = vrshrn_high_n_s64::<16>(vrshrn_n_s64::<16>(a), b);
+        let h = vrshrn_high_n_s64::<SHIFT>(vrshrn_n_s64::<SHIFT>(a), b);
         let l = vmovn_high_s64(vmovn_s64(a), b);
         let t = vmlaq_s32(l, h, c);
         vmlsq_n_s32(t, vqrdmulhq_n_s32(t, V31), P1 as i32)
@@ -2290,7 +2314,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 *p.add(4) = (v >> 32) as u8;
             }
             #[inline(always)]
-            unsafe fn finalize_batch<const FULL: bool>(
+            unsafe fn finalize_batch<const FULL: bool, const PAIRED: bool>(
                 y_ptr: *const int16x8_t,
                 dev_ptr: *const int32x4_t,
                 mu_ptr: *const u32,
@@ -2303,6 +2327,12 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 let n_cols = if FULL { LANES } else { cols };
                 for kk in 0..N / 2 {
                     let h = kk + N / 2;
+                    let (low_slot, high_slot) = if PAIRED {
+                        let slot = zero::phase_deviation_slot(kk);
+                        (slot, slot + 1)
+                    } else {
+                        (kk, h)
+                    };
                     let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
                     let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
                     for d in 0..DIGITS {
@@ -2310,8 +2340,8 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                         let (u, v) = (u as i32, v as i32);
                         let w = u + v;
                         for half in 0..2 {
-                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
-                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                            let x = *dev_ptr.add(d * 2 * N + 2 * low_slot + half);
+                            let yv = *dev_ptr.add(d * 2 * N + 2 * high_slot + half);
                             let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
                             let (i, j) = (2 * half, 2 * half + 1);
                             lo[i] = vmlal_n_s32(lo[i], xl, u);
@@ -2341,10 +2371,12 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 let dev = &devs[t];
                 let target = &mut *targets[b0 + t];
                 let cols = target.len() / (N * width);
-                if cols == LANES {
-                    finalize_batch::<true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv);
-                } else {
-                    finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
+                let dst = target.as_mut_ptr();
+                match (cols == LANES, a.phase.is_some()) {
+                    (true, true) => finalize_batch::<true, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, LANES, pv),
+                    (true, false) => finalize_batch::<true, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, LANES, pv),
+                    (false, true) => finalize_batch::<false, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, cols, pv),
+                    (false, false) => finalize_batch::<false, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, cols, pv),
                 }
             }
         }
@@ -2423,6 +2455,27 @@ mod chunk_bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn base_range_fold_is_exact() {
+        let check = |words: [i64; LANES]| unsafe {
+            let vecs = core::array::from_fn(|i| vld1q_s64(words.as_ptr().add(2 * i)));
+            let residues: [i16; LANES] = core::mem::transmute(narrow_wide::<BASE_FOLD_SHIFT>(&vecs));
+            for (word, residue) in words.into_iter().zip(residues) {
+                assert!(i32::from(residue).abs() <= P1 as i32);
+                assert_eq!((word - i64::from(residue)).rem_euclid(P1 as i64), 0);
+            }
+        };
+        let limit = BASE_SUM_LIMIT as i64;
+        let half = 1i64 << (BASE_FOLD_SHIFT - 1);
+        check([-limit, -limit + 1, -half - 1, -half, half - 1, half, limit - 1, limit]);
+        let mut state = 0x77556bdc933c1f4d;
+        for _ in 0..10_000 {
+            check(core::array::from_fn(|_| {
+                (crate::ntt::tests::xorshift(&mut state) % (2 * limit + 1) as u64) as i64 - limit
+            }));
+        }
+    }
 
     #[test]
     fn canonical_matches_centered_for_all_words() {

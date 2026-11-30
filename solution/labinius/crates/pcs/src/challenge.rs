@@ -279,7 +279,28 @@ impl Transcript {
     }
 
     pub fn absorb_f162(&mut self, xs: &[F162]) {
-        self.state.update(&(xs.len() as u64).to_le_bytes());
+        self.absorb_u64(xs.len() as u64);
+        self.update_f162_limbs(xs);
+    }
+
+    /// Row evaluations frame the same limbs with a byte count.
+    pub(crate) fn absorb_f162_bytes(&mut self, xs: &[F162]) {
+        self.absorb_u64(xs.len() as u64 * 24);
+        self.update_f162_limbs(xs);
+    }
+
+    fn update_f162_limbs(&mut self, xs: &[F162]) {
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(core::mem::size_of::<F162>() == 24) };
+            // F162 is repr(C) with one [u64; 3] field, so every byte belongs to
+            // an initialized limb. The shared byte view lasts only for this update.
+            let bytes = unsafe {
+                core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs))
+            };
+            self.state.update(bytes);
+        }
+        #[cfg(target_endian = "big")]
         for x in xs {
             for limb in x.0 {
                 self.state.update(&limb.to_le_bytes());
@@ -328,36 +349,34 @@ impl Transcript {
 /// A buffered view of one XOF derivation.
 struct Xof {
     reader: blake3::OutputReader,
-    buf: [u8; 256],
+    buf: [[u8; 2]; 128],
     pos: usize,
+    first: bool,
 }
 
 impl Xof {
     fn new(reader: blake3::OutputReader) -> Self {
         Xof {
             reader,
-            buf: [0u8; 256],
-            pos: 256,
+            buf: [[0u8; 2]; 128],
+            pos: 128,
+            first: true,
         }
-    }
-    #[inline]
-    fn byte(&mut self) -> u8 {
-        if self.pos == self.buf.len() {
-            self.reader.fill(&mut self.buf);
-            self.pos = 0;
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        b
     }
     #[inline]
     fn u16(&mut self) -> u16 {
-        if self.pos + 2 <= self.buf.len() {
-            let x = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-            self.pos += 2;
-            return x;
+        if self.pos == self.buf.len() {
+            self.pos = if self.first {
+                self.first = false;
+                self.buf.len() - blake3::BLOCK_LEN / 2
+            } else {
+                0
+            };
+            self.reader.fill(self.buf[self.pos..].as_flattened_mut());
         }
-        u16::from_le_bytes([self.byte(), self.byte()])
+        let x = u16::from_le_bytes(self.buf[self.pos]);
+        self.pos += 1;
+        x
     }
     #[inline]
     fn below(&mut self, n: u16) -> u16 {
@@ -771,6 +790,10 @@ fn sample_short_challenge_from(
     }
 }
 
+/// Runs per thread that [`sample_short_challenges_parallel`] cuts its samples into (four samples
+/// a run for the prover's 1024 columns on eight threads).
+const SAMPLE_RUNS_PER_THREAD: usize = 32;
+
 /// `n` consecutive [`sample_short_challenge`]s, bit for bit the same challenges in the same
 /// order, drawn on up to `threads` threads. Sample `i` is one derivation of the transcript at
 /// counter `base + i` whatever the other samples did, so the samples are independent work; the
@@ -785,7 +808,11 @@ pub fn sample_short_challenges_parallel(
     let threads = threads.clamp(1, n.max(1));
     let mut out = vec![ShortChallenge::zero(); n];
     if n > 0 {
-        let runs = crate::par::ranges(n, threads, 1);
+        // Short runs claimed one at a time from the pool's counter, not one run per thread: the
+        // attempts per sample are geometric (about 1.5 on average at the default bound), so
+        // eight fixed runs of 128 end unevenly, and a runner that starts late or shares its core
+        // holds a fixed run up. Which runner draws a sample does not change the sample.
+        let runs = crate::par::ranges(n, threads * SAMPLE_RUNS_PER_THREAD, 1);
         let t_ref = &*t;
         let out_addr = out.as_mut_ptr() as usize;
         crate::par::pool().run(runs.len(), |w| {
@@ -804,6 +831,28 @@ pub fn sample_short_challenges_parallel(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn row_absorb_and_element_count_have_distinct_framing() {
+        let xs = [F162([1, 0, u64::MAX]), F162([0, 1 << 63, 7])];
+        let bytes: Vec<u8> = xs.iter().flat_map(|x| x.0).flat_map(u64::to_le_bytes).collect();
+        for byte_count in [false, true] {
+            let mut expected = Transcript::new(b"framing");
+            let mut actual = expected.clone();
+            if byte_count {
+                expected.absorb_bytes(&bytes);
+                actual.absorb_f162_bytes(&xs);
+            } else {
+                expected.absorb_u64(xs.len() as u64);
+                expected.state.update(&bytes);
+                actual.absorb_f162(&xs);
+            }
+            let (mut a, mut b) = ([0; 64], [0; 64]);
+            expected.fill(b"next", &mut a);
+            actual.fill(b"next", &mut b);
+            assert_eq!(a, b);
+        }
+    }
 
     /// The tree-parallel absorb leaves the transcript a sequential absorb leaves: every later
     /// absorb and sample agrees, across prefix lengths, input lengths at and around chunk and
@@ -883,5 +932,25 @@ mod parallel_tests {
         a.fill(b"after", &mut x);
         b.fill(b"after", &mut y);
         assert_eq!(x, y, "the counter advanced the same way");
+    }
+
+    /// The prover's shape (1024 columns, eight threads: 256 runs of four) and the edges where
+    /// there are fewer samples than runs or than threads: the same sequence and counter.
+    #[test]
+    fn parallel_sampling_short_runs_match_sequential() {
+        for (n, threads) in [(1024usize, 8usize), (3, 8), (1, 1), (257, 8), (100, 3)] {
+            let mut a = Transcript::new(b"labinius/parallel-sampling-runs");
+            a.absorb_bytes(&(n as u64).to_le_bytes());
+            let mut b = a.clone();
+            let sequential: Vec<ShortChallenge> = (0..n)
+                .map(|_| sample_short_challenge(&mut a, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
+                .collect();
+            let parallel = sample_short_challenges_parallel(&mut b, n, DEFAULT_WEIGHT, DEFAULT_BOUND, threads);
+            assert_eq!(sequential, parallel, "n {n}, threads {threads}");
+            let (mut x, mut y) = ([0u8; 16], [0u8; 16]);
+            a.fill(b"after", &mut x);
+            b.fill(b"after", &mut y);
+            assert_eq!(x, y, "n {n}, threads {threads}: the counter advanced the same way");
+        }
     }
 }

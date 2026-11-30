@@ -1337,13 +1337,6 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
                 pf = pf.add(128);
 
                 let nslot = slot ^ 1;
-                if g + 8 < total_groups {
-                    let p0 = w_blk.add(8 * (g + 8)) as *const i8;
-                    _mm_prefetch::<_MM_HINT_T0>(p0);
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(64));
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(128));
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(192));
-                }
                 let ns0 = slice_group(w_blk.add(8 * (g + 2)), &idx, ident);
                 let ns1 = slice_group(w_blk.add(8 * (g + 3)), &idx, ident);
                 *lo_base.add(nslot) = [ns0[0], ns1[0]];
@@ -2154,7 +2147,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 30;
+const MATERIALIZE_AHEAD: usize = 48;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {
@@ -2249,8 +2242,8 @@ unsafe fn materialize_prefix_range(
 /// long sequential reads. On the 64-block path, a 32-word prefetch lead keeps the
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
-/// Outputs per sweep of the binding pass.
-const BIND_STRETCH: usize = 4096;
+/// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
+const BIND_STRETCH: usize = 2048;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -2370,6 +2363,89 @@ impl EqView<'_> {
     }
 }
 
+/// Append one low-order coordinate to the live prefix. The first half holds
+/// the parent weights. Walk backwards so the child writes cannot cover an unread parent.
+fn extend_prefix_weights(weights: &mut [F162], r: F162) {
+    if weights.len() == 2 {
+        weights.copy_from_slice(&[F162::ONE + r, r]);
+        return;
+    }
+    for i in (0..weights.len() / 2).rev() {
+        let parent = weights[i];
+        let high = parent * r;
+        weights[2 * i] = parent + high;
+        weights[2 * i + 1] = high;
+    }
+}
+
+#[cfg(test)]
+mod prefix_weight_tests {
+    use super::*;
+
+    fn sample(state: &mut u64) -> F162 {
+        let mut limbs = [0; 3];
+        for limb in &mut limbs {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *limb = *state;
+        }
+        limbs[2] &= (1 << 34) - 1;
+        F162(limbs)
+    }
+
+    #[test]
+    fn every_round_matches_the_indexed_product() {
+        let mut state = 0x15ef_3c86_221b_c857;
+        for case in 0..20 {
+            let mut weights = vec![F162::ONE; 1 << MAX_PREFIX];
+            let mut coords = Vec::new();
+            for k in 1..=MAX_PREFIX {
+                let r = match case {
+                    0 => F162::ZERO,
+                    1 => F162::ONE,
+                    2 if k % 2 == 0 => F162::ONE,
+                    2 => F162::ZERO,
+                    3 => F162([u64::MAX, u64::MAX, (1 << 34) - 1]),
+                    _ => sample(&mut state),
+                };
+                coords.push(r);
+                extend_prefix_weights(&mut weights[..1 << k], r);
+                for (index, &weight) in weights[..1 << k].iter().enumerate() {
+                    let expected = coords.iter().enumerate().fold(F162::ONE, |a, (i, &x)| {
+                        a * if index & (1 << (k - 1 - i)) == 0 { F162::ONE + x } else { x }
+                    });
+                    assert_eq!(weight, expected, "case {case}, round {k}, index {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn materialized_dot_matches_successive_word_folds() {
+        let mut state = 0xe125_ac7b_9085_4fb3;
+        for depth in 1..=MAX_PREFIX {
+            let words: Vec<_> = (0..1 << depth).map(|_| sample(&mut state)).collect();
+            let mut folded = words.clone();
+            let mut weights = vec![F162::ONE; words.len()];
+            for k in 0..depth {
+                let r = sample(&mut state);
+                extend_prefix_weights(&mut weights[..2 << k], r);
+                if k == 0 {
+                    assert_eq!(weights[1], r); // The direct two-way fold reads this slot.
+                }
+                let half = folded.len() / 2;
+                for j in 0..half {
+                    folded[j] = folded[j] + r * (folded[j] + folded[j + half]);
+                }
+                folded.truncate(half);
+            }
+            let dot = weights.iter().zip(words).fold(F162::ZERO, |sum, (&w, x)| sum + w * x);
+            assert_eq!(dot, folded[0], "depth {depth}");
+        }
+    }
+}
+
 /// The most prefix coordinates the partial sets of a [`LeanSwitch`] may cover.
 pub const MAX_PREFIX: usize = 8;
 
@@ -2386,8 +2462,8 @@ pub struct LeanSwitch<'a> {
     lp: Vec<F162>,
     /// Materialized p after the prefix rounds, word-sliced.
     p: [HugeBuf<u64>; 3],
-    /// Challenges defining the virtual prefix folds.
-    prefix_r: [F162; MAX_PREFIX],
+    /// MSB-first equality weights for the challenges bound so far.
+    prefix_weights: Vec<F162>,
     /// Prefix-block partial sets: four, eight or sixteen blocks supply the first
     /// two, three or four messages, respectively; eq holds the first block only.
     blocks: Option<Vec<Vec<B128>>>,
@@ -2395,6 +2471,8 @@ pub struct LeanSwitch<'a> {
     half: usize,
     round: usize,
     pending: Option<[F162; 2]>,
+    /// Explicit equality and witness evaluations for the final seven rounds.
+    dense_tail: Option<(Poly, Poly)>,
     threads: usize,
 }
 
@@ -2512,11 +2590,12 @@ impl<'a> LeanSwitch<'a> {
             l,
             lp,
             p: planes,
-            prefix_r: [F162::ZERO; MAX_PREFIX],
+            prefix_weights: vec![F162::ONE; blocks.as_ref().map_or(2, Vec::len)],
             blocks,
             half: n,
             round: 0,
             pending: None,
+            dense_tail: None,
             threads: threads.max(1),
         })
     }
@@ -2543,17 +2622,13 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
         let mut msg = [F162::ZERO; 2];
         let mut sums0 = [B128::ZERO; PACK];
         let mut sums1 = [B128::ZERO; PACK];
         let mut tmp = [B128::ZERO; PACK];
-        for z in 0..1usize << k {
-            let weight = (0..k).fold(F162::ONE, |a, i| {
-                a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
-            });
+        for (z, &weight) in self.prefix_weights[..1usize << k].iter().enumerate() {
             let g0 = z << (prefix - k);
             let g1 = g0 | (1 << suffix);
             sums0.copy_from_slice(&sets[g0]);
@@ -2617,7 +2692,6 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
         let base_tasks = (1usize << k) * (PACK / TILE);
@@ -2641,9 +2715,7 @@ impl<'a> LeanSwitch<'a> {
                 let s0 = sp * scales.len() / splits;
                 let s1 = (sp + 1) * scales.len() / splits;
                 if s0 >= s1 { continue; }
-                let weight = (0..k).fold(F162::ONE, |a, i| {
-                    a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
-                });
+                let weight = self.prefix_weights[z];
                 let g0 = z << (prefix - k);
                 let g1 = g0 | (1 << suffix);
                 unsafe {
@@ -2706,7 +2778,7 @@ impl<'a> LeanSwitch<'a> {
             1 => Src::WordsFolded {
                 words: self.pi0.as_ptr(),
                 half: self.pi0.len() / 2,
-                r: self.prefix_r[0],
+                r: self.prefix_weights[1],
             },
             _ => Src::Planes([self.p[0].as_ptr(), self.p[1].as_ptr(), self.p[2].as_ptr()]),
         }
@@ -2754,6 +2826,31 @@ impl<'a> LeanSwitch<'a> {
         self.message(self.src(), self.half)
     }
 
+    /// At 128 live entries, the equality polynomial fits in two map tiles.
+    /// All its subsequent folds can use the ordinary product sumcheck.
+    fn materialize_tail(&self) -> (Poly, Poly) {
+        let n = 2 * TILE;
+        let mut a = Poly::zero(n);
+        let matrix = eq_matrices(&self.l);
+        let eq = self.eq.src();
+        let mut buf = EqTile([B128::ZERO; TILE]);
+        unsafe {
+            let dst = a.w.each_mut().map(|limb| limb.as_mut_ptr());
+            for j in (0..n).step_by(TILE) {
+                let mut mapped = [[_mm512_setzero_si512(); 8]; 3];
+                map_tile(eq.tile(j, &mut buf), &matrix, &mut mapped);
+                for g in 0..8 {
+                    store_p(dst, j + 8 * g, mapped.each_ref().map(|limb| limb[g]));
+                }
+            }
+        }
+        // Only the live prefix of each plane has been initialized.
+        let w = self.p.each_ref().map(|plane| unsafe {
+            core::slice::from_raw_parts(plane.as_ptr(), n).to_vec()
+        });
+        (a, Poly { w, n })
+    }
+
     /// Bind the round's challenge: fold `p`, advance the map, and — when a round follows —
     /// compute its message in the same pass. Prefix-block messages defer the first
     /// writes until all prefix challenges are known, then bind the words directly.
@@ -2763,6 +2860,21 @@ impl<'a> LeanSwitch<'a> {
         let last = self.round + 1 == self.r_hi.len();
         let src = self.src();
         let dst = self.dst();
+        // Before the virtual prefix is bound, p may still be implicit and eq
+        // may cover fewer than two tiles. Keep that representation in that case.
+        if half == TILE && matches!(src, Src::Planes(_)) && self.eq.len() >= 2 * TILE {
+            self.dense_tail = Some(self.materialize_tail());
+        }
+        if let Some((a, p)) = &mut self.dense_tail {
+            super::sumcheck::fold(a, p, half, r);
+            if last {
+                unsafe { set_p(dst, 0, p.get(0)) };
+            } else {
+                self.pending = Some(super::sumcheck::msg(a, p, hh));
+            }
+            self.round += 1;
+            return;
+        }
         // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate.
         for i in 0..PACK {
             self.l[i] = self.l[i] + r * self.lp[i];
@@ -2778,7 +2890,7 @@ impl<'a> LeanSwitch<'a> {
             return;
         }
         if self.round == 0 {
-            self.prefix_r[0] = r;
+            extend_prefix_weights(&mut self.prefix_weights[..2], r);
             self.round = 1;
             if self.blocks.is_none() {
                 let m = self.message(self.src(), hh);
@@ -2787,13 +2899,13 @@ impl<'a> LeanSwitch<'a> {
             return;
         }
         if self.blocks.as_ref().is_some_and(|v| self.round + 1 < v.len().trailing_zeros() as usize) {
-            self.prefix_r[self.round] = r;
+            extend_prefix_weights(&mut self.prefix_weights[..2 << self.round], r);
             self.round += 1;
             return;
         }
         if self.blocks.as_ref().is_some_and(|v| self.round + 1 == v.len().trailing_zeros() as usize) {
-            self.prefix_r[self.round] = r;
-            let weights = eq_expand_f162(&self.prefix_r[..self.round + 1]);
+            extend_prefix_weights(&mut self.prefix_weights, r);
+            let weights = &self.prefix_weights;
             if half < 8 {
                 for j in 0..half {
                     let value = weights.iter().enumerate().fold(F162::ZERO, |a, (q, &w)|
@@ -2804,7 +2916,7 @@ impl<'a> LeanSwitch<'a> {
                 self.round += 1;
                 return;
             }
-            let weights: Vec<_> = weights.into_iter().map(|w| unsafe { bcast4(w) }).collect();
+            let weights: Vec<_> = weights.iter().map(|&w| unsafe { bcast4(w) }).collect();
             let words = self.pi0.as_ptr() as usize;
             let dst = dst.map(|p| p as usize);
             // Handed out in chunks from a shared counter, like the partials' rows: a runner
@@ -2915,10 +3027,6 @@ impl<'a> LeanSwitch<'a> {
 // `dst` on disjoint ranges.
 unsafe impl Send for Src {}
 unsafe impl Sync for Src {}
-
-/// [`Poly`] is referenced for the fallback path's type; keep the import live.
-#[allow(dead_code)]
-fn _poly_type_marker(_: &Poly) {}
 
 #[cfg(test)]
 mod lean_tests {
@@ -3172,6 +3280,44 @@ mod lean_tests {
                 }
                 assert_eq!(sw.final_eval(), reference.final_eval());
             }
+        }
+    }
+
+    #[test]
+    fn dense_tail_matches_at_the_prefix_boundary() {
+        let mut x = 0x32af_19c4_ea26_fde5u128;
+        for log in [10, 11, 12] {
+            let n = 1 << log;
+            let block = n / 16;
+            let words: Vec<_> = (0..n).map(|_| B128(next(&mut x))).collect();
+            let mut hi: Vec<_> = (0..log).map(|_| B128(next(&mut x))).collect();
+            hi[3] = B128::ZERO;
+            let eq = eq_expand_b128(&hi);
+            let sets = words.chunks_exact(block)
+                .map(|w| partial_evals(w, &eq[..block])).collect();
+            // Keep rows one tile long to exercise the second factor row at entry.
+            let prefix = hi[..4].iter().fold(B128::ONE, |a, &r| a * (B128::ONE + r));
+            let high = eq_expand_b128(&hi[4..log - 6]).into_iter().map(|r| prefix * r).collect();
+            let low = eq_expand_b128(&hi[log - 6..]);
+            let factors = EqFactors { high, low, h: 6 };
+            let mut field = || F162([next(&mut x) as u64, next(&mut x) as u64,
+                next(&mut x) as u64 & ((1 << 34) - 1)]);
+            let batch: Vec<_> = (0..PACK).map(|_| field()).collect();
+            let mut reference = SwitchProver::new(&words, &eq, &batch);
+            let mut sw = LeanSwitch::with_sets_factored(&words, factors, &hi, &batch, 1,
+                LeanSwitch::planes(n), sets).unwrap();
+            for k in 0..log {
+                assert_eq!(sw.msg(), reference.msg(), "log {log}, round {k}");
+                let r = match k % 3 {
+                    0 => F162::ZERO,
+                    1 => F162::ONE,
+                    _ => field(),
+                };
+                reference.fold(r);
+                sw.fold(r);
+                assert_eq!(sw.dense_tail.is_some(), block >= 2 * TILE && k >= log - 7);
+            }
+            assert_eq!(sw.final_eval(), reference.final_eval());
         }
     }
 

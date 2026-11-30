@@ -121,17 +121,19 @@ static DUP_HI_BYTES: DupBytes = DupBytes({
     }
     a
 });
-/// Per quarter, the band-0 rows whose `v2` (tail block 3) the prefix reduces.
-const V2_BARRETT: [u32; 4] = [1 << 3, 0, 0, 0];
+/// Per quarter, bitmask of tail blocks `j in 0..6` whose `band = 0, row = 0` output is
+/// Barrett-reduced in the prefix so that all 24 all-Barrett `tail27_sms_run` blocks stay within
+/// signed `i16` (`worst = 32651 <= 32767`). Quarter 2 reduces `v0` (`j = 4`); quarter 3 reduces
+/// `u0, v0, v1` (`j = 0, 4, 5`).
+const BAND0_ROW0_BARRETT: [u8; 4] = [0, 0, 1 << 4, (1 << 0) | (1 << 4) | (1 << 5)];
 /// Whether the prefix Barrett-reduces tail block `block`'s row `row` of band `band` in quarter
-/// `k` (blocks 1, 2, 5 are never reduced). The kernel and r3pair_tail_interval_proof both read
-/// this, so the proof covers exactly the reductions the kernel performs.
+/// `k`. Both the kernel and the interval proofs read this, so the proofs cover the exact
+/// reductions the kernel performs.
 #[inline(always)]
 const fn prefix_reduces(block: usize, band: usize, k: usize, row: usize) -> bool {
     match block {
-        0 | 4 => band != 0,
-        3 => band == 0 && V2_BARRETT[k] >> row & 1 == 1,
-        _ => false,
+        0 | 4 if band != 0 => true,
+        _ => band == 0 && row == 0 && (BAND0_ROW0_BARRETT[k] >> block) & 1 == 1,
     }
 }
 /// Vectors between consecutive tail blocks of the `H` lockstep batches in the callback buffer:
@@ -141,6 +143,37 @@ const fn prefix_reduces(block: usize, band: usize, k: usize, row: usize) -> bool
 /// the `H` batches stay contiguous, as the leaves and the sinks read them.
 pub(crate) const fn r3pair_blk_vecs(h: usize) -> usize {
     27 * h + 5
+}
+
+#[repr(C, align(64))]
+struct QPerm([i64; 8]);
+static PAIR_Q_LO: QPerm = QPerm([0, 8, 1, 9, 2, 10, 3, 11]);
+static PAIR_Q_HI: QPerm = QPerm([4, 12, 5, 13, 6, 14, 7, 15]);
+
+/// Repacks adjacent batches `(a, b)` in-place while both 3.4 KiB index structs are hot in L1D:
+/// `a.r12[i]` receives `[pA0,pB0, pA1,pB1, pA2,pB2, pA3,pB3]` and `b.r12[i]` receives
+/// `[qA0,qB0, qA1,qB1, qA2,qB2, qA3,qB3]` so each 128-bit lane holds 8 bytes of `a` (low qword)
+/// and 8 bytes of `b` (high qword), letting `vpermb` + `vpunpck{l,h}bw` decode two rows with zero
+/// byte duplication across all four quarters (`k = 0..4`).
+#[inline(always)]
+unsafe fn pack_r12_pair(
+    a: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    b: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+) {
+    let iq_lo = _mm512_load_si512(PAIR_Q_LO.0.as_ptr().cast());
+    let iq_hi = _mm512_load_si512(PAIR_Q_HI.0.as_ptr().cast());
+    let mut pa = core::ptr::addr_of_mut!((*a).r12).cast::<__m512i>();
+    let mut pb = core::ptr::addr_of_mut!((*b).r12).cast::<__m512i>();
+    for _ in 0..core::hint::black_box(9usize) {
+        for j in 0..3 {
+            let va = _mm512_load_si512(pa.add(j));
+            let vb = _mm512_load_si512(pb.add(j));
+            _mm512_store_si512(pa.add(j), _mm512_permutex2var_epi64(va, iq_lo, vb));
+            _mm512_store_si512(pb.add(j), _mm512_permutex2var_epi64(va, iq_hi, vb));
+        }
+        pa = pa.add(3);
+        pb = pb.add(3);
+    }
 }
 
 #[inline(never)]
@@ -165,6 +198,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     if !FUSED {
         for h in 0..H {
             fill(h, idx.add(h));
+            if h & 1 == 1 {
+                pack_r12_pair(idx.add(h - 1), idx.add(h));
+            }
         }
     }
     let t = tables::<Q>();
@@ -185,6 +221,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         if FUSED && k == 0 {
             for h in 0..core::hint::black_box(H) {
                 fill(h, idx.add(h));
+                if h & 1 == 1 {
+                    pack_r12_pair(idx.add(h - 1), idx.add(h));
+                }
             }
         }
         for band in 0..core::hint::black_box(3usize) {
@@ -203,23 +242,134 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             };
             let (a1_lo, a1_hi, b1_lo, b1_hi) = (pair_b(0, 0, 0), pair_b(0, 0, 1), pair_b(0, 1, 0), pair_b(0, 1, 1));
             let (a2_lo, a2_hi, b2_lo, b2_hi) = (pair_b(1, 0, 0), pair_b(1, 0, 1), pair_b(1, 1, 0), pair_b(1, 1, 1));
-            let dup_lo = _mm512_load_si512(DUP_LO_BYTES.0.as_ptr().cast());
-            let dup_hi = _mm512_load_si512(DUP_HI_BYTES.0.as_ptr().cast());
-            let mut hi_mask: __mmask64 = 0xAAAA_AAAA_AAAA_AAAAu64;
 
-            core::arch::asm!("/* {0} {1} */", inout(zmm_reg) bv, inout(kreg) hi_mask, options(pure, nomem, nostack, preserves_flags));
+            core::arch::asm!("/* {0} */", inout(zmm_reg) bv, options(pure, nomem, nostack, preserves_flags));
             macro_rules! run_rows {
-                ($red04:expr, $red3:expr) => {{
-                    for h in 0..core::hint::black_box(H) {
+                ($red04:expr, $r0_mask:expr) => {{
+                    let bs = r3pair_blk_vecs(H);
+                    let pairs = H / 2;
+                    if pairs > 0 {
+                        for m in 0..core::hint::black_box(pairs) {
+                            let h_a = 2 * m;
+                            let h_b = h_a + 1;
+                            let ip0_a = core::ptr::addr_of!((*idx.add(h_a)).r0).cast::<u8>();
+                            let ip0_b = core::ptr::addr_of!((*idx.add(h_b)).r0).cast::<u8>();
+                            let ip1 = core::ptr::addr_of!((*idx.add(h_a)).r12).cast::<u8>();
+                            let ip2 = core::ptr::addr_of!((*idx.add(h_b)).r12).cast::<u8>();
+                            let bp_a = wbuf.add(32 * 27 * h_a);
+                            let bp_b = wbuf.add(32 * 27 * h_b);
+                            // The leader's next-row T0 prefetch (M-r3pf), per pair: the next pair's two
+                            // rows, or the next band's first pair after the last pair.
+                            let (nh, nbase) = if m + 1 < pairs {
+                                (h_a + 2, 9 * band)
+                            } else if band + 1 < 3 {
+                                (0, 9 * (band + 1))
+                            } else {
+                                (0, 0)
+                            };
+                            let np0_a = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
+                            let np0_b = core::ptr::addr_of!((*idx.add(nh + 1)).r0).cast::<i8>();
+                            let np12_a = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
+                            let np12_b = core::ptr::addr_of!((*idx.add(nh + 1)).r12).cast::<i8>();
+                            for i in 9 * band..9 * band + 9 {
+                                let ni = nbase + (i - 9 * band);
+                                _mm_prefetch::<_MM_HINT_T0>(np0_a.add(64 * ni));
+                                _mm_prefetch::<_MM_HINT_T0>(np12_a.add(64 * ni));
+                                _mm_prefetch::<_MM_HINT_T0>(np0_b.add(64 * ni));
+                                _mm_prefetch::<_MM_HINT_T0>(np12_b.add(64 * ni));
+                                let r1 = _mm512_load_si512(ip1.add(64 * i) as *const __m512i);
+                                let r2 = _mm512_load_si512(ip2.add(64 * i) as *const __m512i);
+
+                                let lo = _mm512_permutexvar_epi8(r1, a1_lo);
+                                let hi = _mm512_permutexvar_epi8(r1, a1_hi);
+                                let a1_a = _mm512_unpacklo_epi8(lo, hi);
+                                let a1_b = _mm512_unpackhi_epi8(lo, hi);
+
+                                let lo = _mm512_permutexvar_epi8(r2, a2_lo);
+                                let hi = _mm512_permutexvar_epi8(r2, a2_hi);
+                                let a2_a = _mm512_unpacklo_epi8(lo, hi);
+                                let a2_b = _mm512_unpackhi_epi8(lo, hi);
+
+                                let t0_a = _mm512_add_epi16(a1_a, a2_a);
+                                let d0_a = _mm512_sub_epi16(a1_a, a2_a);
+                                let t0_b = _mm512_add_epi16(a1_b, a2_b);
+                                let d0_b = _mm512_sub_epi16(a1_b, a2_b);
+
+                                let lo = _mm512_permutexvar_epi8(r1, b1_lo);
+                                let hi = _mm512_permutexvar_epi8(r1, b1_hi);
+                                let b1_a = _mm512_unpacklo_epi8(lo, hi);
+                                let b1_b = _mm512_unpackhi_epi8(lo, hi);
+
+                                let lo = _mm512_permutexvar_epi8(r2, b2_lo);
+                                let hi = _mm512_permutexvar_epi8(r2, b2_hi);
+                                let b2_a = _mm512_unpacklo_epi8(lo, hi);
+                                let b2_b = _mm512_unpackhi_epi8(lo, hi);
+
+                                let t1_a = _mm512_add_epi16(b1_a, b2_a);
+                                let d1_a = _mm512_sub_epi16(b1_a, b2_a);
+                                let t1_b = _mm512_add_epi16(b1_b, b2_b);
+                                let d1_b = _mm512_sub_epi16(b1_b, b2_b);
+
+                                macro_rules! emit_half {
+                                    ($ip0:expr, $bp:expr, $t0:expr, $t1:expr, $d0:expr, $d1:expr) => {{
+                                        let nx = ldb($ip0, i);
+                                        let ny = _mm512_srli_epi16::<4>(nx);
+                                        let x = _mm512_permutexvar_epi8(nx, l000);
+                                        let y = _mm512_permutexvar_epi8(ny, l001);
+                                        let a0 = _mm512_add_epi16(x, y);
+                                        let b0 = _mm512_sub_epi16(x, y);
+                                        let mut u0 = _mm512_add_epi16(a0, $t0);
+                                        let u1 = _mm512_add_epi16(a0, $t1);
+                                        let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16($t0, $t1));
+                                        let mut v0 = _mm512_add_epi16(b0, $d0);
+                                        let mut v1 = _mm512_add_epi16(b0, $d1);
+                                        let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16($d0, $d1));
+                                        if $r0_mask != 0 && i == 9 * band {
+                                            v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
+                                            if $r0_mask & 1 != 0 {
+                                                u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
+                                                v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
+                                            }
+                                        }
+                                        if $red04 {
+                                            u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
+                                            v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
+                                        }
+                                        st($bp, i, u0);
+                                        st($bp, i + bs, u1);
+                                        st($bp, i + 2 * bs, u2);
+                                        st($bp, i + 3 * bs, v2);
+                                        st($bp, i + 4 * bs, v0);
+                                        st($bp, i + 5 * bs, v1);
+                                    }};
+                                }
+                                emit_half!(ip0_a, bp_a, t0_a, t1_a, d0_a, d1_a);
+                                emit_half!(ip0_b, bp_b, t0_b, t1_b, d0_b, d1_b);
+                            }
+                        }
+                    }
+                    if H & 1 != 0 {
+                        let dup_lo = _mm512_load_si512(DUP_LO_BYTES.0.as_ptr().cast());
+                        let dup_hi = _mm512_load_si512(DUP_HI_BYTES.0.as_ptr().cast());
+                        let hi_mask: __mmask64 = 0xAAAA_AAAA_AAAA_AAAAu64;
+                        let h = H - 1;
                         let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
                         let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
-                        let nh = if h + 1 < H { h + 1 } else { h };
+                        let (nh, nbase) = if h + 1 < H {
+                            (h + 1, 9 * band)
+                        } else if band + 1 < 3 {
+                            (0, 9 * (band + 1))
+                        } else {
+                            (0, 0)
+                        };
                         let np0 = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
                         let np12 = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
                         let bp = wbuf.add(32 * 27 * h);
-                        for i in 9 * band..9 * band + 9 {
-                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * i));
-                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * i));
+                        for off in 0..9usize {
+                            let i = 9 * band + off;
+                            let ni = nbase + off;
+                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * ni));
+                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * ni));
                             let nx = ldb(ip0, i);
                             let ny = _mm512_srli_epi16::<4>(nx);
                             let raw = _mm512_load_si512(ip12.add(64 * i) as *const __m512i);
@@ -242,19 +392,19 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let u1 = _mm512_add_epi16(a0, t1);
                             let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16(t0, t1));
                             let mut v0 = _mm512_add_epi16(b0, d0);
-                            let v1 = _mm512_add_epi16(b0, d1);
-                            let mut v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
-                            if $red3 && V2_BARRETT[k] >> (i - 9 * band) & 1 == 1 {
-                                v2 = _mm512_sub_epi16(
-                                    v2,
-                                    _mm512_mullo_epi16(_mm512_mulhrs_epi16(v2, bv), c.q),
-                                );
+                            let mut v1 = _mm512_add_epi16(b0, d1);
+                            let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
+                            if $r0_mask != 0 && off == 0 {
+                                v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
+                                if $r0_mask & 1 != 0 {
+                                    u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
+                                    v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
+                                }
                             }
                             if $red04 {
                                 u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                 v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
                             }
-                            let bs = r3pair_blk_vecs(H);
                             st(bp, i, u0);
                             st(bp, i + bs, u1);
                             st(bp, i + 2 * bs, u2);
@@ -266,11 +416,11 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 }};
             }
             if band != 0 {
-                run_rows!(true, false);
-            } else if V2_BARRETT[k] != 0 {
-                run_rows!(false, true);
+                run_rows!(true, 0u8);
+            } else if BAND0_ROW0_BARRETT[k] != 0 {
+                run_rows!(false, BAND0_ROW0_BARRETT[k]);
             } else {
-                run_rows!(false, false);
+                run_rows!(false, 0u8);
             }
         }
         let cv = t.cv.as_ptr() as *const i16;
@@ -278,7 +428,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         for j in 0..tail_blocks {
             let kk = 6 * k + j;
             let (t4, t5, t6) = (
-                SMS_BAND_T4.0.as_ptr().add(4 * kk).cast::<u32>(),
+                SMS_BAND_T4.band_ptr(j),
                 SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
                 SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
             );
@@ -422,7 +572,7 @@ mod sms_r3pair_source_guards {
                     .zip(&expected.output[h].0)
                     .enumerate()
                 {
-                    assert!(a.abs() <= 31296, "bound {a}");
+                    assert!((a as i64).abs() <= SMS_SOURCE_BOUND, "bound {a}");
                     assert_eq!(
                         (a as i32 - b as i32).rem_euclid(9721),
                         0,
@@ -690,7 +840,7 @@ mod r3pair_tail_interval_proof {
                     i += 3;
                     continue;
                 }
-                "prefetchw" => {}
+                "prefetchw" | "prefetcht0" => {}
                 other => panic!("unsupported {other}: {l}"),
             }
             i += 1;
@@ -698,38 +848,39 @@ mod r3pair_tail_interval_proof {
         (worst, out_worst)
     }
 
+    const TAIL_RUN_SCALED: &str = concat!(tail27_l4_scaled!(), tail27_l56_shared!());
+    const TAIL_RUN_BAND0: &str = concat!(tail27_l4_band0!(), tail27_l56_shared!());
+    const TAIL_RUN_BAND4: &str = concat!(tail27_l4_band4_renamed!(), tail27_l56_shared!());
+
     #[test]
     fn prefix_reductions_keep_every_tail_word_bounded() {
         let sets = words_seen();
         // Complete by construction: R0 tables of 16 and 8 entries (16 x 8 nx encodings), 6-bit n1/n2.
         assert_eq!((sets[0].len(), sets[1].len(), sets[2].len()), (128, 64, 64), "index encodings");
         let t = tables::<9721>();
-        // Per block j and band b: is that band's row r reduced? (old prefix, kernel)
-        let old = |j: usize, b: usize, _k: usize, _r: usize| j == 0 || j == 4 || (j == 3 && b == 0);
-        let new = |j: usize, b: usize, k: usize, r: usize| prefix_reduces(j, b, k, r);
-        let configs: [(&str, &dyn Fn(usize, usize, usize, usize) -> bool); 2] = [("old", &old), ("kernel", &new)];
-        for (name, reduced) in configs {
-            let mut worst = (0, 0);
-            for k in 0..4 {
-                let rr: Vec<_> = (0..3).map(|b| prefix_raw_red(b, k, &sets)).collect();
-                for j in 0..6 {
-                    let kk = 6 * k + j;
-                    let mut ptrs: HashMap<&str, *const u8> = HashMap::new();
-                    ptrs.insert("t4", SMS_BAND_T4.0.as_ptr().wrapping_add(4 * kk).cast());
-                    ptrs.insert("t5", SMS_TWIDDLES.t5.as_ptr().wrapping_add(12 * kk).cast());
-                    ptrs.insert("t6", SMS_TWIDDLES.t6.as_ptr().wrapping_add(36 * kk).cast());
-                    ptrs.insert("c", t.cv.as_ptr().cast());
-                    let rows: [(i64, i64); 27] = core::array::from_fn(|r| {
-                        let b = r / 9;
-                        if reduced(j, b, k, r % 9) { rr[b].1[j] } else { rr[b].0[j] }
-                    });
-                    let text = match j { 0 => tail27_sms_band0_held!(), 4 => tail27_sms_band4_held!(), _ => TAIL };
-                    let (w, o) = run_leaf(text, &rows, &ptrs);
-                    assert!(w <= 32767 && o <= SMS_SOURCE_BOUND, "{name} k={k} j={j}: ({w}, {o})");
-                    worst = (worst.0.max(w), worst.1.max(o));
-                }
+        let mut worst = (0, 0);
+        for k in 0..4 {
+            let rr: Vec<_> = (0..3).map(|b| prefix_raw_red(b, k, &sets)).collect();
+            for j in 0..6 {
+                let kk = 6 * k + j;
+                let mut ptrs: HashMap<&str, *const u8> = HashMap::new();
+                ptrs.insert("t4", SMS_BAND_T4.band_ptr(j).cast());
+                ptrs.insert("t5", SMS_TWIDDLES.t5.as_ptr().wrapping_add(12 * kk).cast());
+                ptrs.insert("t6", SMS_TWIDDLES.t6.as_ptr().wrapping_add(36 * kk).cast());
+                ptrs.insert("c", t.cv.as_ptr().cast());
+                let rows: [(i64, i64); 27] = core::array::from_fn(|r| {
+                    let b = r / 9;
+                    if prefix_reduces(j, b, k, r % 9) { rr[b].1[j] } else { rr[b].0[j] }
+                });
+                let text_held = match j { 0 => tail27_sms_band0_held!(), 4 => tail27_sms_band4_held!(), _ => TAIL };
+                let text_run = match j { 0 => TAIL_RUN_BAND0, 4 => TAIL_RUN_BAND4, _ => TAIL_RUN_SCALED };
+                let (w, o) = run_leaf(text_run, &rows, &ptrs);
+                let (wh, oh) = run_leaf(text_held, &rows, &ptrs);
+                assert_eq!((w, o), (wh, oh));
+                assert!(w <= 32767 && o <= SMS_SOURCE_BOUND, "kernel k={k} j={j}: ({w}, {o})");
+                worst = (worst.0.max(w), worst.1.max(o));
             }
-            eprintln!("{name}: worst word {} worst output {}", worst.0, worst.1);
         }
+        eprintln!("kernel: worst word {} worst output {}", worst.0, worst.1);
     }
 }

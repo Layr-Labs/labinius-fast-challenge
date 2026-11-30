@@ -187,10 +187,12 @@ use std::time::{Duration, Instant};
 const WORKER_SPIN: Duration = Duration::from_millis(1);
 /// How long the dispatching thread spins for the last tasks of its dispatch before it parks.
 const MAIN_SPIN: Duration = Duration::from_millis(1);
-/// Spins between two clock reads; every 16th read also yields the CPU, so that a spinning
-/// thread holds it from another runnable thread for tens of microseconds, not a time slice.
+/// Spins between two clock reads. A spinning thread does not `sched_yield`: the pool runs one
+/// thread per vCPU, so a yield almost never finds another runnable thread and is only a syscall
+/// between the claim word and the dispatch it waits for; a thread that does become runnable (the
+/// output set-up thread) is placed by the scheduler's wakeup preemption, and every spinner parks
+/// on its condvar after its spin budget anyway.
 const SPIN_CHECK: u32 = 24;
-const SPIN_YIELD: u32 = 16 * SPIN_CHECK;
 
 /// The claim word: `[epoch: 24][tasks: 20][next: 20]`. A dispatch publishes `(epoch, tasks, 0)`;
 /// a runner takes task `next` with one `fetch_add`, which also tells it which dispatch the task
@@ -418,9 +420,6 @@ impl Pool {
             while s.done.load(Ordering::Acquire) != tasks {
                 core::hint::spin_loop();
                 spins += 1;
-                if spins % SPIN_YIELD == 0 {
-                    std::thread::yield_now();
-                }
                 if spins % SPIN_CHECK == 0 && start.elapsed() > MAIN_SPIN {
                     s.waiting.store(true, Ordering::SeqCst);
                     let mut g = s.lock.lock().unwrap();
@@ -510,9 +509,6 @@ fn worker(s: &'static Shared, mut seen: u64) {
             }
             core::hint::spin_loop();
             spins += 1;
-            if spins % SPIN_YIELD == 0 {
-                std::thread::yield_now();
-            }
             if spins % SPIN_CHECK == 0 && start.elapsed() > WORKER_SPIN {
                 s.sleepers.fetch_add(1, Ordering::SeqCst);
                 let mut g = s.lock.lock().unwrap();

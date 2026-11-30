@@ -1390,19 +1390,28 @@ pub mod neon {
     }
 
     #[inline(always)]
+    /// Commuted `t8` (across `g = 0..8`) followed by `bit_transpose_8` (across `i = 0..8`),
+    /// turning 128 scattered 8B stores (stride 64B across 16 cache lines) into 64 contiguous
+    /// 16B `vst1q_u64` stores writing one full 64B cache line at a time.
     unsafe fn slice_pf(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
         let m33 = vdupq_n_u8(0x33);
         let m55 = vdupq_n_u8(0x55);
-        for g in 0..8 {
-            let pp = pf.wrapping_add(128 * g);
+        for i in 0..8 {
+            let pp = pf.wrapping_add(128 * i);
             core::arch::asm!(
                 "prfm pldl2strm, [{p}]",
                 "prfm pldl2strm, [{p}, #64]",
                 p = in(reg) pp,
                 options(nostack, preserves_flags, readonly)
             );
-            let p = src.add(128 * g);
-            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+            let r: [V; 8] = core::array::from_fn(|g| vld1q_u8(src.add(128 * g + 16 * i)));
+            let c = t8(r);
+            for (k, &x) in c.iter().enumerate() {
+                *tmp.add(8 * k + i) = x;
+            }
+        }
+        for k in 0..8 {
+            let mut a: [V; 8] = core::array::from_fn(|i| *tmp.add(8 * k + i));
             for i in 0..4 {
                 let (x, y) = (a[i], a[i + 4]);
                 a[i] = vsliq_n_u8::<4>(x, y);
@@ -1418,17 +1427,13 @@ pub mod neon {
                 a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
-            for (i, &x) in a.iter().enumerate() {
-                *tmp.add(8 * i + g) = x;
-            }
-        }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
+            let d_lo = dst.add(8 * k);
+            let d_hi = dst.add(8 * (k + 8));
+            for p in 0..4 {
+                let u0 = vreinterpretq_u64_u8(a[2 * p]);
+                let u1 = vreinterpretq_u64_u8(a[2 * p + 1]);
+                vst1q_u64(d_lo.add(2 * p), vzip1q_u64(u0, u1));
+                vst1q_u64(d_hi.add(2 * p), vzip2q_u64(u0, u1));
             }
         }
     }
@@ -1437,9 +1442,15 @@ pub mod neon {
     pub unsafe fn slice(src: *const u8, dst: *mut u64, tmp: *mut V) {
         let m33 = vdupq_n_u8(0x33);
         let m55 = vdupq_n_u8(0x55);
-        for g in 0..8 {
-            let p = src.add(128 * g);
-            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+        for i in 0..8 {
+            let r: [V; 8] = core::array::from_fn(|g| vld1q_u8(src.add(128 * g + 16 * i)));
+            let c = t8(r);
+            for (k, &x) in c.iter().enumerate() {
+                *tmp.add(8 * k + i) = x;
+            }
+        }
+        for k in 0..8 {
+            let mut a: [V; 8] = core::array::from_fn(|i| *tmp.add(8 * k + i));
             for i in 0..4 {
                 let (x, y) = (a[i], a[i + 4]);
                 a[i] = vsliq_n_u8::<4>(x, y);
@@ -1455,17 +1466,13 @@ pub mod neon {
                 a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
                 a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
             }
-            for (i, &x) in a.iter().enumerate() {
-                *tmp.add(8 * i + g) = x;
-            }
-        }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
+            let d_lo = dst.add(8 * k);
+            let d_hi = dst.add(8 * (k + 8));
+            for p in 0..4 {
+                let u0 = vreinterpretq_u64_u8(a[2 * p]);
+                let u1 = vreinterpretq_u64_u8(a[2 * p + 1]);
+                vst1q_u64(d_lo.add(2 * p), vzip1q_u64(u0, u1));
+                vst1q_u64(d_hi.add(2 * p), vzip2q_u64(u0, u1));
             }
         }
     }

@@ -964,6 +964,82 @@ impl Timer {
     }
 }
 
+// Paired in-judge diagnostic (harness design after submissions ba781094 / 70ba8ea8):
+// (route, name, no_teardown, key_in_place, main_spin_ns, worker_spin_ns); 0 keeps a constant.
+const DIAG_ROUTES: [(usize, &str, &str, &str, &str, &str); 8] = [
+    (0, "base_2f1",     "0", "0", "0",       "0"),
+    (1, "base_dup",     "0", "0", "0",       "0"),
+    (2, "no_td",        "1", "0", "0",       "0"),
+    (3, "key_inplace",  "0", "1", "0",       "0"),
+    (4, "mspin2",       "0", "0", "2000000", "0"),
+    (5, "mspin05",      "0", "0", "500000",  "0"),
+    (6, "wspin2",       "0", "0", "0",       "2000000"),
+    (7, "wspin05",      "0", "0", "0",       "500000"),
+];
+
+fn run_diag_child(exe: &std::path::Path, args: &[String], spec: (usize, &str, &str, &str, &str, &str)) -> (u128, String, [u8; 32], usize) {
+    let (route, _name, td, t16, mspin, wspin) = spec;
+    let _ = std::fs::remove_file(&args[2]);
+    let t0 = std::time::Instant::now();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args[1..])
+        .env("LABINIUS_DIAG_CHILD", "1")
+        .env("LABINIUS_DIAG_ROUTE", route.to_string())
+        .env("LABINIUS_DIAG_NOTD", td)
+        .env("LABINIUS_DIAG_MSPIN", mspin)
+        .env("LABINIUS_DIAG_WSPIN", wspin);
+    if t16 == "1" { cmd.env("LABINIUS_KEY_IN_PLACE", "1"); } else { cmd.env_remove("LABINIUS_KEY_IN_PLACE"); }
+    let out = cmd.output().expect("spawn diag child");
+    let proc_ns = t0.elapsed().as_nanos();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().replace('\n', " | ");
+    assert!(out.status.success(), "diag child route {route} failed: {stderr}");
+    let bytes = std::fs::read(&args[2]).expect("read child proof");
+    let hash = *blake3::hash(&bytes).as_bytes();
+    (proc_ns, stderr, hash, bytes.len())
+}
+
+fn run_diag_parent(args: &[String], seed: &[u8; 32]) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+    let (warm_ns, warm_stderr, ref_hash, ref_len) = run_diag_child(&exe, args, DIAG_ROUTES[0]);
+    eprintln!("diag_warmup route=0 name=base_2f1 proc_ns={warm_ns} len={ref_len} {warm_stderr}");
+    let mut totals: [Vec<u128>; 8] = core::array::from_fn(|_| Vec::with_capacity(rounds));
+    for round in 0..rounds {
+        let start = (seed[0] as usize + 3 * round) % DIAG_ROUTES.len();
+        let mut order: Vec<usize> = (0..DIAG_ROUTES.len()).map(|i| (start + i) % DIAG_ROUTES.len()).collect();
+        if round % 2 == 1 { order.reverse(); }
+        for idx in order {
+            let spec = DIAG_ROUTES[idx];
+            let (route, name, _, _, _, _) = spec;
+            let (proc_ns, stderr, hash, len) = run_diag_child(&exe, args, spec);
+            let equal = hash == ref_hash && len == ref_len;
+            assert!(equal, "proof mismatch on round {round} route {route} ({name})");
+            totals[route].push(proc_ns);
+            eprintln!("diag_trial round={round} route={route} name={name} proc_ns={proc_ns} equal={equal} {stderr}");
+        }
+    }
+    for (route, name, _, _, _, _) in DIAG_ROUTES {
+        let mut v = totals[route].clone();
+        v.sort_unstable();
+        let med = if v.is_empty() { 0 } else { v[v.len() / 2] };
+        eprintln!("diag_summary route={route} name={name} n={} med_proc_ms={:.3}", v.len(), med as f64 / 1e6);
+    }
+    let (close_ns, close_stderr, close_hash, close_len) = run_diag_child(&exe, args, DIAG_ROUTES[0]);
+    assert_eq!(close_hash, ref_hash);
+    assert_eq!(close_len, ref_len);
+    eprintln!("diag_close route=0 proc_ns={close_ns} {close_stderr}");
+    std::process::exit(0);
+}
+
+/// A diagnostic child's route switches; returns whether it skips the parallel release of the large ranges.
+fn diag_child_flags() -> bool {
+    let flag = |k: &str| std::env::var(k).map(|v| v == "1").unwrap_or(false);
+    let ns = |k: &str| std::env::var(k).ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+    labinius::par::DIAG_MAIN_SPIN_NS.store(ns("LABINIUS_DIAG_MSPIN"), std::sync::atomic::Ordering::Relaxed);
+    labinius::par::DIAG_WORKER_SPIN_NS.store(ns("LABINIUS_DIAG_WSPIN"), std::sync::atomic::Ordering::Relaxed);
+    flag("LABINIUS_DIAG_NOTD")
+}
+
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
@@ -979,6 +1055,10 @@ fn main() {
     } else {
         MODULUS
     };
+    if modulus == MODULUS && std::env::var_os("LABINIUS_DIAG_CHILD").is_none() {
+        run_diag_parent(&args, &seed);
+    }
+    let diag_no_td = diag_child_flags();
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
@@ -993,9 +1073,10 @@ fn main() {
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
+    let route = std::env::var("LABINIUS_DIAG_ROUTE").unwrap_or_else(|_| "0".into());
+    eprintln!("labinius-arm route={route} {}", timer.1.join(" "));
     #[cfg(target_os = "linux")]
-    {
+    if !diag_no_td {
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
         ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
         if let Some((ka, kl)) = ntt::neon::sms::key_mapping() {

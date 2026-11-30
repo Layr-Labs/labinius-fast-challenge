@@ -1375,7 +1375,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], false);
     }
 }
 
@@ -1384,7 +1384,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse,
+    inv: &super::LazyInverse, first: bool,
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1393,12 +1393,104 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], first);
         }
     } else {
         chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
     }
 }
+fn diag_skip_zero() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| std::env::var("LABINIUS_DIAG_SKIPZ").ok().as_deref() == Some("1"))
+}
+
+fn diag_xspre() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("LABINIUS_DIAG_XSPRE").ok().as_deref() {
+        Some("zva0") => 1,
+        Some("zva1") => 2,
+        Some("pstl1") => 3,
+        _ => 0,
+    })
+}
+
+fn dczva_64b_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| unsafe {
+        #[cfg(target_arch = "aarch64")]
+        {
+            let dczid: u64;
+            core::arch::asm!("mrs {}, dczid_el0", out(reg) dczid, options(pure, nomem, nostack, preserves_flags));
+            (dczid & 0x1f) == 4
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        { false }
+    })
+}
+
+/// Zero-allocate one 10,368-byte (`162 x 64 B`) `xs[i]` slot using `dc zva` to skip SLC RFO reads.
+#[inline(always)]
+unsafe fn dczva_xs_slot(slot: *mut [int16x8_t; N]) {
+    const _: () = assert!(core::mem::size_of::<[int16x8_t; N]>() == 162 * 64);
+    let mut p = slot as *mut u8;
+    debug_assert_eq!(p as usize & 63, 0);
+    core::arch::asm!(
+        "mov {n}, #20",
+        "2:",
+        "dc zva, {p}",
+        "add {t}, {p}, #64",  "dc zva, {t}",
+        "add {t}, {p}, #128", "dc zva, {t}",
+        "add {t}, {p}, #192", "dc zva, {t}",
+        "add {t}, {p}, #256", "dc zva, {t}",
+        "add {t}, {p}, #320", "dc zva, {t}",
+        "add {t}, {p}, #384", "dc zva, {t}",
+        "add {t}, {p}, #448", "dc zva, {t}",
+        "add {p}, {p}, #512",
+        "subs {n}, {n}, #1",
+        "b.ne 2b",
+        "dc zva, {p}",
+        "add {t}, {p}, #64",  "dc zva, {t}",
+        p = inout(reg) p => _,
+        t = out(reg) _,
+        n = out(reg) _,
+        options(nostack),
+    );
+}
+
+#[inline(always)]
+unsafe fn pstl1_xs_slot(slot: *mut [int16x8_t; N]) {
+    let mut p = slot as *const u8;
+    core::arch::asm!(
+        "mov {n}, #20",
+        "2:",
+        "prfm pstl1keep, [{p}, #0]",
+        "prfm pstl1keep, [{p}, #64]",
+        "prfm pstl1keep, [{p}, #128]",
+        "prfm pstl1keep, [{p}, #192]",
+        "prfm pstl1keep, [{p}, #256]",
+        "prfm pstl1keep, [{p}, #320]",
+        "prfm pstl1keep, [{p}, #384]",
+        "prfm pstl1keep, [{p}, #448]",
+        "add {p}, {p}, #512",
+        "subs {n}, {n}, #1",
+        "b.ne 2b",
+        "prfm pstl1keep, [{p}, #0]",
+        "prfm pstl1keep, [{p}, #64]",
+        p = inout(reg) p => _,
+        n = out(reg) _,
+        options(nostack, readonly),
+    );
+}
+
+#[inline(never)]
+unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
+    debug_assert_eq!(dev.len(), 2 * dev16.len());
+    for (s, &v) in dev16.iter().enumerate() {
+        *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(v));
+        *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), v);
+    }
+}
+
 
 /// `dev += dev16` lane by lane (two 32-bit vectors per 16-bit one), and `dev16 = 0`.
 #[inline(never)]
@@ -1675,6 +1767,55 @@ unsafe fn forward_batch_diagonal_full(
     }
 }
 
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_full_xs<const XS_MODE: u8>(
+    wt: &[*const u8; LANES],
+    next_wt: &[*const u8; LANES],
+    e: usize,
+    count: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 {
+        prefetch_words_l1_s64(wt, e, 0);
+        if XS_MODE == 2 {
+            dczva_xs_slot(&mut xs[0]);
+        }
+    }
+    for i in 0..count {
+        if i + PF_L1 < count {
+            prefetch_words_l1_s64(wt, e, i + PF_L1);
+        }
+        let ahead = i + PF_T;
+        if ahead < count {
+            prefetch_words_s64(wt, e, ahead);
+        } else {
+            prefetch_words_s64(next_wt, next_e, ahead - count);
+        }
+        if XS_MODE == 1 {
+            dczva_xs_slot(&mut xs[i]);
+        } else if XS_MODE == 2 && i + 1 < count {
+            dczva_xs_slot(&mut xs[i + 1]);
+        } else if XS_MODE == 3 {
+            pstl1_xs_slot(&mut xs[i]);
+        }
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_batch_diagonal(
@@ -1732,9 +1873,16 @@ unsafe fn sums_k<const V: u8>(
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
-    for sums in &mut dev16[..k] {
-        sums.fill(vdupq_n_s16(0));
+    let skip_dev16 = diag_skip_zero() && a.phase.is_some();
+    if !skip_dev16 {
+        for sums in &mut dev16[..k] {
+            sums.fill(vdupq_n_s16(0));
+        }
     }
+    let xs_mode = {
+        let m = diag_xspre();
+        if (m == 1 || m == 2) && (!dczva_64b_supported() || (xs.as_ptr() as usize & 63) != 0) { 0 } else { m }
+    };
     let all_s64 = words[..k].iter().all(|w| w.iter().all(|&(_, s)| s == 64));
     let mut ptr_table = [[core::ptr::null::<u8>(); LANES]; K];
     if all_s64 {
@@ -1757,7 +1905,12 @@ unsafe fn sums_k<const V: u8>(
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    match xs_mode {
+                        1 => forward_batch_diagonal_full_xs::<1>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        2 => forward_batch_diagonal_full_xs::<2>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        3 => forward_batch_diagonal_full_xs::<3>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        _ => forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                    }
                 } else {
                     forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }
@@ -1787,6 +1940,7 @@ unsafe fn sums_k<const V: u8>(
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
+            let first = skip_dev16 && (c % FLUSH == 0);
             for d in (0..DIGITS).step_by(2) {
                 chunk_row2(
                     [&narrowed[d], &narrowed[d + 1]],
@@ -1796,10 +1950,15 @@ unsafe fn sums_k<const V: u8>(
                     [&mut *sc, &mut xs[0]],
                     &ctx,
                     inv,
+                    first,
                 );
             }
             if do_flush {
-                flush16(&mut devs[t], &mut dev16[t]);
+                if skip_dev16 {
+                    flush16_nozero(&mut devs[t], &dev16[t]);
+                } else {
+                    flush16(&mut devs[t], &mut dev16[t]);
+                }
             }
         }
         if hook && (c + 1) % 4 == 0 {
@@ -1967,11 +2126,14 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
         let batches = count.div_ceil(LANES);
         let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
         let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; K];
+        let skip_zero = diag_skip_zero();
         for b0 in (0..batches).step_by(K) {
             let k = K.min(batches - b0);
             for t in 0..k {
                 words[t] = batch_words(b0 + t);
-                devs[t].fill(vdupq_n_s32(0));
+                if !skip_zero || b0 != 0 {
+                    devs[t].fill(vdupq_n_s32(0));
+                }
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
             sums_k::<V>(

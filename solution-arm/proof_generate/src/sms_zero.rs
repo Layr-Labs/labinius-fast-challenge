@@ -380,16 +380,23 @@ unsafe fn materialize_phase_class(raw: *mut int16x8_t, phase: *const i16, class:
 #[inline(never)]
 pub(super) unsafe fn linear_row(
     raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
-    row: usize, ctx: &Repair, dev: *mut int32x4_t,
+    row: usize, ctx: &Repair, dev: *mut int32x4_t, first: bool,
 ) {
     let wide = dev.cast::<i32>();
     let raw_ptr = raw.as_mut_ptr();
     let phase = ctx.a.phase_residues(ctx.c, row);
     debug_assert!(phase.is_none() || sides.is_some());
+    let zool = diag_zero_ool();
     if let Some(sides) = sides {
         for (class, &mean) in sides.iter().enumerate() {
             let (side, mass) = if let Some(phase) = phase {
-                predicate_exact::<{ cfg!(target_feature = "sve") }>(raw_ptr, phase.as_ptr(), carry, class, mean)
+                match (zool, first) {
+                    (1, true)  => predicate_exact_ool::<{ cfg!(target_feature = "sve") }, true, true>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                    (1, false) => predicate_exact_ool::<{ cfg!(target_feature = "sve") }, false, true>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                    (2, true)  => predicate_exact_ool::<{ cfg!(target_feature = "sve") }, true, false>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                    (2, false) => predicate_exact_ool::<{ cfg!(target_feature = "sve") }, false, false>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                    _          => predicate_exact::<{ cfg!(target_feature = "sve") }>(raw_ptr, phase.as_ptr(), carry, class, mean),
+                }
             } else {
                 #[cfg(target_feature = "sve")]
                 { predicate_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean) }
@@ -1054,6 +1061,275 @@ unsafe fn predicate_exact<const SVE: bool>(
       vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
 }
 
+
+fn diag_zero_ool() -> u8 {
+    static V: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *V.get_or_init(|| match std::env::var("LABINIUS_DIAG_ZOOL").ok().as_deref() {
+        Some("ldp") | Some("1") => 1,
+        Some("ld1r") | Some("2") => 2,
+        _ => 0,
+    })
+}
+
+/// Out-of-line slow path + single combined `smax+cmpgt+b.ne 4f` + `FIRST` carry-overwrite,
+/// parameterized on `USE_LDP` (`true` = `ldp x,x + dup`, `false` = pure SIMD `ld1r`, avoiding
+/// GPR->SIMD domain crossing and M0 pressure).
+#[inline(always)]
+unsafe fn predicate_exact_ool<const SVE: bool, const FIRST: bool, const USE_LDP: bool>(
+    raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
+) -> ([int16x8_t; 2], uint16x8_t) {
+    let mut forward_lo = vdupq_n_s32(i32::from(side[0]));
+    let mut forward_hi = forward_lo;
+    let mut reverse_lo = vdupq_n_s32(i32::from(side[1]));
+    let mut reverse_hi = reverse_lo;
+    let mut mass = vdupq_n_u16(0);
+    core::arch::asm!(
+        ".if {sve}",
+        "ptrue p0.h, vl8",
+        ".endif",
+        "2:",
+        ".if {use_ldp}",
+        "ldp x12, x13, [{phase}], #16",
+        "ldp x14, x15, [{phase_hi}], #16",
+        "ldr q8, [{raw}]",
+        "ldr q9, [{raw}, #5184]",
+        "ldr q19, [{raw}, #64]",
+        "ldr q20, [{raw}, #5248]",
+        "dup v24.8h, w12",
+        "dup v23.8h, w14",
+        "dup v29.8h, w13",
+        "dup v30.8h, w15",
+        ".else",
+        "ld1r {{v24.8h}}, [{phase}], {step}",
+        "ldr q8, [{raw}]",
+        "ld1r {{v23.8h}}, [{phase_hi}], {step}",
+        "ldr q9, [{raw}, #5184]",
+        "ld1r {{v29.8h}}, [{phase}], {step}",
+        "ldr q19, [{raw}, #64]",
+        "ld1r {{v30.8h}}, [{phase_hi}], {step}",
+        "ldr q20, [{raw}, #5248]",
+        ".endif",
+        "mla v24.8h, v8.8h, v5.8h",
+        "mla v23.8h, v9.8h, v5.8h",
+        "mla v29.8h, v19.8h, v5.8h",
+        "mla v30.8h, v20.8h, v5.8h",
+        ".if {sve}",
+        "smulh z8.h, z24.h, z6.h",
+        "smulh z9.h, z23.h, z6.h",
+        "smulh z19.h, z29.h, z6.h",
+        "smulh z20.h, z30.h, z6.h",
+        ".else",
+        "sqdmulh v8.8h, v24.8h, v6.8h",
+        "sqdmulh v9.8h, v23.8h, v6.8h",
+        "sqdmulh v19.8h, v29.8h, v6.8h",
+        "sqdmulh v20.8h, v30.8h, v6.8h",
+        "sshr v8.8h, v8.8h, #1",
+        "sshr v9.8h, v9.8h, #1",
+        "sshr v19.8h, v19.8h, #1",
+        "sshr v20.8h, v20.8h, #1",
+        ".endif",
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "add v29.8h, v19.8h, v20.8h",
+        "sabd v30.8h, v19.8h, v20.8h",
+        "abs v21.8h, v24.8h",
+        "abs v22.8h, v29.8h",
+        "shadd v26.8h, v21.8h, v23.8h",
+        "shadd v27.8h, v22.8h, v30.8h",
+        "add v25.8h, v21.8h, v26.8h",
+        "add v31.8h, v22.8h, v27.8h",
+        "smax v26.8h, v25.8h, v31.8h",
+        "smax v21.8h, v25.8h, v23.8h",
+        "smax v22.8h, v31.8h, v30.8h",
+        ".if {sve}",
+        "cmpgt p1.h, p0/z, z26.h, z16.h",
+        "b.ne 4f",
+        ".else",
+        "cmgt v26.8h, v26.8h, v16.8h",
+        "umaxv h2, v26.8h",
+        "fmov w12, s2",
+        "tbnz w12, #0, 4f",
+        ".endif",
+        "3:",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "uqsub v22.8h, v22.8h, v17.8h",
+        "usra v3.8h, v21.8h, #2",
+        "usra v4.8h, v22.8h, #2",
+        ".if {first}",
+        "str q8, [{carry}]",
+        "str q9, [{carry}, #5184]",
+        "str q19, [{carry}, #64]",
+        "str q20, [{carry}, #5248]",
+        ".else",
+        "ldr q21, [{carry}]",
+        "ldr q23, [{carry}, #5184]",
+        "ldr q22, [{carry}, #64]",
+        "ldr q30, [{carry}, #5248]",
+        "add v21.8h, v21.8h, v8.8h",
+        "add v23.8h, v23.8h, v9.8h",
+        "add v22.8h, v22.8h, v19.8h",
+        "add v30.8h, v30.8h, v20.8h",
+        "str q21, [{carry}]",
+        "str q23, [{carry}, #5184]",
+        "str q22, [{carry}, #64]",
+        "str q30, [{carry}, #5248]",
+        ".endif",
+        "add {raw}, {raw}, #128",
+        "add {carry}, {carry}, #128",
+        "ldr d2, [{weights}], #8",
+        "sub v21.8h, v8.8h, v19.8h",
+        "sub v22.8h, v21.8h, v19.8h",
+        "add v23.8h, v21.8h, v8.8h",
+        "smlal v7.4s, v22.4h, v2.h[0]",
+        "smlal2 v1.4s, v22.8h, v2.h[0]",
+        "smlal v0.4s, v23.4h, v2.h[1]",
+        "smlal2 v28.4s, v23.8h, v2.h[1]",
+        "sub v21.8h, v9.8h, v20.8h",
+        "sub v22.8h, v21.8h, v20.8h",
+        "add v23.8h, v21.8h, v9.8h",
+        "smlal v7.4s, v22.4h, v2.h[2]",
+        "smlal2 v1.4s, v22.8h, v2.h[2]",
+        "smlal v0.4s, v23.4h, v2.h[3]",
+        "smlal2 v28.4s, v23.8h, v2.h[3]",
+        "subs {left}, {left}, #1",
+        "b.ne 2b",
+        "ld1r {{v20.8h}}, [{phase}]",
+        "ldr q19, [{raw}]",
+        "ld1r {{v21.8h}}, [{phase_hi}]",
+        "mla v20.8h, v19.8h, v5.8h",
+        ".if {sve}",
+        "smulh z19.h, z20.h, z6.h",
+        ".else",
+        "sqdmulh v19.8h, v20.8h, v6.8h",
+        "sshr v19.8h, v19.8h, #1",
+        ".endif",
+        "ldr q20, [{raw}, #5184]",
+        "mla v21.8h, v20.8h, v5.8h",
+        ".if {sve}",
+        "smulh z20.h, z21.h, z6.h",
+        ".else",
+        "sqdmulh v20.8h, v21.8h, v6.8h",
+        "sshr v20.8h, v20.8h, #1",
+        ".endif",
+        "add v24.8h, v19.8h, v20.8h",
+        "sabd v23.8h, v19.8h, v20.8h",
+        "abs v21.8h, v24.8h",
+        "shadd v22.8h, v21.8h, v23.8h",
+        "add v25.8h, v21.8h, v22.8h",
+        "smax v21.8h, v25.8h, v23.8h",
+        ".if {sve}",
+        "cmpgt p1.h, p0/z, z25.h, z16.h",
+        "b.ne 5f",
+        ".else",
+        "cmgt v22.8h, v25.8h, v16.8h",
+        "umaxv h2, v22.8h",
+        "fmov w12, s2",
+        "tbnz w12, #0, 5f",
+        ".endif",
+        "6:",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "usra v3.8h, v21.8h, #2",
+        "add v3.8h, v3.8h, v4.8h",
+        "ldr d2, [{tail_weights}]",
+        "smlal v7.4s, v19.4h, v2.h[0]",
+        "smlal2 v1.4s, v19.8h, v2.h[0]",
+        "smlal v0.4s, v19.4h, v2.h[1]",
+        "smlal2 v28.4s, v19.8h, v2.h[1]",
+        "smlal v7.4s, v20.4h, v2.h[2]",
+        "smlal2 v1.4s, v20.8h, v2.h[2]",
+        "smlal v0.4s, v20.4h, v2.h[3]",
+        "smlal2 v28.4s, v20.8h, v2.h[3]",
+        ".if {first}",
+        "str q19, [{carry}]",
+        "str q20, [{carry}, #5184]",
+        ".else",
+        "ldr q21, [{carry}]",
+        "ldr q23, [{carry}, #5184]",
+        "add v21.8h, v21.8h, v19.8h",
+        "add v23.8h, v23.8h, v20.8h",
+        "str q21, [{carry}]",
+        "str q23, [{carry}, #5184]",
+        ".endif",
+        "b 7f",
+        "4:",
+        "cmgt v2.8h, v25.8h, v16.8h",
+        "cmlt v24.8h, v24.8h, #0",
+        "abs v26.8h, v8.8h",
+        "abs v27.8h, v9.8h",
+        "sub v25.8h, v18.8h, v25.8h",
+        "sub v23.8h, v16.8h, v23.8h",
+        "bsl v24.16b, v6.16b, v16.16b",
+        "cmgt v26.8h, v27.8h, v26.8h",
+        "smax v23.8h, v25.8h, v23.8h",
+        "and v24.16b, v2.16b, v24.16b",
+        "bit v21.16b, v23.16b, v2.16b",
+        "bic v25.16b, v24.16b, v26.16b",
+        "and v24.16b, v26.16b, v24.16b",
+        "sub v8.8h, v8.8h, v25.8h",
+        "sub v9.8h, v9.8h, v24.8h",
+        "cmgt v2.8h, v31.8h, v16.8h",
+        "cmlt v29.8h, v29.8h, #0",
+        "abs v26.8h, v19.8h",
+        "abs v27.8h, v20.8h",
+        "sub v31.8h, v18.8h, v31.8h",
+        "sub v30.8h, v16.8h, v30.8h",
+        "bsl v29.16b, v6.16b, v16.16b",
+        "cmgt v26.8h, v27.8h, v26.8h",
+        "smax v30.8h, v31.8h, v30.8h",
+        "and v29.16b, v2.16b, v29.16b",
+        "bit v22.16b, v30.16b, v2.16b",
+        "bic v31.16b, v29.16b, v26.16b",
+        "and v29.16b, v26.16b, v29.16b",
+        "sub v19.8h, v19.8h, v31.8h",
+        "sub v20.8h, v20.8h, v29.8h",
+        "b 3b",
+        "5:",
+        "cmgt v22.8h, v25.8h, v16.8h",
+        "cmlt v24.8h, v24.8h, #0",
+        "abs v26.8h, v19.8h",
+        "abs v27.8h, v20.8h",
+        "sub v25.8h, v18.8h, v25.8h",
+        "sub v23.8h, v16.8h, v23.8h",
+        "bsl v24.16b, v6.16b, v16.16b",
+        "cmgt v26.8h, v27.8h, v26.8h",
+        "smax v23.8h, v25.8h, v23.8h",
+        "and v24.16b, v22.16b, v24.16b",
+        "bit v21.16b, v23.16b, v22.16b",
+        "bic v25.16b, v24.16b, v26.16b",
+        "and v24.16b, v26.16b, v24.16b",
+        "sub v19.8h, v19.8h, v25.8h",
+        "sub v20.8h, v20.8h, v24.8h",
+        "b 6b",
+        "7:",
+        sve = const { SVE as u8 },
+        first = const { FIRST as u8 },
+        use_ldp = const { USE_LDP as u8 },
+        raw = inout(reg) raw.add(class) => _,
+        carry = inout(reg) carry.add(class) => _,
+        phase = inout(reg) phase.add(class) => _,
+        phase_hi = inout(reg) phase.add(class + MATE) => _,
+        step = in(reg) 8_usize,
+        weights = inout(reg) PAIR_WEIGHTS.as_ptr() => _,
+        left = inout(reg) 40_usize => _,
+        inout("v4") vdupq_n_u16(0) => _, in("v5") vdupq_n_s16(super::PHASE_EXACT_K as i16),
+        in("v6") vdupq_n_s16(-(P as i16)), in("v16") vdupq_n_s16(P as i16),
+        in("v17") vdupq_n_u16((PIVOT - 3) as u16), in("v18") vdupq_n_s16(2 * P as i16),
+        inout("v7") forward_lo, inout("v1") forward_hi,
+        inout("v0") reverse_lo, inout("v28") reverse_hi, inout("v3") mass,
+        out("x12") _, out("x13") _, out("x14") _, out("x15") _,
+        out("v2") _, out("v8") _, out("v9") _,
+        out("v19") _, out("v20") _, out("v21") _, out("v22") _,
+        out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+        out("v29") _, out("v30") _, out("v31") _,
+        out("p0") _, out("p1") _,
+        tail_weights = in(reg) MATE_WEIGHTS[SITES - 1].as_ptr(),
+        options(nostack),
+    );
+    let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
+    ([vuzp1q_s16(reduce(forward_lo), reduce(forward_hi)),
+      vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
+}
+
 #[inline(always)]
 unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
     raw: *mut int16x8_t, means: *const i16, carry: *mut int16x8_t, class: usize, side: [i16; 2],
@@ -1180,6 +1456,53 @@ unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
     let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
     ([vuzp1q_s16(reduce(forward_lo), reduce(forward_hi)),
       vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
+}
+
+
+#[cfg(test)]
+#[test]
+fn predicate_exact_ool_ldp_and_ld1r_match_body() {
+    unsafe {
+        let mut raw0 = [vdupq_n_s16(0); N];
+        let mut carry0 = [vdupq_n_s16(0); N];
+        let mut phase = [0i16; N];
+        let mut state = 0xfeedfacecafebeefu64;
+        for case in 0..4 {
+            for class in 0..4 {
+                for i in 0..N {
+                    let r = ((crate::ntt::tests::xorshift(&mut state) % 32769) as i32 - 16384) as i16;
+                    let a: [i16; 8] = core::array::from_fn(|l| if case == 1 && l == 3 { 4800 } else if case == 2 && i >= N - 8 { 4850 } else { r });
+                    let c: [i16; 8] = if case >= 2 { [0; 8] } else { [100, -200, 300, -400, 500, -600, 700, -800] };
+                    raw0[i] = vld1q_s16(a.as_ptr());
+                    carry0[i] = vld1q_s16(c.as_ptr());
+                    phase[i] = ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16;
+                }
+                let mut raw1 = raw0; let mut raw2 = raw0;
+                let mut carry1 = carry0; let mut carry2 = carry0;
+                let r0 = predicate_body::<{ cfg!(target_feature = "sve") }, true>(raw0.as_mut_ptr(), phase.as_ptr(), carry0.as_mut_ptr(), class, [-117, 203]);
+                let r1 = if case >= 2 {
+                    carry1.fill(vdupq_n_s16(12345));
+                    predicate_exact_ool::<{ cfg!(target_feature = "sve") }, true, true>(raw1.as_mut_ptr(), phase.as_ptr(), carry1.as_mut_ptr(), class, [-117, 203])
+                } else {
+                    predicate_exact_ool::<{ cfg!(target_feature = "sve") }, false, true>(raw1.as_mut_ptr(), phase.as_ptr(), carry1.as_mut_ptr(), class, [-117, 203])
+                };
+                let r2 = if case >= 2 {
+                    carry2.fill(vdupq_n_s16(-12345));
+                    predicate_exact_ool::<{ cfg!(target_feature = "sve") }, true, false>(raw2.as_mut_ptr(), phase.as_ptr(), carry2.as_mut_ptr(), class, [-117, 203])
+                } else {
+                    predicate_exact_ool::<{ cfg!(target_feature = "sve") }, false, false>(raw2.as_mut_ptr(), phase.as_ptr(), carry2.as_mut_ptr(), class, [-117, 203])
+                };
+                assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(r0.0), core::mem::transmute::<_, [[i16; 8]; 2]>(r1.0));
+                assert_eq!(core::mem::transmute::<_, [u16; 8]>(r0.1), core::mem::transmute::<_, [u16; 8]>(r1.1));
+                assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(r0.0), core::mem::transmute::<_, [[i16; 8]; 2]>(r2.0));
+                assert_eq!(core::mem::transmute::<_, [u16; 8]>(r0.1), core::mem::transmute::<_, [u16; 8]>(r2.1));
+                for i in (class..N).step_by(4) {
+                    assert_eq!(core::mem::transmute::<_, [i16; 8]>(carry0[i]), core::mem::transmute::<_, [i16; 8]>(carry1[i]));
+                    assert_eq!(core::mem::transmute::<_, [i16; 8]>(carry0[i]), core::mem::transmute::<_, [i16; 8]>(carry2[i]));
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

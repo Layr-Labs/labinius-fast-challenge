@@ -514,24 +514,38 @@ pub static UNITS: LazyLock<[u16; N162]> = LazyLock::new(|| {
     u
 });
 
-/// `PHASE[p * LANES + k] = exp(2 pi i p u_k / 243)`, real and imaginary parts, for `p = 0..162`
-/// and the first [`HALF`] units: 162 x 88 f64 each, ~228 KB together.
-static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
-    let units = &*UNITS;
+/// The real and imaginary values used together by one vector iteration.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct PhaseLanes {
+    re: [f64; 8],
+    im: [f64; 8],
+}
+
+struct PhaseTable {
+    first: Vec<[PhaseLanes; VECS]>,
+    rest: Vec<[PhaseLanes; VECS2]>,
+}
+
+static PHASE: LazyLock<PhaseTable> = LazyLock::new(|| {
     let roots: [(f64, f64); CONDUCTOR243] = core::array::from_fn(|m| {
         let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
         (angle.cos(), angle.sin())
     });
-    let mut re = vec![0.0f64; N162 * LANES];
-    let mut im = vec![0.0f64; N162 * LANES];
-    for p in 0..N162 {
-        for k in 0..HALF {
-            let (r, i) = roots[(p * units[k] as usize) % CONDUCTOR243];
-            re[p * LANES + k] = r;
-            im[p * LANES + k] = i;
+    fn rows<const V: usize>(roots: &[(f64, f64); CONDUCTOR243], start: usize) -> Vec<[PhaseLanes; V]> {
+        let zero = PhaseLanes { re: [0.0; 8], im: [0.0; 8] };
+        let mut rows = vec![[zero; V]; N162];
+        let units = &UNITS[..HALF];
+        for (p, row) in rows.iter_mut().enumerate() {
+            for (k, &u) in units.iter().skip(start).take(V * 8).enumerate() {
+                let (re, im) = roots[p * usize::from(u) % CONDUCTOR243];
+                row[k / 8].re[k % 8] = re;
+                row[k / 8].im[k % 8] = im;
+            }
         }
+        rows
     }
-    (re, im)
+    PhaseTable { first: rows(&roots, 0), rest: rows(&roots, BLOCK) }
 });
 
 /// Build the sampler's lazily computed tables (the phase table, the sign key) now, on this
@@ -546,16 +560,15 @@ pub fn warm() {
 #[inline(always)]
 unsafe fn accumulate<const V: usize>(
     c: &ShortChallenge,
-    off: usize,
+    rows: &[[PhaseLanes; V]],
 ) -> ([__m512d; V], [__m512d; V]) {
-    let (re, im) = &*PHASE;
     let (mut vr, mut vi) = ([_mm512_setzero_pd(); V], [_mm512_setzero_pd(); V]);
     for i in 0..c.weight {
-        let b = c.positions[i] as usize * LANES + off;
+        let row = &rows[c.positions[i] as usize];
         let s = _mm512_castsi512_pd(_mm512_set1_epi64(((c.signs >> i) & 1) as i64 * i64::MIN));
         for k in 0..V {
-            let pr = _mm512_loadu_pd(re.as_ptr().add(b + 8 * k));
-            let pi = _mm512_loadu_pd(im.as_ptr().add(b + 8 * k));
+            let pr = _mm512_loadu_pd(row[k].re.as_ptr());
+            let pi = _mm512_loadu_pd(row[k].im.as_ptr());
             vr[k] = _mm512_add_pd(vr[k], _mm512_xor_pd(s, pr));
             vi[k] = _mm512_add_pd(vi[k], _mm512_xor_pd(s, pi));
         }
@@ -572,12 +585,12 @@ unsafe fn block_sq<const V: usize>(vr: [__m512d; V], vi: [__m512d; V]) -> [__m51
 
 #[target_feature(enable = "avx512f")]
 unsafe fn norm_sq_blocks(c: &ShortChallenge) -> f64 {
-    let (vr, vi) = accumulate::<VECS>(c, 0);
+    let (vr, vi) = accumulate(c, &PHASE.first);
     let mut m = _mm512_setzero_pd();
     for x in block_sq::<VECS>(vr, vi) {
         m = _mm512_max_pd(m, x);
     }
-    let (wr, wi) = accumulate::<VECS2>(c, BLOCK);
+    let (wr, wi) = accumulate(c, &PHASE.rest);
     for x in block_sq::<VECS2>(wr, wi) {
         m = _mm512_max_pd(m, x);
     }
@@ -587,7 +600,7 @@ unsafe fn norm_sq_blocks(c: &ShortChallenge) -> f64 {
 #[target_feature(enable = "avx512f")]
 unsafe fn within_blocks(c: &ShortChallenge, bound_sq: f64) -> bool {
     let b = _mm512_set1_pd(bound_sq);
-    let (vr, vi) = accumulate::<VECS>(c, 0);
+    let (vr, vi) = accumulate(c, &PHASE.first);
     let mut over = 0u8;
     for x in block_sq::<VECS>(vr, vi) {
         over |= _mm512_cmp_pd_mask::<_CMP_GT_OQ>(x, b);
@@ -595,7 +608,7 @@ unsafe fn within_blocks(c: &ShortChallenge, bound_sq: f64) -> bool {
     if over != 0 {
         return false;
     }
-    let (wr, wi) = accumulate::<VECS2>(c, BLOCK);
+    let (wr, wi) = accumulate(c, &PHASE.rest);
     for x in block_sq::<VECS2>(wr, wi) {
         over |= _mm512_cmp_pd_mask::<_CMP_GT_OQ>(x, b);
     }
@@ -771,6 +784,10 @@ fn sample_short_challenge_from(
     }
 }
 
+/// Target runs per worker for a parallel dispatch (four samples
+/// a run for the prover's 1024 columns on eight threads).
+const SAMPLE_RUNS_PER_THREAD: usize = 32;
+
 /// `n` consecutive [`sample_short_challenge`]s, bit for bit the same challenges in the same
 /// order, drawn on up to `threads` threads. Sample `i` is one derivation of the transcript at
 /// counter `base + i` whatever the other samples did, so the samples are independent work; the
@@ -785,12 +802,22 @@ pub fn sample_short_challenges_parallel(
     let threads = threads.clamp(1, n.max(1));
     let mut out = vec![ShortChallenge::zero(); n];
     if n > 0 {
-        let runs = crate::par::ranges(n, threads, 1);
+        // Keep at most the requested number of workers active. Each claims short
+        // contiguous runs, so rejection-heavy samples do not pin an entire column range.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let target_runs = if threads == 1 { 1 } else { threads.saturating_mul(SAMPLE_RUNS_PER_THREAD) };
+        let run_len = n.div_ceil(target_runs);
+        let runs = n.div_ceil(run_len);
+        let next = AtomicUsize::new(0);
         let t_ref = &*t;
         let out_addr = out.as_mut_ptr() as usize;
-        crate::par::pool().run(runs.len(), |w| {
-            // Run `w` owns `out[runs[w]]`.
-            for i in runs[w].clone() {
+        crate::par::pool().run(threads.min(runs), |_| loop {
+            let run = next.fetch_add(1, Ordering::Relaxed);
+            if run >= runs {
+                break;
+            }
+            let start = run * run_len;
+            for i in start..start.saturating_add(run_len).min(n) {
                 let reader = t_ref.reader_at(b"short-challenge", i as u64);
                 let c = sample_short_challenge_from(reader, weight, bound);
                 unsafe { (out_addr as *mut ShortChallenge).add(i).write(c) };
@@ -883,5 +910,25 @@ mod parallel_tests {
         a.fill(b"after", &mut x);
         b.fill(b"after", &mut y);
         assert_eq!(x, y, "the counter advanced the same way");
+    }
+
+    /// The prover's shape (1024 columns, eight threads: 256 runs of four) and the edges where
+    /// there are fewer samples than runs or than threads: the same sequence and counter.
+    #[test]
+    fn parallel_sampling_short_runs_match_sequential() {
+        for (n, threads) in [(1024usize, 8usize), (3, 8), (1, 1), (257, 8), (100, 3)] {
+            let mut a = Transcript::new(b"labinius/parallel-sampling-runs");
+            a.absorb_bytes(&(n as u64).to_le_bytes());
+            let mut b = a.clone();
+            let sequential: Vec<ShortChallenge> = (0..n)
+                .map(|_| sample_short_challenge(&mut a, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
+                .collect();
+            let parallel = sample_short_challenges_parallel(&mut b, n, DEFAULT_WEIGHT, DEFAULT_BOUND, threads);
+            assert_eq!(sequential, parallel, "n {n}, threads {threads}");
+            let (mut x, mut y) = ([0u8; 16], [0u8; 16]);
+            a.fill(b"after", &mut x);
+            b.fill(b"after", &mut y);
+            assert_eq!(x, y, "n {n}, threads {threads}: the counter advanced the same way");
+        }
     }
 }

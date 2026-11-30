@@ -88,3 +88,5 @@ verifier.verify_opening(&commitment, &challenges, &point, OpeningMessage::Clear 
     folded_row_value: &verifier.fold_row_evaluation(&row, &challenges),
 }).unwrap();
 ```
+
+<!-- r2 -->

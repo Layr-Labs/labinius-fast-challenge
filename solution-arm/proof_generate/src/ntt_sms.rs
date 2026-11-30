@@ -1979,6 +1979,7 @@ unsafe fn sums_k<const V: u8>(
     }
 }
 
+#[cfg(test)]
 #[inline]
 fn crt(r: u32, t: i64) -> u64 {
     const INV: u64 = {
@@ -1999,6 +2000,63 @@ fn crt(r: u32, t: i64) -> u64 {
     r as u64 + P1 as u64 * k
 }
 
+/// 8-lane NEON CRT mod `P1 * TAIL` (`P1 = 9721`, `TAIL = 55 * 2^16`), exact for all `|t| <= 2^62`:
+/// computes `k_lo = ((t - r) * INV) mod 2^16` directly in `u16` and `h = k >> 16 in [0, 54]` via a
+/// single `i32` NEON Barrett reduction mod 55 on the 16-bit limb sum `x0 + 31*x1 + 26*x2 - 19*x3`.
+#[inline(always)]
+unsafe fn crt8_neon(y_vec: int16x8_t, t: [int64x2_t; 4], pv: int16x8_t) -> [u64; LANES] {
+    const _: () = assert!(P1 == 9721 && TAIL == 55 * 65536);
+    const INV_LO: u16 = 35_913;
+    const _: () = assert!((P1 as u64 * 1_543_241) % (TAIL as u64) == 1 && (1_543_241 & 0xFFFF) == INV_LO as u64);
+    let r_s16 = vaddq_s16(y_vec, vandq_s16(vreinterpretq_s16_u16(vcltzq_s16(y_vec)), pv));
+    let r_u16 = vreinterpretq_u16_s16(r_s16);
+    let r_u32_lo = vmovl_u16(vget_low_u16(r_u16));
+    let r_u32_hi = vmovl_high_u16(r_u16);
+    let r_u64 = [
+        vmovl_u32(vget_low_u32(r_u32_lo)),
+        vmovl_high_u32(r_u32_lo),
+        vmovl_u32(vget_low_u32(r_u32_hi)),
+        vmovl_high_u32(r_u32_hi),
+    ];
+    let d0 = vreinterpretq_u16_s64(vsubq_s64(t[0], vreinterpretq_s64_u64(r_u64[0])));
+    let d1 = vreinterpretq_u16_s64(vsubq_s64(t[1], vreinterpretq_s64_u64(r_u64[1])));
+    let d2 = vreinterpretq_u16_s64(vsubq_s64(t[2], vreinterpretq_s64_u64(r_u64[2])));
+    let d3 = vreinterpretq_u16_s64(vsubq_s64(t[3], vreinterpretq_s64_u64(r_u64[3])));
+    let a0 = vuzp1q_u16(d0, d1);
+    let a1 = vuzp2q_u16(d0, d1);
+    let b0 = vuzp1q_u16(d2, d3);
+    let b1 = vuzp2q_u16(d2, d3);
+    let x0 = vuzp1q_u16(a0, b0);
+    let x2 = vuzp2q_u16(a0, b0);
+    let x1 = vuzp1q_u16(a1, b1);
+    let x3 = vreinterpretq_s16_u16(vuzp2q_u16(a1, b1));
+    let k_lo = vmulq_n_u16(x0, INV_LO);
+    let s_lo = vmlsl_n_s16(
+        vreinterpretq_s32_u32(vmlal_n_u16(vmlal_n_u16(vmovl_u16(vget_low_u16(x0)), vget_low_u16(x1), 31), vget_low_u16(x2), 26)),
+        vget_low_s16(x3), 19,
+    );
+    let s_hi = vmlsl_high_n_s16(
+        vreinterpretq_s32_u32(vmlal_high_n_u16(vmlal_high_n_u16(vmovl_high_u16(x0), x1, 31), x2, 26)),
+        x3, 19,
+    );
+    let k0_lo = vmovl_u16(vget_low_u16(k_lo));
+    let k0_hi = vmovl_high_u16(k_lo);
+    let num_lo = vsubq_s32(vmulq_n_s32(s_lo, -9), vreinterpretq_s32_u32(vshlq_n_u32::<4>(k0_lo)));
+    let num_hi = vsubq_s32(vmulq_n_s32(s_hi, -9), vreinterpretq_s32_u32(vshlq_n_u32::<4>(k0_hi)));
+    let c55 = vdupq_n_s32(55);
+    let h_lo = vmlsq_n_s32(num_lo, vqrdmulhq_n_s32(num_lo, 39_045_157), 55);
+    let h_hi = vmlsq_n_s32(num_hi, vqrdmulhq_n_s32(num_hi, 39_045_157), 55);
+    let h_lo = vreinterpretq_u32_s32(vaddq_s32(h_lo, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(h_lo)), c55)));
+    let h_hi = vreinterpretq_u32_s32(vaddq_s32(h_hi, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(h_hi)), c55)));
+    let k_03 = vsliq_n_u32::<16>(k0_lo, h_lo);
+    let k_47 = vsliq_n_u32::<16>(k0_hi, h_hi);
+    let v01 = vmlal_n_u32(r_u64[0], vget_low_u32(k_03), P1);
+    let v23 = vmlal_high_n_u32(r_u64[1], k_03, P1);
+    let v45 = vmlal_n_u32(r_u64[2], vget_low_u32(k_47), P1);
+    let v67 = vmlal_high_n_u32(r_u64[3], k_47, P1);
+    core::mem::transmute([v01, v23, v45, v67])
+}
+
 #[repr(C, align(64))]
 struct Scratch {
     xs: [[int16x8_t; N]; SWEEP],
@@ -2011,6 +2069,7 @@ struct Scratch {
     narrowed: NarrowedDigits,
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
+    #[allow(dead_code)]
     tail: [[i64; LANES]; N],
 }
 
@@ -2115,7 +2174,7 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
         pin_worker(worker);
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, tail } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
+        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, .. } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -2147,53 +2206,69 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 nib, xs, sc, base_accs, narrowed, devs, dev16,
             );
             let pv = vdupq_n_s16(p);
-            for t in 0..k {
-                narrow_base_compact(&base_accs[t], y);
-                super::inverse_folded::<PB>(y);
-                let dev = &devs[t];
-                let target = &mut *targets[b0 + t];
-                let mut base = [[0u16; LANES]; N];
-                for (kk, b) in base.iter_mut().enumerate() {
-                    let v = y[kk];
-                    let v = vaddq_s16(v, vandq_s16(vreinterpretq_s16_u16(vcltzq_s16(v)), pv));
-                    vst1q_u16(b.as_mut_ptr(), vreinterpretq_u16_s16(v));
-                }
-                let tail = &mut *tail;
+            assert!(a.mu.len() >= N);
+            let mu_ptr = a.mu.as_ptr();
+            #[inline(always)]
+            unsafe fn store_5b(p: *mut u8, v: u64) {
+                (p as *mut u32).write_unaligned((v as u32).to_le());
+                *p.add(4) = (v >> 32) as u8;
+            }
+            #[inline(always)]
+            unsafe fn finalize_batch<const FULL: bool>(
+                y_ptr: *const int16x8_t,
+                dev_ptr: *const int32x4_t,
+                mu_ptr: *const u32,
+                base_ptr: *mut u8,
+                cols: usize,
+                pv: int16x8_t,
+            ) {
+                const COL_STRIDE: usize = N * W;
+                const HALF_OFF: usize = (N / 2) * W;
+                let n_cols = if FULL { LANES } else { cols };
                 for kk in 0..N / 2 {
                     let h = kk + N / 2;
-                    let mut lo = [vdupq_n_s64(a.mu[kk] as i64); 4];
-                    let mut hi = [vdupq_n_s64(a.mu[h] as i64); 4];
+                    let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
+                    let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
                     for d in 0..DIGITS {
                         let (u, v) = lattice::WEIGHTS[d];
                         let (u, v) = (u as i32, v as i32);
                         let w = u + v;
                         for half in 0..2 {
-                            let x = dev[d * 2 * N + 2 * kk + half];
-                            let y = dev[d * 2 * N + 2 * h + half];
-                            let (xl, yl) = (vget_low_s32(x), vget_low_s32(y));
+                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
+                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                            let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
                             let (i, j) = (2 * half, 2 * half + 1);
                             lo[i] = vmlal_n_s32(lo[i], xl, u);
                             lo[j] = vmlal_high_n_s32(lo[j], x, u);
                             lo[i] = vmlsl_n_s32(lo[i], yl, v);
-                            lo[j] = vmlsl_high_n_s32(lo[j], y, v);
+                            lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
                             hi[i] = vmlal_n_s32(hi[i], xl, v);
                             hi[j] = vmlal_high_n_s32(hi[j], x, v);
                             hi[i] = vmlal_n_s32(hi[i], yl, w);
-                            hi[j] = vmlal_high_n_s32(hi[j], y, w);
+                            hi[j] = vmlal_high_n_s32(hi[j], yv, w);
                         }
                     }
-                    for q in 0..4 {
-                        vst1q_s64(tail[kk].as_mut_ptr().add(2 * q), lo[q]);
-                        vst1q_s64(tail[h].as_mut_ptr().add(2 * q), hi[q]);
+                    let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
+                    let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+                    let off_lo = kk * W;
+                    let off_hi = off_lo + HALF_OFF;
+                    for c in 0..n_cols {
+                        let col = base_ptr.add(c * COL_STRIDE);
+                        store_5b(col.add(off_lo), out_lo[c]);
+                        store_5b(col.add(off_hi), out_hi[c]);
                     }
                 }
-                for (c, column) in target.chunks_exact_mut(N * width).enumerate() {
-                    let (slots, _) = column.as_chunks_mut::<W>();
-                    for (kk, slot) in slots.iter_mut().enumerate() {
-                        let v = crt(base[kk][c] as u32, tail[kk][c]);
-                        slot[..4].copy_from_slice(&(v as u32).to_le_bytes());
-                        slot[4] = (v >> 32) as u8;
-                    }
+            }
+            for t in 0..k {
+                narrow_base_compact(&base_accs[t], y);
+                super::inverse_folded::<PB>(y);
+                let dev = &devs[t];
+                let target = &mut *targets[b0 + t];
+                let cols = target.len() / (N * width);
+                if cols == LANES {
+                    finalize_batch::<true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv);
+                } else {
+                    finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
                 }
             }
         }

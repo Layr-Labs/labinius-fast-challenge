@@ -936,6 +936,8 @@ extern "C" {
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_v1_al6(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -1014,10 +1016,15 @@ pub(super) fn partial_evals_sums(
             }
             #[cfg(target_os = "linux")]
             if count == PASS {
-                // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
-                // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                static PB_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+                let pb_al6 = *PB_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_PB").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == 1;
+                if pb_al6 {
+                    labinius_partials_blocks_v1_al6(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                } else {
+                    labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
@@ -1193,14 +1200,15 @@ unsafe fn mat_step2_ldp_all12(a: &mut [uint64x2_t; 4], w: &[uint64x2_t; 3], x: u
 }
 
 #[target_feature(enable = "aes,sha3")]
-pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+unsafe fn materialize_prefix_impl<const PAIRS: usize>(
+    words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3],
+) {
     let stride = words.len() / weights.len();
     let row_u64 = 2 * stride;
     let [o0, o1, o2] = out;
     let len = o0.len();
     assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
     let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
-    const PAIRS: usize = 74;
     let z = vdupq_n_u64(0);
     let mut scratch = vec![[[z; 4]; 2]; PAIRS];
     for first in (0..len).step_by(2 * PAIRS) {
@@ -1273,6 +1281,16 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                 *dst.get_unchecked_mut(j + 1) = b.0[k];
             }
         }
+    }
+}
+
+pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    static MT_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MT_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_MT").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    if mode == 1 {
+        materialize_prefix_impl::<128>(words, weights, start, out)
+    } else {
+        materialize_prefix_impl::<74>(words, weights, start, out)
     }
 }
 

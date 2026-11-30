@@ -940,6 +940,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
+    timer.lap("fold_chal");
     let mut folded_opt = None;
     #[cfg(target_arch = "aarch64")]
     if challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
@@ -969,24 +970,19 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
 }
 
 /// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+struct Timer(std::time::Instant, Vec<String>, Vec<(String, u64)>);
 
 impl Timer {
     fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+        let d = self.0.elapsed();
+        self.1.push(format!("{phase}_ms={}", d.as_millis()));
+        self.2.push((phase.to_owned(), d.as_nanos() as u64));
         self.0 = std::time::Instant::now();
     }
 }
 
-fn main() {
-    let args: Vec<_> = std::env::args().collect();
-    assert!(
-        args.len() == 5 || args.len() == 7,
-        "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
-    );
-    assert_eq!(args[1], "--prove", "unknown command");
-    assert_eq!(args[3], "--table", "witness table path is required");
+fn run_single_prove(args: &[String], child_mode: bool) {
+    let t_entry = std::time::Instant::now();
     let seed = seed();
     let modulus = if args.len() == 7 {
         assert_eq!(args[5], "--modulus", "unknown prover option");
@@ -1000,7 +996,8 @@ fn main() {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
+    let startup_ns = t_entry.elapsed().as_nanos() as u64;
+    let mut timer = Timer(std::time::Instant::now(), Vec::new(), Vec::new());
     let values = read_table(&args[4]);
     // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
@@ -1037,19 +1034,112 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
+    let total_inner_ns = t_entry.elapsed().as_nanos() as u64;
+    if child_mode {
+        let mut parts: Vec<String> = timer.2.iter().map(|(k, v)| format!("{k}_ns={v}")).collect();
+        parts.push(format!("startup_ns={startup_ns}"));
+        parts.push(format!("inner_ns={total_inner_ns}"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sw_p = labinius::fields::lean::DIAG_SW_P_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+            parts.push(format!("sw_p_ns={sw_p} sw_m_ns={sw_m}"));
+            let frq = ntt::neon::sms::diag_cntfrq().max(1);
+            let cw = ntt::neon::sms::DIAG_COMMIT_WORKERS.load(std::sync::atomic::Ordering::Relaxed).max(1);
+            let fw = threads().max(1) as u64;
+            let to_ns = |t: u64| ((t as u128 * 1_000_000_000u128) / frq as u128) as u64;
+            let af = to_ns(ntt::neon::sms::DIAG_AVG_FWD_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let as_ = to_ns(ntt::neon::sms::DIAG_AVG_SINK_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let ai = to_ns(ntt::neon::sms::DIAG_AVG_INV_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let az = to_ns(ntt::neon::sms::DIAG_AVG_ZERO_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let afl = to_ns(ntt::neon::sms::DIAG_AVG_FLUSH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let aen = to_ns(ntt::neon::sms::DIAG_AVG_END_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let wmax = to_ns(ntt::neon::sms::DIAG_MAX_W_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let wmin_raw = ntt::neon::sms::DIAG_MIN_W_TICKS.load(std::sync::atomic::Ordering::Relaxed);
+            let wmin = if wmin_raw == u64::MAX { 0 } else { to_ns(wmin_raw) };
+            let fidx = to_ns(ntt::neon::sms::DIAG_FWD_IDX_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let flut = to_ns(ntt::neon::sms::DIAG_FWD_LUT_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let fdig = to_ns(ntt::neon::sms::DIAG_FWD_DIAG_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let fr = ntt::neon::sms::DIAG_FWD_REPLAYS.load(std::sync::atomic::Ordering::Relaxed);
+            let fls = to_ns(labinius::fold_bits::neon::DIAG_FL_SLICE_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            let flp = to_ns(labinius::fold_bits::neon::DIAG_FL_PASS_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            let flf = to_ns(labinius::fold_bits::neon::DIAG_FL_FINISH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            parts.push(format!(
+                "avg_fwd_ns={af} avg_sink_ns={as_} avg_inv_ns={ai} avg_zero_ns={az} avg_flush_ns={afl} avg_end_ns={aen} w_max_ns={wmax} w_min_ns={wmin} fwd_idx_ns={fidx} fwd_lut_ns={flut} fwd_diag_ns={fdig} fwd_replays={fr} fl_slice_ns={fls} fl_pass_ns={flp} fl_fin_ns={flf}"
+            ));
+        }
+        eprintln!("diag_child {}", parts.join(" "));
+    } else {
+        eprintln!("labinius-arm {}", timer.1.join(" "));
+    }
     std::mem::forget((values, proof, output));
     #[cfg(target_os = "linux")]
     unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
-        }
+        extern "C" { fn _exit(status: i32) -> !; }
         _exit(0);
     }
     #[cfg(not(target_os = "linux"))]
     std::process::exit(0);
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    assert!(
+        args.len() == 5 || args.len() == 7,
+        "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
+    );
+    assert_eq!(args[1], "--prove", "unknown command");
+    assert_eq!(args[3], "--table", "witness table path is required");
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_some() {
+        run_single_prove(&args, true);
+        return;
+    }
+    if std::env::var_os("LABINIUS_DIAG_DIRECT").is_some() {
+        run_single_prove(&args, false);
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    // (name, YPF, SK, PFT, PB, MT)
+    let routes: [(&str, &str, &str, &str, &str, &str); 8] = [
+        ("base_promo_r38",     "0", "0", "0", "0", "0"),
+        ("fwd_y_pstl1_cur",    "1", "0", "0", "0", "0"),
+        ("fwd_y_pstl1_next",   "2", "0", "0", "0", "0"),
+        ("sink_v3_z5_6g",      "0", "1", "0", "0", "0"),
+        ("fwd_y_dczva",        "3", "0", "0", "0", "0"),
+        ("pft8_pbal6",         "0", "0", "1", "1", "0"),
+        ("pft16_mat32_128",    "0", "0", "2", "0", "1"),
+        ("combo_r39",          "3", "1", "0", "1", "1"),
+    ];
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut ref_proof: Option<Vec<u8>> = None;
+    for rnd in 0..rounds {
+        for step in 0..8 {
+            let r = (rnd * 3 + step) % 8;
+            let (name, ypf, sk, pft, pb, mt) = routes[r];
+            let t0 = std::time::Instant::now();
+            let out = std::process::Command::new(&exe)
+                .args(&args[1..])
+                .env("LABINIUS_DIAG_CHILD", "1")
+                .env("LABINIUS_DIAG_YPF", ypf)
+                .env("LABINIUS_DIAG_SK", sk)
+                .env("LABINIUS_DIAG_PFT", pft)
+                .env("LABINIUS_DIAG_PB", pb)
+                .env("LABINIUS_DIAG_MT", mt)
+                .output()
+                .expect("spawn diag child");
+            let proc_ns = t0.elapsed().as_nanos() as u64;
+            assert!(out.status.success(), "diag child failed route={r} ({name}): {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&args[2]).expect("read child proof");
+            let equal = match &ref_proof {
+                Some(rp) => *rp == bytes,
+                None => { ref_proof = Some(bytes); true }
+            };
+            assert!(equal, "BIT-EXACT MISMATCH on route={r} ({name})!");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let child_line = stderr.lines().find_map(|l| l.strip_prefix("diag_child ")).unwrap_or("");
+            eprintln!("diag_trial round={rnd} route={r} name={name} proc_ns={proc_ns} equal={equal} {child_line}");
+        }
+    }
 }
 
 #[cfg(test)]

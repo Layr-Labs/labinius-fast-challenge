@@ -879,7 +879,7 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_ypf1_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_ypf2_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_dczva_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]

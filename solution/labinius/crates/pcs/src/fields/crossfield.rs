@@ -1175,7 +1175,7 @@ unsafe fn partials_blocks<const G: usize>(
     // Rows are handed out a few at a time from a shared counter, so a runner that starts late
     // or shares its core does less of them instead of holding the others up.
     let rows = high.len();
-    let chunk = (rows / (32 * threads.max(1))).clamp(1, 8);
+    let chunk = 2usize.min(rows).max(1);
     let chunks = rows.div_ceil(chunk);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runners = threads.max(1).min(chunks);
@@ -1184,19 +1184,20 @@ unsafe fn partials_blocks<const G: usize>(
     crate::par::pool().run(runners, |_| {
         let pi0 = pi0_addr as *const B128;
         let mut acc: [RawAcc; G] = [[[_mm512_setzero_si512(); 16]; 2]; G];
-        let mut scratch = RowScratch::new(groups);
-        let mut row = vec![B128::ZERO; low.len()];
+        let mut scratch = RowScratch::new(groups * chunk);
+        let mut row = vec![B128::ZERO; low.len() * chunk];
         loop {
             let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if c >= chunks {
                 break;
             }
-            let end = ((c + 1) * chunk).min(rows);
-            for jh in c * chunk..end {
-                scale_b128_row(&low, high[jh], row.as_mut_ptr());
-                let next_row = if jh + 1 < end { pi0.add((jh + 1) << h) } else { core::ptr::null() };
-                partials_row::<PARTIALS_AHEAD>(&mut acc, pi0.add(jh << h), block_len, row.as_ptr(), groups, &mut scratch, next_row);
+            let start = c * chunk;
+            let end = (start + chunk).min(rows);
+            let nr = end - start;
+            for r in 0..nr {
+                scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
             }
+            partials_rows_chunk::<2>(&mut acc, pi0.add(start << h), block_len, row.as_ptr(), groups, nr, &mut scratch);
         }
         let mut g = total.lock().unwrap();
         for (t, p) in g.iter_mut().zip(&acc) {
@@ -1278,6 +1279,145 @@ impl RowScratch {
 ///
 /// The words of the next block (or, after the last block, `next_row`'s first block when it is
 /// not null) are prefetched branchlessly across the two banks.
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+unsafe fn partials_rows_chunk<const AHEAD: usize>(
+    acc: &mut [RawAcc], words: *const B128, stride: usize, eqs: *const B128, groups: usize,
+    nr: usize, scratch: &mut RowScratch,
+) {
+    const K: usize = 8;
+    debug_assert!(groups % 2 == 0 && scratch.xs.len() >= groups * nr && scratch.aps.len() >= groups * nr);
+    if groups == 0 || nr == 0 {
+        return;
+    }
+    let ident = _mm512_set1_epi64(GF_IDENT);
+    let idx = [
+        _mm512_load_si512(GROUP_IDX.0[0].as_ptr() as *const __m512i),
+        _mm512_load_si512(GROUP_IDX.0[1].as_ptr() as *const __m512i),
+    ];
+    let xs_all = scratch.xs.as_mut_ptr();
+    let total_groups = groups * nr;
+    for g in 0..total_groups {
+        *xs_all.add(g) = slice_group(eqs.add(8 * g), &idx, ident);
+    }
+    let aps_all = scratch.aps.as_mut_ptr();
+    let blocks = acc.len();
+    let row_words = 8 * groups;
+    #[repr(C, align(64))]
+    struct LoRing([[__m512i; 2]; 2]);
+    let mut lo_ring = core::mem::MaybeUninit::<LoRing>::uninit();
+    let lo_base = lo_ring.as_mut_ptr() as *mut [__m512i; 2];
+
+    for (q, acc_q) in acc.iter_mut().enumerate() {
+        let w_blk = words.add(q * stride);
+        let next_blk = if q + AHEAD < blocks { w_blk.add(AHEAD * stride) } else { w_blk };
+
+        // Bank 0 across all `nr` contiguous rows in block `q` with `a0/a1` resident in registers!
+        {
+            let mut a0 = [
+                acc_q[0][0], acc_q[0][1], acc_q[0][2], acc_q[0][3],
+                acc_q[0][4], acc_q[0][5], acc_q[0][6], acc_q[0][7],
+            ];
+            let mut a1 = [
+                acc_q[1][0], acc_q[1][1], acc_q[1][2], acc_q[1][3],
+                acc_q[1][4], acc_q[1][5], acc_q[1][6], acc_q[1][7],
+            ];
+            let mut pf = next_blk as *const i8;
+            let s0 = slice_group(w_blk, &idx, ident);
+            let s1 = slice_group(w_blk.add(8), &idx, ident);
+            *lo_base = [s0[0], s1[0]];
+            *aps_all = s0[1];
+            *aps_all.add(1) = s1[1];
+            let mut slot = 0usize;
+            let mut g = 0usize;
+            while g + 2 < total_groups {
+                _mm_prefetch::<_MM_HINT_T1>(pf);
+                _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
+                pf = pf.add(128);
+
+                let nslot = slot ^ 1;
+                if g + 8 < total_groups {
+                    let p0 = w_blk.add(8 * (g + 8)) as *const i8;
+                    _mm_prefetch::<_MM_HINT_T0>(p0);
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(128));
+                    _mm_prefetch::<_MM_HINT_T0>(p0.add(192));
+                }
+                let ns0 = slice_group(w_blk.add(8 * (g + 2)), &idx, ident);
+                let ns1 = slice_group(w_blk.add(8 * (g + 3)), &idx, ident);
+                *lo_base.add(nslot) = [ns0[0], ns1[0]];
+                *aps_all.add(g + 2) = ns0[1];
+                *aps_all.add(g + 3) = ns1[1];
+
+                let x0 = *xs_all.add(g);
+                let x1 = *xs_all.add(g + 1);
+                let cur = lo_base.add(slot) as *const i64;
+                let m0 = cur;
+                let m1 = cur.add(8);
+                for k in 0..K {
+                    let b0 = _mm512_set1_epi64(*m0.add(k));
+                    let b1 = _mm512_set1_epi64(*m1.add(k));
+                    a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
+                    a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
+                }
+                slot = nslot;
+                g += 2;
+            }
+            _mm_prefetch::<_MM_HINT_T1>(pf);
+            _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
+            let x0 = *xs_all.add(g);
+            let x1 = *xs_all.add(g + 1);
+            let cur = lo_base.add(slot) as *const i64;
+            let m0 = cur;
+            let m1 = cur.add(8);
+            for k in 0..K {
+                let b0 = _mm512_set1_epi64(*m0.add(k));
+                let b1 = _mm512_set1_epi64(*m1.add(k));
+                a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
+                a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
+            }
+            acc_q[0][0..K].copy_from_slice(&a0);
+            acc_q[1][0..K].copy_from_slice(&a1);
+        }
+
+        // Bank 1 across all `nr` rows in block `q`, consuming `aps_all` and prefetching the second half of `next_blk`.
+        {
+            let mut a0 = [
+                acc_q[0][8], acc_q[0][9], acc_q[0][10], acc_q[0][11],
+                acc_q[0][12], acc_q[0][13], acc_q[0][14], acc_q[0][15],
+            ];
+            let mut a1 = [
+                acc_q[1][8], acc_q[1][9], acc_q[1][10], acc_q[1][11],
+                acc_q[1][12], acc_q[1][13], acc_q[1][14], acc_q[1][15],
+            ];
+            let mut pf = next_blk.add(4 * total_groups) as *const i8;
+            let mut g = 0usize;
+            while g < total_groups {
+                _mm_prefetch::<_MM_HINT_T1>(pf);
+                _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
+                pf = pf.add(128);
+
+                let x0 = *xs_all.add(g);
+                let x1 = *xs_all.add(g + 1);
+                let m0 = aps_all.add(g) as *const i64;
+                let m1 = aps_all.add(g + 1) as *const i64;
+                for k in 0..K {
+                    let b0 = _mm512_set1_epi64(*m0.add(k));
+                    let b1 = _mm512_set1_epi64(*m1.add(k));
+                    a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
+                    a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
+                }
+                g += 2;
+            }
+            acc_q[0][8..16].copy_from_slice(&a0);
+            acc_q[1][8..16].copy_from_slice(&a1);
+        }
+        let _ = row_words;
+    }
+}
+
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 unsafe fn partials_row<const AHEAD: usize>(
@@ -1937,7 +2077,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 24;
+const MATERIALIZE_AHEAD: usize = 25;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {

@@ -84,7 +84,7 @@ const PADDED: usize = BLOCK + ROW + BLOCK;
 /// Output blocks per column, covering the raw product.
 const BLOCKS: usize = RAW.div_ceil(BLOCK);
 /// How many blocks ahead [`add_block`] prefetches each group's table window; 0 disables it.
-const PREFETCH_BLOCKS: usize = 2;
+const PREFETCH_BLOCKS: usize = 4;
 
 #[cfg(test)]
 #[derive(Serialize)]
@@ -940,7 +940,23 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
-    let folded = FoldedWitness::of(fold(values, &challenges));
+    timer.lap("fold_chal");
+    let mut folded_opt = None;
+    #[cfg(target_arch = "aarch64")]
+    if challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
+        if let Some(out_i32) = output.folded_i32_ptr() {
+            use labinius::fold_bits as fb;
+            let cs: Vec<fb::Challenge> = challenges.iter().map(|c| fb::Challenge { positions: c.positions, signs: c.signs, weight: c.weight }).collect();
+            let words = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u128, values.len()) };
+            unsafe { fb::neon::fold_into_i32(words, COLUMN_LEN, &cs, threads(), out_i32); }
+        } else {
+            folded_opt = Some(FoldedWitness::of(fold(values, &challenges)));
+        }
+    } else {
+        folded_opt = Some(FoldedWitness::of(fold(values, &challenges)));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { folded_opt = Some(FoldedWitness::of(fold(values, &challenges))); }
     timer.lap("fold");
     ProofParts {
         modulus,
@@ -949,19 +965,115 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
         rounds,
         opened: opened.0,
         row: wire::pack_row_evaluation(&row),
-        folded,
+        folded: folded_opt,
     }
 }
 
 /// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+struct Timer(std::time::Instant, Vec<String>, Vec<(String, u64)>);
 
 impl Timer {
     fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+        let d = self.0.elapsed();
+        self.1.push(format!("{phase}_ms={}", d.as_millis()));
+        self.2.push((phase.to_owned(), d.as_nanos() as u64));
         self.0 = std::time::Instant::now();
     }
+}
+
+fn run_single_prove(args: &[String], child_mode: bool) {
+    let t_entry = std::time::Instant::now();
+    let seed = seed();
+    let modulus = if args.len() == 7 {
+        assert_eq!(args[5], "--modulus", "unknown prover option");
+        parse_modulus(&args[6]).expect("invalid commitment modulus")
+    } else {
+        MODULUS
+    };
+    let output = Output::start(&args[2], modulus);
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+        ntt::neon::sms::map_key(&SMS_DATA.0);
+        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    }
+    let startup_ns = t_entry.elapsed().as_nanos() as u64;
+    let mut timer = Timer(std::time::Instant::now(), Vec::new(), Vec::new());
+    let values = read_table(&args[4]);
+    labinius::par::pool();
+    timer.lap("read");
+    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    #[cfg(target_os = "linux")]
+    {
+        let zv_mode: u8 = std::env::var("LABINIUS_DIAG_ZV").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(64);
+        ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
+        if let Some((ka, kl)) = ntt::neon::sms::key_mapping() {
+            ranges.push((ka, kl));
+        }
+        if zv_mode == 1 {
+            let comm_lo = proof.commitment.as_ptr() as usize;
+            let comm_hi = comm_lo + proof.commitment.len();
+            for (ra, rl) in hugealloc::all_regions() {
+                // Exclude live commitment buffer (zapped right after its own chunk copy in write_and_zap).
+                if ra + rl <= comm_lo || ra >= comm_hi {
+                    ranges.push((ra, rl));
+                }
+            }
+        } else {
+            for r in hugealloc::free_regions() {
+                ranges.push(r);
+            }
+        }
+        if !output.write_and_zap(&proof, &ranges) {
+            if proof.commitment.len() >= 65536 {
+                ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
+            }
+            let parts = labinius::par::threads();
+            labinius::par::pool().run(parts, |part| {
+                for &(addr, bytes) in &ranges {
+                    let (lo, hi) = (addr & !4095, (addr + bytes + 4095) & !4095);
+                    let pages = (hi - lo) / 4096;
+                    let a = lo + 4096 * (pages * part / parts);
+                    let b = lo + 4096 * (pages * (part + 1) / parts);
+                    if b > a {
+                        unsafe { table_sys::madvise(a as *mut u8, b - a, 4) };
+                    }
+                }
+            });
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    output.write(&proof);
+    timer.lap("write");
+    let total_inner_ns = t_entry.elapsed().as_nanos() as u64;
+    if child_mode {
+        let mut parts: Vec<String> = timer.2.iter().map(|(k, v)| format!("{k}_ns={v}")).collect();
+        parts.push(format!("startup_ns={startup_ns}"));
+        parts.push(format!("inner_ns={total_inner_ns}"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sw_p = labinius::fields::lean::DIAG_SW_P_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+            parts.push(format!("sw_p_ns={sw_p}"));
+            parts.push(format!("sw_m_ns={sw_m}"));
+            let frq = ntt::neon::sms::diag_cntfrq().max(1);
+            let to_ns = |t: u64| ((t as u128 * 1_000_000_000u128) / frq as u128) as u64;
+            let wf = to_ns(ntt::neon::sms::DIAG_W0_FWD_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let ws = to_ns(ntt::neon::sms::DIAG_W0_SINK_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let wi = to_ns(ntt::neon::sms::DIAG_W0_INV_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            parts.push(format!("w0_fwd_ns={wf} w0_sink_ns={ws} w0_inv_ns={wi}"));
+        }
+        eprintln!("diag_child {}", parts.join(" "));
+    } else {
+        eprintln!("labinius-arm {}", timer.1.join(" "));
+    }
+    std::mem::forget((values, proof, output));
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" { fn _exit(status: i32) -> !; }
+        _exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(0);
 }
 
 fn main() {
@@ -972,40 +1084,56 @@ fn main() {
     );
     assert_eq!(args[1], "--prove", "unknown command");
     assert_eq!(args[3], "--table", "witness table path is required");
-    let seed = seed();
-    let modulus = if args.len() == 7 {
-        assert_eq!(args[5], "--modulus", "unknown prover option");
-        parse_modulus(&args[6]).expect("invalid commitment modulus")
-    } else {
-        MODULUS
-    };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_some() {
+        run_single_prove(&args, true);
+        return;
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
-    let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
-    labinius::par::pool();
-    timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
-    output.write(&proof);
-    timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
-    std::mem::forget((values, proof, output));
-    #[cfg(target_os = "linux")]
-    unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
+    if std::env::var_os("LABINIUS_DIAG_DIRECT").is_some() {
+        run_single_prove(&args, false);
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    // (name, CM, SW, FL, SK, ZV)
+    let routes: [(&str, &str, &str, &str, &str, &str); 8] = [
+        ("base_r30",      "0", "0", "0", "0", "0"),
+        ("sc448_al",      "1", "0", "0", "0", "0"),
+        ("fwd_wrap_al",   "2", "0", "0", "0", "0"),
+        ("inv_ov60_wrap", "3", "0", "0", "0", "0"),
+        ("sw_p9_fl_g36",  "0", "1", "1", "0", "0"),
+        ("sw_p10_fl_g32", "0", "2", "2", "0", "0"),
+        ("sink_4s_pf",    "0", "0", "0", "1", "0"),
+        ("combo_r31",     "4", "1", "1", "1", "1"),
+    ];
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut ref_proof: Option<Vec<u8>> = None;
+    for rnd in 0..rounds {
+        for step in 0..8 {
+            let r = (rnd * 3 + step) % 8;
+            let (name, cm, sw, fl, sk, zv) = routes[r];
+            let t0 = std::time::Instant::now();
+            let out = std::process::Command::new(&exe)
+                .args(&args[1..])
+                .env("LABINIUS_DIAG_CHILD", "1")
+                .env("LABINIUS_DIAG_CM", cm)
+                .env("LABINIUS_DIAG_SW", sw)
+                .env("LABINIUS_DIAG_FL", fl)
+                .env("LABINIUS_DIAG_SK", sk)
+                .env("LABINIUS_DIAG_ZV", zv)
+                .output()
+                .expect("spawn diag child");
+            let proc_ns = t0.elapsed().as_nanos() as u64;
+            assert!(out.status.success(), "diag child failed route={r} ({name}): {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&args[2]).expect("read child proof");
+            let equal = match &ref_proof {
+                Some(rp) => *rp == bytes,
+                None => { ref_proof = Some(bytes); true }
+            };
+            assert!(equal, "BIT-EXACT MISMATCH on route={r} ({name})!");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let child_line = stderr.lines().find_map(|l| l.strip_prefix("diag_child ")).unwrap_or("");
+            eprintln!("diag_trial round={rnd} route={r} name={name} proc_ns={proc_ns} equal={equal} {child_line}");
         }
-        _exit(0);
     }
-    #[cfg(not(target_os = "linux"))]
-    std::process::exit(0);
 }
 
 #[cfg(test)]
@@ -1329,5 +1457,3 @@ mod tests {
     }
 }
 // draw variant 2 (comment only)
-
-// redraw 1: identical code to the notd_pb2 change, distinct archive

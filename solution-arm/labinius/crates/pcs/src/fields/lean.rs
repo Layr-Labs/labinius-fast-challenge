@@ -5,6 +5,12 @@ use crate::par;
 
 const PACK: usize = 128;
 const PREFIX: usize = 8;
+pub static DIAG_SW_P_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn diag_sw_prefix() -> usize {
+    static M: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("LABINIUS_DIAG_SW").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) { 1 => 9, 2 => 10, _ => PREFIX })
+}
 const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
 const DENSE_HALF: usize = 2048;
@@ -89,7 +95,10 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
-        Self::with_prefix(words, r, PREFIX)
+        let t0 = std::time::Instant::now();
+        let res = Self::with_prefix(words, r, diag_sw_prefix());
+        DIAG_SW_P_NS.store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        res
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {
@@ -459,9 +468,10 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let t0 = std::time::Instant::now();
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
-        let reserve = len.max(PLANE_RESERVE / core::mem::size_of::<u64>());
+        let reserve = len;
         self.planes = core::array::from_fn(|_| {
             let mut v = Vec::<u64>::with_capacity(reserve);
             unsafe { v.set_len(n) };
@@ -482,6 +492,7 @@ impl<'a> Switch<'a> {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        DIAG_SW_M_NS.store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn final_eval(&self) -> F162 {

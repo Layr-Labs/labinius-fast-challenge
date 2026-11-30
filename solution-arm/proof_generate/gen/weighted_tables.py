@@ -8,12 +8,11 @@ ZETA = 7086  # ntt::primitive_root(9721)
 # every table sum in i16 and the regular nodes' level-4 no-overflow interval proof, one with a
 # small var(a) + var(b) on the unit nodes (sigma 6312 / 6794 / 6820 / 6448, from 6749 / 7087 /
 # 7299 / 6943 with the former 2875, 148, 781, 1216) and a regular band-0 sigma below 5200.
-QUARTER_SCALE = (4504, 1145, 631, 2394)
+QUARTER_SCALE = (756, 4463, 1803, 2609)
 # Level-4 twiddle exponent of node 6*q + 0 in each quarter. Pre-multiplying band b
 # (j in 9*b .. 9*b + 8) by zeta^(BAND_EXPS[q] * b) turns nodes 6*q + 0 (t4_eff = +1)
 # and 6*q + 4 (t4_eff = zeta^324 = -eps^2) into unit-twiddle level-4 butterflies.
 BAND_EXPS = (9, 63, 45, 99)
-BAND2_TWIST = 432
 
 
 def root(exponent):
@@ -39,7 +38,7 @@ def tables(node, band):
         + sign * (t * ((pattern >> 1) & 1) + root(486) * ((pattern >> 3) & 1))
         for pattern in range(16)
     ]
-    bscale = (QUARTER_SCALE[node] * root(BAND_EXPS[node] * band + (BAND2_TWIST if band == 2 else 0))) % P
+    bscale = (QUARTER_SCALE[node] * root(BAND_EXPS[node] * band)) % P
     def unwrap(vals, use_mean):
         sr = sorted(v % P for v in vals)
         n = len(sr)
@@ -54,7 +53,7 @@ def tables(node, band):
     values = []
     for i, factor in enumerate(coefficients):
         raw = [x * factor * bscale for x in inputs[:16 if i == 0 else 8]]
-        values.append(unwrap(raw, use_mean=True))
+        values.append(unwrap(raw, use_mean=(band == 0)))
     return [values[0][:8], values[0][8:], *values[1:]]
 
 
@@ -79,13 +78,12 @@ def forward_bias():
             ex = exponent // 3
             eff_ex = (ex - BAND_EXPS[n // 6]) % 1944 if level == 0 else ex
             tau = root(eff_ex)
-            tau_c = root(2 * eff_ex - BAND2_TWIST) if level == 0 else root(2 * eff_ex)
             new.extend(ex + k * 648 for k in range(3))
             for j in range(width):
                 s = n * 3 * width + j
                 a = bias[s]
                 b = bias[s + width] * tau % P
-                c = bias[s + 2 * width] * tau_c % P
+                c = bias[s + 2 * width] * tau * tau % P
                 epsilon = (b - c) * root(648) % P
                 bias[s], bias[s + width], bias[s + 2 * width] = (
                     (a + b + c) % P, (a - c + epsilon) % P, (a - b - epsilon) % P)
@@ -100,7 +98,6 @@ def emit():
         f"pub(in super::super) const QUARTER_SCALE: [i32; 4] = {list(QUARTER_SCALE)};",
         f"pub(in super::super) const QUARTER_INVERSE: [i64; 4] = {[pow(s, -1, P) for s in QUARTER_SCALE]};",
         f"pub(in super::super) const BAND_EXPS: [usize; 4] = {list(BAND_EXPS)};",
-        f"pub(in super::super) const BAND2_TWIST: usize = {BAND2_TWIST};",
         f"pub(in super::super) static FORWARD_BIAS: [i16; 648] = {forward_bias()};",
         "pub(in super::super) static LUT: [[[[i16; 8]; 11]; 3]; 4] = [",
     ]

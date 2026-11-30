@@ -126,10 +126,10 @@ impl Kernel {
             kc[n][4..].copy_from_slice(&cc[n][..4]);
             kc_band[n][..4].copy_from_slice(&k[..4]);
             let eff = (plan.exps[3][n] as usize / 3 + 1944 - weighted::BAND_EXPS[n / 6]) % 1944;
-            let (t1, t2) = (tw(eff), tw((2 * eff + 1944 - weighted::BAND2_TWIST) % 1944));
+            let (t1, t2) = (tw(eff), tw(2 * eff));
             kc_band[n][4..8].copy_from_slice(&[t1[0], t1[1], t2[0], t2[1]]);
             kc_diagonal[n] = kc_band[n];
-            if p == 9721 {
+            if p == 9721 && (n % 6 == 0 || n % 6 == 4) {
                 kc_diagonal[n][1] = -6487;
                 kc_diagonal[n][4..6].copy_from_slice(&tw(1512));
                 kc_diagonal[n][6..8].copy_from_slice(&tw(216));
@@ -879,7 +879,7 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline, pass_tail_guarded_diagonal_loop6_ov40_al_inline, pass_tail_guarded_diagonal_loop6_cyclic_ov40_wrap_al_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
@@ -1737,8 +1737,13 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
     let (ldc, lkc) = (inv.l654_diag_c.as_ptr(), inv.l654_kc.as_ptr());
     let ldf = &inv.l654_diag_fixed as *const [i16; 8];
     core::arch::asm!("msr fpsr, xzr", options(nostack));
-    inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
-    inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    if sms::diag_cm_mode() == 3 || sms::diag_cm_mode() == 4 {
+        inv_asm::inv_l654_diag_2x_ov60_wrap(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+        inv_asm::inv_l654_diag_2x_ov60_wrap(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    } else {
+        inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+        inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    }
     let status: u64;
     core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
     if status & (1 << 27) != 0 {

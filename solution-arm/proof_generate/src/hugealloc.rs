@@ -28,6 +28,9 @@ mod imp {
     static LOCK: AtomicBool = AtomicBool::new(false);
     static mut COUNT: usize = 0;
     static mut FREE: [(*mut u8, usize); CAP] = [(core::ptr::null_mut(), 0); CAP];
+    const ALL_CAP: usize = 64;
+    static mut ALL_COUNT: usize = 0;
+    static mut ALL: [(usize, usize); ALL_CAP] = [(0, 0); ALL_CAP];
 
     #[inline(always)]
     fn lock() {
@@ -138,9 +141,37 @@ mod imp {
             munmap((aligned + len) as *mut u8, tail);
         }
         madvise(aligned as *mut u8, len, MADV_HUGEPAGE);
+        lock();
+        if ALL_COUNT < ALL_CAP {
+            ALL[ALL_COUNT] = (aligned, len);
+            ALL_COUNT += 1;
+        }
+        unlock();
         aligned as *mut u8
     }
 
+    pub fn all_regions() -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(ALL_CAP);
+        unsafe {
+            lock();
+            for i in 0..ALL_COUNT {
+                out.push(ALL[i]);
+            }
+            unlock();
+        }
+        out
+    }
+    pub fn free_regions() -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(CAP);
+        unsafe {
+            lock();
+            for i in 0..COUNT {
+                out.push((FREE[i].0 as usize, FREE[i].1));
+            }
+            unlock();
+        }
+        out
+    }
     pub unsafe fn unmap(ptr: *mut u8, size: usize) {
         put_cached(ptr, span(size));
     }
@@ -207,3 +238,12 @@ unsafe impl GlobalAlloc for Allocator {
         System.realloc(ptr, layout, new_size)
     }
 }
+
+#[cfg(target_os = "linux")]
+pub fn free_regions() -> Vec<(usize, usize)> { imp::free_regions() }
+#[cfg(target_os = "linux")]
+pub fn all_regions() -> Vec<(usize, usize)> { imp::all_regions() }
+#[cfg(not(target_os = "linux"))]
+pub fn all_regions() -> Vec<(usize, usize)> { Vec::new() }
+#[cfg(not(target_os = "linux"))]
+pub fn free_regions() -> Vec<(usize, usize)> { Vec::new() }

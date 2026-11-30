@@ -1414,6 +1414,12 @@ const PF_L1: usize = 1;
 /// without, and the words already arrive in L2 [`PF_T`] transforms ahead; the L1D's own prefetcher
 /// covers the last level. Eight fewer `prfm` per transform in the commit's hottest loops.
 const PF_L1_ON: bool = false;
+/// Whether the forward batches issue the [`PF_T`]-ahead L2 requests for their input words. Off:
+/// with the L1 requests already off ([`PF_L1_ON`]), each transform reads four consecutive 64-byte
+/// lines per column, two columns, in a steady ascending walk of at most sixteen streams, which the
+/// core's own stride prefetcher follows; the eight `prfm` per transform only take issue slots and
+/// load-pipe/MSHR entries from the `ld1`/`tbl` stream in the commit's hottest loop.
+const PF_L2_ON: bool = false;
 
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
@@ -1870,7 +1876,8 @@ unsafe fn forward_batch_diagonal_full(
             prefetch_words_l1_s64(wt, e, i + PF_L1);
         }
         let ahead = i + PF_T;
-        if ahead < count {
+        if !PF_L2_ON {
+        } else if ahead < count {
             prefetch_words_s64(wt, e, ahead);
         } else {
             prefetch_words_s64(next_wt, next_e, ahead - count);
@@ -1931,7 +1938,8 @@ unsafe fn forward_batch_diagonal(
             prefetch_words_l1(wt, e, i + PF_L1);
         }
         let ahead = i + PF_T;
-        if ahead < count {
+        if !PF_L2_ON {
+        } else if ahead < count {
             prefetch_words(wt, e, ahead);
         } else {
             prefetch_words(&words[next_t], next_e, ahead - count);
@@ -2002,7 +2010,8 @@ unsafe fn sums_k<const V: u8>(
                         prefetch_words_l1(wt, e, i + PF_L1);
                     }
                     let ahead = i + PF_T;
-                    if ahead < count {
+                    if !PF_L2_ON {
+                    } else if ahead < count {
                         prefetch_words(wt, e, ahead);
                     } else {
                         prefetch_words(&words[next_t], next_e, ahead - count);

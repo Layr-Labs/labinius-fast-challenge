@@ -1357,6 +1357,37 @@ pub mod neon {
         a
     }
 
+    /// [`t16`] of the 16 registers stored contiguously at `src`: output register `k` byte `g`
+    /// is byte `k` of the register at `src + g`.
+    ///
+    /// Four `ld4` loads do the first half of the transpose in the load path: register `j` of
+    /// the load at `src + 4 h` holds, at byte `4 b + a`, byte `4 a + j` of register `4 h + b`.
+    /// Concatenating the four loads' registers `j` as `X`, output register `4 a + j` is the
+    /// stride-4 bytes `X[4 g + a]`, which two `uzp` levels extract. That is 4 loads and 32
+    /// permutes in place of 16 loads and the 64 `trn` of [`t16`].
+    #[inline(always)]
+    unsafe fn t16_mem(src: *const V) -> [V; 16] {
+        let s = src as *const u8;
+        let l = [vld4q_u8(s), vld4q_u8(s.add(64)), vld4q_u8(s.add(128)), vld4q_u8(s.add(192))];
+        let mut m = [vdupq_n_u8(0); 16];
+        macro_rules! group {
+            ($j:tt) => {{
+                let (x0, x1, x2, x3) = (l[0].$j, l[1].$j, l[2].$j, l[3].$j);
+                let (e01, o01) = (vuzp1q_u8(x0, x1), vuzp2q_u8(x0, x1));
+                let (e23, o23) = (vuzp1q_u8(x2, x3), vuzp2q_u8(x2, x3));
+                m[$j] = vuzp1q_u8(e01, e23);
+                m[8 + $j] = vuzp2q_u8(e01, e23);
+                m[4 + $j] = vuzp1q_u8(o01, o23);
+                m[12 + $j] = vuzp2q_u8(o01, o23);
+            }};
+        }
+        group!(0);
+        group!(1);
+        group!(2);
+        group!(3);
+        m
+    }
+
     /// Prefetch one 2 KiB column slice into L2 (streaming) before bit-slicing it.
     #[inline(always)]
     unsafe fn pf_slice_l2strm(p: *const u8) {
@@ -1418,8 +1449,7 @@ pub mod neon {
             }
         }
         for i in 0..8 {
-            let r: [V; 16] = core::array::from_fn(|g| *tmp.add(16 * i + g));
-            let p = t16(r);
+            let p = t16_mem(tmp.add(16 * i));
             for (k, &x) in p.iter().enumerate() {
                 *dst.add(8 * k + i) = x;
             }
@@ -1460,8 +1490,7 @@ pub mod neon {
             }
         }
         for i in 0..8 {
-            let r: [V; 16] = core::array::from_fn(|g| *tmp.add(16 * i + g));
-            let p = t16(r);
+            let p = t16_mem(tmp.add(16 * i));
             for (k, &x) in p.iter().enumerate() {
                 *dst.add(8 * k + i) = x;
             }
@@ -2409,6 +2438,32 @@ pub mod neon {
     mod tests {
         use super::super::{reference_element, tests_support::*, Challenge, WORD_BITS};
         use super::*;
+
+        #[test]
+        fn ld4_t16_matches_the_trn_network() {
+            let mut x = 0x0BAD_F00D_1357_9BDFu64;
+            for _ in 0..256 {
+                let bytes: Vec<u8> = (0..256)
+                    .map(|_| {
+                        x ^= x << 13;
+                        x ^= x >> 7;
+                        x ^= x << 17;
+                        x as u8
+                    })
+                    .collect();
+                unsafe {
+                    let regs: [V; 16] = core::array::from_fn(|g| vld1q_u8(bytes.as_ptr().add(16 * g)));
+                    let fast: [[u8; 16]; 16] = core::mem::transmute(t16_mem(regs.as_ptr()));
+                    let slow: [[u8; 16]; 16] = core::mem::transmute(t16(regs));
+                    assert_eq!(fast, slow);
+                    for k in 0..16 {
+                        for g in 0..16 {
+                            assert_eq!(fast[k][g], bytes[16 * g + k]);
+                        }
+                    }
+                }
+            }
+        }
 
         #[test]
         fn slice_holds_the_words_bits() {

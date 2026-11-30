@@ -5370,7 +5370,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v21.8h, v12.8h, v15.h[4]",
         "mls v17.8h, v1.8h, v15.h[0]",
         "sqrdmulh v1.8h, v12.8h, v15.h[5]",
-        ".p2align 5",
+        ".p2align 6",
         "2:",
         "ldr q20, [{x}, #80]",
         "mls v19.8h, v23.8h, v15.h[0]",

@@ -2033,6 +2033,7 @@ pub(super) unsafe fn inv_l654_diag_nofpsr(
     core::arch::asm!(
         "ldr q14, [{fixed}]",
         "mov {n}, #24",
+        ".p2align 6",
         "2:",
         "ldr q15, [{kc}], #16",
         "ldp q16, q17, [{x}, #112]",

@@ -1383,7 +1383,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 12;
+const PF_T: usize = 13;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -1835,10 +1835,10 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
     for l in 0..2 {
         let p = ptrs[q + l].wrapping_add(off);
         core::arch::asm!(
-            "prfm pldl2keep, [{p}]",
-            "prfm pldl2keep, [{p}, #64]",
-            "prfm pldl2keep, [{p}, #128]",
-            "prfm pldl2keep, [{p}, #192]",
+            "prfm pldl2strm, [{p}]",
+            "prfm pldl2strm, [{p}, #64]",
+            "prfm pldl2strm, [{p}, #128]",
+            "prfm pldl2strm, [{p}, #192]",
             p = in(reg) p,
             options(nostack, preserves_flags, readonly)
         );

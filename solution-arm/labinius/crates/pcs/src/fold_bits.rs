@@ -1471,37 +1471,25 @@ pub mod neon {
     }
 
     #[inline(always)]
-    unsafe fn xor3_u64(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
-        #[cfg(target_feature = "sha3")]
-        { veor3q_u64(a, b, c) }
-        #[cfg(not(target_feature = "sha3"))]
-        { veorq_u64(veorq_u64(a, b), c) }
-    }
-
-    #[inline(always)]
-    unsafe fn xor3_u8(a: V, b: V, c: V) -> V {
-        #[cfg(target_feature = "sha3")]
-        { veor3q_u8(a, b, c) }
-        #[cfg(not(target_feature = "sha3"))]
-        { veorq_u8(veorq_u8(a, b), c) }
-    }
-
-    #[inline(always)]
-    unsafe fn bits8x8_m(x: uint64x2_t, m0: uint64x2_t, m1: uint64x2_t, m2: uint64x2_t) -> uint64x2_t {
-        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), m0);
-        let x = xor3_u64(x, t, vshlq_n_u64::<7>(t));
-        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), m1);
-        let x = xor3_u64(x, t, vshlq_n_u64::<14>(t));
-        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), m2);
-        xor3_u64(x, t, vshlq_n_u64::<28>(t))
+    fn eor_plain(mut a: uint64x2_t, b: uint64x2_t) -> uint64x2_t {
+        unsafe {
+            core::arch::asm!(
+                "eor {a:v}.16b, {a:v}.16b, {b:v}.16b",
+                a = inout(vreg) a, b = in(vreg) b,
+                options(pure, nomem, nostack, preserves_flags)
+            );
+        }
+        a
     }
 
     #[inline(always)]
     unsafe fn bits8x8(x: uint64x2_t) -> uint64x2_t {
-        let m0 = vdupq_n_u64(0x00AA_00AA_00AA_00AA);
-        let m1 = vdupq_n_u64(0x0000_CCCC_0000_CCCC);
-        let m2 = vdupq_n_u64(0x0000_0000_F0F0_F0F0);
-        bits8x8_m(x, m0, m1, m2)
+        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
+        let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<7>(t));
+        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
+        let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<14>(t));
+        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), vdupq_n_u64(0x0000_0000_F0F0_F0F0));
+        eor_plain(veorq_u64(x, t), vshlq_n_u64::<28>(t))
     }
 
     #[inline(always)]
@@ -1833,393 +1821,166 @@ pub mod neon {
         Some(checkpoints)
     }
 
-    #[repr(C, align(16))]
+    #[inline(always)]
+    unsafe fn less(planes: *const V, count: usize, limit: u16) -> V {
+        let mut borrow = vdupq_n_u8(0);
+        for i in 0..count {
+            let bit = *planes.add(i);
+            borrow = if (limit >> i) & 1 != 0 {
+                vornq_u8(borrow, bit)
+            } else {
+                vbicq_u8(borrow, bit)
+            };
+        }
+        borrow
+    }
+
     struct Buckets {
-        pairs: [[u64; 2]; PAIRS],
+        cuts: [u8; 33],
+        slots: [u8; SLOTS],
     }
 
     impl Buckets {
         fn new(lower: &[u16; SLOTS]) -> Self {
-            let mut pairs = [[0u64; 2]; PAIRS];
-            for p in 0..PAIRS {
-                // Shift left by 1 so bit 0 is tested with `cmtst` (avoiding `and+neg+dup`).
-                let lo = u64::from(lower[2 * p] & 31) << 1;
-                let hi = if 2 * p + 1 < SLOTS { u64::from(lower[2 * p + 1] & 31) << 1 } else { 0 };
-                pairs[p] = [lo, hi];
+            let mut cuts = [0u8; 33];
+            for &value in lower { cuts[((value & 31) + 1) as usize] += 1; }
+            for k in 1..33 { cuts[k] += cuts[k - 1]; }
+            let mut next = cuts;
+            let mut slots = [0u8; SLOTS];
+            for (s, &value) in lower.iter().enumerate() {
+                let at = &mut next[(value & 31) as usize];
+                slots[*at as usize] = s as u8;
+                *at += 1;
             }
-            Self { pairs }
+            Self { cuts, slots }
         }
     }
 
     #[inline(always)]
-    unsafe fn check_pair(
-        ptr: *const V,
-        lim: uint64x2_t,
-        b0: uint64x2_t,
-        b1: uint64x2_t,
-        b2: uint64x2_t,
-        b3: uint64x2_t,
-        b4: uint64x2_t,
-    ) -> V {
-        let h0 = *ptr;
-        let h1 = *ptr.add(1);
-        let h2 = *ptr.add(2);
-        let h3 = *ptr.add(3);
-        let h4 = *ptr.add(4);
-        let l0 = vreinterpretq_u8_u64(vtstq_u64(lim, b0));
-        let mut borrow = opaque(vbicq_u8(l0, h0));
-        let l1 = vreinterpretq_u8_u64(vtstq_u64(lim, b1));
-        borrow = vbslq_u8(veorq_u8(h1, l1), l1, borrow);
-        let l2 = vreinterpretq_u8_u64(vtstq_u64(lim, b2));
-        borrow = vbslq_u8(veorq_u8(h2, l2), l2, borrow);
-        let l3 = vreinterpretq_u8_u64(vtstq_u64(lim, b3));
-        borrow = vbslq_u8(veorq_u8(h3, l3), l3, borrow);
-        let l4 = vreinterpretq_u8_u64(vtstq_u64(lim, b4));
-        let fail: V;
-        #[cfg(target_feature = "sha3")]
-        {
-            fail = veor3q_u8(h4, l4, borrow);
+    unsafe fn bucket<const L: u16>(hi: *const V, cp: &Buckets, mut bad: V) -> V {
+        let mask_lo = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(u64::MAX), vdup_n_u64(0)));
+        let mask_hi = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(0), vdup_n_u64(u64::MAX)));
+        let (a, b) = (cp.cuts[L as usize], cp.cuts[L as usize + 1]);
+        for &slot in &cp.slots[a as usize..b as usize] {
+            let pair = (slot as usize) >> 1;
+            let ptr = hi.add(pair * 5);
+            let borrow = less(ptr, 4, L & 15);
+            let bit = veorq_u8(*ptr.add(4), borrow);
+            let failure = if L < 16 { bit } else { vmvnq_u8(bit) };
+            let mask = if (slot & 1) == 0 { mask_lo } else { mask_hi };
+            bad = vorrq_u8(bad, vandq_u8(failure, mask));
         }
-        #[cfg(not(target_feature = "sha3"))]
-        {
-            fail = veorq_u8(veorq_u8(h4, l4), borrow);
-        }
-        fail
+        bad
     }
 
     #[inline(never)]
     unsafe fn check<const H: usize, const WIDTH: i32>(hi: *const V, cp: &Checkpoint) -> V {
         debug_assert_eq!((H, WIDTH), (5, 16));
-        const FULL_PAIRS: usize = SLOTS / 2;
-        const UNROLL2: usize = FULL_PAIRS / 2;
-        let b0 = vdupq_n_u64(2);
-        let b1 = vdupq_n_u64(4);
-        let b2 = vdupq_n_u64(8);
-        let b3 = vdupq_n_u64(16);
-        let b4 = vdupq_n_u64(32);
-        let mut lp = cp.buckets.pairs.as_ptr() as *const u64;
-        let mut hp = hi;
-        let mut bad0 = vdupq_n_u8(0);
-        let mut bad1 = vdupq_n_u8(0);
-        for _ in 0..UNROLL2 {
-            let lim0 = vld1q_u64(lp);
-            let lim1 = vld1q_u64(lp.add(2));
-            bad0 = vorrq_u8(bad0, check_pair(hp, lim0, b0, b1, b2, b3, b4));
-            bad1 = vorrq_u8(bad1, check_pair(hp.add(5), lim1, b0, b1, b2, b3, b4));
-            lp = lp.add(4);
-            hp = hp.add(10);
-        }
-        let mut bad = vorrq_u8(bad0, bad1);
-        if FULL_PAIRS % 2 != 0 {
-            let lim = vld1q_u64(lp);
-            bad = vorrq_u8(bad, check_pair(hp, lim, b0, b1, b2, b3, b4));
-            lp = lp.add(2);
-            hp = hp.add(5);
-        }
-        if SLOTS % 2 != 0 {
-            let lim = vld1q_u64(lp);
-            let fail = check_pair(hp, lim, b0, b1, b2, b3, b4);
-            let mask_lo = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(u64::MAX), vdup_n_u64(0)));
-            bad = vorrq_u8(bad, vandq_u8(fail, mask_lo));
-        }
+        let mut bad = vdupq_n_u8(0);
+        macro_rules! buckets { ($($lo:literal),*) => {
+            $(bad = bucket::<$lo>(hi, &cp.buckets, bad);)*
+        }; }
+        buckets!(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
+                 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31);
         bad
     }
 
     #[inline(always)]
-    unsafe fn fold_diff_planes<const HIGH: usize>(
+    unsafe fn fold_counter_pair2<const HIGH: usize>(
         lo: *const V, hi: *const V, p: usize,
-    ) -> [V; 16] {
+    ) -> ([V; 16], [V; 16]) {
         let la = lo.add(LO * p);
-        let lc = lo.add(LO * (p + 81));
-        let ha = hi.add(HIGH * p);
-        let hc = hi.add(HIGH * (p + 81));
-        let z = vdupq_n_u8(0);
-        let mut diff = [z; 16];
-        let a = *la;
-        let c = *lc;
-        let mut borrow = vbicq_u8(c, a);
-        diff[0] = veorq_u8(a, c);
-        macro_rules! step {
-            ($i:literal) => {{
-                let (a, c) = if $i < LO {
-                    (*la.add($i), *lc.add($i))
-                } else {
-                    let k = ($i as usize).wrapping_sub(LO);
-                    (*ha.add(k), *hc.add(k))
-                };
-                let d: V;
-                core::arch::asm!(
-                    "eor {a:v}.16b, {a:v}.16b, {c:v}.16b",
-                    "eor {d:v}.16b, {a:v}.16b, {borrow:v}.16b",
-                    "bit {borrow:v}.16b, {c:v}.16b, {a:v}.16b",
-                    a = inout(vreg) a => _, c = in(vreg) c,
-                    d = out(vreg) d, borrow = inout(vreg) borrow,
-                    options(pure, nomem, nostack, preserves_flags)
-                );
-                diff[$i] = d;
-            }};
-        }
-        step!(1); step!(2); step!(3); step!(4); step!(5);
-        step!(6); step!(7); step!(8); step!(9);
-        if HIGH == HI {
-            step!(10); step!(11); step!(12); step!(13); step!(14);
-            diff[15] = borrow;
-        } else {
-            diff[10] = xor3_u8(*ha.add(4), *hc.add(4), borrow);
-        }
-        diff
-    }
-
-    #[inline(always)]
-    unsafe fn fold_sum_planes<const HIGH: usize>(
-        lo: *const V, hi: *const V, p: usize,
-    ) -> [V; 16] {
         let lb0 = lo.add(LO * (p + 40));
         let lb1 = lo.add(LO * (p + 41));
         let lc = lo.add(LO * (p + 81));
+        let ha = hi.add(HIGH * p);
         let hb0 = hi.add(HIGH * (p + 40));
         let hb1 = hi.add(HIGH * (p + 41));
         let hc = hi.add(HIGH * (p + 81));
         let z = vdupq_n_u8(0);
+        let mut diff = [z; 16];
         let mut sum = [z; 16];
+        let a = *la;
         let b = vextq_u8::<8>(*lb0, *lb1);
         let c = *lc;
+        let mut borrow = vbicq_u8(c, a);
         let mut carry = vandq_u8(c, b);
+        diff[0] = veorq_u8(a, c);
         sum[0] = veorq_u8(b, c);
-        macro_rules! step {
+
+        macro_rules! next {
             ($i:literal) => {{
-                let (b, c) = if $i < LO {
-                    (vextq_u8::<8>(*lb0.add($i), *lb1.add($i)), *lc.add($i))
+                let (a, b, c) = if $i < LO {
+                    (*la.add($i), vextq_u8::<8>(*lb0.add($i), *lb1.add($i)), *lc.add($i))
                 } else {
                     let k = ($i as usize).wrapping_sub(LO);
-                    (vextq_u8::<8>(*hb0.add(k), *hb1.add(k)), *hc.add(k))
+                    (*ha.add(k), vextq_u8::<8>(*hb0.add(k), *hb1.add(k)), *hc.add(k))
                 };
-                let (v, next_carry);
+                let (d, v, next_carry);
                 core::arch::asm!(
-                    "eor {t:v}.16b, {b:v}.16b, {c:v}.16b",
-                    "bit {b:v}.16b, {carry:v}.16b, {t:v}.16b",
-                    "eor {carry:v}.16b, {carry:v}.16b, {t:v}.16b",
-                    t = out(vreg) _, b = inout(vreg) b => next_carry, c = in(vreg) c,
-                    carry = inout(vreg) carry => v,
+                    "eor {a:v}.16b, {a:v}.16b, {c:v}.16b",
+                    "eor {d:v}.16b, {a:v}.16b, {borrow:v}.16b",
+                    "bit {borrow:v}.16b, {c:v}.16b, {a:v}.16b",
+                    "eor {a:v}.16b, {b:v}.16b, {c:v}.16b",
+                    "bit {b:v}.16b, {carry:v}.16b, {a:v}.16b",
+                    "eor {carry:v}.16b, {carry:v}.16b, {a:v}.16b",
+                    a = inout(vreg) a => _, b = inout(vreg) b => next_carry, c = in(vreg) c,
+                    d = out(vreg) d, borrow = inout(vreg) borrow, carry = inout(vreg) carry => v,
                     options(pure, nomem, nostack, preserves_flags)
                 );
+                diff[$i] = d;
                 sum[$i] = v;
                 carry = next_carry;
             }};
         }
-        step!(1); step!(2); step!(3); step!(4); step!(5);
-        step!(6); step!(7); step!(8); step!(9);
+        next!(1); next!(2); next!(3); next!(4); next!(5);
+        next!(6); next!(7); next!(8); next!(9);
         if HIGH == HI {
-            step!(10); step!(11); step!(12); step!(13); step!(14);
+            next!(10); next!(11); next!(12); next!(13); next!(14);
+            diff[15] = borrow;
             sum[15] = carry;
         } else {
             let hb4 = vextq_u8::<8>(*hb0.add(4), *hb1.add(4));
-            sum[10] = xor3_u8(hb4, *hc.add(4), carry);
+            diff[10] = veorq_u8(veorq_u8(*ha.add(4), *hc.add(4)), borrow);
+            sum[10] = veorq_u8(veorq_u8(hb4, *hc.add(4)), carry);
         }
-        sum
+        (diff, sum)
     }
 
-    /// Zero-spill fused 4-group `t16` + 4-wide `bits8x8` + bounded adjustment + merged stores:
-    /// - `I32 == false`: `RingElement` `i16` (`16 B str q` when `PAIR`, `8 B str d` when `!PAIR`).
-    /// - `I32 == true`:  packed `i32` output (`32 B stp q, q` when `PAIR`, `16 B str q` when `!PAIR`).
     #[inline(always)]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn unslice_write_pair<const HIGH: usize, const PAIR: bool, const I32: bool>(
+    unsafe fn write_bounded2<const HIGH: usize>(
         p: [V; 16],
         lower0: i32, adj0: i32,
         lower1: i32, adj1: i32,
-        dst_base: *mut u8,
-        m0: uint64x2_t, m1: uint64x2_t, m2: uint64x2_t,
+        s0: usize, has_second: bool,
+        out: *mut RingElement,
     ) {
-        const STEP_RE: usize = core::mem::size_of::<RingElement>();
-        const STEP_I32: usize = N * core::mem::size_of::<i32>();
-        const _: () = assert!(core::mem::offset_of!(RingElement, v) == 0);
-        let step = if I32 { STEP_I32 } else { STEP_RE };
-        let z = vdupq_n_u8(0);
+        let values = unslice(p);
         let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
         let base0 = vdupq_n_u16(lower0 as u16);
         let a0 = vdupq_n_u16((lower0 + adj0) as u16);
-        let base1 = vdupq_n_u16(lower1 as u16);
-        let a1 = vdupq_n_u16((lower1 + adj1) as u16);
-
-        // Stage 1: 8-bit transpose (skip zero planes 11..16 when HIGH != HI).
-        let b0 = vtrn1q_u8(p[0], p[1]);   let b1 = vtrn2q_u8(p[0], p[1]);
-        let b2 = vtrn1q_u8(p[2], p[3]);   let b3 = vtrn2q_u8(p[2], p[3]);
-        let b4 = vtrn1q_u8(p[4], p[5]);   let b5 = vtrn2q_u8(p[4], p[5]);
-        let b6 = vtrn1q_u8(p[6], p[7]);   let b7 = vtrn2q_u8(p[6], p[7]);
-        let b8 = vtrn1q_u8(p[8], p[9]);   let b9 = vtrn2q_u8(p[8], p[9]);
-        let (b10, b11, b12, b13, b14, b15) = if HIGH == HI {
-            (
-                vtrn1q_u8(p[10], p[11]), vtrn2q_u8(p[10], p[11]),
-                vtrn1q_u8(p[12], p[13]), vtrn2q_u8(p[12], p[13]),
-                vtrn1q_u8(p[14], p[15]), vtrn2q_u8(p[14], p[15]),
-            )
-        } else {
-            (vtrn1q_u8(p[10], z), vtrn2q_u8(p[10], z), z, z, z, z)
-        };
-
-        // Stage 2: 16-bit transpose.
-        macro_rules! trn16 {
-            ($x:expr, $y:expr) => {{
-                let (x, y) = (vreinterpretq_u16_u8($x), vreinterpretq_u16_u8($y));
-                (vreinterpretq_u32_u16(vtrn1q_u16(x, y)), vreinterpretq_u32_u16(vtrn2q_u16(x, y)))
-            }};
+        for r in 0..8 {
+            let raw = values[r];
+            let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base0), mask) };
+            let value = vreinterpretq_s16_u16(vaddq_u16(offset, a0));
+            let pa = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s0);
+            let pb = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s0);
+            vst1_s16(pa, vget_low_s16(value));
+            vst1_s16(pb, vget_high_s16(value));
         }
-        let (q0, q2) = trn16!(b0, b2);
-        let (q1, q3) = trn16!(b1, b3);
-        let (q4, q6) = trn16!(b4, b6);
-        let (q5, q7) = trn16!(b5, b7);
-        let (q8, q10) = trn16!(b8, b10);
-        let (q9, q11) = trn16!(b9, b11);
-        let (q12, q14, q13, q15) = if HIGH == HI {
-            let (u0, u2) = trn16!(b12, b14);
-            let (u1, u3) = trn16!(b13, b15);
-            (u0, u2, u1, u3)
-        } else {
-            let z32 = vreinterpretq_u32_u8(z);
-            (z32, z32, z32, z32)
-        };
-
-        // Stage 3 + Stage 4 + bits8x8 + zip + adjust + store, decomposed into 4 independent groups.
-        let z32 = vreinterpretq_u32_u8(z);
-        macro_rules! finish_one {
-            ($r:expr, $base:expr, $a:expr) => {{
-                let x = vreinterpretq_u8_u64(bits8x8_m($r, m0, m1, m2));
-                let raw = vreinterpretq_u16_u8(vzip1q_u8(x, vextq_u8::<8>(x, x)));
-                let off = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, $base), mask) };
-                vreinterpretq_u64_u16(vaddq_u16(off, $a))
-            }};
-        }
-        macro_rules! emit_group {
-            ($g:literal, $a_lo:expr, $a_mid:expr, $a_hi:expr, $a_top:expr) => {{
-                let lo0 = vreinterpretq_u64_u32(vtrn1q_u32($a_lo, $a_mid));
-                let hi0 = vreinterpretq_u64_u32(vtrn2q_u32($a_lo, $a_mid));
-                let (lo1, hi1) = if HIGH == HI {
-                    (
-                        vreinterpretq_u64_u32(vtrn1q_u32($a_hi, $a_top)),
-                        vreinterpretq_u64_u32(vtrn2q_u32($a_hi, $a_top)),
-                    )
-                } else {
-                    (
-                        vreinterpretq_u64_u32(vtrn1q_u32($a_hi, z32)),
-                        vreinterpretq_u64_u32(vtrn2q_u32($a_hi, z32)),
-                    )
-                };
-                let r_lo_0 = vtrn1q_u64(lo0, lo1);
-                let r_hi_0 = vtrn1q_u64(hi0, hi1);
-                let v_lo_0 = finish_one!(r_lo_0, base0, a0);
-                let v_hi_0 = finish_one!(r_hi_0, base0, a0);
-                let ptr0 = dst_base.add((2 * $g) * step);
-                let ptr1 = ptr0.add(step);
-                let ptr8 = dst_base.add((2 * $g + 8) * step);
-                let ptr9 = ptr8.add(step);
-                if PAIR {
-                    let r_lo_1 = vtrn2q_u64(lo0, lo1);
-                    let r_hi_1 = vtrn2q_u64(hi0, hi1);
-                    let v_lo_1 = finish_one!(r_lo_1, base1, a1);
-                    let v_hi_1 = finish_one!(r_hi_1, base1, a1);
-                    if I32 {
-                        let s_lo_0 = vreinterpretq_s16_u64(v_lo_0);
-                        let s_lo_1 = vreinterpretq_s16_u64(v_lo_1);
-                        let s_hi_0 = vreinterpretq_s16_u64(v_hi_0);
-                        let s_hi_1 = vreinterpretq_s16_u64(v_hi_1);
-                        core::ptr::write_unaligned(ptr0 as *mut [int32x4_t; 2], [vmovl_s16(vget_low_s16(s_lo_0)), vmovl_s16(vget_low_s16(s_lo_1))]);
-                        core::ptr::write_unaligned(ptr1 as *mut [int32x4_t; 2], [vmovl_high_s16(s_lo_0), vmovl_high_s16(s_lo_1)]);
-                        core::ptr::write_unaligned(ptr8 as *mut [int32x4_t; 2], [vmovl_s16(vget_low_s16(s_hi_0)), vmovl_s16(vget_low_s16(s_hi_1))]);
-                        core::ptr::write_unaligned(ptr9 as *mut [int32x4_t; 2], [vmovl_high_s16(s_hi_0), vmovl_high_s16(s_hi_1)]);
-                    } else {
-                        vst1q_u64(ptr0 as *mut u64, vtrn1q_u64(v_lo_0, v_lo_1));
-                        vst1q_u64(ptr1 as *mut u64, vtrn2q_u64(v_lo_0, v_lo_1));
-                        vst1q_u64(ptr8 as *mut u64, vtrn1q_u64(v_hi_0, v_hi_1));
-                        vst1q_u64(ptr9 as *mut u64, vtrn2q_u64(v_hi_0, v_hi_1));
-                    }
-                } else if I32 {
-                    let s_lo_0 = vreinterpretq_s16_u64(v_lo_0);
-                    let s_hi_0 = vreinterpretq_s16_u64(v_hi_0);
-                    vst1q_s32(ptr0 as *mut i32, vmovl_s16(vget_low_s16(s_lo_0)));
-                    vst1q_s32(ptr1 as *mut i32, vmovl_high_s16(s_lo_0));
-                    vst1q_s32(ptr8 as *mut i32, vmovl_s16(vget_low_s16(s_hi_0)));
-                    vst1q_s32(ptr9 as *mut i32, vmovl_high_s16(s_hi_0));
-                } else {
-                    vst1_u64(ptr0 as *mut u64, vget_low_u64(v_lo_0));
-                    vst1_u64(ptr1 as *mut u64, vget_high_u64(v_lo_0));
-                    vst1_u64(ptr8 as *mut u64, vget_low_u64(v_hi_0));
-                    vst1_u64(ptr9 as *mut u64, vget_high_u64(v_hi_0));
-                }
-            }};
-        }
-        emit_group!(0, q0, q4, q8, q12);
-        emit_group!(1, q1, q5, q9, q13);
-        emit_group!(2, q2, q6, q10, q14);
-        emit_group!(3, q3, q7, q11, q15);
-    }
-
-    #[inline(always)]
-    unsafe fn fold_finish_two_impl<const HIGH: usize, const I32: bool>(
-        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
-        lower: &[u16; SLOTS], out_bytes: *mut u8,
-    ) {
-        let slot_bytes = if I32 { 16usize } else { 8usize };
-        let m0 = vreinterpretq_u64_u8(opaque(vreinterpretq_u8_u64(vdupq_n_u64(0x00AA_00AA_00AA_00AA))));
-        let m1 = vreinterpretq_u64_u8(opaque(vreinterpretq_u8_u64(vdupq_n_u64(0x0000_CCCC_0000_CCCC))));
-        let m2 = vreinterpretq_u64_u8(opaque(vreinterpretq_u8_u64(vdupq_n_u64(0x0000_0000_F0F0_F0F0))));
-        // Pass 1: slots 0..80 (pairs p = 0..40) — diff = a - c.
-        for p in 0..40 {
-            let s0 = 2 * p;
+        if has_second {
             let s1 = s0 + 1;
-            let diff = fold_diff_planes::<HIGH>(lo, hi, p);
-            let (dlo0, dlo1) = if HIGH == HI {
-                (0, 0)
-            } else {
-                let a0 = i32::from(*lower.get_unchecked(s0)) << LO;
-                let c0 = i32::from(*lower.get_unchecked(s0 + 162)) << LO;
-                let a1 = i32::from(*lower.get_unchecked(s1)) << LO;
-                let c1 = i32::from(*lower.get_unchecked(s1 + 162)) << LO;
-                (a0 - c0 - 1024, a1 - c1 - 1024)
-            };
-            let adj0 = *bias.get_unchecked(s0 + 162) - *bias.get_unchecked(s0);
-            let adj1 = *bias.get_unchecked(s1 + 162) - *bias.get_unchecked(s1);
-            unslice_write_pair::<HIGH, true, I32>(diff, dlo0, adj0, dlo1, adj1, out_bytes.add(slot_bytes * s0), m0, m1, m2);
-        }
-        // Pass 2: slots 81..161 (pairs p = 0..40) — sum = b + c.
-        for p in 0..40 {
-            let s0 = 2 * p;
-            let s1 = s0 + 1;
-            let sum = fold_sum_planes::<HIGH>(lo, hi, p);
-            let (slo0, slo1) = if HIGH == HI {
-                (0, 0)
-            } else {
-                let b0 = i32::from(*lower.get_unchecked(s0 + 81)) << LO;
-                let c0 = i32::from(*lower.get_unchecked(s0 + 162)) << LO;
-                let b1 = i32::from(*lower.get_unchecked(s1 + 81)) << LO;
-                let c1 = i32::from(*lower.get_unchecked(s1 + 162)) << LO;
-                (b0 + c0, b1 + c1)
-            };
-            let adj0 = -*bias.get_unchecked(s0 + 162) - *bias.get_unchecked(s0 + 81);
-            let adj1 = -*bias.get_unchecked(s1 + 162) - *bias.get_unchecked(s1 + 81);
-            unslice_write_pair::<HIGH, true, I32>(sum, slo0, adj0, slo1, adj1, out_bytes.add(slot_bytes * (s0 + 81)), m0, m1, m2);
-        }
-        // Final odd slot p = 40 (s0 = 80 for diff, s0 + 81 = 161 for sum).
-        {
-            const P: usize = 40;
-            const S0: usize = 80;
-            let diff = fold_diff_planes::<HIGH>(lo, hi, P);
-            let dlo0 = if HIGH == HI {
-                0
-            } else {
-                ((i32::from(*lower.get_unchecked(S0)) - i32::from(*lower.get_unchecked(S0 + 162))) << LO) - 1024
-            };
-            let adj0 = *bias.get_unchecked(S0 + 162) - *bias.get_unchecked(S0);
-            unslice_write_pair::<HIGH, false, I32>(diff, dlo0, adj0, 0, 0, out_bytes.add(slot_bytes * S0), m0, m1, m2);
-
-            let sum = fold_sum_planes::<HIGH>(lo, hi, P);
-            let slo0 = if HIGH == HI {
-                0
-            } else {
-                (i32::from(*lower.get_unchecked(S0 + 81)) + i32::from(*lower.get_unchecked(S0 + 162))) << LO
-            };
-            let adj0 = -*bias.get_unchecked(S0 + 162) - *bias.get_unchecked(S0 + 81);
-            unslice_write_pair::<HIGH, false, I32>(sum, slo0, adj0, 0, 0, out_bytes.add(slot_bytes * (S0 + 81)), m0, m1, m2);
+            let base1 = vdupq_n_u16(lower1 as u16);
+            let a1 = vdupq_n_u16((lower1 + adj1) as u16);
+            for r in 0..8 {
+                let raw = values[8 + r];
+                let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base1), mask) };
+                let value = vreinterpretq_s16_u16(vaddq_u16(offset, a1));
+                let pa = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s1);
+                let pb = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s1);
+                vst1_s16(pa, vget_low_s16(value));
+                vst1_s16(pb, vget_high_s16(value));
+            }
         }
     }
 
@@ -2231,7 +1992,23 @@ pub mod neon {
         for e in 0..BLOCK_ELEMENTS {
             core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
         }
-        fold_finish_two_impl::<HIGH, false>(lo, hi, bias, lower, out as *mut u8);
+        for p in 0..41 {
+            let s0 = 2 * p;
+            let has_second = s0 + 1 < 81;
+            let s1 = if has_second { s0 + 1 } else { s0 };
+            let (diff, sum) = fold_counter_pair2::<HIGH>(lo, hi, p);
+            let (dlo0, slo0, dlo1, slo1) = if HIGH == HI {
+                (0, 0, 0, 0)
+            } else {
+                let [a0, b0, c0] = [s0, s0 + 81, s0 + 162].map(|slot| i32::from(lower[slot]) << LO);
+                let [a1, b1, c1] = [s1, s1 + 81, s1 + 162].map(|slot| i32::from(lower[slot]) << LO);
+                (a0 - c0 - 1024, b0 + c0, a1 - c1 - 1024, b1 + c1)
+            };
+            let c0 = bias[s0 + 162];
+            let c1 = bias[s1 + 162];
+            write_bounded2::<HIGH>(diff, dlo0, c0 - bias[s0], dlo1, c1 - bias[s1], s0, has_second, out);
+            write_bounded2::<HIGH>(sum, slo0, -c0 - bias[s0 + 81], slo1, -c1 - bias[s1 + 81], s0 + 81, has_second, out);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2629,12 +2406,62 @@ pub mod neon {
         true
     }
 
+    #[inline(always)]
+    unsafe fn write_bounded2_i32<const HIGH: usize>(
+        p: [V; 16], lower0: i32, adj0: i32, lower1: i32, adj1: i32,
+        s0: usize, has_second: bool, out_i32: *mut i32,
+    ) {
+        let values = unslice(p);
+        let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+        let base0 = vdupq_n_u16(lower0 as u16);
+        let a0 = vdupq_n_u16((lower0 + adj0) as u16);
+        for r in 0..8 {
+            let raw = values[r];
+            let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base0), mask) };
+            let value = vreinterpretq_s16_u16(vaddq_u16(offset, a0));
+            let pa = out_i32.add((2 * r) * N + 4 * s0);
+            let pb = out_i32.add((2 * r + 1) * N + 4 * s0);
+            vst1q_s32(pa, vmovl_s16(vget_low_s16(value)));
+            vst1q_s32(pb, vmovl_high_s16(value));
+        }
+        if has_second {
+            let s1 = s0 + 1;
+            let base1 = vdupq_n_u16(lower1 as u16);
+            let a1 = vdupq_n_u16((lower1 + adj1) as u16);
+            for r in 0..8 {
+                let raw = values[8 + r];
+                let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base1), mask) };
+                let value = vreinterpretq_s16_u16(vaddq_u16(offset, a1));
+                let pa = out_i32.add((2 * r) * N + 4 * s1);
+                let pb = out_i32.add((2 * r + 1) * N + 4 * s1);
+                vst1q_s32(pa, vmovl_s16(vget_low_s16(value)));
+                vst1q_s32(pb, vmovl_high_s16(value));
+            }
+        }
+    }
+
     #[inline(never)]
     unsafe fn fold_finish_two_i32<const HIGH: usize>(
         lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
         lower: &[u16; SLOTS], out_i32: *mut i32,
     ) {
-        fold_finish_two_impl::<HIGH, true>(lo, hi, bias, lower, out_i32 as *mut u8);
+        for p in 0..41 {
+            let s0 = 2 * p;
+            let has_second = s0 + 1 < 81;
+            let s1 = if has_second { s0 + 1 } else { s0 };
+            let (diff, sum) = fold_counter_pair2::<HIGH>(lo, hi, p);
+            let (dlo0, slo0, dlo1, slo1) = if HIGH == HI {
+                (0, 0, 0, 0)
+            } else {
+                let [a0, b0, c0] = [s0, s0 + 81, s0 + 162].map(|slot| i32::from(lower[slot]) << LO);
+                let [a1, b1, c1] = [s1, s1 + 81, s1 + 162].map(|slot| i32::from(lower[slot]) << LO);
+                (a0 - c0 - 1024, b0 + c0, a1 - c1 - 1024, b1 + c1)
+            };
+            let c0 = bias[s0 + 162];
+            let c1 = bias[s1 + 162];
+            write_bounded2_i32::<HIGH>(diff, dlo0, c0 - bias[s0], dlo1, c1 - bias[s1], s0, has_second, out_i32);
+            write_bounded2_i32::<HIGH>(sum, slo0, -c0 - bias[s0 + 81], slo1, -c1 - bias[s1 + 81], s0 + 81, has_second, out_i32);
+        }
     }
 
     #[inline(never)]

@@ -1383,7 +1383,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 12;
+const PF_T: usize = 14;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -1550,7 +1550,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], false);
     }
 }
 
@@ -1559,7 +1559,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse, mode: u8,
+    inv: &super::LazyInverse, first: bool,
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1572,7 +1572,7 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], first);
         }
     } else {
         chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
@@ -1609,6 +1609,21 @@ unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
 
 /// [`flush16_nozero`]'s prefetch distance in `dev` vectors (4 KiB).
 const FLUSH_AHEAD: usize = 256;
+
+/// Load both halves of a digit slot, widening its still-pending last group if present.
+#[inline(always)]
+unsafe fn final_deviation<const PENDING: bool>(
+    wide: *const int32x4_t, pending: *const int16x8_t, slot: usize,
+) -> [int32x4_t; 2] {
+    let lo = wide.add(2 * slot).read();
+    let hi = wide.add(2 * slot + 1).read();
+    if PENDING {
+        let delta = pending.add(slot).read();
+        [vaddw_s16(lo, vget_low_s16(delta)), vaddw_high_s16(hi, delta)]
+    } else {
+        [lo, hi]
+    }
+}
 
 /// What [`repair`] needs at a chunk end: the batch's column words, the matrix and the chunk.
 struct Repair<'a> {
@@ -1985,7 +2000,9 @@ unsafe fn sums_k<const V: u8>(
         let count = groups * LOCK;
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         let c = (end - 1) / CHUNK;
-        let do_flush = (c + 1) % FLUSH == 0 || end == a.elements;
+        // The phase path leaves the final group in dev16 for its only remaining reader,
+        // the CRT finalizer. The non-phase path still flushes and resets it here.
+        let do_flush = if end == a.elements { !skip_dev16 } else { (c + 1) % FLUSH == 0 };
         for t in 0..k {
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
@@ -2023,14 +2040,6 @@ unsafe fn sums_k<const V: u8>(
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             let first = skip_dev16 && (c % FLUSH == 0);
-            let fused_flush = skip_dev16 && a.certified && do_flush && !first;
-            let mode = if first {
-                zero::ROW_FIRST
-            } else if fused_flush {
-                zero::ROW_FLUSH
-            } else {
-                zero::ROW_ACC
-            };
             for d in (0..DIGITS).step_by(2) {
                 chunk_row2(
                     [&narrowed[d], &narrowed[d + 1]],
@@ -2040,10 +2049,10 @@ unsafe fn sums_k<const V: u8>(
                     [&mut *sc, &mut xs[0]],
                     &ctx,
                     inv,
-                    mode,
+                    first,
                 );
             }
-            if do_flush && !fused_flush {
+            if do_flush {
                 if skip_dev16 {
                     flush16_nozero(&mut devs[t], &dev16[t]);
                 } else {
@@ -2080,65 +2089,63 @@ fn crt(r: u32, t: i64) -> u64 {
     };
     const _: () = assert!(P1 as u64 * INV % TAIL as u64 == 1);
     const _: () = assert!(P1 < TAIL && MODULUS < 1 << 63);
-    let k = (t - r as i64).rem_euclid(TAIL as i64) as u64 * INV % TAIL as u64;
+    let diff = (t.rem_euclid(TAIL as i64) - r as i64).rem_euclid(TAIL as i64);
+    let k = diff as u64 * INV % TAIL as u64;
     r as u64 + P1 as u64 * k
 }
 
-/// 8-lane NEON CRT mod `P1 * TAIL` (`P1 = 9721`, `TAIL = 55 * 2^16`), exact for all `|t| <= 2^62`:
-/// computes `k_lo = ((t - r) * INV) mod 2^16` directly in `u16` and `h = k >> 16 in [0, 54]` via a
-/// single `i32` NEON Barrett reduction mod 55 on the 16-bit limb sum `x0 + 31*x1 + 26*x2 - 19*x3`.
+/// Join the prime and tail residues, returning the first four wire bytes and the fifth byte.
+/// The output already has the low word of `t`. First choose `k` so that `r + P1*k`
+/// has that word, then solve modulo 55 for a multiple of `P1` to add above bit 16.
 #[inline(always)]
-unsafe fn crt8_neon(y_vec: int16x8_t, t: [int64x2_t; 4], pv: int16x8_t) -> [u64; LANES] {
+unsafe fn crt8_neon(y: int16x8_t, t: [int64x2_t; 4], pv: int16x8_t) -> ([u32; LANES], [u16; LANES]) {
     const _: () = assert!(P1 == 9721 && TAIL == 55 * 65536);
     const INV_LO: u16 = 35_913;
-    const _: () = assert!((P1 as u64 * 1_543_241) % (TAIL as u64) == 1 && (1_543_241 & 0xFFFF) == INV_LO as u64);
-    let r_s16 = vaddq_s16(y_vec, vandq_s16(vreinterpretq_s16_u16(vcltzq_s16(y_vec)), pv));
-    let r_u16 = vreinterpretq_u16_s16(r_s16);
-    let r_u32_lo = vmovl_u16(vget_low_u16(r_u16));
-    let r_u32_hi = vmovl_high_u16(r_u16);
-    let r_u64 = [
-        vmovl_u32(vget_low_u32(r_u32_lo)),
-        vmovl_high_u32(r_u32_lo),
-        vmovl_u32(vget_low_u32(r_u32_hi)),
-        vmovl_high_u32(r_u32_hi),
-    ];
-    let d0 = vreinterpretq_u16_s64(vsubq_s64(t[0], vreinterpretq_s64_u64(r_u64[0])));
-    let d1 = vreinterpretq_u16_s64(vsubq_s64(t[1], vreinterpretq_s64_u64(r_u64[1])));
-    let d2 = vreinterpretq_u16_s64(vsubq_s64(t[2], vreinterpretq_s64_u64(r_u64[2])));
-    let d3 = vreinterpretq_u16_s64(vsubq_s64(t[3], vreinterpretq_s64_u64(r_u64[3])));
-    let a0 = vuzp1q_u16(d0, d1);
-    let a1 = vuzp2q_u16(d0, d1);
-    let b0 = vuzp1q_u16(d2, d3);
-    let b1 = vuzp2q_u16(d2, d3);
-    let x0 = vuzp1q_u16(a0, b0);
-    let x2 = vuzp2q_u16(a0, b0);
-    let x1 = vuzp1q_u16(a1, b1);
-    let x3 = vreinterpretq_s16_u16(vuzp2q_u16(a1, b1));
-    let k_lo = vmulq_n_u16(x0, INV_LO);
-    let s_lo = vmlsl_n_s16(
-        vreinterpretq_s32_u32(vmlal_n_u16(vmlal_n_u16(vmovl_u16(vget_low_u16(x0)), vget_low_u16(x1), 31), vget_low_u16(x2), 26)),
-        vget_low_s16(x3), 19,
-    );
-    let s_hi = vmlsl_high_n_s16(
-        vreinterpretq_s32_u32(vmlal_high_n_u16(vmlal_high_n_u16(vmovl_high_u16(x0), x1, 31), x2, 26)),
-        x3, 19,
-    );
-    let k0_lo = vmovl_u16(vget_low_u16(k_lo));
-    let k0_hi = vmovl_high_u16(k_lo);
-    let num_lo = vsubq_s32(vmulq_n_s32(s_lo, -9), vreinterpretq_s32_u32(vshlq_n_u32::<4>(k0_lo)));
-    let num_hi = vsubq_s32(vmulq_n_s32(s_hi, -9), vreinterpretq_s32_u32(vshlq_n_u32::<4>(k0_hi)));
-    let c55 = vdupq_n_s32(55);
-    let h_lo = vmlsq_n_s32(num_lo, vqrdmulhq_n_s32(num_lo, 39_045_157), 55);
-    let h_hi = vmlsq_n_s32(num_hi, vqrdmulhq_n_s32(num_hi, 39_045_157), 55);
-    let h_lo = vreinterpretq_u32_s32(vaddq_s32(h_lo, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(h_lo)), c55)));
-    let h_hi = vreinterpretq_u32_s32(vaddq_s32(h_hi, vandq_s32(vreinterpretq_s32_u32(vcltzq_s32(h_hi)), c55)));
-    let k_03 = vsliq_n_u32::<16>(k0_lo, h_lo);
-    let k_47 = vsliq_n_u32::<16>(k0_hi, h_hi);
-    let v01 = vmlal_n_u32(r_u64[0], vget_low_u32(k_03), P1);
-    let v23 = vmlal_high_n_u32(r_u64[1], k_03, P1);
-    let v45 = vmlal_n_u32(r_u64[2], vget_low_u32(k_47), P1);
-    let v67 = vmlal_high_n_u32(r_u64[3], k_47, P1);
-    core::mem::transmute([v01, v23, v45, v67])
+    const _: () = assert!((P1 as u64 * INV_LO as u64) % 65536 == 1);
+    const _: () = assert!((P1 * 51) % 55 == 1 && 65536 % 55 == 31 && 31 * 31 % 55 == 26);
+
+    // Split the signed input into x0 + 2^16*x1 + 2^32*x2 + 2^48*x3.
+    let [a, b, c, d] = t.map(|v| vreinterpretq_u32_s64(v));
+    let low0 = vuzp1q_u32(a, b);
+    let low1 = vuzp1q_u32(c, d);
+    let high0 = vuzp2q_u32(a, b);
+    let high1 = vuzp2q_u32(c, d);
+    let x0 = vuzp1q_u16(vreinterpretq_u16_u32(low0), vreinterpretq_u16_u32(low1));
+    let x1 = vuzp2q_u16(vreinterpretq_u16_u32(low0), vreinterpretq_u16_u32(low1));
+    let x2 = vuzp1q_u16(vreinterpretq_u16_u32(high0), vreinterpretq_u16_u32(high1));
+    let x3 = vuzp2q_s16(vreinterpretq_s16_u32(high0), vreinterpretq_s16_u32(high1));
+
+    let r = vreinterpretq_u16_s16(vaddq_s16(y, vandq_s16(vreinterpretq_s16_u16(vcltzq_s16(y)), pv)));
+    let k = vmulq_n_u16(vsubq_u16(x0, r), INV_LO);
+    let base0 = vshrq_n_u32::<16>(vmlal_n_u16(vmovl_u16(vget_low_u16(r)), vget_low_u16(k), P1 as u16));
+    let base1 = vshrq_n_u32::<16>(vmlal_high_n_u16(vmovl_high_u16(r), k, P1 as u16));
+
+    // P1^-1 = -4 modulo 55. The multiplier to add to the high word is therefore
+    // 4*base - 4*x1 - 14*x2 + 6*x3 modulo 55. BIAS keeps the entire range nonnegative.
+    const MIN: u64 = 18 * 65535 + 6 * 32768;
+    const BIAS: u32 = (55 * MIN.div_ceil(55)) as u32;
+    const MAX: u64 = BIAS as u64 + 4 * (P1 as u64 - 1) + 6 * 32767;
+    const RECIP: i32 = (1u64 << 31).div_ceil(55) as i32;
+    // Round the reciprocal up so the signed multiply-high computes floor(n/55).
+    const _: () = assert!(MAX * (55 * RECIP as u64 - (1 << 31)) < 1 << 31);
+    let bias = vdupq_n_u32(BIAS);
+    let n0 = vmlsl_n_u16(vmlaq_n_u32(bias, base0, 4), vget_low_u16(x1), 4);
+    let n1 = vmlsl_high_n_u16(vmlaq_n_u32(bias, base1, 4), x1, 4);
+    let n0 = vmlsl_n_u16(n0, vget_low_u16(x2), 14);
+    let n1 = vmlsl_high_n_u16(n1, x2, 14);
+    let numerator0 = vmlal_n_s16(vreinterpretq_s32_u32(n0), vget_low_s16(x3), 6);
+    let numerator1 = vmlal_high_n_s16(vreinterpretq_s32_u32(n1), x3, 6);
+    let quotient0 = vqdmulhq_n_s32(numerator0, RECIP);
+    let quotient1 = vqdmulhq_n_s32(numerator1, RECIP);
+    let rem0 = vmlsq_n_s32(numerator0, quotient0, 55);
+    let rem1 = vmlsq_n_s32(numerator1, quotient1, 55);
+    let upper0 = vmlaq_n_u32(base0, vreinterpretq_u32_s32(rem0), P1);
+    let upper1 = vmlaq_n_u32(base1, vreinterpretq_u32_s32(rem1), P1);
+
+    // SLI keeps each low word of t and inserts the bottom half of the new upper word.
+    let words = [vsliq_n_u32::<16>(low0, upper0), vsliq_n_u32::<16>(low1, upper1)];
+    let fifth = vshrn_high_n_u32::<16>(vshrn_n_u32::<16>(upper0), upper1);
+    (core::mem::transmute(words), core::mem::transmute(fifth))
 }
 
 #[repr(C, align(64))]
@@ -2293,14 +2300,15 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
             assert!(a.mu.len() >= N);
             let mu_ptr = a.mu.as_ptr();
             #[inline(always)]
-            unsafe fn store_5b(p: *mut u8, v: u64) {
-                (p as *mut u32).write_unaligned((v as u32).to_le());
-                *p.add(4) = (v >> 32) as u8;
+            unsafe fn store_5b(p: *mut u8, word: u32, fifth: u16) {
+                (p as *mut u32).write_unaligned(word.to_le());
+                *p.add(4) = fifth as u8;
             }
             #[inline(always)]
-            unsafe fn finalize_batch<const FULL: bool>(
+            unsafe fn finalize_batch<const FULL: bool, const PENDING: bool>(
                 y_ptr: *const int16x8_t,
                 dev_ptr: *const int32x4_t,
+                pending_ptr: *const int16x8_t,
                 mu_ptr: *const u32,
                 base_ptr: *mut u8,
                 cols: usize,
@@ -2317,9 +2325,9 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                         let (u, v) = lattice::WEIGHTS[d];
                         let (u, v) = (u as i32, v as i32);
                         let w = u + v;
-                        for half in 0..2 {
-                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
-                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                        let x = final_deviation::<PENDING>(dev_ptr, pending_ptr, d * N + kk);
+                        let yv = final_deviation::<PENDING>(dev_ptr, pending_ptr, d * N + h);
+                        for (half, (x, yv)) in x.into_iter().zip(yv).enumerate() {
                             let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
                             let (i, j) = (2 * half, 2 * half + 1);
                             lo[i] = vmlal_n_s32(lo[i], xl, u);
@@ -2332,14 +2340,14 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                             hi[j] = vmlal_high_n_s32(hi[j], yv, w);
                         }
                     }
-                    let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
-                    let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+                    let (lo_words, lo_fifths) = crt8_neon(*y_ptr.add(kk), lo, pv);
+                    let (hi_words, hi_fifths) = crt8_neon(*y_ptr.add(h), hi, pv);
                     let off_lo = kk * W;
                     let off_hi = off_lo + HALF_OFF;
                     for c in 0..n_cols {
                         let col = base_ptr.add(c * COL_STRIDE);
-                        store_5b(col.add(off_lo), out_lo[c]);
-                        store_5b(col.add(off_hi), out_hi[c]);
+                        store_5b(col.add(off_lo), lo_words[c], lo_fifths[c]);
+                        store_5b(col.add(off_hi), hi_words[c], hi_fifths[c]);
                     }
                 }
             }
@@ -2349,10 +2357,13 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
                 let dev = &devs[t];
                 let target = &mut *targets[b0 + t];
                 let cols = target.len() / (N * width);
-                if cols == LANES {
-                    finalize_batch::<true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv);
-                } else {
-                    finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
+                let pending = dev16[t].as_ptr();
+                let dst = target.as_mut_ptr();
+                match (cols == LANES, a.phase.is_some()) {
+                    (true, true) => finalize_batch::<true, true>(y.as_ptr(), dev.as_ptr(), pending, mu_ptr, dst, LANES, pv),
+                    (true, false) => finalize_batch::<true, false>(y.as_ptr(), dev.as_ptr(), pending, mu_ptr, dst, LANES, pv),
+                    (false, true) => finalize_batch::<false, true>(y.as_ptr(), dev.as_ptr(), pending, mu_ptr, dst, cols, pv),
+                    (false, false) => finalize_batch::<false, false>(y.as_ptr(), dev.as_ptr(), pending, mu_ptr, dst, cols, pv),
                 }
             }
         }
@@ -2362,6 +2373,31 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
 #[cfg(test)]
 mod chunk_bench {
     use super::*;
+
+    #[test]
+    fn final_deviation_matches_separate_flush() {
+        unsafe {
+            let pending: Vec<int16x8_t> = (0..N).map(|slot| {
+                let lanes: [i16; 8] = core::array::from_fn(|lane| {
+                    (((slot * 1237 + lane * 92657) % 64801) as i32 - 32400) as i16
+                });
+                core::mem::transmute(lanes)
+            }).collect();
+            let wide: Vec<int32x4_t> = (0..2 * N).map(|slot| {
+                let lanes: [i32; 4] = core::array::from_fn(|lane| {
+                    (slot * 4537 + lane * 23489) as i32 % 2_800_001 - 1_400_000
+                });
+                core::mem::transmute(lanes)
+            }).collect();
+            let mut flushed = wide.clone();
+            flush16_nozero(&mut flushed, &pending);
+            for slot in 0..N {
+                let got = final_deviation::<true>(wide.as_ptr(), pending.as_ptr(), slot);
+                let want = final_deviation::<false>(flushed.as_ptr(), core::ptr::null(), slot);
+                assert_eq!(core::mem::transmute::<_, [i32; 8]>(got), core::mem::transmute::<_, [i32; 8]>(want));
+            }
+        }
+    }
 
     /// One digit row's chunk end, the record's three passes against [`chunk_row`]: `cargo test
     /// --release chunk_end_timing -- --ignored --nocapture` (on the board's core).
@@ -2431,6 +2467,29 @@ mod chunk_bench {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn crt_words_match_scalar() {
+        let check = |r: [u32; LANES], t: [i64; LANES]| unsafe {
+            let y = r.map(|x| centered(i64::from(x), P1));
+            let wide = core::array::from_fn(|i| vld1q_s64(t.as_ptr().add(2 * i)));
+            let (words, fifths) = crt8_neon(vld1q_s16(y.as_ptr()), wide, vdupq_n_s16(P1 as i16));
+            for i in 0..LANES {
+                let got = u64::from(words[i]) | (u64::from(fifths[i]) << 32);
+                assert_eq!(got, crt(r[i], t[i]), "r={}, t={}", r[i], t[i]);
+            }
+        };
+        let edge = [i64::MIN, i64::MIN + 65535, -65537, -1, 0, 65535, 65536, i64::MAX];
+        for r in [0, 1, P1 / 2, P1 / 2 + 1, P1 - 1] {
+            check([r; LANES], edge);
+        }
+        let mut state = 0x5a61c0229b35d374;
+        for _ in 0..10_000 {
+            let r = core::array::from_fn(|_| (crate::ntt::tests::xorshift(&mut state) % u64::from(P1)) as u32);
+            let t = core::array::from_fn(|_| crate::ntt::tests::xorshift(&mut state) as i64);
+            check(r, t);
+        }
+    }
 
     #[test]
     fn canonical_matches_centered_for_all_words() {

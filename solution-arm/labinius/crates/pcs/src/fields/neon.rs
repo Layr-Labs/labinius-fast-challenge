@@ -153,42 +153,19 @@ impl ByteTables {
             top[256 * b] = 0;
         }
         // Entry `s` is the sum of `batch[8 b + i]` over the set bits `i` of `s`: each doubling
-        // step XORs one more batch element into a copy of the entries built so far, using 128-bit
-        // NEON XORs for both `lo` and paired `top` entries.
-        unsafe {
-            let lbase = lo.as_mut_ptr() as *mut u64;
-            let tbase = top.as_mut_ptr();
-            for b in 0..16 {
-                let lp = lbase.add(512 * b);
-                let tp = tbase.add(256 * b);
-                let x0 = *batch.get_unchecked(8 * b);
-                let vl0 = vld1q_u64(x0.0.as_ptr());
-                vst1q_u64(lp.add(2), vl0);
-                *tp.add(1) = x0.0[2];
-
-                let x1 = *batch.get_unchecked(8 * b + 1);
-                let vl1 = vld1q_u64(x1.0.as_ptr());
-                vst1q_u64(lp.add(4), vl1);
-                vst1q_u64(lp.add(6), veorq_u64(vl0, vl1));
-                let xt1 = x1.0[2];
-                *tp.add(2) = xt1;
-                *tp.add(3) = x0.0[2] ^ xt1;
-
-                for i in 2..8 {
-                    let x = *batch.get_unchecked(8 * b + i);
-                    let vl = vld1q_u64(x.0.as_ptr());
-                    let vt = vdupq_n_u64(x.0[2]);
-                    let n = 1usize << i;
-                    let mut s = 0usize;
-                    while s < n {
-                        let a0 = vld1q_u64(lp.add(2 * s));
-                        let a1 = vld1q_u64(lp.add(2 * s + 2));
-                        let t0 = vld1q_u64(tp.add(s));
-                        vst1q_u64(lp.add(2 * (n + s)), veorq_u64(a0, vl));
-                        vst1q_u64(lp.add(2 * (n + s) + 2), veorq_u64(a1, vl));
-                        vst1q_u64(tp.add(n + s), veorq_u64(t0, vt));
-                        s += 2;
-                    }
+        // step XORs one more batch element into a copy of the entries built so far.
+        for b in 0..16 {
+            let l = &mut lo[256 * b..256 * b + 256];
+            let t = &mut top[256 * b..256 * b + 256];
+            for i in 0..8 {
+                let x = batch[8 * b + i];
+                let (xl, xt) = (x.0[0] as u128 | (x.0[1] as u128) << 64, x.0[2]);
+                let n = 1usize << i;
+                let (dl, sl) = l.split_at_mut(n);
+                let (dt, st) = t.split_at_mut(n);
+                for s in 0..n {
+                    sl[s] = dl[s] ^ xl;
+                    st[s] = dt[s] ^ xt;
                 }
             }
         }
@@ -777,8 +754,7 @@ unsafe fn fold2(x0: [uint64x2_t; 3], x1: [uint64x2_t; 3], rk: [uint64x2_t; 6]) -
     let mut plo = [vdupq_n_u64(0); 6];
     let mut phi = [vdupq_n_u64(0); 6];
     for k in 0..6 {
-        let r = whole(rk[k]);
-        let (a, b) = (pmul_lo(d[k], r), pmul_hi(d[k], r));
+        let (a, b) = (pmul_lo(d[k], rk[k]), pmul_hi(d[k], rk[k]));
         plo[k] = vzip1q_u64(a, b);
         phi[k] = vzip2q_u64(a, b);
     }
@@ -1056,73 +1032,15 @@ impl ByteTables {
     #[inline(always)]
     pub(super) fn apply(&self, x: B128) -> F162 {
         unsafe {
-            let lo: uint64x2_t;
-            let top: u64;
-            let w = x.0 as u64;
-            let w1 = (x.0 >> 64) as u64;
-            // Peeled bytes 0..1 + rolled 2-byte lookup with `add idx, off, w, uxtb`:
-            // zero `bfxil`, zero hoisted table-offset spills, 10 X-regs + 3 V-regs total.
-            core::arch::asm!(
-                "and {i0}, {w}, #0xff",
-                "lsr {w}, {w}, #8",
-                "mov {off}, #256",
-                "ldr {lo:q}, [{lp}, {i0}, lsl #4]",
-                "ldr {top}, [{tp}, {i0}, lsl #3]",
-                "add {i1}, {off}, {w:w}, uxtb",
-                "lsr {w}, {w}, #8",
-                "add {off}, {off}, #256",
-                "ldr {v1:q}, [{lp}, {i1}, lsl #4]",
-                "ldr {t1}, [{tp}, {i1}, lsl #3]",
-                "eor {lo:v}.16b, {lo:v}.16b, {v1:v}.16b",
-                "eor {top}, {top}, {t1}",
-                "2:",
-                "add {i0}, {off}, {w:w}, uxtb",
-                "lsr {w}, {w}, #8",
-                "add {off}, {off}, #256",
-                "ldr {v0:q}, [{lp}, {i0}, lsl #4]",
-                "ldr {t0}, [{tp}, {i0}, lsl #3]",
-                "add {i1}, {off}, {w:w}, uxtb",
-                "lsr {w}, {w}, #8",
-                "add {off}, {off}, #256",
-                "ldr {v1:q}, [{lp}, {i1}, lsl #4]",
-                "ldr {t1}, [{tp}, {i1}, lsl #3]",
-                "eor3 {lo:v}.16b, {lo:v}.16b, {v0:v}.16b, {v1:v}.16b",
-                "eor {top}, {top}, {t0}",
-                "eor {top}, {top}, {t1}",
-                "cmp {off}, #2048",
-                "b.ne 2b",
-                "mov {w}, {w1}",
-                "3:",
-                "add {i0}, {off}, {w:w}, uxtb",
-                "lsr {w}, {w}, #8",
-                "add {off}, {off}, #256",
-                "ldr {v0:q}, [{lp}, {i0}, lsl #4]",
-                "ldr {t0}, [{tp}, {i0}, lsl #3]",
-                "add {i1}, {off}, {w:w}, uxtb",
-                "lsr {w}, {w}, #8",
-                "add {off}, {off}, #256",
-                "ldr {v1:q}, [{lp}, {i1}, lsl #4]",
-                "ldr {t1}, [{tp}, {i1}, lsl #3]",
-                "eor3 {lo:v}.16b, {lo:v}.16b, {v0:v}.16b, {v1:v}.16b",
-                "eor {top}, {top}, {t0}",
-                "eor {top}, {top}, {t1}",
-                "cmp {off}, #4096",
-                "b.ne 3b",
-                lp = in(reg) self.lo.as_ptr(),
-                tp = in(reg) self.top.as_ptr(),
-                w = inout(reg) w => _,
-                w1 = in(reg) w1,
-                lo = out(vreg) lo,
-                top = out(reg) top,
-                off = out(reg) _,
-                i0 = out(reg) _,
-                i1 = out(reg) _,
-                t0 = out(reg) _,
-                t1 = out(reg) _,
-                v0 = out(vreg) _,
-                v1 = out(vreg) _,
-                options(readonly, nostack),
-            );
+            let mut lo = vdupq_n_u64(0);
+            let mut top = 0u64;
+            // Two lookups per EOR3: half the vector XORs (the switch rounds run on every core).
+            for b in (0..16).step_by(2) {
+                let s0 = 256 * b + ((x.0 >> (8 * b)) & 255) as usize;
+                let s1 = 256 * (b + 1) + ((x.0 >> (8 * (b + 1))) & 255) as usize;
+                lo = veor3q_u64(lo, vld1q_u64(self.lo.as_ptr().add(s0) as *const u64), vld1q_u64(self.lo.as_ptr().add(s1) as *const u64));
+                top ^= *self.top.get_unchecked(s0) ^ *self.top.get_unchecked(s1);
+            }
             F162([vgetq_lane_u64::<0>(lo), vgetq_lane_u64::<1>(lo), top])
         }
     }
@@ -1276,248 +1194,19 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
     }
 }
 
-
-const SWITCH_TILE: usize = 64;
-
-/// Evaluate `(l(x), lp(x))` for one `B128`, computing each byte offset `256 * b + byte` ONCE
-/// via `add idx, off, w, uxtb` and indexing both `l` and `lp` (peeled bytes 0..1, zero `bfxil`,
-/// zero register spills).
-#[inline(always)]
-unsafe fn apply_pair_one(x: B128, l: &ByteTables, lp: &ByteTables) -> (uint64x2_t, u64, uint64x2_t, u64) {
-    let alo: uint64x2_t;
-    let dlo: uint64x2_t;
-    let atop: u64;
-    let dtop: u64;
-    let w = x.0 as u64;
-    let w1 = (x.0 >> 64) as u64;
-    core::arch::asm!(
-        "and {i0}, {w}, #0xff",
-        "lsr {w}, {w}, #8",
-        "mov {off}, #256",
-        "ldr {alo:q}, [{ll}, {i0}, lsl #4]",
-        "ldr {dlo:q}, [{pl}, {i0}, lsl #4]",
-        "ldr {atop}, [{lt}, {i0}, lsl #3]",
-        "ldr {dtop}, [{pt}, {i0}, lsl #3]",
-        "add {i1}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va1:q}, [{ll}, {i1}, lsl #4]",
-        "ldr {vd1:q}, [{pl}, {i1}, lsl #4]",
-        "ldr {t1}, [{lt}, {i1}, lsl #3]",
-        "ldr {t3}, [{pt}, {i1}, lsl #3]",
-        "eor {alo:v}.16b, {alo:v}.16b, {va1:v}.16b",
-        "eor {dlo:v}.16b, {dlo:v}.16b, {vd1:v}.16b",
-        "eor {atop}, {atop}, {t1}",
-        "eor {dtop}, {dtop}, {t3}",
-        "2:",
-        "add {i0}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va0:q}, [{ll}, {i0}, lsl #4]",
-        "ldr {vd0:q}, [{pl}, {i0}, lsl #4]",
-        "ldr {t0}, [{lt}, {i0}, lsl #3]",
-        "ldr {t2}, [{pt}, {i0}, lsl #3]",
-        "add {i1}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va1:q}, [{ll}, {i1}, lsl #4]",
-        "ldr {vd1:q}, [{pl}, {i1}, lsl #4]",
-        "ldr {t1}, [{lt}, {i1}, lsl #3]",
-        "ldr {t3}, [{pt}, {i1}, lsl #3]",
-        "eor3 {alo:v}.16b, {alo:v}.16b, {va0:v}.16b, {va1:v}.16b",
-        "eor3 {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b",
-        "eor {atop}, {atop}, {t0}",
-        "eor {dtop}, {dtop}, {t2}",
-        "eor {atop}, {atop}, {t1}",
-        "eor {dtop}, {dtop}, {t3}",
-        "cmp {off}, #2048",
-        "b.ne 2b",
-        "mov {w}, {w1}",
-        "3:",
-        "add {i0}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va0:q}, [{ll}, {i0}, lsl #4]",
-        "ldr {vd0:q}, [{pl}, {i0}, lsl #4]",
-        "ldr {t0}, [{lt}, {i0}, lsl #3]",
-        "ldr {t2}, [{pt}, {i0}, lsl #3]",
-        "add {i1}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va1:q}, [{ll}, {i1}, lsl #4]",
-        "ldr {vd1:q}, [{pl}, {i1}, lsl #4]",
-        "ldr {t1}, [{lt}, {i1}, lsl #3]",
-        "ldr {t3}, [{pt}, {i1}, lsl #3]",
-        "eor3 {alo:v}.16b, {alo:v}.16b, {va0:v}.16b, {va1:v}.16b",
-        "eor3 {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b",
-        "eor {atop}, {atop}, {t0}",
-        "eor {dtop}, {dtop}, {t2}",
-        "eor {atop}, {atop}, {t1}",
-        "eor {dtop}, {dtop}, {t3}",
-        "add {i0}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va0:q}, [{ll}, {i0}, lsl #4]",
-        "ldr {vd0:q}, [{pl}, {i0}, lsl #4]",
-        "ldr {t0}, [{lt}, {i0}, lsl #3]",
-        "ldr {t2}, [{pt}, {i0}, lsl #3]",
-        "add {i1}, {off}, {w:w}, uxtb",
-        "lsr {w}, {w}, #8",
-        "add {off}, {off}, #256",
-        "ldr {va1:q}, [{ll}, {i1}, lsl #4]",
-        "ldr {vd1:q}, [{pl}, {i1}, lsl #4]",
-        "ldr {t1}, [{lt}, {i1}, lsl #3]",
-        "ldr {t3}, [{pt}, {i1}, lsl #3]",
-        "eor3 {alo:v}.16b, {alo:v}.16b, {va0:v}.16b, {va1:v}.16b",
-        "eor3 {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b",
-        "eor {atop}, {atop}, {t0}",
-        "eor {dtop}, {dtop}, {t2}",
-        "eor {atop}, {atop}, {t1}",
-        "eor {dtop}, {dtop}, {t3}",
-        "cmp {off}, #4096",
-        "b.ne 3b",
-        ll = in(reg) l.lo.as_ptr(),
-        lt = in(reg) l.top.as_ptr(),
-        pl = in(reg) lp.lo.as_ptr(),
-        pt = in(reg) lp.top.as_ptr(),
-        w = inout(reg) w => _,
-        w1 = in(reg) w1,
-        alo = out(vreg) alo,
-        dlo = out(vreg) dlo,
-        atop = out(reg) atop,
-        dtop = out(reg) dtop,
-        off = out(reg) _,
-        i0 = out(reg) _,
-        i1 = out(reg) _,
-        t0 = out(reg) _,
-        t1 = out(reg) _,
-        t2 = out(reg) _,
-        t3 = out(reg) _,
-        va0 = out(vreg) _,
-        va1 = out(vreg) _,
-        vd0 = out(vreg) _,
-        vd1 = out(vreg) _,
-        options(readonly, nostack),
-    );
-    (alo, atop, dlo, dtop)
-}
-
-/// Zero-spill paired `ByteTables` pass over `count` entries: writes word-sliced `a = l(eq)` and
-/// `d = lp(eq)` (or `l(eq) ^ lp(eq)` when `SUM_HI`), transposing pairs directly in NEON via
-/// `trn1`/`trn2` (zero X<->V transfers, zero spills, zero bounds checks).
-#[inline(never)]
-unsafe fn apply_pair_tile<const SUM_HI: bool>(
-    eq: *const B128,
-    count: usize,
-    l: &ByteTables,
-    lp: &ByteTables,
-    a: [*mut u64; 3],
-    d: [*mut u64; 3],
-) {
-    let even = count & !1;
-    let mut j = 0usize;
-    while j < even {
-        let (a0, at0, mut d0, mut dt0) = apply_pair_one(*eq.add(j), l, lp);
-        let (a1, at1, mut d1, mut dt1) = apply_pair_one(*eq.add(j + 1), l, lp);
-        if SUM_HI {
-            d0 = veorq_u64(d0, a0);
-            d1 = veorq_u64(d1, a1);
-            dt0 ^= at0;
-            dt1 ^= at1;
-        }
-        vst1q_u64(a[0].add(j), vtrn1q_u64(a0, a1));
-        vst1q_u64(a[1].add(j), vtrn2q_u64(a0, a1));
-        *a[2].add(j) = at0;
-        *a[2].add(j + 1) = at1;
-        vst1q_u64(d[0].add(j), vtrn1q_u64(d0, d1));
-        vst1q_u64(d[1].add(j), vtrn2q_u64(d0, d1));
-        *d[2].add(j) = dt0;
-        *d[2].add(j + 1) = dt1;
-        j += 2;
-    }
-    if even < count {
-        let (a0, at0, mut d0, mut dt0) = apply_pair_one(*eq.add(even), l, lp);
-        if SUM_HI {
-            d0 = veorq_u64(d0, a0);
-            dt0 ^= at0;
-        }
-        *a[0].add(even) = vgetq_lane_u64::<0>(a0);
-        *a[1].add(even) = vgetq_lane_u64::<1>(a0);
-        *a[2].add(even) = at0;
-        *d[0].add(even) = vgetq_lane_u64::<0>(d0);
-        *d[1].add(even) = vgetq_lane_u64::<1>(d0);
-        *d[2].add(even) = dt0;
-    }
-}
-
-/// Zero-spill in-place fold over `pairs` vector pairs: `q <- q + r (q + h)`.
-#[inline(never)]
-#[target_feature(enable = "aes")]
-unsafe fn fold_tile(q: [*mut u64; 3], h: [*const u64; 3], rk: &[uint64x2_t; 6], pairs: usize) {
-    let rk = core::array::from_fn(|k| whole(rk[k]));
-    for i in 0..pairs {
-        let j = 2 * i;
-        let x0 = [vld1q_u64(q[0].add(j)), vld1q_u64(q[1].add(j)), vld1q_u64(q[2].add(j))];
-        let x1 = [vld1q_u64(h[0].add(j)), vld1q_u64(h[1].add(j)), vld1q_u64(h[2].add(j))];
-        let y = fold2(x0, x1, rk);
-        vst1q_u64(q[0].add(j), y[0]);
-        vst1q_u64(q[1].add(j), y[1]);
-        vst1q_u64(q[2].add(j), y[2]);
-    }
-}
-
-/// Zero-spill MAC pass over `pairs` vector pairs:
-/// - `DIFF_A == false`: `acc0 += a0 * p0`, `acci += a1 * (p0 ^ p1)` (linear rounds)
-/// - `DIFF_A == true`:  `acc0 += a0 * p0`, `acci += (a0 ^ a1) * (p0 ^ p1)` (dense rounds)
-#[inline(never)]
-#[target_feature(enable = "aes")]
-unsafe fn mac_tile<const DIFF_A: bool>(
-    acc0: &mut [uint64x2_t; 6],
-    acci: &mut [uint64x2_t; 6],
-    a0p: [*const u64; 3],
-    a1p: [*const u64; 3],
-    p0p: [*const u64; 3],
-    p1p: [*const u64; 3],
-    pairs: usize,
-) {
-    let mut c0 = *acc0;
-    let mut ci = *acci;
-    for i in 0..pairs {
-        let j = 2 * i;
-        let a0 = [vld1q_u64(a0p[0].add(j)), vld1q_u64(a0p[1].add(j)), vld1q_u64(a0p[2].add(j))];
-        let a1 = [vld1q_u64(a1p[0].add(j)), vld1q_u64(a1p[1].add(j)), vld1q_u64(a1p[2].add(j))];
-        let p0 = [vld1q_u64(p0p[0].add(j)), vld1q_u64(p0p[1].add(j)), vld1q_u64(p0p[2].add(j))];
-        let p1 = [vld1q_u64(p1p[0].add(j)), vld1q_u64(p1p[1].add(j)), vld1q_u64(p1p[2].add(j))];
-        mac2(&mut c0, a0, p0);
-        let da = if DIFF_A { [x2(a0[0], a1[0]), x2(a0[1], a1[1]), x2(a0[2], a1[2])] } else { a1 };
-        let sp = [x2(p0[0], p1[0]), x2(p0[1], p1[1]), x2(p0[2], p1[2])];
-        mac2(&mut ci, da, sp);
-    }
-    *acc0 = c0;
-    *acci = ci;
-}
-
 #[target_feature(enable = "aes")]
 pub(super) unsafe fn linear_message(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3], l: &ByteTables, lp: &ByteTables) -> [F162; 2] {
     let n = eq.len();
     assert!(lo.iter().chain(hi.iter()).all(|s| s.len() == n));
     let mut acc0 = [vdupq_n_u64(0); 6];
     let mut acci = acc0;
-    let mut abuf = [[0u64; SWITCH_TILE]; 3];
-    let mut dbuf = [[0u64; SWITCH_TILE]; 3];
-    let even = n & !1;
-    let mut off = 0usize;
-    while off < even {
-        let cnt = (even - off).min(SWITCH_TILE);
-        let a_mut = [abuf[0].as_mut_ptr(), abuf[1].as_mut_ptr(), abuf[2].as_mut_ptr()];
-        let d_mut = [dbuf[0].as_mut_ptr(), dbuf[1].as_mut_ptr(), dbuf[2].as_mut_ptr()];
-        apply_pair_tile::<false>(eq.as_ptr().add(off), cnt, l, lp, a_mut, d_mut);
-        let a_ptr = [abuf[0].as_ptr(), abuf[1].as_ptr(), abuf[2].as_ptr()];
-        let d_ptr = [dbuf[0].as_ptr(), dbuf[1].as_ptr(), dbuf[2].as_ptr()];
-        let p0_ptr = [lo[0].as_ptr().add(off), lo[1].as_ptr().add(off), lo[2].as_ptr().add(off)];
-        let p1_ptr = [hi[0].as_ptr().add(off), hi[1].as_ptr().add(off), hi[2].as_ptr().add(off)];
-        mac_tile::<false>(&mut acc0, &mut acci, a_ptr, d_ptr, p0_ptr, p1_ptr, cnt / 2);
-        off += cnt;
+    for j in (0..n / 2 * 2).step_by(2) {
+        let a = [l.apply(eq[j]), l.apply(eq[j + 1])];
+        let d = [lp.apply(eq[j]), lp.apply(eq[j + 1])];
+        let pack = |a: [F162; 2]| core::array::from_fn(|k| vcombine_u64(vcreate_u64(a[0].0[k]), vcreate_u64(a[1].0[k])));
+        let (p0, p1) = (load2(lo, j), load2(hi, j));
+        mac2(&mut acc0, pack(a), p0);
+        mac2(&mut acci, pack(d), core::array::from_fn(|k| x2(p0[k], p1[k])));
     }
     let mut out = [reduce(assemble(acc0.map(|v| to_u128(v)))), reduce(assemble(acci.map(|v| to_u128(v))))];
     if n % 2 != 0 {
@@ -1541,28 +1230,19 @@ pub(super) unsafe fn fold_linear_message(
     let rk = kara(r.0.map(|x| vdupq_n_u64(x)));
     let mut acc0 = [vdupq_n_u64(0); 6];
     let mut acci = acc0;
-    let mut abuf = [[0u64; SWITCH_TILE]; 3];
-    let mut dbuf = [[0u64; SWITCH_TILE]; 3];
-    let even = n & !1;
-    let mut off = 0usize;
-    while off < even {
-        let cnt = (even - off).min(SWITCH_TILE);
-        let pairs = cnt / 2;
-        let q0_mut = [q0[0].as_mut_ptr().add(off), q0[1].as_mut_ptr().add(off), q0[2].as_mut_ptr().add(off)];
-        let q1_mut = [q1[0].as_mut_ptr().add(off), q1[1].as_mut_ptr().add(off), q1[2].as_mut_ptr().add(off)];
-        let h0_ptr = [h0[0].as_ptr().add(off), h0[1].as_ptr().add(off), h0[2].as_ptr().add(off)];
-        let h1_ptr = [h1[0].as_ptr().add(off), h1[1].as_ptr().add(off), h1[2].as_ptr().add(off)];
-        fold_tile(q0_mut, h0_ptr, &rk, pairs);
-        fold_tile(q1_mut, h1_ptr, &rk, pairs);
-        let a_mut = [abuf[0].as_mut_ptr(), abuf[1].as_mut_ptr(), abuf[2].as_mut_ptr()];
-        let d_mut = [dbuf[0].as_mut_ptr(), dbuf[1].as_mut_ptr(), dbuf[2].as_mut_ptr()];
-        apply_pair_tile::<false>(eq.as_ptr().add(off), cnt, l, lp, a_mut, d_mut);
-        let a_ptr = [abuf[0].as_ptr(), abuf[1].as_ptr(), abuf[2].as_ptr()];
-        let d_ptr = [dbuf[0].as_ptr(), dbuf[1].as_ptr(), dbuf[2].as_ptr()];
-        let q0_ptr = [q0_mut[0] as *const u64, q0_mut[1] as *const u64, q0_mut[2] as *const u64];
-        let q1_ptr = [q1_mut[0] as *const u64, q1_mut[1] as *const u64, q1_mut[2] as *const u64];
-        mac_tile::<false>(&mut acc0, &mut acci, a_ptr, d_ptr, q0_ptr, q1_ptr, pairs);
-        off += cnt;
+    for j in (0..n / 2 * 2).step_by(2) {
+        let a = [l.apply(eq[j]), l.apply(eq[j + 1])];
+        let d = [lp.apply(eq[j]), lp.apply(eq[j + 1])];
+        let pack = |a: [F162; 2]| core::array::from_fn(|k| vcombine_u64(vcreate_u64(a[0].0[k]), vcreate_u64(a[1].0[k])));
+        let get = |q: &[&mut [u64]; 3]| core::array::from_fn(|k| vld1q_u64(q[k].as_ptr().add(j)));
+        let p0 = fold2(get(&q0), load2(h0, j), rk);
+        let p1 = fold2(get(&q1), load2(h1, j), rk);
+        mac2(&mut acc0, pack(a), p0);
+        mac2(&mut acci, pack(d), core::array::from_fn(|k| x2(p0[k], p1[k])));
+        for k in 0..3 {
+            vst1q_u64(q0[k].as_mut_ptr().add(j), p0[k]);
+            vst1q_u64(q1[k].as_mut_ptr().add(j), p1[k]);
+        }
     }
     let mut out = [reduce(assemble(acc0.map(|v| to_u128(v)))), reduce(assemble(acci.map(|v| to_u128(v))))];
     if n % 2 != 0 {
@@ -1599,29 +1279,21 @@ pub(super) unsafe fn fold_dense_message(
     let rk = kara(r.0.map(|x| vdupq_n_u64(x)));
     let mut acc0 = [vdupq_n_u64(0); 6];
     let mut acci = acc0;
-    let even = n & !1;
-    let mut off = 0usize;
-    while off < even {
-        let cnt = (even - off).min(SWITCH_TILE);
-        let pairs = cnt / 2;
-        let e0_mut = [eq0[0].as_mut_ptr().add(off), eq0[1].as_mut_ptr().add(off), eq0[2].as_mut_ptr().add(off)];
-        let e1_mut = [eq1[0].as_mut_ptr().add(off), eq1[1].as_mut_ptr().add(off), eq1[2].as_mut_ptr().add(off)];
-        let eh0_ptr = [eh0[0].as_ptr().add(off), eh0[1].as_ptr().add(off), eh0[2].as_ptr().add(off)];
-        let eh1_ptr = [eh1[0].as_ptr().add(off), eh1[1].as_ptr().add(off), eh1[2].as_ptr().add(off)];
-        let q0_mut = [q0[0].as_mut_ptr().add(off), q0[1].as_mut_ptr().add(off), q0[2].as_mut_ptr().add(off)];
-        let q1_mut = [q1[0].as_mut_ptr().add(off), q1[1].as_mut_ptr().add(off), q1[2].as_mut_ptr().add(off)];
-        let h0_ptr = [h0[0].as_ptr().add(off), h0[1].as_ptr().add(off), h0[2].as_ptr().add(off)];
-        let h1_ptr = [h1[0].as_ptr().add(off), h1[1].as_ptr().add(off), h1[2].as_ptr().add(off)];
-        fold_tile(e0_mut, eh0_ptr, &rk, pairs);
-        fold_tile(e1_mut, eh1_ptr, &rk, pairs);
-        fold_tile(q0_mut, h0_ptr, &rk, pairs);
-        fold_tile(q1_mut, h1_ptr, &rk, pairs);
-        let e0_ptr = [e0_mut[0] as *const u64, e0_mut[1] as *const u64, e0_mut[2] as *const u64];
-        let e1_ptr = [e1_mut[0] as *const u64, e1_mut[1] as *const u64, e1_mut[2] as *const u64];
-        let q0_ptr = [q0_mut[0] as *const u64, q0_mut[1] as *const u64, q0_mut[2] as *const u64];
-        let q1_ptr = [q1_mut[0] as *const u64, q1_mut[1] as *const u64, q1_mut[2] as *const u64];
-        mac_tile::<true>(&mut acc0, &mut acci, e0_ptr, e1_ptr, q0_ptr, q1_ptr, pairs);
-        off += cnt;
+    #[inline(always)]
+    unsafe fn get(q: &[&mut [u64]; 3], j: usize) -> [uint64x2_t; 3] { core::array::from_fn(|k| vld1q_u64(q[k].as_ptr().add(j))) }
+    for j in (0..n / 2 * 2).step_by(2) {
+        let a0 = fold2(get(&eq0, j), load2(eh0, j), rk);
+        let a1 = fold2(get(&eq1, j), load2(eh1, j), rk);
+        let p0 = fold2(get(&q0, j), load2(h0, j), rk);
+        let p1 = fold2(get(&q1, j), load2(h1, j), rk);
+        mac2(&mut acc0, a0, p0);
+        mac2(&mut acci, core::array::from_fn(|k| x2(a0[k], a1[k])), core::array::from_fn(|k| x2(p0[k], p1[k])));
+        for k in 0..3 {
+            vst1q_u64(eq0[k].as_mut_ptr().add(j), a0[k]);
+            vst1q_u64(eq1[k].as_mut_ptr().add(j), a1[k]);
+            vst1q_u64(q0[k].as_mut_ptr().add(j), p0[k]);
+            vst1q_u64(q1[k].as_mut_ptr().add(j), p1[k]);
+        }
     }
     let mut out = [reduce(assemble(acc0.map(|v| to_u128(v)))), reduce(assemble(acci.map(|v| to_u128(v))))];
     if n % 2 != 0 {
@@ -1642,17 +1314,13 @@ pub(super) unsafe fn fold_dense_message(
 
 /// The explicit equality limbs of the current round: `lo[j] = l(eq[j])`, `hi[j] = l(eq[j]) + lp(eq[j])`.
 pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [u64]; 3], hi: [&mut [u64]; 3]) {
-    let n = eq.len();
-    assert!(lo.iter().chain(hi.iter()).all(|s| s.len() == n));
-    unsafe {
-        apply_pair_tile::<true>(
-            eq.as_ptr(),
-            n,
-            l,
-            lp,
-            [lo[0].as_mut_ptr(), lo[1].as_mut_ptr(), lo[2].as_mut_ptr()],
-            [hi[0].as_mut_ptr(), hi[1].as_mut_ptr(), hi[2].as_mut_ptr()],
-        );
+    let [l0, l1, l2] = lo;
+    let [h0, h1, h2] = hi;
+    for (j, &x) in eq.iter().enumerate() {
+        let a = l.apply(x);
+        let b = a + lp.apply(x);
+        l0[j] = a.0[0]; l1[j] = a.0[1]; l2[j] = a.0[2];
+        h0[j] = b.0[0]; h1[j] = b.0[1]; h2[j] = b.0[2];
     }
 }
 

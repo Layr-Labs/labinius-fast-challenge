@@ -954,38 +954,62 @@ unsafe fn whole(mut v: uint64x2_t) -> uint64x2_t {
     v
 }
 
+/// `a ^ b ^ c`: either one V0-only `EOR3`, or two 4-pipe `EOR`s (`a ^ (b ^ c)`) where the outer
+/// `eor_plain` prevents LLVM from re-fusing into `EOR3`, balancing V0 against V1/V2/V3.
+#[inline(always)]
+unsafe fn xor3_mat<const PLAIN: bool>(a: uint64x2_t, b: uint64x2_t, c: uint64x2_t) -> uint64x2_t {
+    if PLAIN {
+        let t = veorq_u64(b, c);
+        vreinterpretq_u64_u8(eor_plain(vreinterpretq_u8_u64(a), vreinterpretq_u8_u64(t)))
+    } else {
+        veor3q_u64(a, b, c)
+    }
+}
+
 /// `acc[lane] += w * (the word in that lane)` for two rows (`w` with `p`, `v` with `q`), unreduced and
 /// schoolbook: limb sums `c0 = w0 p0`, `c1 = w0 p1 + w1 p0`, `c2 = w1 p1 + w2 p0`, `c3 = w2 p1` (B128
-/// has two limbs). Six PMULLs per word and row, against Karatsuba's five, but every `EOR3` adds two
-/// products: three plain vector ops per word and row instead of five and a half. Plain vector ops
-/// are what slow every core down when all eight run them.
+/// has two limbs). Each input register holds one whole `B128 = [lo, hi]` loaded directly via `ldp`
+/// (zero `ld2` permute uOps) since `w[j]` / `v[j]` are already broadcast across both 64-bit lanes.
+/// `PLAIN_A3` selects whether `a[3]` also uses two 4-pipe `EOR`s (in addition to `a[0]` and `b[0]`),
+/// balancing V0 (`19 EOR3`) against V1/V2/V3 (`(48 PMULL + 10 EOR)/3 = 19.33`).
 #[inline(always)]
-unsafe fn mat_step2(acc: &mut [[uint64x2_t; 4]; 2], w: &[uint64x2_t; 3], p: uint64x2x2_t, v: &[uint64x2_t; 3], q: uint64x2x2_t) {
+unsafe fn mat_step2<const PLAIN_A3: bool>(
+    acc: &mut [[uint64x2_t; 4]; 2],
+    w: &[uint64x2_t; 3],
+    p: (uint64x2_t, uint64x2_t),
+    v: &[uint64x2_t; 3],
+    q: (uint64x2_t, uint64x2_t),
+) {
     let a = &mut acc[0];
-    a[0] = veor3q_u64(a[0], pmul_lo(w[0], p.0), pmul_lo(v[0], q.0));
-    a[1] = veor3q_u64(veor3q_u64(a[1], pmul_lo(w[0], p.1), pmul_lo(w[1], p.0)), pmul_lo(v[0], q.1), pmul_lo(v[1], q.0));
-    a[2] = veor3q_u64(veor3q_u64(a[2], pmul_lo(w[1], p.1), pmul_lo(w[2], p.0)), pmul_lo(v[1], q.1), pmul_lo(v[2], q.0));
-    a[3] = veor3q_u64(a[3], pmul_lo(w[2], p.1), pmul_lo(v[2], q.1));
+    a[0] = xor3_mat::<true>(a[0], pmul_lo(w[0], p.0), pmul_lo(v[0], q.0));
+    a[1] = veor3q_u64(veor3q_u64(a[1], pmul_hi(w[0], p.0), pmul_lo(w[1], p.0)), pmul_hi(v[0], q.0), pmul_lo(v[1], q.0));
+    a[2] = veor3q_u64(veor3q_u64(a[2], pmul_hi(w[1], p.0), pmul_lo(w[2], p.0)), pmul_hi(v[1], q.0), pmul_lo(v[2], q.0));
+    a[3] = xor3_mat::<PLAIN_A3>(a[3], pmul_hi(w[2], p.0), pmul_hi(v[2], q.0));
     let b = &mut acc[1];
-    b[0] = veor3q_u64(b[0], pmul_hi(w[0], p.0), pmul_hi(v[0], q.0));
-    b[1] = veor3q_u64(veor3q_u64(b[1], pmul_hi(w[0], p.1), pmul_hi(w[1], p.0)), pmul_hi(v[0], q.1), pmul_hi(v[1], q.0));
-    b[2] = veor3q_u64(veor3q_u64(b[2], pmul_hi(w[1], p.1), pmul_hi(w[2], p.0)), pmul_hi(v[1], q.1), pmul_hi(v[2], q.0));
+    b[0] = xor3_mat::<true>(b[0], pmul_lo(w[0], p.1), pmul_lo(v[0], q.1));
+    b[1] = veor3q_u64(veor3q_u64(b[1], pmul_hi(w[0], p.1), pmul_lo(w[1], p.1)), pmul_hi(v[0], q.1), pmul_lo(v[1], q.1));
+    b[2] = veor3q_u64(veor3q_u64(b[2], pmul_hi(w[1], p.1), pmul_lo(w[2], p.1)), pmul_hi(v[1], q.1), pmul_lo(v[2], q.1));
     b[3] = veor3q_u64(b[3], pmul_hi(w[2], p.1), pmul_hi(v[2], q.1));
 }
 
-/// [`mat_step2`] for one row.
+/// [`mat_step2`] for one row (whole-word `ldp` pair, zero `ld2` permutes).
 #[inline(always)]
-unsafe fn mat_step1(acc: &mut [[uint64x2_t; 4]; 2], w: &[uint64x2_t; 3], p: uint64x2x2_t) {
+unsafe fn mat_step1(acc: &mut [[uint64x2_t; 4]; 2], w: &[uint64x2_t; 3], p: (uint64x2_t, uint64x2_t)) {
     let a = &mut acc[0];
     a[0] = veorq_u64(a[0], pmul_lo(w[0], p.0));
-    a[1] = veor3q_u64(a[1], pmul_lo(w[0], p.1), pmul_lo(w[1], p.0));
-    a[2] = veor3q_u64(a[2], pmul_lo(w[1], p.1), pmul_lo(w[2], p.0));
-    a[3] = veorq_u64(a[3], pmul_lo(w[2], p.1));
+    a[1] = veor3q_u64(a[1], pmul_hi(w[0], p.0), pmul_lo(w[1], p.0));
+    a[2] = veor3q_u64(a[2], pmul_hi(w[1], p.0), pmul_lo(w[2], p.0));
+    a[3] = veorq_u64(a[3], pmul_hi(w[2], p.0));
     let b = &mut acc[1];
-    b[0] = veorq_u64(b[0], pmul_hi(w[0], p.0));
-    b[1] = veor3q_u64(b[1], pmul_hi(w[0], p.1), pmul_hi(w[1], p.0));
-    b[2] = veor3q_u64(b[2], pmul_hi(w[1], p.1), pmul_hi(w[2], p.0));
+    b[0] = veorq_u64(b[0], pmul_lo(w[0], p.1));
+    b[1] = veor3q_u64(b[1], pmul_hi(w[0], p.1), pmul_lo(w[1], p.1));
+    b[2] = veor3q_u64(b[2], pmul_hi(w[1], p.1), pmul_lo(w[2], p.1));
     b[3] = veorq_u64(b[3], pmul_hi(w[2], p.1));
+}
+
+#[inline(always)]
+unsafe fn load_b128_pair(p: *const u64) -> (uint64x2_t, uint64x2_t) {
+    (whole(vld1q_u64(p)), whole(vld1q_u64(p.add(2))))
 }
 
 /// The limbs `p0..p5` of a schoolbook accumulator `c0 .. c3` (64-bit steps).
@@ -1026,19 +1050,22 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                 let mut a = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
                 let mut b = if group == 0 { [[z; 4]; 2] } else { scratch[i + 1] };
                 let base = words.as_ptr().add(MAT_GROUP * group * stride + start + first + 2 * i) as *const u64;
+                let row_step = 2 * stride;
+                let mut row_ptr = base;
                 macro_rules! two_rows {
                     ($g:expr) => {{
                         let g = $g;
                         let w: [uint64x2_t; 3] = core::array::from_fn(|j| whole(ws[g][j]));
                         let v: [uint64x2_t; 3] = core::array::from_fn(|j| whole(ws[g + 1][j]));
-                        let row = base.add(2 * g * stride);
-                        let next = row.add(2 * stride);
+                        let row = row_ptr;
+                        let next = row.add(row_step);
+                        row_ptr = next.add(row_step);
                         if i + 2 * MAT_AHEAD + 2 <= pairs {
                             core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
                             core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
                         }
-                        mat_step2(&mut a, &w, vld2q_u64(row), &v, vld2q_u64(next));
-                        mat_step2(&mut b, &w, vld2q_u64(row.add(4)), &v, vld2q_u64(next.add(4)));
+                        mat_step2::<false>(&mut a, &w, load_b128_pair(row), &v, load_b128_pair(next));
+                        mat_step2::<true>(&mut b, &w, load_b128_pair(row.add(4)), &v, load_b128_pair(next.add(4)));
                     }};
                 }
                 if ws.len() == MAT_GROUP {
@@ -1047,9 +1074,9 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                     let even = ws.len() & !1;
                     for g in (0..even).step_by(2) { two_rows!(g); }
                     if even < ws.len() {
-                        let row = base.add(2 * even * stride);
-                        mat_step1(&mut a, &ws[even], vld2q_u64(row));
-                        mat_step1(&mut b, &ws[even], vld2q_u64(row.add(4)));
+                        let row = row_ptr;
+                        mat_step1(&mut a, &ws[even], load_b128_pair(row));
+                        mat_step1(&mut b, &ws[even], load_b128_pair(row.add(4)));
                     }
                 }
                 scratch[i] = a;
@@ -1060,7 +1087,7 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                 let mut acc = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
                 for (g, w) in ws.iter().enumerate() {
                     let q = MAT_GROUP * group + g;
-                    mat_step1(&mut acc, w, vld2q_u64(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
+                    mat_step1(&mut acc, w, load_b128_pair(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
                 }
                 scratch[i] = acc;
             }

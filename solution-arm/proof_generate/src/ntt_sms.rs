@@ -40,7 +40,7 @@ pub const DIGITS: usize = lattice::DIGITS;
 /// Rows per element: `A mod 9721`, then the four digit rows, all transformed modulo 9721.
 pub const ROWS: usize = 1 + DIGITS;
 /// Elements per statistically recombined digit chunk.
-pub const CHUNK: usize = 104;
+pub const CHUNK: usize = 96;
 const _: () = assert!(CHUNK % LOCK == 0);
 // This digest identifies the natural-order digit image used for the C104 hex
 // certificate. The mean images are built from those exact digits below.

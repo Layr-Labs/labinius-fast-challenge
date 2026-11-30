@@ -585,13 +585,19 @@ fn trace(seed: &[u8; 32]) -> Vec<B128> {
         .collect()
 }
 fn transcript(seed: &[u8; 32], modulus: u128, commitment: &[u8]) -> Transcript {
+    let mut t = transcript_head(seed, modulus);
+    // The 3.3 MB commitment hashed as blake3's subtrees on every core: the same transcript.
+    t.absorb_bytes_parallel(commitment, threads());
+    t
+}
+
+/// The transcript up to the commitment's bytes.
+fn transcript_head(seed: &[u8; 32], modulus: u128) -> Transcript {
     let mut t = Transcript::new(b"labinius-fast/v1");
     t.absorb_bytes(seed);
     t.absorb_u64(LOG_VARS as u64);
     t.absorb_u64(COLUMN_LOG as u64);
     t.absorb_bytes(&modulus.to_le_bytes());
-    // The 3.3 MB commitment hashed as blake3's subtrees on every core: the same transcript.
-    t.absorb_bytes_parallel(commitment, threads());
     t
 }
 fn point(t: &mut Transcript) -> (Vec<B128>, Vec<B128>) {
@@ -1167,7 +1173,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
-fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8]) {
+fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8], done: &[std::sync::atomic::AtomicBool]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
     let width = rq::coefficient_bytes(sms::MODULUS);
@@ -1188,6 +1194,10 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
             let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if blk >= blocks {
                 break;
+            }
+            // Lifted already by the commitment's idle cores ([`SmsTailLift`]).
+            if done.get(blk).is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
+                continue;
             }
             let c0 = blk * 32;
             let cols = (columns - c0).min(32);
@@ -1251,6 +1261,104 @@ unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn lift_sms_column(_: &[i16], _: &[u32; N], _: &mut [u8]) {
     unreachable!("no wide lift off x86-64")
+}
+
+/// Block `blk` (columns `32 blk ..`) of [`commitment_into_sms`] through the wide lift: its
+/// columns' rows lifted into their `5 N` wire bytes each at `out + 5 N c`.
+///
+/// # Safety
+/// [`lift_hybrid_wide_available`]; `rows` holds `2 columns` final rows; `out` is the commitment's
+/// `5 N columns` bytes, of which the caller owns the block's.
+unsafe fn lift_sms_block_wide(rows: *const [u32; N], columns: usize, blk: usize, out: *mut u8, residues: &mut [i16; 32 * N]) {
+    use labinius::simd::commit::sms;
+    let rows = std::slice::from_raw_parts(rows, 2 * columns);
+    let c0 = blk * 32;
+    let cols = (columns - c0).min(32);
+    let refs: [&[u32; N]; 32] = core::array::from_fn(|c| &rows[2 * (c0 + c.min(cols - 1))]);
+    labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
+    let dst = std::slice::from_raw_parts_mut(out.add(c0 * N * 5), cols * N * 5);
+    for c in 0..cols {
+        // Column `c` owns its `5 N` bytes of `dst`.
+        lift_sms_column(&residues[c * N..(c + 1) * N], &rows[2 * (c0 + c) + 1], &mut dst[5 * c * N..5 * (c + 1) * N]);
+    }
+}
+
+/// The commitment's tail work ([`labinius::simd::commit::sms::TailWork`]): lift a 32-column block
+/// whose two groups' rows are final into the mapped proof file's commitment bytes, if the file is
+/// mapped by now (the output's first idle chunk maps it while the commitment starts).
+struct SmsTailLift<'a> {
+    output: &'a Output,
+    /// Per block: claimed by a tail runner (it writes the block's bytes).
+    done: Vec<std::sync::atomic::AtomicBool>,
+    /// Per block: its bytes are written.
+    written: Vec<std::sync::atomic::AtomicBool>,
+    /// The transcript up to the commitment, its pieces of the commitment's bytes, and per piece
+    /// a claim and the chaining value hashed in the tail.
+    head: Transcript,
+    pieces: Vec<core::ops::Range<usize>>,
+    claimed: Vec<std::sync::atomic::AtomicBool>,
+    cvs: Vec<std::sync::OnceLock<[u8; 32]>>,
+}
+
+impl SmsTailLift<'_> {
+    fn new(output: &Output, head: Transcript) -> SmsTailLift<'_> {
+        let blocks = COLUMNS.div_ceil(32);
+        let pieces = head.parallel_pieces(COLUMNS * N * 5, threads());
+        SmsTailLift {
+            output,
+            done: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            written: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            claimed: (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            cvs: (0..pieces.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            head,
+            pieces,
+        }
+    }
+
+    /// Hash one transcript piece whose blocks are all written; whether one was hashed.
+    fn hash_step(&self, base: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let block_bytes = 32 * N * 5;
+        for (i, r) in self.pieces.iter().enumerate() {
+            if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
+            if !(b0..=b1).all(|b| self.written[b].load(Ordering::Acquire)) || self.claimed[i].swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            // Every block the piece's bytes lie in is written, and no one writes them again.
+            let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
+            let _ = self.cvs[i].set(self.head.parallel_piece_cv(COLUMNS * N * 5, threads(), i, piece));
+            return true;
+        }
+        false
+    }
+
+    fn step(&self, rows: usize, complete: &[std::sync::atomic::AtomicBool]) -> bool {
+        use std::sync::atomic::Ordering;
+        let state = &self.output.state;
+        if state.layout.commitment_bytes != COLUMNS * N * 5 || !lift_hybrid_wide_available() {
+            return false;
+        }
+        let Some(Some(mapped)) = state.map.get() else { return false };
+        for (b, d) in self.done.iter().enumerate() {
+            let (g0, g1) = (2 * b, 2 * b + 1);
+            if d.load(Ordering::Relaxed) || !complete.get(g0).is_some_and(|c| c.load(Ordering::Acquire)) || !complete.get(g1).map_or(true, |c| c.load(Ordering::Acquire)) {
+                continue;
+            }
+            if d.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let mut residues = [0i16; 32 * N];
+            // The block's rows are final (its groups' last writes happened before `complete`
+            // was set) and its bytes are this runner's: no other lift claims the block.
+            unsafe { lift_sms_block_wide(rows as *const [u32; N], COLUMNS, b, (mapped.addr + state.layout.commitment_at()) as *mut u8, &mut residues) };
+            self.written[b].store(true, Ordering::Release);
+            return true;
+        }
+        self.hash_step(mapped.addr + state.layout.commitment_at())
+    }
 }
 
 /// Prefix blocks of the partials pass: their sets supply the switch's first `log2` messages,
@@ -1922,6 +2030,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let columns: Vec<&[B128]> = values.chunks_exact(COLUMN_LEN).collect();
     assert_eq!(columns.len(), COLUMNS, "the table is COLUMNS columns");
     let sms_built;
+    let tail_lift = output.filter(|_| modulus == modulus_choice::SMS_MODULUS).map(|o| SmsTailLift::new(o, transcript_head(seed, modulus)));
     let rows = if modulus == modulus_choice::SMS_MODULUS {
         let keys = match sms_keys {
             Some(k) => k,
@@ -1930,7 +2039,10 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sms_built.keys()
             }
         };
-        labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers)
+        match &tail_lift {
+            Some(t) => labinius::simd::commit::sms::commit_columns_rows_with_tail(&keys, &columns, workers, Some(&|rows: usize, complete: &[std::sync::atomic::AtomicBool]| t.step(rows, complete))),
+            None => labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers),
+        }
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2072,9 +2184,14 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         // Nothing else refers to the commitment region until this exclusive borrow ends: the
         // output's idle jobs are quiesced or not yet started, and the fold and the encoding
         // run after it.
+        let lifted: &[std::sync::atomic::AtomicBool] = match (&tail_lift, &commitment) {
+            // Only the mapped commitment is where the tail lifted its blocks to.
+            (Some(t), CommitmentData::Mapped(_)) => &t.done,
+            _ => &[],
+        };
         let out = unsafe { commitment.bytes_mut() };
         if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out)
+            commitment_into_sms(&rows, COLUMNS, workers, out, lifted)
         } else {
             commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
         }
@@ -2100,7 +2217,15 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
         output.populate(first.collect(), release.collect(), workers);
     }
-    let mut t = transcript(seed, modulus, commitment.bytes());
+    let mut t = match (&tail_lift, &commitment) {
+        // The pieces the commitment's idle cores hashed are not hashed again.
+        (Some(tl), CommitmentData::Mapped(_)) => {
+            let mut t = tl.head.clone();
+            t.absorb_bytes_parallel_with(commitment.bytes(), threads(), &|i| tl.cvs.get(i).and_then(|c| c.get().copied()));
+            t
+        }
+        _ => transcript(seed, modulus, commitment.bytes()),
+    };
     let (lo, hi) = point(&mut t);
     // A coordinate equal to one (probability 2^-128 per coordinate) has no half ratio: the
     // baseline's prover over its own full workspace takes over for the whole switch.

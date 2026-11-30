@@ -79,6 +79,8 @@ struct Stream {
 
 /// Levels of blake3's tree over a stream of at most `2^64` bytes in `2^10`-byte chunks.
 const MAX_DEPTH: usize = 54;
+/// Bytes per task of [`Stream::update_parallel`]: a power-of-two number of chunks.
+const PIECE: u64 = 64 * CHUNK_LEN;
 const CHUNK_LEN: u64 = blake3::CHUNK_LEN as u64;
 
 #[inline]
@@ -147,16 +149,15 @@ impl Stream {
         hazmat::merge_subtrees_root_xof(&self.left[0], &right, Mode::Hash)
     }
 
-    /// [`update`](Self::update) of `bytes`, with the complete subtrees hashed in pieces on up
-    /// to `threads` runners of the pool and merged here: the same tree, so the same state.
-    fn update_parallel(&mut self, bytes: &[u8], threads: usize) {
-        /// Bytes per task: a power-of-two number of chunks.
-        const PIECE: u64 = 64 * CHUNK_LEN;
+    /// The pieces [`update_parallel`](Self::update_parallel) hashes for `len` more bytes, as
+    /// `(start, len)` stream offsets, and the complete subtrees they form (first piece, count) and
+    /// cover (`0 .. x`): `None` when it would absorb the bytes in order.
+    fn parallel_plan(&self, len: usize, threads: usize) -> Option<(Vec<(u64, u64)>, Vec<(usize, u64)>, u64)> {
         let head = self.tail.count();
-        if self.depth != 0 || threads <= 1 || head >= PIECE || (bytes.len() as u64) < 4 * PIECE {
-            return self.update(bytes);
+        if self.depth != 0 || threads <= 1 || head >= PIECE || (len as u64) < 4 * PIECE {
+            return None;
         }
-        let end = head + bytes.len() as u64;
+        let end = head + len as u64;
         // The prefix the subtrees cover; the tail keeps the last 1 ..= CHUNK_LEN bytes.
         let x = (end - 1) / CHUNK_LEN * CHUNK_LEN;
         // The complete subtrees of `0 .. x`, largest first, each cut into pieces of at most
@@ -177,20 +178,42 @@ impl Stream {
             at += size;
         }
         debug_assert_eq!(at, x);
-        let plain = &self.tail;
+        Some((pieces, subtrees, x))
+    }
+
+    /// The chaining value of the piece of [`parallel_plan`](Self::parallel_plan) at stream offset
+    /// `start`, from its input bytes `piece`.
+    fn piece_cv(&self, piece: &[u8], start: u64) -> ChainingValue {
+        if start == 0 {
+            // The first piece continues the stream absorbed so far.
+            let mut h = self.tail.clone();
+            h.update(piece);
+            h.finalize_non_root()
+        } else {
+            let mut h = Hasher::new();
+            h.set_input_offset(start);
+            h.update(piece);
+            h.finalize_non_root()
+        }
+    }
+
+    /// [`update`](Self::update) of `bytes`, with the complete subtrees hashed in pieces on up
+    /// to `threads` runners of the pool and merged here: the same tree, so the same state.
+    fn update_parallel(&mut self, bytes: &[u8], threads: usize) {
+        self.update_parallel_with(bytes, threads, &|_| None)
+    }
+
+    /// [`update_parallel`](Self::update_parallel), with the pieces whose chaining values `known`
+    /// returns taken as given (they are the values [`piece_cv`](Self::piece_cv) computes).
+    fn update_parallel_with(&mut self, bytes: &[u8], threads: usize, known: &(dyn Fn(usize) -> Option<ChainingValue> + Sync)) {
+        let head = self.tail.count();
+        let Some((pieces, subtrees, x)) = self.parallel_plan(bytes.len(), threads) else {
+            return self.update(bytes);
+        };
+        let this = &*self;
         let cvs = crate::par::pool().map(pieces.len(), |i| {
             let (start, len) = pieces[i];
-            if start == 0 {
-                // The first piece continues the stream absorbed so far.
-                let mut h = plain.clone();
-                h.update(&bytes[..(len - head) as usize]);
-                h.finalize_non_root()
-            } else {
-                let mut h = Hasher::new();
-                h.set_input_offset(start);
-                h.update(&bytes[(start - head) as usize..(start + len - head) as usize]);
-                h.finalize_non_root()
-            }
+            known(i).unwrap_or_else(|| this.piece_cv(&bytes[(start.max(head) - head) as usize..(start + len - head) as usize], start))
         });
         let mut left = [[0u8; 32]; MAX_DEPTH];
         for (d, &(first, count)) in subtrees.iter().enumerate() {
@@ -243,6 +266,37 @@ impl Transcript {
     pub fn absorb_bytes_parallel(&mut self, bytes: &[u8], threads: usize) {
         self.state.update(&(bytes.len() as u64).to_le_bytes());
         self.state.update_parallel(bytes, threads);
+    }
+
+    /// The pieces [`absorb_bytes_parallel`](Self::absorb_bytes_parallel) of `len` bytes hashes
+    /// from this state, as byte ranges of its input: empty when it would hash them in order.
+    pub fn parallel_pieces(&self, len: usize, threads: usize) -> Vec<core::ops::Range<usize>> {
+        let mut state = self.state.clone();
+        state.update(&(len as u64).to_le_bytes());
+        let head = state.tail.count();
+        match state.parallel_plan(len, threads) {
+            Some((pieces, _, _)) => pieces.iter().map(|&(start, n)| (start.max(head) - head) as usize..(start + n - head) as usize).collect(),
+            None => Vec::new(),
+        }
+    }
+
+    /// The chaining value of piece `i` of [`parallel_pieces`](Self::parallel_pieces)`(len, threads)`
+    /// from that piece's bytes of the input.
+    pub fn parallel_piece_cv(&self, len: usize, threads: usize, i: usize, piece: &[u8]) -> [u8; 32] {
+        let mut state = self.state.clone();
+        state.update(&(len as u64).to_le_bytes());
+        let head = state.tail.count();
+        let (pieces, _, _) = state.parallel_plan(len, threads).expect("a parallel absorb");
+        let (start, n) = pieces[i];
+        assert_eq!(piece.len() as u64, start + n - start.max(head), "the piece's bytes");
+        state.piece_cv(piece, start)
+    }
+
+    /// [`absorb_bytes_parallel`](Self::absorb_bytes_parallel) with the pieces whose chaining
+    /// values `known` returns already hashed ([`parallel_piece_cv`](Self::parallel_piece_cv)).
+    pub fn absorb_bytes_parallel_with(&mut self, bytes: &[u8], threads: usize, known: &(dyn Fn(usize) -> Option<[u8; 32]> + Sync)) {
+        self.state.update(&(bytes.len() as u64).to_le_bytes());
+        self.state.update_parallel_with(bytes, threads, known);
     }
 
     /// Absorb raw bytes, length-prefixed so that concatenations cannot collide.

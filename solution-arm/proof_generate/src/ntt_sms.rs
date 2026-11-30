@@ -229,8 +229,14 @@ impl SmsMatrix {
             // Only the transformed key rows need the reciprocal diagonal.
             // For `seq_keys` (production SVE2), leave digit rows ungauged so `inv_l654_diag_nofpsr`
             // cancels `forward_diagonal`'s `diag(KEY_RECIPROCAL)^-1` algebraically for free.
-            if gauge && (!seq_keys || row_slot % ROWS == 0) {
-                word *= super::forward_diagonal::KEY_RECIPROCAL[slot % 9];
+            if gauge {
+                let node_k = (slot / 27) % 6;
+                if node_k == 2 || node_k == 3 {
+                    word *= super::forward_diagonal::NODE_SCALE_RECIPROCAL;
+                }
+                if !seq_keys || row_slot % ROWS == 0 {
+                    word *= super::forward_diagonal::KEY_RECIPROCAL[slot % 9];
+                }
             }
             if word == i64::from(v) { v } else { centered(word, P1) }
         }).collect();

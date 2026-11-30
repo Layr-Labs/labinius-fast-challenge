@@ -325,39 +325,35 @@ impl Transcript {
     }
 }
 
-/// A buffered view of one XOF derivation.
+/// The sampler consumes little-endian words. Start with one BLAKE3 output block:
+/// a weight-28 attempt usually consumes just 56 bytes. Refill four blocks at
+/// a time if range rejection or another attempt needs more words.
 struct Xof {
     reader: blake3::OutputReader,
-    buf: [u8; 256],
+    buf: [[u8; 2]; 128],
     pos: usize,
+    first_refill: bool,
 }
 
 impl Xof {
     fn new(reader: blake3::OutputReader) -> Self {
-        Xof {
-            reader,
-            buf: [0u8; 256],
-            pos: 256,
-        }
-    }
-    #[inline]
-    fn byte(&mut self) -> u8 {
-        if self.pos == self.buf.len() {
-            self.reader.fill(&mut self.buf);
-            self.pos = 0;
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        b
+        Self { reader, buf: [[0; 2]; 128], pos: 128, first_refill: true }
     }
     #[inline]
     fn u16(&mut self) -> u16 {
-        if self.pos + 2 <= self.buf.len() {
-            let x = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-            self.pos += 2;
-            return x;
+        if self.pos == self.buf.len() {
+            // Right-align the first block so all windows end at buf.len().
+            self.pos = if self.first_refill {
+                self.first_refill = false;
+                self.buf.len() - blake3::BLOCK_LEN / 2
+            } else {
+                0
+            };
+            self.reader.fill(self.buf[self.pos..].as_flattened_mut());
         }
-        u16::from_le_bytes([self.byte(), self.byte()])
+        let x = u16::from_le_bytes(self.buf[self.pos]);
+        self.pos += 1;
+        x
     }
     #[inline]
     fn below(&mut self, n: u16) -> u16 {
@@ -804,6 +800,19 @@ pub fn sample_short_challenges_parallel(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn xof_words_match_direct_output_across_refills() {
+        let reader = blake3::Hasher::new().finalize_xof();
+        let mut sampler = Xof::new(reader.clone());
+        assert_eq!(sampler.reader.position(), 0);
+        let mut bytes = [0; 1024];
+        let mut reference = reader;
+        reference.fill(&mut bytes);
+        for pair in bytes.chunks_exact(2) {
+            assert_eq!(sampler.u16(), u16::from_le_bytes([pair[0], pair[1]]));
+        }
+    }
 
     /// The tree-parallel absorb leaves the transcript a sequential absorb leaves: every later
     /// absorb and sample agrees, across prefix lengths, input lengths at and around chunk and

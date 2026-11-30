@@ -961,18 +961,17 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "ldr q28, [{zp}, #{xs2}]",
         "ldr q29, [{zp}, #{xs3}]",
         "add {zp}, {zp}, {xs4}",
+        "movi v12.16b, #0", "movi v13.16b, #0",
+        "movi v14.16b, #0", "movi v15.16b, #0",
+        "movi v16.16b, #0", "movi v17.16b, #0",
+        "movi v18.16b, #0", "movi v19.16b, #0",
         "movi v20.16b, #0", "movi v21.16b, #0",
         "movi v22.16b, #0", "movi v23.16b, #0",
         "movi v24.16b, #0", "movi v25.16b, #0",
         "movi v26.16b, #0", "movi v27.16b, #0",
         "2:",
-        "movi v12.16b, #0", "movi v13.16b, #0",
-        "movi v14.16b, #0", "movi v15.16b, #0",
-        "movi v16.16b, #0", "movi v17.16b, #0",
-        "movi v18.16b, #0", "movi v19.16b, #0",
-        "mov {n}, {groups}",
-        "cmp {n}, #4",
-        "b.lo 5f",
+        "subs {n}, {groups}, #4",
+        "b.mi 5f",
         "3:",
         "ldr q30, [{zp}]",
         "ldr q31, [{zp}, #{xs1}]",
@@ -1076,12 +1075,95 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "ldp q2, q3, [{kp}, #32]",
         "sdot z26.d, z30.h, z4.h[1]", "sdot z27.d, z31.h, z4.h[1]",
         "ldr q4, [{kp}, #64]",
-        "sub {n}, {n}, #3",
-        "cmp {n}, #4",
-        "b.hs 3b",
+        "subs {n}, {n}, #3",
+        "b.pl 3b",
+        "cmn {n}, #3",
+        "b.ne 5f",
+        // Peeled final group: A=(q6,q7) and B=(q28,q29) are loaded, zp points at xs[4].
+        // Narrow in-place into even registers v12,v14,...,v26 (quotients in odd v13,v15,...,v27)
+        // so ALL 11 slot s+1 preloads (q6,q7,q28,q29, q0..q4, q8..q11) launch immediately at the
+        // start of the Barrett epilogue with zero csel guards (slot N-1 peeled to 6:).
+        "4:",
+        "ldr q30, [{zp}]",
+        "ldr q31, [{zp}, #{xs1}]",
+        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
+        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}, #{xs2}]",
+        "ldr q7, [{zp}, #{xs3}]",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "add {kp}, {kp}, #80",
+        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
+        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
+        "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
+        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
+        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
+        "sqxtn v12.2s, v12.2d",      "sqxtn2 v12.4s, v13.2d",
+        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
+        "sqxtn v16.2s, v16.2d",      "sqxtn2 v16.4s, v17.2d",
+        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
+        "sqxtn v20.2s, v20.2d",      "sqxtn2 v20.4s, v21.2d",
+        "sqxtn v14.2s, v14.2d",      "sqxtn2 v14.4s, v15.2d",
+        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
+        "sqxtn v24.2s, v24.2d",      "sqxtn2 v24.4s, v25.2d",
+        "sqxtn v18.2s, v18.2d",      "sqxtn2 v18.4s, v19.2d",
+        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
+        "sqxtn v22.2s, v22.2d",      "sqxtn2 v22.4s, v23.2d",
+        "stp q8, q9, [{a}, #0]",
+        "stp q10, q11, [{a}, #32]",
+        "sqxtn v26.2s, v26.2d",      "sqxtn2 v26.4s, v27.2d",
+        "subs {slots}, {slots}, #1",
+        "b.eq 6f",
+        "add {z}, {z}, #16",
+        "add {a}, {a}, #64",
+        "sqrdmulh v13.4s, v12.4s, v5.s[1]", "sqrdmulh v15.4s, v14.4s, v5.s[1]",
+        "ldr q6, [{z}]",
+        "ldr q7, [{z}, #{xs1}]",
+        "ldp q0, q1, [{kp}]",
+        "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
+        "ldr q28, [{z}, #{xs2}]",
+        "ldr q29, [{z}, #{xs3}]",
+        "ldp q2, q3, [{kp}, #32]",
+        "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
+        "ldr q4, [{kp}, #64]",
+        "ldp q8, q9, [{a}, #0]",
+        "ldp q10, q11, [{a}, #32]",
+        "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
+        "add {zp}, {z}, {xs4}",
+        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
+        "movi v13.16b, #0",                 "movi v15.16b, #0",
+        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
+        "movi v17.16b, #0",                 "movi v19.16b, #0",
+        "uzp1 v30.8h, v12.8h, v14.8h",
+        "str q30, [{compact}, #0]",
+        "movi v12.16b, #0",                 "movi v14.16b, #0",
+        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
+        "movi v21.16b, #0",                 "movi v23.16b, #0",
+        "uzp1 v31.8h, v16.8h, v18.8h",
+        "str q31, [{compact}, #{row1}]",
+        "movi v16.16b, #0",                 "movi v18.16b, #0",
+        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
+        "movi v25.16b, #0",                 "movi v27.16b, #0",
+        "uzp1 v30.8h, v20.8h, v22.8h",
+        "str q30, [{compact}, #{row2}]",
+        "movi v20.16b, #0",                 "movi v22.16b, #0",
+        "uzp1 v31.8h, v24.8h, v26.8h",
+        "str q31, [{compact}, #{row3}]",
+        "movi v24.16b, #0",                 "movi v26.16b, #0",
+        "add {compact}, {compact}, #16",
+        "b 2b",
+        // Out-of-line 1-group remainder loop for groups % 3 != 1 (chunk 39 has groups=5).
         "5:",
-        "cmp {n}, #1",
-        "b.eq 4f",
+        "adds {n}, {n}, #3",
+        "b.eq 4b",
+        "7:",
         "ldr q30, [{zp}]",
         "ldr q31, [{zp}, #{xs1}]",
         "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
@@ -1120,87 +1202,27 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "mov v7.16b, v29.16b",
         "mov v28.16b, v30.16b",
         "mov v29.16b, v31.16b",
-        "sub {n}, {n}, #1",
-        "b 5b",
-        // Peeled final group: A=(q6,q7) and B=(q28,q29) are loaded, zp points at xs[4].
-        "4:",
-        "ldr q30, [{zp}]",
-        "ldr q31, [{zp}, #{xs1}]",
-        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
-        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
-        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
-        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
-        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
-        "ldr q6, [{zp}, #{xs2}]",
-        "ldr q7, [{zp}, #{xs3}]",
-        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
-        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
-        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
-        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
-        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
-        "add {kp}, {kp}, #80",
-        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
-        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
-        "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
-        "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
-        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
-        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
-        "sqxtn v28.2s, v12.2d",      "sqxtn2 v28.4s, v13.2d",
-        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
-        "sqxtn v29.2s, v16.2d",      "sqxtn2 v29.4s, v17.2d",
-        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
-        "sqxtn v30.2s, v20.2d",      "sqxtn2 v30.4s, v21.2d",
-        "sqxtn v1.2s, v14.2d",       "sqxtn2 v1.4s, v15.2d",
-        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
-        "sqxtn v31.2s, v24.2d",      "sqxtn2 v31.4s, v25.2d",
-        "sqxtn v2.2s, v18.2d",       "sqxtn2 v2.4s, v19.2d",
-        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
-        "sqxtn v3.2s, v22.2d",       "sqxtn2 v3.4s, v23.2d",
-        "stp q8, q9, [{a}, #0]",
-        "stp q10, q11, [{a}, #32]",
-        "cmp {slots}, #1",
-        "add {zp}, {z}, #16",
-        "csel {zp}, {zp}, {z}, hi",
-        "sqrdmulh v12.4s, v28.4s, v5.s[1]", "sqrdmulh v13.4s, v1.4s, v5.s[1]",
-        "ldr q6, [{zp}]",
-        "ldr q7, [{zp}, #{xs1}]",
-        "sqxtn v4.2s, v26.2d",              "sqxtn2 v4.4s, v27.2d",
-        "add {n}, {a}, #64",
-        "csel {n}, {n}, {a}, hi",
-        "ldp q8, q9, [{n}, #0]",
-        "ldp q10, q11, [{n}, #32]",
-        "sqrdmulh v14.4s, v29.4s, v5.s[1]", "sqrdmulh v15.4s, v2.4s, v5.s[1]",
-        "sqrdmulh v16.4s, v30.4s, v5.s[1]", "sqrdmulh v17.4s, v3.4s, v5.s[1]",
-        "sqrdmulh v18.4s, v31.4s, v5.s[1]", "sqrdmulh v19.4s, v4.4s, v5.s[1]",
-        "mls v28.4s, v12.4s, v5.s[2]",      "mls v1.4s, v13.4s, v5.s[2]",
-        "movi v20.16b, #0",                 "movi v21.16b, #0",
-        "mls v29.4s, v14.4s, v5.s[2]",      "mls v2.4s, v15.4s, v5.s[2]",
-        "movi v22.16b, #0",                 "movi v23.16b, #0",
-        "sub {n}, {kp}, #80",
-        "csel {n}, {kp}, {n}, hi",
-        "uzp1 v28.8h, v28.8h, v1.8h",
-        "ldp q0, q1, [{n}]",
-        "str q28, [{compact}, #0]",
-        "movi v24.16b, #0",                 "movi v25.16b, #0",
-        "mls v30.4s, v16.4s, v5.s[2]",      "mls v3.4s, v17.4s, v5.s[2]",
-        "uzp1 v29.8h, v29.8h, v2.8h",
-        "str q29, [{compact}, #{row1}]",
-        "ldr q28, [{zp}, #{xs2}]",
-        "ldr q29, [{zp}, #{xs3}]",
-        "add {zp}, {zp}, {xs4}",
-        "mls v31.4s, v18.4s, v5.s[2]",      "mls v4.4s, v19.4s, v5.s[2]",
-        "movi v26.16b, #0",                 "movi v27.16b, #0",
-        "uzp1 v30.8h, v30.8h, v3.8h",
-        "ldp q2, q3, [{n}, #32]",
+        "subs {n}, {n}, #1",
+        "b.ne 7b",
+        "b 4b",
+        // Peeled final-slot (s = N - 1) epilogue: zero OOB preloads.
+        "6:",
+        "sqrdmulh v13.4s, v12.4s, v5.s[1]", "sqrdmulh v15.4s, v14.4s, v5.s[1]",
+        "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
+        "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
+        "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
+        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
+        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
+        "uzp1 v30.8h, v12.8h, v14.8h",
+        "str q30, [{compact}, #0]",
+        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
+        "uzp1 v31.8h, v16.8h, v18.8h",
+        "str q31, [{compact}, #{row1}]",
+        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
+        "uzp1 v30.8h, v20.8h, v22.8h",
         "str q30, [{compact}, #{row2}]",
-        "uzp1 v31.8h, v31.8h, v4.8h",
-        "ldr q4, [{n}, #64]",
+        "uzp1 v31.8h, v24.8h, v26.8h",
         "str q31, [{compact}, #{row3}]",
-        "add {compact}, {compact}, #16",
-        "add {a}, {a}, #64",
-        "add {z}, {z}, #16",
-        "subs {slots}, {slots}, #1",
-        "b.ne 2b",
         "mrs {status}, fpsr",
         "msr fpsr, {saved}",
         a = inout(reg) acc.as_mut_ptr() => _,
@@ -1564,14 +1586,24 @@ unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
 }
 
 /// `dev += dev16` lane by lane without zeroing `dev16` (the next `c % FLUSH == 0` chunk overwrites it).
+/// `dev` was last touched five chunks ago and is no longer cached: each line is prefetched for the
+/// store [`FLUSH_AHEAD`] vectors ahead, so the loop does not wait on every load.
 #[inline(never)]
 unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
     debug_assert_eq!(dev.len(), 2 * dev16.len());
+    let ahead = dev.as_ptr().wrapping_add(FLUSH_AHEAD) as *const u8;
+    for s in 0..FLUSH_AHEAD.min(dev.len()) / 4 {
+        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) (dev.as_ptr() as *const u8).wrapping_add(64 * s), options(nostack, preserves_flags, readonly));
+    }
     for (s, v) in dev16.iter().enumerate() {
+        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ahead.wrapping_add(32 * s), options(nostack, preserves_flags, readonly));
         *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
         *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
     }
 }
+
+/// [`flush16_nozero`]'s prefetch distance in `dev` vectors (4 KiB).
+const FLUSH_AHEAD: usize = 256;
 
 /// What [`repair`] needs at a chunk end: the batch's column words, the matrix and the chunk.
 struct Repair<'a> {
@@ -1698,6 +1730,18 @@ unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _ke
 #[cfg(not(target_feature = "sve"))]
 #[inline(always)]
 unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
+    lut_pass(nib, x, kern);
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_packed_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_packed_inline(nib, x);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_packed_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
     lut_pass(nib, x, kern);
 }
 
@@ -1829,8 +1873,8 @@ unsafe fn forward_batch_diagonal_full(
         let off = (e + 4 * (i / 4)) * 64;
         let q = 2 * (i % 4);
         indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
-        let x = &mut xs[i];
-        lut_pass_inline(nib, sc, kern);
+        let x = xs.get_unchecked_mut(i);
+        lut_pass_packed_inline(nib, sc, kern);
         if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }

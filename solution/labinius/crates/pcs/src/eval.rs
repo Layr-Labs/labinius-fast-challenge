@@ -49,8 +49,12 @@ use core::arch::x86_64::*;
 /// `eq(ps, b) = prod_k (ps_k if bit k of b is 1 else 1 + ps_k)`, all `2^ps.len()` of them, by
 /// doubling: variable `k` is bit `k` of the index.
 pub fn eq_table(ps: &[F162]) -> Vec<F162> {
+    expand_eq(ps.iter().copied())
+}
+
+fn expand_eq(coords: impl Iterator<Item = F162>) -> Vec<F162> {
     let mut t = vec![F162::ONE];
-    for &p in ps {
+    for p in coords {
         let n = t.len();
         t.resize(2 * n, F162::ZERO);
         for b in 0..n {
@@ -254,17 +258,17 @@ pub(crate) fn binary_check(p0: &[F162], v: &[RingElement], u_folded: F162) -> bo
 // the row evaluation straight from the words
 // =============================================================================================
 
-/// The eight `B128` at `x` as `[limb0, limb1]` of their lifts.
+/// Limbs of eight lifted words in lane order 0,4,1,5,2,6,3,7, matching `word_eq_table`.
 ///
 /// # Safety
 /// `x` addresses 8 readable `B128`.
 #[inline(always)]
-unsafe fn load_words2(x: *const F162Word, lo: __m512i, hi: __m512i) -> [__m512i; 2] {
+unsafe fn load_words2(x: *const F162Word) -> [__m512i; 2] {
     let a = _mm512_loadu_si512(x as *const __m512i);
     let b = _mm512_loadu_si512(x.add(4) as *const __m512i);
     [
-        _mm512_permutex2var_epi64(a, lo, b),
-        _mm512_permutex2var_epi64(a, hi, b),
+        _mm512_unpacklo_epi64(a, b),
+        _mm512_unpackhi_epi64(a, b),
     ]
 }
 
@@ -311,8 +315,6 @@ type F162Word = crate::fields::scalar::B128;
 /// # Safety
 unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162 {
     debug_assert!(a.n >= from + n && from % 8 == 0);
-    let lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-    let hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
     let (mut acc, blocks) = ([_mm512_setzero_si512(); 10], n / 8);
     let last = blocks.saturating_sub(1);
     for t in 0..blocks {
@@ -327,7 +329,7 @@ unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162
             _mm512_loadu_si512(a.w[2].as_ptr().add(from + 8 * t) as *const __m512i),
         ];
         let sa = _mm512_xor_si512(x[0], x[1]);
-        mac_word10(&mut acc, x, sa, load_words2(b.add(8 * t), lo, hi));
+        mac_word10(&mut acc, x, sa, load_words2(b.add(8 * t)));
     }
     let mut out = if blocks > 0 {
         horizontal_word10(acc)
@@ -347,8 +349,6 @@ unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162
 /// # Safety
 unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162Word, n: usize) -> [F162; 2] {
     debug_assert!(a.n >= from + n && from % 8 == 0);
-    let lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-    let hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
     let mut acc0 = [_mm512_setzero_si512(); 10];
     let mut acc1 = [_mm512_setzero_si512(); 10];
     let blocks = n / 8;
@@ -367,8 +367,8 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
             _mm512_loadu_si512(a.w[2].as_ptr().add(from + 8 * t) as *const __m512i),
         ];
         let sa = _mm512_xor_si512(x[0], x[1]);
-        mac_word10(&mut acc0, x, sa, load_words2(b0.add(8 * t), lo, hi));
-        mac_word10(&mut acc1, x, sa, load_words2(b1.add(8 * t), lo, hi));
+        mac_word10(&mut acc0, x, sa, load_words2(b0.add(8 * t)));
+        mac_word10(&mut acc1, x, sa, load_words2(b1.add(8 * t)));
     }
     let mut out = if blocks > 0 {
         [horizontal_word10(acc0), horizontal_word10(acc1)]
@@ -383,17 +383,26 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
     out
 }
 
+/// Natural lanes for two interleaved four-word loads. Lane index bits 0,1,2
+/// select witness index bits 2,0,1. Higher Boolean coordinates stay in order.
+fn word_eq_table(ps: &[F162]) -> Vec<F162> {
+    if ps.len() < 3 {
+        return eq_table(ps);
+    }
+    expand_eq([ps[2], ps[0], ps[1]].into_iter().chain(ps[3..].iter().copied()))
+}
+
 /// Split the row coordinates in half. The entry at `(high << low_bits) + low`
 /// is the product of two smaller equality weights. Pack the low factors once,
 /// then let each worker write complete rows of the three output planes.
-fn eq_poly(p0: &[F162], workers: usize) -> Poly {
+fn word_eq_poly(p0: &[F162], workers: usize) -> Poly {
     let low_bits = p0.len() / 2;
     if low_bits < 3 {
-        return Poly::from_scalars(&eq_table(p0));
+        return Poly::from_scalars(&word_eq_table(p0));
     }
     let n = 1usize << p0.len();
     let (low_coords, high_coords) = p0.split_at(low_bits);
-    let low = eq_table(low_coords);
+    let low = word_eq_table(low_coords);
     let high = eq_table(high_coords);
     let indices = unsafe { idx() };
     let low_blocks: Vec<_> = low.chunks_exact(8).map(|group| unsafe {
@@ -432,7 +441,7 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
         "the words are not a whole number of columns of {wdim}"
     );
     let columns = words.len() / wdim;
-    let eq = eq_poly(p0, workers);
+    let eq = word_eq_poly(p0, workers);
     let mut out = vec![F162::ZERO; columns];
     if columns == 0 {
         return out;
@@ -481,18 +490,23 @@ const TAIL_PARTS: usize = 4;
 mod word_tests {
     use super::*;
 
+    // Canonical witness index for each physical lane of a packed equality block.
+    fn canonical_index(i: usize, len: usize) -> usize {
+        if len < 8 { i } else { (i & !7) + [0, 4, 1, 5, 2, 6, 3, 7][i % 8] }
+    }
+
     #[test]
     fn equality_table_preserves_boolean_index_across_split() {
         for log in [5usize, 6, 7, 9, 13, 14] {
             let size = 1usize << log;
             let half_row = 1usize << (log / 2);
-            for index in [0, 1, 7, half_row - 1, half_row, half_row + 1, size - 1] {
+            for index in (0..8).chain([half_row - 1, half_row, half_row + 1, size - 1]) {
                 let coords: Vec<_> = (0..log).map(|k| {
                     if index & (1 << k) == 0 { F162::ZERO } else { F162::ONE }
                 }).collect();
-                let poly = eq_poly(&coords, 3);
+                let poly = word_eq_poly(&coords, 3);
                 for i in 0..size {
-                    let expected = if i == index { F162::ONE } else { F162::ZERO };
+                    let expected = if canonical_index(i, size) == index { F162::ONE } else { F162::ZERO };
                     assert_eq!(poly.get(i), expected, "log {log}, index {index}, entry {i}");
                 }
             }
@@ -505,7 +519,7 @@ mod word_tests {
         let mut next = || {
             state ^= state << 13; state ^= state >> 7; state ^= state << 17; state
         };
-        for log in [0usize, 1, 3, 6, 7, 10, 14] {
+        for log in [0usize, 1, 2, 3, 4, 5, 6, 7, 10, 14] {
             let p: Vec<_> = (0..log).map(|_| F162([next(), next(), next() & ((1 << 34) - 1)])).collect();
             let words: Vec<_> = (0..(5 << log)).map(|_| crate::fields::scalar::B128((next() as u128) | ((next() as u128) << 64))).collect();
             let eq = eq_table(&p);
@@ -513,8 +527,10 @@ mod word_tests {
                 eq.iter().zip(column).fold(F162::ZERO, |a, (&e, &w)| a + e * F162::from_b128(w))).collect();
             for workers in [1usize, 3, 8] {
                 assert_eq!(row_evaluate_words(&words, &p, workers), expected, "log {log}, workers {workers}");
-                let poly = eq_poly(&p, workers);
-                assert_eq!((0..eq.len()).map(|i| poly.get(i)).collect::<Vec<_>>(), eq, "log {log}");
+                let poly = word_eq_poly(&p, workers);
+                for i in 0..eq.len() {
+                    assert_eq!(poly.get(i), eq[canonical_index(i, eq.len())], "log {log}, lane {i}");
+                }
             }
         }
     }

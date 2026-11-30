@@ -674,6 +674,10 @@ unsafe fn finish_stream_pair_blk_interleaved(a: &mut SAcc, s0: usize, s1: usize,
     let recip = _mm512_set1_epi16(FOLDED_RECIP);
     let q16 = _mm512_set1_epi16(P as i16);
     for j in j0..j0 + 162 {
+        if j + 4 < j0 + 162 {
+            _mm_prefetch::<_MM_HINT_T0>(p0.add(STREAMS * (j + 4)).cast::<i8>());
+            _mm_prefetch::<_MM_HINT_T0>(p1.add(STREAMS * (j + 4)).cast::<i8>());
+        }
         let x0 = _mm512_load_si512(p0.add(STREAMS * j));
         let x1 = _mm512_load_si512(p1.add(STREAMS * j));
         let x = _mm512_mask_blend_epi16(0xAAAA_AAAA, x0, _mm512_slli_epi32::<16>(x1));
@@ -1103,18 +1107,27 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         // The producer requests each h once, in order. Partial groups use
         // enough zero words for all LOCK pointer advances.
         let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-            // Two-batch L2 lookahead before slicing overlaps DRAM fetch with ~800 cycles of
-            // AVX-512 transpose compute and primes the next step's first batch on `_h == step - 1`.
-            if _h == 0 && 1 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            // Three-batch L2 lookahead before slicing overlaps DRAM fetch with ~800 cycles of
+            // AVX-512 transpose compute and primes the next step's first two batches on `_h == step - 1`.
+            if _h == 0 {
+                if 1 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if 2 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(16).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
                 }
             }
-            if _h + 2 < step {
+            if _h + 3 < step {
                 for l in 0..g {
-                    let p = cols16[l].wrapping_add(16).cast::<i8>();
+                    let p = cols16[l].wrapping_add(24).cast::<i8>();
                     _mm_prefetch::<_MM_HINT_T1>(p);
                     _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
                 }
@@ -1123,6 +1136,13 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                     let p = cols16[l].wrapping_add(8).cast::<i8>();
                     _mm_prefetch::<_MM_HINT_T1>(p);
                     _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                }
+                if b + step + 1 < end {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(16).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
                 }
             }
             crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
@@ -1225,7 +1245,9 @@ fn bench_mode() -> u32 {
 struct Progress(std::sync::atomic::AtomicUsize);
 const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(10000);
 /// Maximum lead (in pair batches) between two hyperthread siblings on one physical core.
-const PAIR_LEAD: usize = 2 * PP;
+/// At 3 * PP (~870 KiB of SMS_PAIRS), both siblings still share Sapphire Rapids' 2 MiB L2
+/// cleanly while avoiding frequent `umwait` / C0.1 stagger sleeps triggered at 2 * PP.
+const PAIR_LEAD: usize = 3 * PP;
 /// Longest single `umwait` of a waiting sibling, in TSC cycles (a few microseconds): the wait
 /// re-checks its partner and its patience at least this often.
 const SIBLING_UMWAIT_TSC: u64 = 8_000;
@@ -1393,40 +1415,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let steal = mode == 0;
     let waitpkg = has_waitpkg();
     let parts = parts(np, if mode == 1 { END_PARTS } else { &[] });
-    let mut schedule: Vec<(usize, core::ops::Range<usize>)> = Vec::with_capacity(groups * parts.len() + 16);
-    let cph = chunks_per_half(np);
-    if mode == 0 && parts.len() == 2 && groups >= 8 && cph > 2 {
-        // Split the final 4 groups' second half into 2-chunk (~2.3 ms) range-major sub-units so
-        // adjacent sibling pairs stay on the same key range in L2 while eliminating ~1.1-1.4 ms
-        // end-of-commit straggler tail caused by a core delayed at startup (e.g. populate_commitment).
-        let tail_groups = 4usize;
-        let sub_chunks = 2usize;
-        let head = groups - tail_groups;
-        for gi in 0..groups {
-            schedule.push((gi, parts[0].clone()));
-        }
-        for gi in 0..head {
-            schedule.push((gi, parts[1].clone()));
-        }
-        let hl = np / 2;
-        let at = |c: usize| hl + (c * CHUNK_PAIRS).min(hl);
-        let mut c = 0usize;
-        while c < cph {
-            let nc = (c + sub_chunks).min(cph);
-            let r = at(c)..at(nc);
-            for gi in head..groups {
-                schedule.push((gi, r.clone()));
-            }
-            c = nc;
-        }
-    } else {
-        for p in &parts {
-            for gi in 0..groups {
-                schedule.push((gi, p.clone()));
-            }
-        }
-    }
-    let units = schedule.len();
+    let units = groups * parts.len();
     assert!(groups < 1 << 12 && np < 1 << 16);
     let locks: Vec<std::sync::Mutex<usize>> = (0..groups).map(|_| std::sync::Mutex::new(0)).collect();
     // Per runner: the unit it is running (span_pack; 0: none), and the tags' source.
@@ -1533,7 +1522,8 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 }
             };
             let Some(u) = unit else { break };
-            let (gi, ref range) = schedule[u];
+            let (part, gi) = (u / groups, u % groups);
+            let range = parts[part].clone();
             let ws = ws.get_or_insert_with(SmsWorker::new);
             ran += 1;
             let (from, base) = (range.start, progressed);
@@ -1575,11 +1565,12 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                     }
                 }
                 if sleep {
-                    // Stagger the released leader by ~16 us (~half a quarter) in one C0.1 sleep
-                    // so SMT siblings execute p5 prefix and p0 tail27/VNNI out of phase.
+                    // Stagger the released leader by ~8 us (~quarter of a step=16 pass) in one C0.1
+                    // sleep so SMT siblings execute p5 prefix and p0 tail27/VNNI out of phase
+                    // without over-sleeping at PAIR_LEAD = 3 * PP.
                     unsafe {
                         core::arch::asm!(".byte 0xf3, 0x0f, 0xae, 0xf0", in("rax") mine as *const AtomicUsize as *const u8, options(nostack, preserves_flags));
-                        let deadline = core::arch::x86_64::_rdtsc().wrapping_add(6 * SIBLING_UMWAIT_TSC);
+                        let deadline = core::arch::x86_64::_rdtsc().wrapping_add(3 * SIBLING_UMWAIT_TSC);
                         core::arch::asm!(".byte 0xf2, 0x0f, 0xae, 0xf1", in("ecx") 1u32, in("eax") deadline as u32, in("edx") (deadline >> 32) as u32, options(nostack));
                     }
                 }
@@ -1601,8 +1592,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
             if let Some(u) = pending.iter().find_map(|p| p.lock().unwrap().take()) {
                 let ws = ws.get_or_insert_with(SmsWorker::new);
                 ran += 1;
-                let (gi, ref range) = schedule[u];
-                run(gi, range.clone(), ws, &mut |_| {});
+                run(u % groups, parts[u / groups].clone(), ws, &mut |_| {});
                 out_of_work = None;
                 continue;
             }

@@ -1175,7 +1175,7 @@ unsafe fn partials_blocks<const G: usize>(
     // Rows are handed out a few at a time from a shared counter, so a runner that starts late
     // or shares its core does less of them instead of holding the others up.
     let rows = high.len();
-    let chunk = 2usize.min(rows).max(1);
+    let chunk = 4usize.min(rows).max(1);
     let chunks = rows.div_ceil(chunk);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runners = threads.max(1).min(chunks);

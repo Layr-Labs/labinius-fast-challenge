@@ -556,10 +556,81 @@ static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
 /// Build the sampler's lazily computed tables (the phase table, the sign key) now, on this
 /// thread. Left to the first sample, the 26k-entry phase table is built by one thread of the
 /// parallel sampler while the others block on it.
+const LANES32: usize = 96;
+/// Slack of the `f32` pre-screen in [`screen_f32`], in units of `|c(zeta^u)|^2`.
+/// A sum of `<= 28` rounded `f32` phase terms differs from exact `f64` by `< 0.006` in squared
+/// modulus; outside `[bound_sq - 0.0625, bound_sq + 0.0625]` the decision matches `f64` exactly.
+const SCREEN_SLACK: f64 = 0.0625;
+
+/// Signed `f32` phase table: row `(sign * N162 + p)` holds `(-1)^sign exp(2 pi i p u_k / 243)`
+/// as `LANES32` real parts followed by `LANES32` imaginary parts (pad lanes zero).
+static PHASE32: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let (re, im) = &*PHASE;
+    let mut t = vec![0.0f32; 2 * N162 * 2 * LANES32];
+    for sign in 0..2 {
+        for p in 0..N162 {
+            let row = &mut t[(sign * N162 + p) * 2 * LANES32..][..2 * LANES32];
+            for k in 0..HALF {
+                let (r, i) = (re[p * LANES + k] as f32, im[p * LANES + k] as f32);
+                row[k] = if sign == 0 { r } else { -r };
+                row[LANES32 + k] = if sign == 0 { i } else { -i };
+            }
+        }
+    }
+    t
+});
+
 pub fn warm() {
     LazyLock::force(&UNITS);
     LazyLock::force(&PHASE);
+    LazyLock::force(&PHASE32);
     LazyLock::force(&SIGN_KEY);
+}
+
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
+    let t = PHASE32.as_ptr();
+    let hi = _mm512_set1_ps((bound_sq + SCREEN_SLACK) as f32);
+    let lo = _mm512_set1_ps((bound_sq - SCREEN_SLACK) as f32);
+    let mut rows = [t; MAX_WEIGHT];
+    for i in 0..c.weight {
+        let sign = ((c.signs >> i) & 1) as usize;
+        rows[i] = t.add((sign * N162 + c.positions[i] as usize) * 2 * LANES32);
+    }
+    let mut unsure = 0u16;
+    for blk in 0..2usize {
+        let off = blk * 48;
+        let z = _mm512_setzero_ps();
+        let (mut r0, mut r1, mut r2) = (z, z, z);
+        let (mut i0, mut i1, mut i2) = (z, z, z);
+        for &row in &rows[..c.weight] {
+            let pr = row.add(off);
+            let pi = row.add(LANES32 + off);
+            r0 = _mm512_add_ps(r0, _mm512_loadu_ps(pr));
+            r1 = _mm512_add_ps(r1, _mm512_loadu_ps(pr.add(16)));
+            r2 = _mm512_add_ps(r2, _mm512_loadu_ps(pr.add(32)));
+            i0 = _mm512_add_ps(i0, _mm512_loadu_ps(pi));
+            i1 = _mm512_add_ps(i1, _mm512_loadu_ps(pi.add(16)));
+            i2 = _mm512_add_ps(i2, _mm512_loadu_ps(pi.add(32)));
+        }
+        let s0 = _mm512_fmadd_ps(r0, r0, _mm512_mul_ps(i0, i0));
+        let s1 = _mm512_fmadd_ps(r1, r1, _mm512_mul_ps(i1, i1));
+        let s2 = _mm512_fmadd_ps(r2, r2, _mm512_mul_ps(i2, i2));
+        let over = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s2, hi);
+        if over != 0 {
+            return Some(false);
+        }
+        unsure |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, lo)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, lo)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s2, lo);
+    }
+    if unsure == 0 {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 #[inline(always)]
@@ -638,7 +709,7 @@ pub fn canonical_inf_norm_sq(c: &ShortChallenge) -> f64 {
 /// as soon as some root exceeds the bound. This is what the rejection loop calls: at the default
 /// bound the great majority of attempts die in the first block.
 fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
-    unsafe { within_blocks(c, bound_sq) }
+    unsafe { screen_f32(c, bound_sq).unwrap_or_else(|| within_blocks(c, bound_sq)) }
 }
 
 /// The same quantity by Horner's rule in complex f64 over all 162 roots and all 162 coefficients —

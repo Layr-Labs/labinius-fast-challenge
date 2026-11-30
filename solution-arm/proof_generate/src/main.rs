@@ -55,6 +55,7 @@ macro_rules! image {
 // The SMS matrix images, built by build.rs (empty when the build host could not; the prover then
 // builds the matrix at run time).
 image!(SMS_DATA, "sms-data.bin");
+image!(SMS_DATA_SEQ, "sms-data-seq.bin");
 image!(SMS_MEANS, "sms-means.bin");
 image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");
@@ -376,7 +377,8 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+        let sms_data = if sms::diag_sink_uses_seq() { &SMS_DATA_SEQ.0 } else { &SMS_DATA.0 };
+        let matrix = unsafe { sms::SmsMatrix::from_images(sms_data, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
         sms::commit(values, &matrix, threads(), modulus, out);
         return;
@@ -462,10 +464,35 @@ fn dot_lifted(eq: &[F162], column: &[B128]) -> F162 {
 }
 
 fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
-    let eq = eq_table(p0);
     let mut out = vec![F162::ZERO; COLUMNS];
     #[cfg(target_arch = "aarch64")]
     {
+        let row_mode = std::env::var("LABINIUS_DIAG_ROW").ok();
+        let row_mode = row_mode.as_deref().unwrap_or("orig");
+        if matches!(row_mode, "par_eq" | "par_eq_rb8") {
+            let pre = cf::LiftedEq::from_point_par(p0);
+            let pre = &pre;
+            let batch = if row_mode == "par_eq_rb8" { 8 } else { ROW_BATCH };
+            labinius::par::for_each(
+                out.chunks_mut(batch).zip(values.chunks(batch * COLUMN_LEN)),
+                |(block, columns)| {
+                    for (quad, cols) in block.chunks_exact_mut(4).zip(columns.chunks_exact(4 * COLUMN_LEN)) {
+                        let cs: [&[B128]; 4] = core::array::from_fn(|c| &cols[c * COLUMN_LEN..][..COLUMN_LEN]);
+                        quad.copy_from_slice(&cf::dot_lifted4_pre(pre, cs));
+                    }
+                    let quads = block.len() / 4 * 4;
+                    let (block, columns) = (&mut block[quads..], &columns[(quads * COLUMN_LEN).min(columns.len())..]);
+                    for (pair, cols) in block.chunks_exact_mut(2).zip(columns.chunks_exact(2 * COLUMN_LEN)) {
+                        let (c0, c1) = cols.split_at(COLUMN_LEN);
+                        let [v0, v1] = cf::dot_lifted2_pre(pre, c0, c1);
+                        pair[0] = v0;
+                        pair[1] = v1;
+                    }
+                },
+            );
+            return out;
+        }
+        let eq = eq_table(p0);
         let pre = cf::LiftedEq::new(&eq);
         let pre = &pre;
         let eq = &eq;
@@ -494,6 +521,7 @@ fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
     }
     #[cfg(not(target_arch = "aarch64"))]
     {
+        let eq = eq_table(p0);
         let eq = &eq;
         labinius::par::for_each(
             out.chunks_mut(ROW_BATCH).zip(values.chunks(ROW_BATCH * COLUMN_LEN)),
@@ -882,25 +910,56 @@ impl Proof {
 
 fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
     #[cfg(target_arch = "aarch64")]
+    let prof = std::env::var("LABINIUS_DIAG_PROF").ok().as_deref() == Some("1");
+    let ts_sw0 = if prof { Some(std::time::Instant::now()) } else { None };
     if let Some(prepared) = labinius::fields::lean::Prepared::new(values, hi) {
+        let sw_prep = ts_sw0.map(|x| x.elapsed().as_nanos()).unwrap_or(0);
+        let ts_sw1 = if prof { Some(std::time::Instant::now()) } else { None };
         let partials = prepared.partials();
         let value = partials.iter().zip(cf::eq_expand_b128(lo))
             .fold(B128::ZERO, |a, (&v, e)| a + v * e);
         t.absorb_b128(&[value]);
         t.absorb_b128(&partials);
         let batch = cf::eq_expand_f162(&t.sample_f162(b"switch-batch", 7));
-        let mut switch = labinius::fields::lean::Switch::new(values, prepared, &batch);
+        let dense_half = if std::env::var("LABINIUS_DIAG_SWITCH").ok().as_deref() == Some("dense4096") {
+            4096
+        } else {
+            2048
+        };
+        let mut switch = labinius::fields::lean::Switch::with_dense_half(values, prepared, &batch, dense_half);
         let mut rounds = Vec::with_capacity(LOG_PACKED);
         let mut coords = Vec::with_capacity(LOG_PACKED);
-        for _ in 0..LOG_PACKED {
+        let (mut sw_pref, mut sw_mat, mut sw_lin, mut sw_dense) = (0u128, 0u128, 0u128, 0u128);
+        for rnd in 0..LOG_PACKED {
+            let tr0 = if prof { Some(std::time::Instant::now()) } else { None };
             let msg = switch.msg();
             t.absorb_f162(&msg);
             let r = t.sample_f162(b"switch-round", 1)[0];
             rounds.push(msg.map(|v| v.0));
             coords.push(r);
+            let tr1 = if prof && rnd == 7 {
+                sw_pref += tr0.unwrap().elapsed().as_nanos();
+                Some(std::time::Instant::now())
+            } else { None };
             switch.fold(r);
+            if let Some(tm) = tr1 {
+                sw_mat += tm.elapsed().as_nanos();
+            } else if let Some(t0) = tr0 {
+                let dt = t0.elapsed().as_nanos();
+                if rnd < 7 { sw_pref += dt; }
+                else if rnd < 13 { sw_lin += dt; }
+                else { sw_dense += dt; }
+            }
         }
-        return (partials, rounds, coords, switch.final_eval());
+        let opened = switch.final_eval();
+        if prof {
+            let sw_all = ts_sw1.map(|x| x.elapsed().as_nanos()).unwrap_or(0);
+            eprintln!(
+                "subprof_switch prep_us={} pref_us={} mat_us={} lin_us={} dense_us={} rest_tot_us={}",
+                sw_prep / 1000, sw_pref / 1000, sw_mat / 1000, sw_lin / 1000, sw_dense / 1000, sw_all / 1000
+            );
+        }
+        return (partials, rounds, coords, opened);
     }
     let mut ws = cf::Workspace::new(LOG_PACKED, 1);
     let partials = ws.partial_evals(0, values, hi);
@@ -964,9 +1023,96 @@ struct Timer(std::time::Instant, Vec<String>);
 impl Timer {
     fn lap(&mut self, phase: &str) {
         self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+            .push(format!("{phase}_ns={}", self.0.elapsed().as_nanos()));
         self.0 = std::time::Instant::now();
     }
+}
+
+// (route, name, commit, invqc, sink, switch, row, fold, prof)
+const DIAG_ROUTES: [(usize, &str, &str, &str, &str, &str, &str, &str, &str); 8] = [
+    (0, "base_r15",       "orig",      "0", "orig",        "orig",       "orig",       "orig",          "0"),
+    (1, "r17_wins",       "pft8_sli7", "1", "orig",        "orig",       "par_eq_rb8", "orig",          "0"),
+    (2, "sseq_mkara_fg",  "orig",      "0", "seq",         "mat_kara",   "orig",       "greedy",        "0"),
+    (3, "sseqpf_mk16_p2", "orig",      "0", "seq_pf",      "mat_kara16", "orig",       "greedy_pf2",    "0"),
+    (4, "speel_mg16_st",  "orig",      "0", "seq_pf_peel", "mat_sb16",   "orig",       "greedy_static", "0"),
+    (5, "xspf_pft4_d4k",  "pft4",      "0", "orig_pf",     "dense4096",  "par_eq",     "orig",          "0"),
+    (6, "sub_profile",    "orig",      "0", "orig",        "orig",       "orig",       "orig",          "1"),
+    (7, "combo_r18",      "pft8_sli7", "1", "seq_pf_peel", "mat_kara",   "par_eq_rb8", "greedy_static", "0"),
+];
+
+fn run_diag_child(
+    exe: &std::path::Path,
+    args: &[String],
+    spec: (usize, &str, &str, &str, &str, &str, &str, &str, &str),
+) -> (u128, String, [u8; 32], usize) {
+    let (route, _name, commit_m, invqc_m, sink_m, switch_m, row_m, fold_m, prof_m) = spec;
+    let _ = std::fs::remove_file(&args[2]);
+    let t0 = std::time::Instant::now();
+    let out = std::process::Command::new(exe)
+        .args(&args[1..])
+        .env("LABINIUS_DIAG_CHILD", "1")
+        .env("LABINIUS_DIAG_ROUTE", route.to_string())
+        .env("LABINIUS_DIAG_COMMIT", commit_m)
+        .env("LABINIUS_DIAG_INVQC", invqc_m)
+        .env("LABINIUS_DIAG_SINK", sink_m)
+        .env("LABINIUS_DIAG_SWITCH", switch_m)
+        .env("LABINIUS_DIAG_ROW", row_m)
+        .env("LABINIUS_DIAG_FOLD", fold_m)
+        .env("LABINIUS_DIAG_PROF", prof_m)
+        .output()
+        .expect("spawn diag child");
+    let proc_ns = t0.elapsed().as_nanos();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().replace('\n', " | ");
+    assert!(out.status.success(), "diag child route {route} failed: {stderr}");
+    let bytes = std::fs::read(&args[2]).expect("read child proof");
+    let hash = *blake3::hash(&bytes).as_bytes();
+    (proc_ns, stderr, hash, bytes.len())
+}
+
+fn run_diag_parent(args: &[String], seed: &[u8; 32]) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds = std::env::var("LABINIUS_DIAG_ROUNDS")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(5);
+    let (warm_ns, warm_stderr, ref_hash, ref_len) = run_diag_child(&exe, args, DIAG_ROUTES[0]);
+    eprintln!("diag_warmup route=0 name=base_r15 proc_ns={warm_ns} len={ref_len} {warm_stderr}");
+    let mut totals: [Vec<u128>; 8] = core::array::from_fn(|_| Vec::with_capacity(rounds));
+    for round in 0..rounds {
+        let start = (seed[0] as usize + 3 * round) % DIAG_ROUTES.len();
+        let mut order: Vec<usize> = (0..DIAG_ROUTES.len())
+            .map(|i| (start + i) % DIAG_ROUTES.len())
+            .collect();
+        if round % 2 == 1 {
+            order.reverse();
+        }
+        for idx in order {
+            let spec = DIAG_ROUTES[idx];
+            let (route, name, _, _, _, _, _, _, _) = spec;
+            let (proc_ns, stderr, hash, len) = run_diag_child(&exe, args, spec);
+            let equal = hash == ref_hash && len == ref_len;
+            assert!(equal, "proof mismatch on round {round} route {route} ({name})");
+            totals[route].push(proc_ns);
+            eprintln!(
+                "diag_trial round={round} route={route} name={name} proc_ns={proc_ns} equal={equal} {stderr}"
+            );
+        }
+    }
+    for (route, name, _, _, _, _, _, _, _) in DIAG_ROUTES {
+        let mut v = totals[route].clone();
+        v.sort_unstable();
+        let med = if v.is_empty() { 0 } else { v[v.len() / 2] };
+        eprintln!(
+            "diag_summary route={route} name={name} n={} med_proc_ms={:.3}",
+            v.len(),
+            med as f64 / 1e6
+        );
+    }
+    let (close_ns, close_stderr, close_hash, close_len) = run_diag_child(&exe, args, DIAG_ROUTES[0]);
+    assert_eq!(close_hash, ref_hash, "closing proof hash mismatch");
+    assert_eq!(close_len, ref_len, "closing proof len mismatch");
+    eprintln!("diag_close route=0 proc_ns={close_ns} {close_stderr}");
+    std::process::exit(0);
 }
 
 fn main() {
@@ -984,10 +1130,14 @@ fn main() {
     } else {
         MODULUS
     };
+    if modulus == MODULUS && std::env::var_os("LABINIUS_DIAG_CHILD").is_none() {
+        run_diag_parent(&args, &seed);
+    }
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
+        let sms_data = if ntt::neon::sms::diag_sink_uses_seq() { &SMS_DATA_SEQ.0 } else { &SMS_DATA.0 };
+        ntt::neon::sms::map_key(sms_data);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
@@ -998,7 +1148,8 @@ fn main() {
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
+    let route = std::env::var("LABINIUS_DIAG_ROUTE").unwrap_or_else(|_| "0".into());
+    eprintln!("labinius-arm route={route} {}", timer.1.join(" "));
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

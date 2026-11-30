@@ -345,8 +345,8 @@ unsafe fn linear_class<const CERTIFIED: bool>(
             reverse_lo = vmlal_lane_s16::<3>(reverse_lo, vget_low_s16(b), weight);
             reverse_hi = vmlal_high_lane_s16::<3>(reverse_hi, b, weight);
         }
-        let lo = carry.add(k);
-        let hi = lo.add(MATE);
+        let lo = carry.add(class * (N / 4) + i);
+        let hi = lo.add(SITES);
         lo.write(vaddq_s16(lo.read(), a));
         hi.write(vaddq_s16(hi.read(), b));
         low.write(a);
@@ -747,8 +747,9 @@ mod linear_tests {
             for k in 0..N {
                 let got: [i16; 8] = core::mem::transmute(actual[k]);
                 let exact: [i16; 8] = core::mem::transmute(other[k]);
-                let summed: [i16; 8] = core::mem::transmute(carry[k]);
-                let exact_sum: [i16; 8] = core::mem::transmute(exact_carry[k]);
+                let cs = (k & 3) * (N / 4) + (k >> 2);
+                let summed: [i16; 8] = core::mem::transmute(carry[cs]);
+                let exact_sum: [i16; 8] = core::mem::transmute(exact_carry[cs]);
                 assert_eq!(got, expected_words[k]);
                 assert_eq!(got, exact);
                 assert_eq!(summed, got.map(|lane| lane + 237));
@@ -879,11 +880,11 @@ unsafe fn predicate_exact<const SVE: bool>(
         "uqsub v21.8h, v21.8h, v17.8h",
         "usra v3.8h, v21.8h, #2",
         "ldr q21, [{carry}]",
-        "ldr q23, [{carry}, #5184]",
+        "ldr q23, [{carry}, #1296]",
         "add v21.8h, v21.8h, v8.8h",
         "add v23.8h, v23.8h, v9.8h",
         "str q21, [{carry}]",
-        "str q23, [{carry}, #5184]",
+        "str q23, [{carry}, #1296]",
         "ld1r {{v20.8h}}, [{phase}], {step}",
         "ldr q19, [{raw}, #64]",
         "ld1r {{v21.8h}}, [{phase_hi}], {step}",
@@ -936,14 +937,14 @@ unsafe fn predicate_exact<const SVE: bool>(
         "3:",
         "uqsub v21.8h, v21.8h, v17.8h",
         "usra v4.8h, v21.8h, #2",
-        "ldr q21, [{carry}, #64]",
-        "ldr q23, [{carry}, #5248]",
+        "ldr q21, [{carry}, #16]",
+        "ldr q23, [{carry}, #1312]",
         "add v21.8h, v21.8h, v19.8h",
         "add v23.8h, v23.8h, v20.8h",
-        "str q21, [{carry}, #64]",
-        "str q23, [{carry}, #5248]",
+        "str q21, [{carry}, #16]",
+        "str q23, [{carry}, #1312]",
         "add {raw}, {raw}, #128",
-        "add {carry}, {carry}, #128",
+        "add {carry}, {carry}, #32",
         "ldr d2, [{weights}], #8",
         "sub v21.8h, v8.8h, v19.8h",
         "sub v22.8h, v21.8h, v19.8h",
@@ -1024,14 +1025,14 @@ unsafe fn predicate_exact<const SVE: bool>(
         "smlal v0.4s, v20.4h, v2.h[3]",
         "smlal2 v28.4s, v20.8h, v2.h[3]",
         "ldr q21, [{carry}]",
-        "ldr q23, [{carry}, #5184]",
+        "ldr q23, [{carry}, #1296]",
         "add v21.8h, v21.8h, v19.8h",
         "add v23.8h, v23.8h, v20.8h",
         "str q21, [{carry}]",
-        "str q23, [{carry}, #5184]",
+        "str q23, [{carry}, #1296]",
         sve = const { SVE as u8 },
         raw = inout(reg) raw.add(class) => _,
-        carry = inout(reg) carry.add(class) => _,
+        carry = inout(reg) carry.add(class * (N / 4)) => _,
         phase = inout(reg) phase.add(class) => _,
         phase_hi = inout(reg) phase.add(class + MATE) => _,
         step = in(reg) 8_usize,
@@ -1148,22 +1149,22 @@ unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
         "smlal v0.4s, v20.4h, v2.h[3]",
         "smlal2 v28.4s, v20.8h, v2.h[3]",
         "ldr q21, [{carry}]",
-        "ldr q23, [{carry}, #5184]",
+        "ldr q23, [{carry}, #1296]",
         "add v21.8h, v21.8h, v19.8h",
         "add v23.8h, v23.8h, v20.8h",
         "str q21, [{carry}]",
-        "str q23, [{carry}, #5184]",
+        "str q23, [{carry}, #1296]",
         "str q19, [{raw}]",
         "str q20, [{raw}, #5184]",
         "add {raw}, {raw}, #64",
-        "add {carry}, {carry}, #64",
+        "add {carry}, {carry}, #16",
         "add {means}, {means}, #8",
         "subs {left}, {left}, #1",
         "b.ne 2b",
         phase = const { PHASE as u8 },
         sve = const { SVE as u8 },
         raw = inout(reg) raw.add(class) => _,
-        carry = inout(reg) carry.add(class) => _,
+        carry = inout(reg) carry.add(class * (N / 4)) => _,
         means = inout(reg) means.add(class) => _,
         weights = inout(reg) MATE_WEIGHTS.as_ptr() => _,
         left = inout(reg) SITES => _,
@@ -1232,8 +1233,8 @@ fn predicate_class_matches_facet_for_every_centered_pair() {
                 let (low, high) = (vld1q_s16([
                     21, -19321, 3791, 31654, -30001, 27, 1529, -19,
                 ].as_ptr()), vdupq_n_s16((next % 201) as i16 - 100));
-                carry[k] = low;
-                carry[k + MATE] = high;
+                carry[(k & 3) * (N / 4) + (k >> 2)] = low;
+                carry[((k + MATE) & 3) * (N / 4) + ((k + MATE) >> 2)] = high;
                 means[k] = ((k * 19) % size) as i16 - center;
                 means[k + MATE] = ((k * 43) % size) as i16 - center;
                 let mut a = [0_i16; 8];
@@ -1262,8 +1263,9 @@ fn predicate_class_matches_facet_for_every_centered_pair() {
                 for j in [k, k + MATE] {
                     assert!(core::mem::transmute::<_, [i16; 8]>(raw[j])
                         == core::mem::transmute::<_, [i16; 8]>(reference[j]));
-                    assert!(core::mem::transmute::<_, [i16; 8]>(carry[j])
-                        == core::mem::transmute::<_, [i16; 8]>(reference_carry[j]));
+                    let cs = (j & 3) * (N / 4) + (j >> 2);
+                    assert!(core::mem::transmute::<_, [i16; 8]>(carry[cs])
+                        == core::mem::transmute::<_, [i16; 8]>(reference_carry[cs]));
                 }
             }
         }

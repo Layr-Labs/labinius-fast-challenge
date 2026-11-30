@@ -254,55 +254,84 @@ pub(crate) fn binary_check(p0: &[F162], v: &[RingElement], u_folded: F162) -> bo
 // the row evaluation straight from the words
 // =============================================================================================
 
-/// The eight `B128` at `x` as `[limb0, limb1]` of their lifts.
-///
-/// # Safety
-/// `x` addresses 8 readable `B128`.
-#[inline(always)]
-unsafe fn load_words2(x: *const F162Word, lo: __m512i, hi: __m512i) -> [__m512i; 2] {
-    let a = _mm512_loadu_si512(x as *const __m512i);
-    let b = _mm512_loadu_si512(x.add(4) as *const __m512i);
-    [
-        _mm512_permutex2var_epi64(a, lo, b),
-        _mm512_permutex2var_epi64(a, hi, b),
-    ]
-}
-
-/// Accumulate the 10 nonzero `clmul` products of 8 `F162` (`x = [x0, x1, x2]`, `sa = x0 ^ x1`)
-/// against 8 lifted `B128` words (`b = [b0, b1]`). The two `x2 * b2` products are zero and the
-/// Karatsuba cross-term adjustment `acc[8..12] ^= acc[0..4]` is deferred to [`horizontal_word10`].
-#[inline(always)]
-unsafe fn mac_word10(acc: &mut [__m512i; 10], x: [__m512i; 3], sa: __m512i, b: [__m512i; 2]) {
-    let sb = _mm512_xor_si512(b[0], b[1]);
-    acc[0] = _mm512_xor_si512(acc[0], _mm512_clmulepi64_epi128::<0x00>(x[0], b[0]));
-    acc[1] = _mm512_xor_si512(acc[1], _mm512_clmulepi64_epi128::<0x11>(x[0], b[0]));
-    acc[2] = _mm512_xor_si512(acc[2], _mm512_clmulepi64_epi128::<0x00>(x[1], b[1]));
-    acc[3] = _mm512_xor_si512(acc[3], _mm512_clmulepi64_epi128::<0x11>(x[1], b[1]));
-    acc[4] = _mm512_xor_si512(acc[4], _mm512_clmulepi64_epi128::<0x00>(sa, sb));
-    acc[5] = _mm512_xor_si512(acc[5], _mm512_clmulepi64_epi128::<0x11>(sa, sb));
-    acc[6] = _mm512_xor_si512(acc[6], _mm512_clmulepi64_epi128::<0x00>(x[2], b[0]));
-    acc[7] = _mm512_xor_si512(acc[7], _mm512_clmulepi64_epi128::<0x11>(x[2], b[0]));
-    acc[8] = _mm512_xor_si512(acc[8], _mm512_clmulepi64_epi128::<0x00>(x[2], b[1]));
-    acc[9] = _mm512_xor_si512(acc[9], _mm512_clmulepi64_epi128::<0x11>(x[2], b[1]));
-}
+/// Lane permutation `[0, 4, 1, 5, 2, 6, 3, 7]` placing `eq[8t + L]` and
+/// `eq[8t + L + 4]` into the low and high qwords of 128-bit lane `L`. This matches raw
+/// unpermuted `B128` loads so the direct product below needs only four accumulators.
+const DIRECT_ORDER: [usize; 8] = [0, 4, 1, 5, 2, 6, 3, 7];
 
 #[inline(always)]
-unsafe fn horizontal_word10(acc: [__m512i; 10]) -> F162 {
-    let z = _mm512_setzero_si512();
-    horizontal([
+unsafe fn xor3(a: __m512i, b: __m512i, c: __m512i) -> __m512i {
+    _mm512_ternarylogic_epi64::<0x96>(a, b, c)
+}
+
+/// Accumulate the 12 direct products of eight `F162` values in [`DIRECT_ORDER`] against
+/// eight contiguous `B128` words into the four unreduced degree buckets x^0..x^192.
+#[inline(always)]
+unsafe fn mac_word12_direct(acc: &mut [__m512i; 4], x: [__m512i; 3], b: *const F162Word) {
+    let wa = _mm512_loadu_si512(b as *const __m512i);
+    let wb = _mm512_loadu_si512(b.add(4) as *const __m512i);
+    acc[0] = xor3(
         acc[0],
+        _mm512_clmulepi64_epi128::<0x00>(x[0], wa),
+        _mm512_clmulepi64_epi128::<0x01>(x[0], wb),
+    );
+    acc[1] = xor3(
         acc[1],
+        _mm512_clmulepi64_epi128::<0x10>(x[0], wa),
+        _mm512_clmulepi64_epi128::<0x11>(x[0], wb),
+    );
+    acc[1] = xor3(
+        acc[1],
+        _mm512_clmulepi64_epi128::<0x00>(x[1], wa),
+        _mm512_clmulepi64_epi128::<0x01>(x[1], wb),
+    );
+    acc[2] = xor3(
         acc[2],
+        _mm512_clmulepi64_epi128::<0x10>(x[1], wa),
+        _mm512_clmulepi64_epi128::<0x11>(x[1], wb),
+    );
+    acc[2] = xor3(
+        acc[2],
+        _mm512_clmulepi64_epi128::<0x00>(x[2], wa),
+        _mm512_clmulepi64_epi128::<0x01>(x[2], wb),
+    );
+    acc[3] = xor3(
         acc[3],
-        z,
-        z,
-        acc[4],
-        acc[5],
-        _mm512_xor_si512(acc[6], acc[0]),
-        _mm512_xor_si512(acc[7], acc[1]),
-        _mm512_xor_si512(acc[8], acc[2]),
-        _mm512_xor_si512(acc[9], acc[3]),
-    ])
+        _mm512_clmulepi64_epi128::<0x10>(x[2], wa),
+        _mm512_clmulepi64_epi128::<0x11>(x[2], wb),
+    );
+}
+
+#[inline(always)]
+unsafe fn fold_u128(v: __m512i) -> (u64, u64) {
+    let mut q = [0u64; 8];
+    _mm512_storeu_si512(q.as_mut_ptr() as *mut __m512i, v);
+    (q[0] ^ q[2] ^ q[4] ^ q[6], q[1] ^ q[3] ^ q[5] ^ q[7])
+}
+
+/// XOR-fold the four 128-bit lanes of each degree bucket and reduce once modulo
+/// `x^162 + x^81 + 1`.
+#[inline(always)]
+unsafe fn horizontal_word4(acc: [__m512i; 4]) -> F162 {
+    let (a0, b0) = fold_u128(acc[0]);
+    let (a1, b1) = fold_u128(acc[1]);
+    let (a2, b2) = fold_u128(acc[2]);
+    let (a3, b3) = fold_u128(acc[3]);
+    let p0 = a0;
+    let p1 = b0 ^ a1;
+    let p2 = b1 ^ a2;
+    let p3 = b2 ^ a3;
+    let p4 = b3;
+    let m17 = (1u64 << 17) - 1;
+    let m34 = (1u64 << 34) - 1;
+    let h00 = (p2 >> 34) | (p3 << 30);
+    let h01 = (p3 >> 34) & m17;
+    let h10 = (p3 >> 51) | (p4 << 13);
+    let h11 = p4 >> 51;
+    let r0 = p0 ^ h00 ^ h10;
+    let r1 = p1 ^ h01 ^ h11 ^ (h00 << 17);
+    let r2 = (p2 & m34) ^ ((h01 << 17) | (h00 >> 47));
+    F162([r0, r1, r2])
 }
 
 type F162Word = crate::fields::scalar::B128;
@@ -311,9 +340,7 @@ type F162Word = crate::fields::scalar::B128;
 /// # Safety
 unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162 {
     debug_assert!(a.n >= from + n && from % 8 == 0);
-    let lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-    let hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-    let (mut acc, blocks) = ([_mm512_setzero_si512(); 10], n / 8);
+    let (mut acc, blocks) = ([_mm512_setzero_si512(); 4], n / 8);
     let last = blocks.saturating_sub(1);
     for t in 0..blocks {
         // The words' lines 1 KB ahead, requested explicitly: with eight runners streaming the
@@ -326,11 +353,10 @@ unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162
             _mm512_loadu_si512(a.w[1].as_ptr().add(from + 8 * t) as *const __m512i),
             _mm512_loadu_si512(a.w[2].as_ptr().add(from + 8 * t) as *const __m512i),
         ];
-        let sa = _mm512_xor_si512(x[0], x[1]);
-        mac_word10(&mut acc, x, sa, load_words2(b.add(8 * t), lo, hi));
+        mac_word12_direct(&mut acc, x, b.add(8 * t));
     }
     let mut out = if blocks > 0 {
-        horizontal_word10(acc)
+        horizontal_word4(acc)
     } else {
         F162::ZERO
     };
@@ -347,10 +373,8 @@ unsafe fn dot_words(a: &Poly, from: usize, b: *const F162Word, n: usize) -> F162
 /// # Safety
 unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162Word, n: usize) -> [F162; 2] {
     debug_assert!(a.n >= from + n && from % 8 == 0);
-    let lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-    let hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-    let mut acc0 = [_mm512_setzero_si512(); 10];
-    let mut acc1 = [_mm512_setzero_si512(); 10];
+    let mut acc0 = [_mm512_setzero_si512(); 4];
+    let mut acc1 = [_mm512_setzero_si512(); 4];
     let blocks = n / 8;
     let last = blocks.saturating_sub(1);
     for t in 0..blocks {
@@ -366,12 +390,11 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
             _mm512_loadu_si512(a.w[1].as_ptr().add(from + 8 * t) as *const __m512i),
             _mm512_loadu_si512(a.w[2].as_ptr().add(from + 8 * t) as *const __m512i),
         ];
-        let sa = _mm512_xor_si512(x[0], x[1]);
-        mac_word10(&mut acc0, x, sa, load_words2(b0.add(8 * t), lo, hi));
-        mac_word10(&mut acc1, x, sa, load_words2(b1.add(8 * t), lo, hi));
+        mac_word12_direct(&mut acc0, x, b0.add(8 * t));
+        mac_word12_direct(&mut acc1, x, b1.add(8 * t));
     }
     let mut out = if blocks > 0 {
-        [horizontal_word10(acc0), horizontal_word10(acc1)]
+        [horizontal_word4(acc0), horizontal_word4(acc1)]
     } else {
         [F162::ZERO; 2]
     };
@@ -383,9 +406,57 @@ unsafe fn dot_words2(a: &Poly, from: usize, b0: *const F162Word, b1: *const F162
     out
 }
 
+/// Four columns in a single pass over the equality table. Four accumulators per column keep
+/// all sixteen accumulators in ZMM registers while halving equality-table reads versus two
+/// calls to [`dot_words2`].
+unsafe fn dot_words4(a: &Poly, from: usize, b: [*const F162Word; 4], n: usize) -> [F162; 4] {
+    debug_assert!(a.n >= from + n && from % 8 == 0);
+    let mut acc0 = [_mm512_setzero_si512(); 4];
+    let mut acc1 = [_mm512_setzero_si512(); 4];
+    let mut acc2 = [_mm512_setzero_si512(); 4];
+    let mut acc3 = [_mm512_setzero_si512(); 4];
+    let blocks = n / 8;
+    let last = blocks.saturating_sub(1);
+    for t in 0..blocks {
+        let at = 8 * (t + 4).min(last);
+        for &bp in &b {
+            let ahead = bp.wrapping_add(at) as *const i8;
+            _mm_prefetch::<_MM_HINT_T0>(ahead);
+            _mm_prefetch::<_MM_HINT_T0>(ahead.wrapping_add(64));
+        }
+        let x = [
+            _mm512_loadu_si512(a.w[0].as_ptr().add(from + 8 * t) as *const __m512i),
+            _mm512_loadu_si512(a.w[1].as_ptr().add(from + 8 * t) as *const __m512i),
+            _mm512_loadu_si512(a.w[2].as_ptr().add(from + 8 * t) as *const __m512i),
+        ];
+        mac_word12_direct(&mut acc0, x, b[0].add(8 * t));
+        mac_word12_direct(&mut acc1, x, b[1].add(8 * t));
+        mac_word12_direct(&mut acc2, x, b[2].add(8 * t));
+        mac_word12_direct(&mut acc3, x, b[3].add(8 * t));
+    }
+    let mut out = if blocks > 0 {
+        [
+            horizontal_word4(acc0),
+            horizontal_word4(acc1),
+            horizontal_word4(acc2),
+            horizontal_word4(acc3),
+        ]
+    } else {
+        [F162::ZERO; 4]
+    };
+    for k in 8 * blocks..n {
+        let ak = a.get(from + k);
+        for i in 0..4 {
+            out[i] += ak * F162::from_b128(*b[i].add(k));
+        }
+    }
+    out
+}
+
 /// Split the row coordinates in half. The entry at `(high << low_bits) + low`
 /// is the product of two smaller equality weights. Pack the low factors once,
 /// then let each worker write complete rows of the three output planes.
+#[cfg(test)]
 fn eq_poly(p0: &[F162], workers: usize) -> Poly {
     let low_bits = p0.len() / 2;
     if low_bits < 3 {
@@ -424,6 +495,56 @@ fn eq_poly(p0: &[F162], workers: usize) -> Poly {
     Poly { w, n }
 }
 
+/// [`eq_poly`] with every complete eight-entry block emitted in [`DIRECT_ORDER`]. Reordering
+/// the small low-factor blocks before their outer products changes no multiplication count and
+/// lets the row kernel consume raw contiguous `B128` loads without lane permutes.
+fn eq_poly_direct(p0: &[F162], workers: usize) -> Poly {
+    let low_bits = p0.len() / 2;
+    if low_bits < 3 {
+        let mut table = eq_table(p0);
+        for group in table.chunks_exact_mut(8) {
+            let old: [F162; 8] = group.try_into().unwrap();
+            for i in 0..8 {
+                group[i] = old[DIRECT_ORDER[i]];
+            }
+        }
+        return Poly::from_scalars(&table);
+    }
+    let n = 1usize << p0.len();
+    let (low_coords, high_coords) = p0.split_at(low_bits);
+    let low = eq_table(low_coords);
+    let high = eq_table(high_coords);
+    let indices = unsafe { idx() };
+    let low_blocks: Vec<_> = low
+        .chunks_exact(8)
+        .map(|group| unsafe {
+            let ordered: [F162; 8] = core::array::from_fn(|i| group[DIRECT_ORDER[i]]);
+            load_soa8(&indices, ordered.as_ptr().cast())
+        })
+        .collect();
+
+    let mut w: [Vec<u64>; 3] = core::array::from_fn(|_| Vec::with_capacity(n));
+    let addrs = w.each_mut().map(|v| v.as_mut_ptr() as usize);
+    let runs = crate::par::ranges(high.len(), workers, 1);
+    crate::par::pool().run(runs.len(), |r| unsafe {
+        for ih in runs[r].clone() {
+            let h = high[ih].0.map(|limb| _mm512_set1_epi64(limb as i64));
+            let row = ih << low_bits;
+            for (block, &l) in low_blocks.iter().enumerate() {
+                let product = bf::mul_soa8(l, h);
+                for (k, &addr) in addrs.iter().enumerate() {
+                    let dst = (addr as *mut u64).add(row + 8 * block);
+                    _mm512_storeu_si512(dst.cast::<__m512i>(), product[k]);
+                }
+            }
+        }
+    });
+    for v in &mut w {
+        unsafe { v.set_len(n) };
+    }
+    Poly { w, n }
+}
+
 pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Vec<F162> {
     let wdim = 1usize << p0.len();
     assert_eq!(
@@ -432,14 +553,14 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
         "the words are not a whole number of columns of {wdim}"
     );
     let columns = words.len() / wdim;
-    let eq = eq_poly(p0, workers);
+    let eq = eq_poly_direct(p0, workers);
     let mut out = vec![F162::ZERO; columns];
     if columns == 0 {
         return out;
     }
     // Columns handed out in even-sized chunks from a shared counter: a runner that starts late
     // or shares its core with another process takes fewer of them instead of holding the phase
-    // up, and each pair of columns in a chunk shares one pass over `eq` via `dot_words2`.
+    // up, and each four-column chunk shares one pass over `eq` via `dot_words4`.
     let chunk = 4usize;
     let chunks = columns.div_ceil(chunk);
     let out_addr = out.as_mut_ptr() as usize;
@@ -454,6 +575,20 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
         }
         let end = ((k + 1) * chunk).min(columns);
         let mut j = k * chunk;
+        while j + 3 < end {
+            let values = unsafe {
+                dot_words4(
+                    &eq,
+                    0,
+                    core::array::from_fn(|i| words.as_ptr().add((j + i) * wdim)),
+                    wdim,
+                )
+            };
+            for (i, value) in values.into_iter().enumerate() {
+                put(j + i, value);
+            }
+            j += 4;
+        }
         while j + 1 < end {
             let [v0, v1] = unsafe {
                 dot_words2(
@@ -507,7 +642,7 @@ mod word_tests {
         };
         for log in [0usize, 1, 3, 6, 7, 10, 14] {
             let p: Vec<_> = (0..log).map(|_| F162([next(), next(), next() & ((1 << 34) - 1)])).collect();
-            let words: Vec<_> = (0..(5 << log)).map(|_| crate::fields::scalar::B128((next() as u128) | ((next() as u128) << 64))).collect();
+            let words: Vec<_> = (0..(7 << log)).map(|_| crate::fields::scalar::B128((next() as u128) | ((next() as u128) << 64))).collect();
             let eq = eq_table(&p);
             let expected: Vec<_> = words.chunks_exact(1 << log).map(|column|
                 eq.iter().zip(column).fold(F162::ZERO, |a, (&e, &w)| a + e * F162::from_b128(w))).collect();

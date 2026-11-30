@@ -1337,13 +1337,6 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
                 pf = pf.add(128);
 
                 let nslot = slot ^ 1;
-                if g + 8 < total_groups {
-                    let p0 = w_blk.add(8 * (g + 8)) as *const i8;
-                    _mm_prefetch::<_MM_HINT_T0>(p0);
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(64));
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(128));
-                    _mm_prefetch::<_MM_HINT_T0>(p0.add(192));
-                }
                 let ns0 = slice_group(w_blk.add(8 * (g + 2)), &idx, ident);
                 let ns1 = slice_group(w_blk.add(8 * (g + 3)), &idx, ident);
                 *lo_base.add(nslot) = [ns0[0], ns1[0]];

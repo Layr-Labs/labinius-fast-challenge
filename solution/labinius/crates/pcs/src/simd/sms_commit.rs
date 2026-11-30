@@ -1513,7 +1513,40 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let steal = mode == 0;
     let waitpkg = has_waitpkg();
     let parts = parts(np, if mode == 1 { END_PARTS } else { &[] });
-    let units = groups * parts.len();
+    let mut schedule: Vec<(usize, core::ops::Range<usize>)> = Vec::with_capacity(groups * parts.len() + 16);
+    let cph = chunks_per_half(np);
+    if mode == 0 && parts.len() == 2 && groups >= 8 && cph > 2 {
+        // Split the final 4 groups' second half into 2-chunk (~2.3 ms) range-major sub-units so
+        // adjacent sibling pairs stay on the same key range in L2 while eliminating ~1.1-1.4 ms
+        // end-of-commit straggler tail caused by a core delayed at startup (e.g. populate_commitment).
+        let tail_groups = 4usize;
+        let sub_chunks = 2usize;
+        let head = groups - tail_groups;
+        for gi in 0..groups {
+            schedule.push((gi, parts[0].clone()));
+        }
+        for gi in 0..head {
+            schedule.push((gi, parts[1].clone()));
+        }
+        let hl = np / 2;
+        let at = |c: usize| hl + (c * CHUNK_PAIRS).min(hl);
+        let mut c = 0usize;
+        while c < cph {
+            let nc = (c + sub_chunks).min(cph);
+            let r = at(c)..at(nc);
+            for gi in head..groups {
+                schedule.push((gi, r.clone()));
+            }
+            c = nc;
+        }
+    } else {
+        for p in &parts {
+            for gi in 0..groups {
+                schedule.push((gi, p.clone()));
+            }
+        }
+    }
+    let units = schedule.len();
     assert!(groups < 1 << 12 && np < 1 << 16);
     let locks: Vec<std::sync::Mutex<usize>> = (0..groups).map(|_| std::sync::Mutex::new(0)).collect();
     // Per runner: the unit it is running (span_pack; 0: none), and the tags' source.
@@ -1620,8 +1653,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 }
             };
             let Some(u) = unit else { break };
-            let (part, gi) = (u / groups, u % groups);
-            let range = parts[part].clone();
+            let (gi, ref range) = schedule[u];
             let ws = ws.get_or_insert_with(SmsWorker::new);
             ran += 1;
             let (from, base) = (range.start, progressed);
@@ -1689,7 +1721,8 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
             if let Some(u) = pending.iter().find_map(|p| p.lock().unwrap().take()) {
                 let ws = ws.get_or_insert_with(SmsWorker::new);
                 ran += 1;
-                run(u % groups, parts[u / groups].clone(), ws, &mut |_| {});
+                let (gi, ref range) = schedule[u];
+                run(gi, range.clone(), ws, &mut |_| {});
                 out_of_work = None;
                 continue;
             }

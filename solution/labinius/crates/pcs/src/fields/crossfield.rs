@@ -1215,7 +1215,7 @@ unsafe fn partials_blocks<const G: usize>(
 /// Blocks ahead that [`partials_row`] prefetches. Measured on the judge with a same-run A/B
 /// (rows alternating between variants, four warm runs): two blocks ahead was about 2% faster
 /// per row than one; three blocks ahead, and `prefetcht0` instead of `prefetcht1`, tied two.
-const PARTIALS_AHEAD: usize = 3;
+const PARTIALS_AHEAD: usize = 1;
 
 /// One partial set's accumulator in the layout of [`PartialAcc`]: `acc[h][k].qword[i].byte[t]
 /// .bit[k']` sums `V[8k + 7 - k'][8(8h + i) + t]`.
@@ -1937,7 +1937,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 24;
+const MATERIALIZE_AHEAD: usize = 30;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {
@@ -2594,6 +2594,42 @@ impl<'a> LeanSwitch<'a> {
             // that starts late or shares its core takes fewer of them.
             let chunk = (half / (16 * self.threads)).clamp(8, 1 << 12) & !7;
             let chunks = half.div_ceil(chunk);
+            // The next round's message in the same pass: a task binds the chunk at `j` and the
+            // one at `j + hh` and sums the message over the first while both are still in L2,
+            // instead of a separate pass reading the 6 MB of planes back. F162 addition is exact
+            // and order-free, so the message is the one the separate pass computes.
+            if hh >= TILE && hh % chunk == 0 && chunk % TILE == 0 && hh >= PAR_FROM {
+                let ml = eq_matrices(&self.l);
+                let mlp = eq_matrices(&self.lp);
+                let eq = self.eq.src();
+                let lo_chunks = hh / chunk;
+                let ways = if lo_chunks % 2 == 0 { 2 } else { 1 };
+                let next = std::sync::atomic::AtomicUsize::new(0);
+                let parts: Vec<[F162; 2]> = crate::par::pool().map(self.threads.min(lo_chunks), |_| {
+                    let mut m = [F162::ZERO; 2];
+                    loop {
+                        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        if k >= lo_chunks {
+                            break m;
+                        }
+                        let c = (k % ways) * (lo_chunks / ways) + k / ways;
+                        let lo = c * chunk..(c + 1) * chunk;
+                        let hi = hh + lo.start..hh + lo.end;
+                        unsafe {
+                            materialize_prefix_range(words as *const B128, half, &weights,
+                                dst.map(|p| p as *mut u64), lo.clone());
+                            materialize_prefix_range(words as *const B128, half, &weights,
+                                dst.map(|p| p as *mut u64), hi);
+                            let r = message_range(eq, Src::Planes(dst.map(|p| p as *const u64)), hh, &ml, &mlp, lo);
+                            m[0] += r[0];
+                            m[1] += r[1];
+                        }
+                    }
+                });
+                self.pending = Some(parts.into_iter().fold([F162::ZERO; 2], |a, p| [a[0] + p[0], a[1] + p[1]]));
+                self.round += 1;
+                return;
+            }
             let next = std::sync::atomic::AtomicUsize::new(0);
             // Consecutive chunks are a quarter of the output apart, so that the runners write
             // to different huge pages and a page's first-touch fault holds up one or two of

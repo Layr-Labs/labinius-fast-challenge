@@ -134,6 +134,15 @@ const fn prefix_reduces(block: usize, band: usize, k: usize, row: usize) -> bool
         _ => false,
     }
 }
+/// Vectors between consecutive tail blocks of the `H` lockstep batches in the callback buffer:
+/// the blocks' `27 H` vectors plus a pad of 5. Unpadded (`27 * 16` vectors = 27,648 B), blocks
+/// 0 and 4 and blocks 1 and 5 start at the same 4 KiB offset, so a row's six prefix stores fill
+/// only four L1D sets (and alias at 4 KiB); padded, the six start in six sets. Within a block
+/// the `H` batches stay contiguous, as the leaves and the sinks read them.
+pub(crate) const fn r3pair_blk_vecs(h: usize) -> usize {
+    27 * h + 5
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
 pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
@@ -168,7 +177,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     // Prefix blocks use the callback buffer's block-major layout. A leaf loads
     // all 27 input vectors before storing any output, so its pointers may alias.
     let buf = |j: usize| -> [*mut i16; H] {
-        core::array::from_fn(|h| wbuf.add(32 * 27 * (H * j + h)))
+        core::array::from_fn(|h| wbuf.add(32 * (r3pair_blk_vecs(H) * j + 27 * h)))
     };
     let ro = |w: [*mut i16; H]| -> [*const i16; H] { core::array::from_fn(|h| w[h] as *const i16) };
 
@@ -204,21 +213,13 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                     for h in 0..core::hint::black_box(H) {
                         let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
                         let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
-                        let (nh, nbase) = if h + 1 < H {
-                            (h + 1, 9 * band)
-                        } else if band + 1 < 3 {
-                            (0, 9 * (band + 1))
-                        } else {
-                            (0, 0)
-                        };
+                        let nh = if h + 1 < H { h + 1 } else { h };
                         let np0 = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
                         let np12 = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
                         let bp = wbuf.add(32 * 27 * h);
-                        for off in 0..9usize {
-                            let i = 9 * band + off;
-                            let ni = nbase + off;
-                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * ni));
-                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * ni));
+                        for i in 9 * band..9 * band + 9 {
+                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * i));
+                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * i));
                             let nx = ldb(ip0, i);
                             let ny = _mm512_srli_epi16::<4>(nx);
                             let raw = _mm512_load_si512(ip12.add(64 * i) as *const __m512i);
@@ -253,12 +254,13 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                                 u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                 v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
                             }
+                            let bs = r3pair_blk_vecs(H);
                             st(bp, i, u0);
-                            st(bp, i + 27 * H, u1);
-                            st(bp, i + 54 * H, u2);
-                            st(bp, i + 81 * H, v2);
-                            st(bp, i + 108 * H, v0);
-                            st(bp, i + 135 * H, v1);
+                            st(bp, i + bs, u1);
+                            st(bp, i + 2 * bs, u2);
+                            st(bp, i + 3 * bs, v2);
+                            st(bp, i + 4 * bs, v0);
+                            st(bp, i + 5 * bs, v1);
                         }
                     }
                 }};
@@ -282,7 +284,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             );
             // Block j of the H lockstep batches: H consecutive blocks, transformed in place by
             // one run of the block's leaf (Q == 9721 and SPARSE512 are asserted above).
-            let bpj = wbuf.add(32 * 27 * H * j);
+            let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
             let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
             tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
         }
@@ -380,8 +382,8 @@ mod sms_r3pair_source_guards {
                     r12: [[[0x31; 32]; 2]; 27],
                 })
                 .collect();
-            let mut wb = vec![poison; 6 * H * 27 + 2];
-            let mut wj = vec![poison; 6 * H * 27 + 2];
+            let mut wb = vec![poison; 6 * r3pair_blk_vecs(H) + 2];
+            let mut wj = vec![poison; 6 * r3pair_blk_vecs(H) + 2];
             let mut expected = Collect::<H> {
                 output: (0..H).map(|_| Out([0; 648 * 32])).collect(),
                 next: 0,

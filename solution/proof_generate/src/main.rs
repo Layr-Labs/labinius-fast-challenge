@@ -1677,13 +1677,12 @@ impl Output {
         // fill a separate buffer of its own that the encoding then copied into the file).
         let worker_state = state.clone();
         let warm_workers = threads().saturating_sub(1);
-        let job = labinius::par::pool().idle(3 + warm_workers, move |i| match i {
+        let job = labinius::par::pool().idle(2 + warm_workers, move |i| match i {
             0 => {
                 worker_state.chunk(0);
                 worker_state.populate_commitment();
             }
             1 => labinius::par::warm_topology(),
-            2 => labinius::challenge::warm(),
             _ => {
                 #[cfg(target_os = "linux")]
                 huge::warm_carve();
@@ -1714,7 +1713,7 @@ impl Output {
     ///
     /// `first` are anonymous regions to fault in before the file, one chunk each (writable,
     /// and only ever populated: `MADV_POPULATE_WRITE` leaves what they hold as it is).
-    fn populate(&self, first: Vec<(usize, usize)>, release: Vec<(usize, usize)>, workers: usize) {
+    fn populate(&self, first: Vec<(usize, usize)>, release: Vec<(usize, usize)>, _workers: usize) {
         let chunks = self.state.layout.len().div_ceil(POPULATE_CHUNK);
         let worker_state = self.state.clone();
         let (nf, nr) = (first.len(), release.len());
@@ -1724,9 +1723,8 @@ impl Output {
         // prefix rounds) runs on fewer runners while workers are inside chunks, which cost
         // the switch ~0.8 ms per run when the seven pieces landed there. Started in the
         // transcript's window, the one chunk ends during the partials' dynamic rows, which
-        // absorb a runner's absence (~0.3 ms). Then the switch's pages, the fold's buffers
-        // (`labinius::fold::prewarm`, so that its allocations find faulted blocks), and the
-        // key image's release.
+        // absorb a runner's absence (~0.3 ms). Then the switch's pages and the key image's
+        // release.
         let rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(nr));
         let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
             if i == 0 {
@@ -1735,7 +1733,6 @@ impl Output {
                 for k in first_k..=chunks {
                     worker_state.chunk(k);
                 }
-                labinius::fold::prewarm(COLUMNS, workers);
                 return;
             }
             let j = i - 1;
@@ -2120,9 +2117,28 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     };
     let switch_time = clock.elapsed();
+    let pre_fold = labinius::par::pool().idle(1, move |_| {
+        labinius::challenge::warm();
+        labinius::fold::prewarm(COLUMNS, workers);
+    });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
+    labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
+    #[cfg(target_arch = "x86_64")]
+    unsafe {
+        use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
+        let col_words = COLUMN_LEN / 128;
+        let blocks = col_words / 512;
+        for b in blocks.saturating_sub(4)..blocks {
+            for j in 0..32usize {
+                let base = values.as_ptr().add(j * col_words + b * 512) as *const i8;
+                for k in 0..128 {
+                    _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
+                }
+            }
+        }
+    }
     let challenges = folding_challenges(&mut t, &row);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {

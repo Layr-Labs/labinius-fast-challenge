@@ -1545,7 +1545,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], false);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC);
     }
 }
 
@@ -1554,7 +1554,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse, first: bool,
+    inv: &super::LazyInverse, mode: u8,
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1567,7 +1567,7 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], first);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode);
         }
     } else {
         chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
@@ -2018,6 +2018,14 @@ unsafe fn sums_k<const V: u8>(
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             let first = skip_dev16 && (c % FLUSH == 0);
+            let fused_flush = skip_dev16 && a.certified && do_flush && !first;
+            let mode = if first {
+                zero::ROW_FIRST
+            } else if fused_flush {
+                zero::ROW_FLUSH
+            } else {
+                zero::ROW_ACC
+            };
             for d in (0..DIGITS).step_by(2) {
                 chunk_row2(
                     [&narrowed[d], &narrowed[d + 1]],
@@ -2027,10 +2035,10 @@ unsafe fn sums_k<const V: u8>(
                     [&mut *sc, &mut xs[0]],
                     &ctx,
                     inv,
-                    first,
+                    mode,
                 );
             }
-            if do_flush {
+            if do_flush && !fused_flush {
                 if skip_dev16 {
                     flush16_nozero(&mut devs[t], &dev16[t]);
                 } else {

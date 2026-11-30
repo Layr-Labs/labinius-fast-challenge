@@ -1167,6 +1167,40 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
+/// Inverse-transform and lift `cols` (`<= 32`) SMS columns starting at `c0` directly from `rows_base`
+/// into `out` (`5 * cols * N` bytes).
+unsafe fn lift_sms_block32(rows_base: *const [u32; N], c0: usize, cols: usize, out: &mut [u8]) {
+    use labinius::simd::commit::sms;
+    debug_assert!((1..=32).contains(&cols) && out.len() == cols * N * 5);
+    let mut residues = [0i16; 32 * N];
+    let refs: [&[u32; N]; 32] =
+        core::array::from_fn(|c| unsafe { &*rows_base.add(2 * (c0 + c.min(cols - 1))) });
+    labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
+    if lift_hybrid_wide_available() {
+        for c in 0..cols {
+            let tail = unsafe { &*rows_base.add(2 * (c0 + c) + 1) };
+            unsafe {
+                lift_sms_column(
+                    &residues[c * N..(c + 1) * N],
+                    tail,
+                    &mut out[5 * c * N..5 * (c + 1) * N],
+                )
+            };
+        }
+    } else {
+        let p = sms::P as u64;
+        let inv = sms::inv_tail();
+        for (i, word) in out.chunks_exact_mut(5).enumerate() {
+            let r = (residues[i] as i64).rem_euclid(p as i64) as u64;
+            let tail = unsafe { &*rows_base.add(2 * (c0 + i / N) + 1) };
+            let t = tail[i % N] as u64;
+            let k = ((r + p - t % p) * inv) % p;
+            let value = t + k * sms::TAIL_MODULUS as u64;
+            word.copy_from_slice(&value.to_le_bytes()[..5]);
+        }
+    }
+}
+
 fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
@@ -1177,13 +1211,11 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
     let runs = labinius::par::ranges(blocks, workers, 1);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out_addr = out.as_mut_ptr() as usize;
+    let rows_addr = rows.as_ptr() as usize;
     let placement = labinius::par::CorePlacement::for_logical(runs.len());
     let taken: Vec<std::sync::atomic::AtomicBool> = (0..runs.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-    let p = sms::P as u64;
-    let inv = sms::inv_tail();
     labinius::par::pool().run(runs.len(), |_| {
         let _affinity = placement.as_ref().and_then(|p| p.pin(p.claim(&taken)));
-        let mut residues = [0i16; 32 * N];
         loop {
             let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if blk >= blocks {
@@ -1191,24 +1223,9 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
             }
             let c0 = blk * 32;
             let cols = (columns - c0).min(32);
-            let refs: [&[u32; N]; 32] = core::array::from_fn(|c| &rows[2 * (c0 + c.min(cols - 1))]);
-            labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
             // Block `blk` owns these disjoint, fixed-width wire coefficients.
             let dst = unsafe { std::slice::from_raw_parts_mut((out_addr as *mut u8).add(c0 * N * width), cols * N * width) };
-            if lift_hybrid_wide_available() {
-                for c in 0..cols {
-                    // Column `c` owns its `5 N` bytes of `dst`.
-                    unsafe { lift_sms_column(&residues[c * N..(c + 1) * N], &rows[2 * (c0 + c) + 1], &mut dst[5 * c * N..5 * (c + 1) * N]) };
-                }
-            } else {
-                for (i, word) in dst.chunks_exact_mut(5).enumerate() {
-                    let r = (residues[i] as i64).rem_euclid(p as i64) as u64;
-                    let t = rows[2 * (c0 + i / N) + 1][i % N] as u64;
-                    let k = ((r + p - t % p) * inv) % p;
-                    let value = t + k*sms::TAIL_MODULUS as u64;
-                    word.copy_from_slice(&value.to_le_bytes()[..5]);
-                }
-            }
+            unsafe { lift_sms_block32(rows_addr as *const [u32; N], c0, cols, dst) };
         }
     });
 }
@@ -1573,6 +1590,11 @@ struct OutputState {
     /// Faulting the pages in failed (a kernel without `MADV_POPULATE_WRITE`): the encoding
     /// faults them itself.
     populate_failed: std::sync::atomic::AtomicBool,
+    /// Incremental commitment-region pre-population run opportunistically inside `commit_paired`
+    /// idle slack (single-writer lock prevents ext4 inode contention while keeping startup
+    /// workers free to launch `commit_paired` together).
+    commit_pop_busy: std::sync::atomic::AtomicBool,
+    commit_pop_step: std::sync::atomic::AtomicUsize,
 }
 
 struct Mapped {
@@ -1582,6 +1604,8 @@ struct Mapped {
 
 /// Bytes of the proof file each idle chunk faults in: one huge page.
 const POPULATE_CHUNK: usize = 2 << 20;
+/// Slice size for opportunistic commitment-region pre-population during `commit_paired` waits.
+const COMMIT_POP_CHUNK: usize = 128 << 10;
 
 impl OutputState {
     #[cfg(target_os = "linux")]
@@ -1664,17 +1688,67 @@ impl OutputState {
         }
     }
 
-    /// Fault in the file's first pages through the commitment's end, in one call on one worker
-    /// (parallel pieces of one file contend on its inode). Advisory: a page left out is
-    /// faulted in by the lift's first write to it.
-    fn populate_commitment(&self) {
-        let Some(m) = self.mapped() else { return };
+    fn commit_pop_total_steps(&self) -> usize {
         let len = self.layout.commitment_at() + self.layout.commitment_bytes;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            sys::madvise(m.addr as *mut _, len, sys::MADV_POPULATE_WRITE)
+        1 + len.div_ceil(COMMIT_POP_CHUNK)
+    }
+
+    /// Perform one non-blocking slice of proof-file creation / commitment-region pre-population.
+    /// Returns `true` if a slice was executed by this caller.
+    fn step_populate_commitment(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let total = self.commit_pop_total_steps();
+        if self.commit_pop_step.load(Ordering::Acquire) >= total {
+            return false;
+        }
+        if self
+            .commit_pop_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let step = self.commit_pop_step.load(Ordering::Relaxed);
+        let did_work = if step < total {
+            if step == 0 {
+                let _ = self.mapped();
+            } else if !self.populate_failed.load(Ordering::Relaxed) {
+                if let Some(m) = self.mapped() {
+                    let end_total = self.layout.commitment_at() + self.layout.commitment_bytes;
+                    let at = (step - 1) * COMMIT_POP_CHUNK;
+                    let len = COMMIT_POP_CHUNK.min(end_total.saturating_sub(at));
+                    #[cfg(target_os = "linux")]
+                    if len > 0
+                        && unsafe {
+                            sys::madvise((m.addr + at) as *mut _, len, sys::MADV_POPULATE_WRITE)
+                        } != 0
+                    {
+                        self.populate_failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = (m, at, len);
+                }
+            }
+            self.commit_pop_step.store(step + 1, Ordering::Release);
+            true
+        } else {
+            false
         };
-        let _ = (m, len);
+        self.commit_pop_busy.store(false, Ordering::Release);
+        did_work
+    }
+
+    /// Finish any remaining slices of commitment-region pre-population before `commitment_into_sms`.
+    fn finish_populate_commitment(&self) {
+        use std::sync::atomic::Ordering;
+        let total = self.commit_pop_total_steps();
+        if self.commit_pop_step.load(Ordering::Acquire) >= total {
+            return;
+        }
+        while self.commit_pop_step.load(Ordering::Acquire) < total {
+            if !self.step_populate_commitment() {
+                core::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -1686,20 +1760,17 @@ impl Output {
             layout,
             map: std::sync::OnceLock::new(),
             populate_failed: std::sync::atomic::AtomicBool::new(false),
+            commit_pop_busy: std::sync::atomic::AtomicBool::new(false),
+            commit_pop_step: std::sync::atomic::AtomicUsize::new(0),
         });
-        // Idle work for the workers while the key is set up: create and map the file, build
-        // the challenge sampler's tables (needed ~290 ms in, by the folding challenges), read
-        // the CPU topology the commitment's placement asks for, and fault in the file's pages
-        // up to the commitment's end, which the commitment's lift writes in place (it used to
-        // fill a separate buffer of its own that the encoding then copied into the file).
-        let worker_state = state.clone();
+        // Warm topology and per-worker huge-page carve chunks at startup without running
+        // `MADV_POPULATE_WRITE` on a worker right as `commit_paired` starts (which delayed
+        // one worker and its SMT sibling by ~1.7-2.3 ms on every run). Proof-file creation
+        // and commitment-region pre-population run incrementally inside `commit_paired`'s
+        // idle sibling-wait and tail slack instead.
         let warm_workers = threads().saturating_sub(1);
-        let job = labinius::par::pool().idle(2 + warm_workers, move |i| match i {
-            0 => {
-                worker_state.chunk(0);
-                worker_state.populate_commitment();
-            }
-            1 => labinius::par::warm_topology(),
+        let job = labinius::par::pool().idle(1 + warm_workers, move |i| match i {
+            0 => labinius::par::warm_topology(),
             _ => {
                 #[cfg(target_os = "linux")]
                 huge::warm_carve();
@@ -1715,6 +1786,18 @@ impl Output {
     /// The commitment region of the mapped proof file, once the setup's idle work is over
     /// (stopped if it is not), when it has the expected length.
     fn commitment_into(&self, bytes: usize) -> Option<CommitmentData> {
+        labinius::par::pool().quiesce(self.job);
+        if bytes != self.state.layout.commitment_bytes {
+            return None;
+        }
+        self.state.finish_populate_commitment();
+        self.state.mapped()?;
+        Some(CommitmentData::Mapped(self.state.clone()))
+    }
+
+    /// Return the mapped commitment region when every byte was already written inside
+    /// `commit_paired` (no synchronous `finish_populate_commitment` needed).
+    fn commitment_into_already_written(&self, bytes: usize) -> Option<CommitmentData> {
         labinius::par::pool().quiesce(self.job);
         if bytes != self.state.layout.commitment_bytes {
             return None;
@@ -1743,7 +1826,9 @@ impl Output {
         // absorb a runner's absence (~0.3 ms). Then the switch's pages and the key image's
         // release.
         let rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(nr));
-        let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
+        const PREWARM_CHUNKS: usize = 4;
+        let workers = _workers;
+        let job = labinius::par::pool().idle(1 + nf + 1 + PREWARM_CHUNKS + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
                 let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
@@ -1759,7 +1844,11 @@ impl Output {
                     sys::madvise(addr as *mut _, len, sys::MADV_POPULATE_WRITE);
                 }
                 let _ = (addr, len);
-            } else if let Some(&(addr, len)) = release.get(j - nf) {
+            } else if j == nf {
+                labinius::challenge::warm();
+            } else if j < nf + 1 + PREWARM_CHUNKS {
+                labinius::fold::prewarm_chunk(COLUMNS, workers, j - nf - 1, PREWARM_CHUNKS);
+            } else if let Some(&(addr, len)) = release.get(j - nf - 1 - PREWARM_CHUNKS) {
                 #[cfg(target_os = "linux")]
                 unsafe {
                     sys::madvise(addr as *mut _, len, sys::MADV_DONTNEED);
@@ -1922,6 +2011,10 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let columns: Vec<&[B128]> = values.chunks_exact(COLUMN_LEN).collect();
     assert_eq!(columns.len(), COLUMNS, "the table is COLUMNS columns");
     let sms_built;
+    let commitment_len = COLUMNS * N * rq::coefficient_bytes(modulus);
+    let pair_ready: [std::sync::atomic::AtomicU8; COLUMNS / 32] =
+        [const { std::sync::atomic::AtomicU8::new(0) }; COLUMNS / 32];
+    let pairs_lifted = std::sync::atomic::AtomicUsize::new(0);
     let rows = if modulus == modulus_choice::SMS_MODULUS {
         let keys = match sms_keys {
             Some(k) => k,
@@ -1930,7 +2023,35 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sms_built.keys()
             }
         };
-        labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers)
+        let can_fuse_lift = output.is_some_and(|o| o.state.layout.commitment_bytes == commitment_len)
+            && COLUMNS % 32 == 0;
+        labinius::simd::commit::sms::commit_columns_rows_with_hooks(
+            &keys,
+            &columns,
+            workers,
+            || output.map_or(false, |o| o.state.step_populate_commitment()),
+            |gi, rows_base| {
+                if !can_fuse_lift {
+                    return;
+                }
+                let pair = gi / 2;
+                if pair_ready[pair].fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    if let Some(o) = output {
+                        if let Some(m) = o.state.mapped() {
+                            let c0 = pair * 32;
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (m.addr + o.state.layout.commitment_at() + c0 * N * 5) as *mut u8,
+                                    32 * N * 5,
+                                )
+                            };
+                            unsafe { lift_sms_block32(rows_base, c0, 32, dst) };
+                            pairs_lifted.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+            },
+        )
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2064,21 +2185,29 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
             );
         }
     }
-    let commitment_len = COLUMNS * N * rq::coefficient_bytes(modulus);
-    let mut commitment = output
-        .and_then(|o| o.commitment_into(commitment_len))
-        .unwrap_or_else(|| CommitmentData::Owned(vec![0u8; commitment_len]));
+    let commitment = if modulus == modulus_choice::SMS_MODULUS
+        && pairs_lifted.load(std::sync::atomic::Ordering::Acquire) == COLUMNS / 32
     {
-        // Nothing else refers to the commitment region until this exclusive borrow ends: the
-        // output's idle jobs are quiesced or not yet started, and the fold and the encoding
-        // run after it.
-        let out = unsafe { commitment.bytes_mut() };
-        if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out)
-        } else {
-            commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
+        output
+            .and_then(|o| o.commitment_into_already_written(commitment_len))
+            .expect("fused SMS commitment mapping disappeared")
+    } else {
+        let mut commitment = output
+            .and_then(|o| o.commitment_into(commitment_len))
+            .unwrap_or_else(|| CommitmentData::Owned(vec![0u8; commitment_len]));
+        {
+            // Nothing else refers to the commitment region until this exclusive borrow ends: the
+            // output's idle jobs are quiesced or not yet started, and the fold and the encoding
+            // run after it.
+            let out = unsafe { commitment.bytes_mut() };
+            if modulus == modulus_choice::SMS_MODULUS {
+                commitment_into_sms(&rows, COLUMNS, workers, out)
+            } else {
+                commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
+            }
         }
-    }
+        commitment
+    };
     let recombine_time = clock.elapsed();
     // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
     // keep normal drop in unit tests where output is None.
@@ -2144,13 +2273,8 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     };
     let switch_time = clock.elapsed();
-    let pre_fold = labinius::par::pool().idle(1, move |_| {
-        labinius::challenge::warm();
-        labinius::fold::prewarm(COLUMNS, workers);
-    });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
-    labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
     // The fold's first-read blocks, prefetched by the idle workers while this thread samples
     // the challenges (the main thread used to issue them itself, before the sampling).
@@ -2583,7 +2707,7 @@ mod tests {
         let addr = unsafe { sys::mmap(core::ptr::null_mut(),layout.len(),sys::PROT_READ|sys::PROT_WRITE,sys::MAP_PRIVATE|sys::MAP_ANONYMOUS,-1,0) };
         assert!(addr as isize != -1 && !addr.is_null());
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(),(addr as *mut u8).add(layout.folded_at()),bytes.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false),commit_pop_busy:std::sync::atomic::AtomicBool::new(false),commit_pop_step:std::sync::atomic::AtomicUsize::new(0) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         parts.folded=FoldedData::Encoded(state.clone());
         let mut copied=vec![0xA5u8;layout.len()];
@@ -2617,7 +2741,7 @@ mod tests {
         assert!(addr as isize != -1 && !addr.is_null());
         // Poison the whole mapping, then lift the commitment's bytes into its region only.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0xA5, layout.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false),commit_pop_busy:std::sync::atomic::AtomicBool::new(false),commit_pop_step:std::sync::atomic::AtomicUsize::new(0) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         let mut mapped = CommitmentData::Mapped(state.clone());
         unsafe { mapped.bytes_mut().copy_from_slice(&commitment); }

@@ -202,7 +202,51 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 pack_r12_pair(idx.add(h - 1), idx.add(h));
             }
         }
+    } else {
+        for h in 0..core::hint::black_box(H) {
+            fill(h, idx.add(h));
+            if h & 1 == 1 {
+                pack_r12_pair(idx.add(h - 1), idx.add(h));
+            }
+        }
     }
+    ntt_bin_batch32_r3pair_body::<Q, H, SPARSE512, S>(idx, wbuf, sink);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_pair512<
+    const Q: u16,
+    const H: usize,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill_pair: &mut F,
+) {
+    assert!(
+        Q == 9721 && SPARSE512 && H % 2 == 0,
+        "pair512 joint producer requires fixed packed-binary path and even H"
+    );
+    for m in 0..core::hint::black_box(H / 2) {
+        fill_pair(m, idx.add(2 * m), idx.add(2 * m + 1));
+    }
+    ntt_bin_batch32_r3pair_body::<Q, H, SPARSE512, S>(idx, wbuf, sink);
+}
+
+#[inline(always)]
+unsafe fn ntt_bin_batch32_r3pair_body<
+    const Q: u16,
+    const H: usize,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+>(
+    idx: *const crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+) {
     let t = tables::<Q>();
     let c = C {
         q: bc(&t.qd),
@@ -218,14 +262,6 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     let ro = |w: [*mut i16; H]| -> [*const i16; H] { core::array::from_fn(|h| w[h] as *const i16) };
 
     for k in 0..4 {
-        if FUSED && k == 0 {
-            for h in 0..core::hint::black_box(H) {
-                fill(h, idx.add(h));
-                if h & 1 == 1 {
-                    pack_r12_pair(idx.add(h - 1), idx.add(h));
-                }
-            }
-        }
         for band in 0..core::hint::black_box(3usize) {
             let lut = SMS_JOINT_R0_LUT
                 .0
@@ -258,25 +294,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let ip2 = core::ptr::addr_of!((*idx.add(h_b)).r12).cast::<u8>();
                             let bp_a = wbuf.add(32 * 27 * h_a);
                             let bp_b = wbuf.add(32 * 27 * h_b);
-                            // The leader's next-row T0 prefetch (M-r3pf), per pair: the next pair's two
-                            // rows, or the next band's first pair after the last pair.
-                            let (nh, nbase) = if m + 1 < pairs {
-                                (h_a + 2, 9 * band)
-                            } else if band + 1 < 3 {
-                                (0, 9 * (band + 1))
-                            } else {
-                                (0, 0)
-                            };
-                            let np0_a = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
-                            let np0_b = core::ptr::addr_of!((*idx.add(nh + 1)).r0).cast::<i8>();
-                            let np12_a = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
-                            let np12_b = core::ptr::addr_of!((*idx.add(nh + 1)).r12).cast::<i8>();
                             for i in 9 * band..9 * band + 9 {
-                                let ni = nbase + (i - 9 * band);
-                                _mm_prefetch::<_MM_HINT_T0>(np0_a.add(64 * ni));
-                                _mm_prefetch::<_MM_HINT_T0>(np12_a.add(64 * ni));
-                                _mm_prefetch::<_MM_HINT_T0>(np0_b.add(64 * ni));
-                                _mm_prefetch::<_MM_HINT_T0>(np12_b.add(64 * ni));
                                 let r1 = _mm512_load_si512(ip1.add(64 * i) as *const __m512i);
                                 let r2 = _mm512_load_si512(ip2.add(64 * i) as *const __m512i);
 
@@ -355,21 +373,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                         let h = H - 1;
                         let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
                         let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
-                        let (nh, nbase) = if h + 1 < H {
-                            (h + 1, 9 * band)
-                        } else if band + 1 < 3 {
-                            (0, 9 * (band + 1))
-                        } else {
-                            (0, 0)
-                        };
-                        let np0 = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
-                        let np12 = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
                         let bp = wbuf.add(32 * 27 * h);
                         for off in 0..9usize {
                             let i = 9 * band + off;
-                            let ni = nbase + off;
-                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * ni));
-                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * ni));
                             let nx = ldb(ip0, i);
                             let ny = _mm512_srli_epi16::<4>(nx);
                             let raw = _mm512_load_si512(ip12.add(64 * i) as *const __m512i);

@@ -1215,6 +1215,240 @@ pub unsafe fn intt_sms_scaled_blk_9721(b: &mut Batch32, blk: usize) {
     ipass_b::<9721, true>(p, blk);
 }
 
+/// Fused `finish_stream_pair_blk_interleaved` + `ipass_d_c5` for one 27-block `k4`:
+/// reads folded i32 accumulator streams `p0`, `p1` (stride `STREAMS = 7` ZMMs/row), reduces modulo
+/// 9721 into interleaved i16 pairs directly in registers, and runs inverse levels 6 and 5 without
+/// storing/reloading the intermediate `Batch32` block.
+#[inline(always)]
+unsafe fn finish_pair_row_9721(
+    p0: *const __m512i,
+    p1: *const __m512i,
+    j: usize,
+    recip: __m512i,
+    q: __m512i,
+) -> __m512i {
+    let x0 = _mm512_load_si512(p0.add(7 * j));
+    let x1 = _mm512_load_si512(p1.add(7 * j));
+    let x = _mm512_mask_blend_epi16(0xAAAA_AAAA, x0, _mm512_slli_epi32::<16>(x1));
+    let s = _mm512_mask_blend_epi16(0xAAAA_AAAA, _mm512_srai_epi32::<12>(x0), _mm512_slli_epi32::<4>(x1));
+    let qh = _mm512_mulhrs_epi16(s, recip);
+    _mm512_sub_epi16(x, _mm512_mullo_epi16(qh, q))
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn ipass_d_c5_from_acc_9721(
+    p0: *const __m512i,
+    p1: *const __m512i,
+    p: *mut __m512i,
+    k4: usize,
+    recip: __m512i,
+) {
+    let q = _mm512_set1_epi32(Tw::<9721>::QD as i32);
+    let bv = _mm512_set1_epi32(Tw::<9721>::BV as i32);
+    let omp = bc(Tw::<9721>::OM.as_ptr());
+    let om = bc(Tw::<9721>::OM.as_ptr().add(1));
+    let t6 = TwI::<9721, true>::IL6.as_ptr().add(36 * k4);
+    let t5 = TwI::<9721, true>::IL5.as_ptr().add(12 * k4);
+    let base = k4 * 27;
+    for bb in 0..3 {
+        let b0 = base + 9 * bb;
+        let r6 = |sub: usize| -> (__m512i, __m512i, __m512i) {
+            let b = b0 + 3 * sub;
+            let y0 = finish_pair_row_9721(p0, p1, b, recip, q);
+            let y1 = finish_pair_row_9721(p0, p1, b + 1, recip, q);
+            let y2 = finish_pair_row_9721(p0, p1, b + 2, recip, q);
+            let (mut s, a1, a2) = ir3(y0, y1, y2, t6.add(4 * (3 * bb + sub)), omp, om, q);
+            if TwI::<9721, true>::BAR_S6 {
+                s = barrett(s, bv, q);
+            }
+            (s, a1, a2)
+        };
+        let (v0, v1, v2) = r6(0);
+        let (v3, v4, v5) = r6(1);
+        let (v6, v7, v8) = r6(2);
+        let tw5 = t5.add(4 * bb);
+        macro_rules! bf5 {
+            ($j:literal, $a:expr, $b:expr, $c:expr) => {{
+                let (mut s, a1, a2) = ir3($a, $b, $c, tw5, omp, om, q);
+                if TwI::<9721, true>::BAR_S5[$j] {
+                    s = barrett(s, bv, q);
+                }
+                st(p, b0 + $j, s);
+                st(p, b0 + 3 + $j, a1);
+                st(p, b0 + 6 + $j, a2);
+            }};
+        }
+        bf5!(0, v0, v3, v6);
+        bf5!(1, v1, v4, v7);
+        bf5!(2, v2, v5, v8);
+    }
+}
+
+/// Fused `finish_stream_pair_blk_interleaved` + `ipass_d_c5` + `ipass_c4` + `ipass_b` for one
+/// 162-slot quarter `blk`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn intt_sms_scaled_blk_9721_from_acc(
+    p0: *const __m512i,
+    p1: *const __m512i,
+    b: &mut Batch32,
+    blk: usize,
+    folded_recip: i16,
+) {
+    let p = b.v.as_mut_ptr() as *mut __m512i;
+    let recip = _mm512_set1_epi16(folded_recip);
+    for k4 in 6 * blk..6 * blk + 6 {
+        ipass_d_c5_from_acc_9721(p0, p1, p, k4, recip);
+        ipass_c4::<9721, true>(p, k4);
+    }
+    ipass_b::<9721, true>(p, blk);
+}
+
+/// Same as `intt_sms_scaled_blk_9721_from_acc`, with `ipass_d_c5` + `ipass_c4` fused via a small
+/// L1D-local 27-vec array (or registers) before storing straight to `b` for `ipass_b`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn intt_sms_scaled_blk_9721_fused_c4_from_acc(
+    p0: *const __m512i,
+    p1: *const __m512i,
+    b: &mut Batch32,
+    blk: usize,
+    folded_recip: i16,
+) {
+    let p = b.v.as_mut_ptr() as *mut __m512i;
+    let q = _mm512_set1_epi32(Tw::<9721>::QD as i32);
+    let bv = _mm512_set1_epi32(Tw::<9721>::BV as i32);
+    let omp = bc(Tw::<9721>::OM.as_ptr());
+    let om = bc(Tw::<9721>::OM.as_ptr().add(1));
+    let recip = _mm512_set1_epi16(folded_recip);
+    for k4 in 6 * blk..6 * blk + 6 {
+        let t6 = TwI::<9721, true>::IL6.as_ptr().add(36 * k4);
+        let t5 = TwI::<9721, true>::IL5.as_ptr().add(12 * k4);
+        let t4 = TwI::<9721, true>::IL4.as_ptr().add(4 * k4);
+        let base = k4 * 27;
+        let mut tmp = [_mm512_setzero_si512(); 18];
+        for bb in 0..2 {
+            let b0 = base + 9 * bb;
+            let r6 = |sub: usize| -> (__m512i, __m512i, __m512i) {
+                let idx = b0 + 3 * sub;
+                let y0 = finish_pair_row_9721(p0, p1, idx, recip, q);
+                let y1 = finish_pair_row_9721(p0, p1, idx + 1, recip, q);
+                let y2 = finish_pair_row_9721(p0, p1, idx + 2, recip, q);
+                let (mut s, a1, a2) = ir3(y0, y1, y2, t6.add(4 * (3 * bb + sub)), omp, om, q);
+                if TwI::<9721, true>::BAR_S6 {
+                    s = barrett(s, bv, q);
+                }
+                (s, a1, a2)
+            };
+            let (v0, v1, v2) = r6(0);
+            let (v3, v4, v5) = r6(1);
+            let (v6, v7, v8) = r6(2);
+            let tw5 = t5.add(4 * bb);
+            macro_rules! bf5_tmp {
+                ($j:literal, $a:expr, $b:expr, $c:expr) => {{
+                    let (mut s, a1, a2) = ir3($a, $b, $c, tw5, omp, om, q);
+                    if TwI::<9721, true>::BAR_S5[$j] {
+                        s = barrett(s, bv, q);
+                    }
+                    tmp[9 * bb + $j] = s;
+                    tmp[9 * bb + 3 + $j] = a1;
+                    tmp[9 * bb + 6 + $j] = a2;
+                }};
+            }
+            bf5_tmp!(0, v0, v3, v6);
+            bf5_tmp!(1, v1, v4, v7);
+            bf5_tmp!(2, v2, v5, v8);
+        }
+        // bb = 2: consume level-5 outputs directly into level-4 butterflies with tmp[0..18]
+        let b0 = base + 18;
+        let r6 = |sub: usize| -> (__m512i, __m512i, __m512i) {
+            let idx = b0 + 3 * sub;
+            let y0 = finish_pair_row_9721(p0, p1, idx, recip, q);
+            let y1 = finish_pair_row_9721(p0, p1, idx + 1, recip, q);
+            let y2 = finish_pair_row_9721(p0, p1, idx + 2, recip, q);
+            let (mut s, a1, a2) = ir3(y0, y1, y2, t6.add(4 * (6 + sub)), omp, om, q);
+            if TwI::<9721, true>::BAR_S6 {
+                s = barrett(s, bv, q);
+            }
+            (s, a1, a2)
+        };
+        let (v0, v1, v2) = r6(0);
+        let (v3, v4, v5) = r6(1);
+        let (v6, v7, v8) = r6(2);
+        let tw5 = t5.add(8);
+        macro_rules! bf5_and_4 {
+            ($j:literal, $a:expr, $b:expr, $c:expr) => {{
+                let (mut s, a1, a2) = ir3($a, $b, $c, tw5, omp, om, q);
+                if TwI::<9721, true>::BAR_S5[$j] {
+                    s = barrett(s, bv, q);
+                }
+                macro_rules! bf4_out {
+                    ($i:expr, $z2:expr) => {{
+                        let (mut s4, c1, c2) = ir3(tmp[$i], tmp[9 + $i], $z2, t4, omp, om, q);
+                        if TwI::<9721, true>::BAR_S4[$i] {
+                            s4 = barrett(s4, bv, q);
+                        }
+                        st(p, base + $i, s4);
+                        st(p, base + 9 + $i, c1);
+                        st(p, base + 18 + $i, c2);
+                    }};
+                }
+                bf4_out!($j, s);
+                bf4_out!(3 + $j, a1);
+                bf4_out!(6 + $j, a2);
+            }};
+        }
+        bf5_and_4!(0, v0, v3, v6);
+        bf5_and_4!(1, v1, v4, v7);
+        bf5_and_4!(2, v2, v5, v8);
+    }
+    ipass_b::<9721, true>(p, blk);
+}
+
+/// Same as `ipass_a_sms_scaled_4` but replaces `sms_sum_reduce` (`vpermw`, slow on SPR) with
+/// `barrett` (`vpmulhrsw + vpmullw + vpsubw`, 2/cy on p0+p5 and tighter |r| <= 4860 <= 5625).
+#[inline(always)]
+pub unsafe fn ipass_a_sms_scaled_4_barrett(
+    p: *const __m512i,
+    i: usize,
+    q: __m512i,
+    half: __m512i,
+    nhalf: __m512i,
+    bv: __m512i,
+    zap: __m512i,
+    za: __m512i,
+    zbp: __m512i,
+    zb: __m512i,
+    kp: __m512i,
+    k: __m512i,
+) -> (__m512i, __m512i, __m512i, __m512i) {
+    let (c0, c1) = ir2(ld(p, i), ld(p, i + 162), zap, za, q);
+    let (c2, c3) = ir2(ld(p, i + 324), ld(p, i + 486), zbp, zb, q);
+    let c0 = barrett(c0, bv, q);
+    let c2 = barrett(c2, bv, q);
+    let a0 = add(c0, c2);
+    let a1 = sub(mont(sub(c2, c0), kp, k, q), c2);
+    let b0 = add(c1, c3);
+    let b1 = sub(mont(sub(c3, c1), kp, k, q), c3);
+    (
+        center(a0, q, half, nhalf),
+        center(b0, q, half, nhalf),
+        center(a1, q, half, nhalf),
+        center(b1, q, half, nhalf),
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn ipass_a_sms_consts_barrett() -> (__m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i) {
+    let q = _mm512_set1_epi32(Tw::<9721>::QD as i32);
+    let half = _mm512_set1_epi32(TwI::<9721, true>::HALF as i32);
+    let nhalf = _mm512_set1_epi32(TwI::<9721, true>::NHALF as i32);
+    let bv = _mm512_set1_epi32(Tw::<9721>::BV as i32);
+    let l1 = TwI::<9721, true>::IL1.as_ptr();
+    let (zap, za) = (bc(l1), bc(l1.add(1)));
+    let (zbp, zb) = (bc(l1.add(2)), bc(l1.add(3)));
+    let (kp, k) = (bc(SMS_KAPPA.as_ptr()), bc(SMS_KAPPA.as_ptr().add(1)));
+    (q, half, nhalf, bv, zap, za, zbp, zb, kp, k)
+}
+
 #[inline(always)]
 pub unsafe fn ipass_a_sms_scaled_4(
     p: *const __m512i,

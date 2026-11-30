@@ -559,7 +559,138 @@ static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
 pub fn warm() {
     LazyLock::force(&UNITS);
     LazyLock::force(&PHASE);
+    LazyLock::force(&PHASE_F32);
     LazyLock::force(&SIGN_KEY);
+}
+
+const LANES_F32: usize = 96; // 6 AVX-512 f32 vectors (81 roots + 15 zero pads)
+
+static PHASE_F32: LazyLock<(Vec<f32>, Vec<f32>)> = LazyLock::new(|| {
+    let (re64, im64) = &*PHASE;
+    let mut re = vec![0.0f32; N162 * LANES_F32];
+    let mut im = vec![0.0f32; N162 * LANES_F32];
+    for p in 0..N162 {
+        for k in 0..HALF {
+            re[p * LANES_F32 + k] = re64[p * LANES + k] as f32;
+            im[p * LANES_F32 + k] = im64[p * LANES + k] as f32;
+        }
+    }
+    (re, im)
+});
+
+#[inline(always)]
+unsafe fn accumulate_f32<const V: usize>(
+    c: &ShortChallenge,
+    off: usize,
+) -> ([__m512; V], [__m512; V]) {
+    let (re, im) = &*PHASE_F32;
+    let (mut vr, mut vi) = ([_mm512_setzero_ps(); V], [_mm512_setzero_ps(); V]);
+    for i in 0..c.weight {
+        let b = c.positions[i] as usize * LANES_F32 + off;
+        let s = _mm512_castsi512_ps(_mm512_set1_epi32((((c.signs >> i) & 1) as i32) << 31));
+        for k in 0..V {
+            let pr = _mm512_loadu_ps(re.as_ptr().add(b + 16 * k));
+            let pi = _mm512_loadu_ps(im.as_ptr().add(b + 16 * k));
+            vr[k] = _mm512_add_ps(vr[k], _mm512_xor_ps(s, pr));
+            vi[k] = _mm512_add_ps(vi[k], _mm512_xor_ps(s, pi));
+        }
+    }
+    (vr, vi)
+}
+
+#[inline(always)]
+unsafe fn block_sq_f32<const V: usize>(vr: [__m512; V], vi: [__m512; V]) -> [__m512; V] {
+    core::array::from_fn(|k| _mm512_fmadd_ps(vr[k], vr[k], _mm512_mul_ps(vi[k], vi[k])))
+}
+
+/// Exact-margin f32 fast-path for `within_blocks`: worst-case f32 squared-norm error for
+/// weight <= 32 is < 0.005, so a +/- 0.05 guard band guarantees 100% bit-exact acceptance
+/// with exact f64 fallback on the < 0.1% boundary cases.
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn within_blocks_f32<const V1: usize, const V2: usize, const V3: usize>(
+    c: &ShortChallenge,
+    bound_sq: f64,
+) -> bool {
+    let hi = _mm512_set1_ps((bound_sq + 0.05) as f32);
+    let lo = _mm512_set1_ps((bound_sq - 0.05) as f32);
+    let mut near = 0u16;
+    {
+        let (vr, vi) = accumulate_f32::<V1>(c, 0);
+        let mut over = 0u16;
+        for x in block_sq_f32::<V1>(vr, vi) {
+            over |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, hi);
+            near |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, lo);
+        }
+        if over != 0 {
+            return false;
+        }
+    }
+    if V2 > 0 {
+        let (vr, vi) = accumulate_f32::<V2>(c, 16 * V1);
+        let mut over = 0u16;
+        for x in block_sq_f32::<V2>(vr, vi) {
+            over |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, hi);
+            near |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, lo);
+        }
+        if over != 0 {
+            return false;
+        }
+    }
+    if V3 > 0 {
+        let (vr, vi) = accumulate_f32::<V3>(c, 16 * (V1 + V2));
+        let mut over = 0u16;
+        for x in block_sq_f32::<V3>(vr, vi) {
+            over |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, hi);
+            near |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(x, lo);
+        }
+        if over != 0 {
+            return false;
+        }
+    }
+    if near == 0 {
+        return true;
+    }
+    within_blocks(c, bound_sq)
+}
+
+/// Wave 7 Case 4: challenge sampling A/B (`8x` reps of `1024` challenges, bit-exact Vec verification).
+/// VARIANT: 0 = f64 baseline (6+5), 1 = f32 (3+3), 2 = f32 (2+2+2), 3 = f32 (1+2+3).
+pub fn diag_challenge_bench<const VARIANT: u8>(
+    t: &Transcript,
+    n: usize,
+    reps: usize,
+    workers: usize,
+) -> Vec<ShortChallenge> {
+    warm();
+    let bound_sq = DEFAULT_BOUND * DEFAULT_BOUND + 1e-12;
+    let threads = workers.clamp(1, n.max(1));
+    let mut out = vec![ShortChallenge::zero(); n];
+    for _ in 0..reps {
+        let runs = crate::par::ranges(n, threads * SAMPLE_RUNS_PER_THREAD, 1);
+        let out_addr = out.as_mut_ptr() as usize;
+        crate::par::pool().run(runs.len(), |w| {
+            let mut perm = [0u8; N162];
+            for i in runs[w].clone() {
+                let mut x = Xof::new(t.reader_at(b"short-challenge", i as u64));
+                let c = loop {
+                    let cand = attempt(&mut x, DEFAULT_WEIGHT, &mut perm).signed();
+                    let ok = unsafe {
+                        match VARIANT {
+                            0 => within_blocks(&cand, bound_sq),
+                            1 => within_blocks_f32::<3, 3, 0>(&cand, bound_sq),
+                            2 => within_blocks_f32::<2, 2, 2>(&cand, bound_sq),
+                            _ => within_blocks_f32::<1, 2, 3>(&cand, bound_sq),
+                        }
+                    };
+                    if ok {
+                        break cand;
+                    }
+                };
+                unsafe { (out_addr as *mut ShortChallenge).add(i).write(c) };
+            }
+        });
+    }
+    out
 }
 
 #[inline(always)]

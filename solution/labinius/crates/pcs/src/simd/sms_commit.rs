@@ -1057,7 +1057,7 @@ enum RowsOut<'a> {
 /// that chunk starts: `false` ends the group there (another runner took the rest). Returns the
 /// end reached.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], mut sync: F, mut claim: C) -> usize {
+unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool, E: FnMut(), D: FnMut()>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], mut sync: F, mut claim: C, mut ensure_dst: E, mut on_done: D) -> usize {
     let g = cols.len();
     let mut repair_flags=Vec::<RepairFlag>::new();
     assert!(g >= 1 && g <= 16 && (np / 2) % LOCK == 0 && ((np / 2) % CHUNK_PAIRS) % LOCK == 0 && 2 * np == keys.elements);
@@ -1100,33 +1100,21 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let mut cols16: [*const B128; 16] = core::array::from_fn(|l| {
             if l < g { cols[l].as_ptr().add(8 * b) } else { ZERO64.as_ptr() }
         });
-        // The producer requests each h once, in order. Partial groups use
-        // enough zero words for all LOCK pointer advances.
-        let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-            // Two-batch L2 lookahead before slicing overlaps DRAM fetch with ~800 cycles of
-            // AVX-512 transpose compute and primes the next step's first batch on `_h == step - 1`.
-            if _h == 0 && 1 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            }
-            if _h + 2 < step {
+        // The producer requests each pair m once, in order. Partial groups use
+        // enough zero words for all 16 pointer advances (`ZERO64` has 8*16 elements).
+        let mut source_pair = |m: usize, ia: *mut crate::simd::transpose_f162::SmsR3PairIndex32, ib: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+            let cols_b: [*const B128; 16] = core::array::from_fn(|l| cols16[l].add(8));
+            if m + 1 < step / 2 || b + step < end {
                 for l in 0..g {
                     let p = cols16[l].wrapping_add(16).cast::<i8>();
                     _mm_prefetch::<_MM_HINT_T1>(p);
                     _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            } else if _h + 1 == step && b + step < end {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(128));
+                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(192));
                 }
             }
-            crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
-            for p in &mut cols16 { *p = p.add(8); }
+            crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair512_into(&cols16, &cols_b, &mut *ia, &mut *ib);
+            for p in &mut cols16 { *p = p.add(16); }
         };
         let k = kbase.add((b / LOCK) * LOCK_WORDS);
         // A chunk's first step cancels its public mean in the NTT domain.
@@ -1136,13 +1124,13 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let fold_now = {let local=b+step-(b/hl)*hl;let in_chunk=(b-(b/hl)*hl)%CHUNK_PAIRS+step;in_chunk%FOLD_PAIRS==0||local%CHUNK_PAIRS==0||local==hl};
         let mode = bench_mode();
         if mode == 2 || mode == 4 {
-            for h in 0..LOCK { source(h, idx.add(h)); }
+            for m in 0..LOCK / 2 { source_pair(m, idx.add(2 * m), idx.add(2 * m + 1)); }
         }
         if mode == 4 { b+=step; continue; }
         if mode == 1 {
             struct Nop;
             impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_pair512::<P, LOCK, true, _, _>(idx, w, &mut Nop, &mut source_pair);
         } else if mode == 2 {
             let mut sk = Sink::<false> { k, acc, b: bias };
             for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
@@ -1153,15 +1141,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 (true, false) => wide_sink_rows::<true, false>,
                 (false, false) => wide_sink_rows::<false, false>,
             };
-            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_pair512::<P, 16, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: bias, f }, &mut source_pair);
         } else if first && fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_pair512::<P, LOCK, true, _, _>(idx, w, &mut Sink::<true, true> { k, acc, b: bias }, &mut source_pair);
         } else if first {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_pair512::<P, LOCK, true, _, _>(idx, w, &mut Sink::<false, true> { k, acc, b: bias }, &mut source_pair);
         } else if fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_pair512::<P, LOCK, true, _, _>(idx, w, &mut Sink::<true> { k, acc, b: bias }, &mut source_pair);
         } else {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            vb::ntt_bin_batch32_r3pair_source_pair512::<P, LOCK, true, _, _>(idx, w, &mut Sink::<false> { k, acc, b: bias }, &mut source_pair);
         }
         sync(b + step);
         // Chunk ends: every CHUNK_PAIRS pair batches into a half, and the half's end.
@@ -1191,15 +1179,25 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     }
     // Stream 0 started from the bias of the whole range's folds; a range cut short took fewer.
     let corr = (P as i32 - fold_bias(folds_in_range(np, end..range.end))) % P as i32;
+    ensure_dst();
     match out {
-        RowsOut::Full => write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, RowsMode::Full, corr),
+        RowsOut::Full => {
+            write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, RowsMode::Full, corr);
+            on_done();
+        }
         RowsOut::Part(state) => {
-            let mut done = state.lock().unwrap();
-            let len = end - range.start;
-            let mode = if *done == 0 { RowsMode::First } else if *done + len < np { RowsMode::Middle } else { RowsMode::Second };
-            assert!(*done + len <= np && (*done, len) != (0, np));
-            write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, mode, corr);
-            *done += len;
+            let finished = {
+                let mut done = state.lock().unwrap();
+                let len = end - range.start;
+                let mode = if *done == 0 { RowsMode::First } else if *done + len < np { RowsMode::Middle } else { RowsMode::Second };
+                assert!(*done + len <= np && (*done, len) != (0, np));
+                write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, mode, corr);
+                *done += len;
+                mode == RowsMode::Second
+            };
+            if finished {
+                on_done();
+            }
         }
     }
     end
@@ -1384,7 +1382,7 @@ fn thread_usage() -> (u64, u64, u64, u64) {
 /// of the two claims units on its own, so a slowed CPU does less of the work instead of holding
 /// up the commitment's end. The two parts of a column group may run on different workers; the
 /// second to finish writes its rows.
-fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, placement: Option<&crate::par::CorePlacement>, dst: usize) {
+fn commit_paired<I: Fn() -> bool + Sync, D: Fn(usize, *const [u32; N]) + Sync>(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, placement: Option<&crate::par::CorePlacement>, dst: usize, rows_pages: usize, on_idle: &I, on_group_done: &D) {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let g = 16usize;
     let pairs = workers / 2;
@@ -1450,6 +1448,26 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let t0 = std::time::Instant::now();
     let taken: Vec<AtomicBool> = (0..2 * pairs).map(|_| AtomicBool::new(false)).collect();
     let started = AtomicUsize::new(0);
+    // Fault the output `rows` huge pages opportunistically during initial sibling waits (e.g.
+    // while one worker finishes Output::populate_commitment) instead of blocking all workers
+    // before `commit_paired` begins; `ensure_rows_faulted` guarantees completion before any
+    // `write_rows` touches `dst`.
+    let rows_fault_next = AtomicUsize::new(0);
+    let rows_fault_done = AtomicUsize::new(0);
+    let ensure_rows_faulted = || {
+        if rows_fault_done.load(Ordering::Acquire) < rows_pages {
+            while rows_fault_next.load(Ordering::Relaxed) < rows_pages {
+                let p = rows_fault_next.fetch_add(1, Ordering::Relaxed);
+                if p < rows_pages {
+                    unsafe { core::ptr::write_volatile((dst + (p << 21)) as *mut u8, 0) };
+                    rows_fault_done.fetch_add(1, Ordering::Release);
+                }
+            }
+            while rows_fault_done.load(Ordering::Acquire) < rows_pages {
+                core::hint::spin_loop();
+            }
+        }
+    };
     let dispatched = crate::par::pool().try_run_parallel(2 * pairs, |task| {
         // Slots by the CPU each runner finds itself on, so that pinning moves nothing; a runner
         // whose CPU's slot is taken takes one left over.
@@ -1510,7 +1528,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                             Err(x) => s = x,
                         }
                     }
-                })
+                }, &ensure_rows_faulted, || on_group_done(gi, dst as *const [u32; N]))
             };
             if steal {
                 span.store(0, Ordering::Release);
@@ -1559,6 +1577,16 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 let mut start: Option<std::time::Instant> = None;
                 let mut spins = 0u32;
                 while other.load(Ordering::Acquire) + PAIR_LEAD < d {
+                    if rows_fault_next.load(Ordering::Relaxed) < rows_pages {
+                        let p = rows_fault_next.fetch_add(1, Ordering::Relaxed);
+                        if p < rows_pages {
+                            unsafe { core::ptr::write_volatile((dst + (p << 21)) as *mut u8, 0) };
+                            rows_fault_done.fetch_add(1, Ordering::Release);
+                            continue;
+                        }
+                    } else if on_idle() {
+                        continue;
+                    }
                     if sleep {
                         unsafe { umwait_on(other as *const AtomicUsize as *const u8, || other.load(Ordering::Acquire) + PAIR_LEAD >= d) };
                     } else {
@@ -1638,6 +1666,9 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 if !busy || !rescue {
                     break;
                 }
+                if on_idle() {
+                    continue;
+                }
                 for _ in 0..64 {
                     core::hint::spin_loop();
                 }
@@ -1676,12 +1707,13 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     if !dispatched {
         // A busy or single-thread pool cannot run the coupled runner state machine.
         // The original independent full-group algorithm needs no sibling progress.
+        ensure_rows_faulted();
         let mut ws = SmsWorker::new();
         for gi in 0..groups {
             let c0 = gi * g;
             let gc = g.min(columns.len() - c0);
             unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full,
-                &mut ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true) };
+                &mut ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true, || {}, || on_group_done(gi, dst as *const [u32; N])) };
         }
     }
     if let Some(sys0) = sys0 {
@@ -1695,6 +1727,20 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
 /// The commitment's rows: `rows[2c]` is column `c` modulo 9721 in the NTT domain (canonical),
 /// `rows[2c + 1]` its coefficients modulo TAIL_MODULUS.
 pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) -> Vec<[u32; N]> {
+    commit_columns_rows_with_hooks(keys, columns, workers, || false, |_, _| {})
+}
+
+pub fn commit_columns_rows_with_idle<I: Fn() -> bool + Sync>(keys: &SmsKeys, columns: &[&[B128]], workers: usize, on_idle: I) -> Vec<[u32; N]> {
+    commit_columns_rows_with_hooks(keys, columns, workers, on_idle, |_, _| {})
+}
+
+pub fn commit_columns_rows_with_hooks<I: Fn() -> bool + Sync, D: Fn(usize, *const [u32; N]) + Sync>(
+    keys: &SmsKeys,
+    columns: &[&[B128]],
+    workers: usize,
+    on_idle: I,
+    on_group_done: D,
+) -> Vec<[u32; N]> {
     assert!((DIGITS/2*chunk_count(keys.elements))as i64*HIGH_UPDATE_BOUND<HIGH_LIMIT,"split-total bound");
     assert!(!columns.is_empty(), "at least one witness column");
     let len = columns[0].len();
@@ -1709,31 +1755,28 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     let groups = columns.len().div_ceil(g);
     let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
     let dst = rows.as_mut_ptr() as usize;
-    // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
-    // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
-    // on the main thread before commit_paired starts.
     let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
     let pages = total_bytes.div_ceil(2 << 20);
-    if pages > 1 && workers > 1 {
-        let runners = pages.min(workers);
-        crate::par::pool().run(runners, |p| {
-            let mut idx = p;
-            while idx < pages {
-                unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
-                idx += runners;
-            }
-        });
-    } else {
-        let mut off = 0usize;
-        while off < total_bytes {
-            unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
-            off += 2 << 20;
-        }
-    }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };
     if let Some(placement) = paired {
-        commit_paired(keys, columns, np, workers, Some(&placement), dst);
+        commit_paired(keys, columns, np, workers, Some(&placement), dst, pages, &on_idle, &on_group_done);
     } else {
+        if pages > 1 && workers > 1 {
+            let runners = pages.min(workers);
+            crate::par::pool().run(runners, |p| {
+                let mut idx = p;
+                while idx < pages {
+                    unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
+                    idx += runners;
+                }
+            });
+        } else {
+            let mut off = 0usize;
+            while off < total_bytes {
+                unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+                off += 2 << 20;
+            }
+        }
         let workers = workers.clamp(1, groups);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let placement = crate::par::CorePlacement::for_logical(workers).or_else(|| crate::par::CorePlacement::for_workers(workers));
@@ -1748,7 +1791,7 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
                 let c0 = gi * g;
                 let gc = g.min(columns.len() - c0);
                 let ws = ws.get_or_insert_with(SmsWorker::new);
-                unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full, ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true) };
+                unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full, ws, (dst as *mut [u32; N]).add(2 * c0), |_| {}, |_| true, || {}, || on_group_done(gi, dst as *const [u32; N])) };
             }
         });
     }
@@ -1991,7 +2034,7 @@ mod tests {
         let cols: Vec<&[B128]> = words.chunks_exact(len).collect();
         let mut ws = SmsWorker::new();
         let mut want = vec![[0u32; N]; 2 * g];
-        unsafe { group(&cols, &keys, np, 0..np, RowsOut::Full, &mut ws, want.as_mut_ptr(), |_| {}, |_| true) };
+        unsafe { group(&cols, &keys, np, 0..np, RowsOut::Full, &mut ws, want.as_mut_ptr(), |_| {}, |_| true, || {}, || {}) };
         let bounds: Vec<usize> = (0..chunk_count(elements)).map(|c| chunk_range(np, c).start).chain([np]).collect();
         let hl = np / 2;
         for &cut in bounds.iter().filter(|&&b| b != 0 && b != hl && b != np) {
@@ -2003,7 +2046,7 @@ mod tests {
                 let pieces = [(h0.clone(), cut), (cut..h0.end, np), (h1.clone(), np)];
                 for i in 0..3 {
                     let (r, stop) = pieces[(i + order) % 3].clone();
-                    let end = unsafe { group(&cols, &keys, np, r.clone(), RowsOut::Part(&lock), &mut ws, got.as_mut_ptr(), |_| {}, |e| e < stop) };
+                    let end = unsafe { group(&cols, &keys, np, r.clone(), RowsOut::Part(&lock), &mut ws, got.as_mut_ptr(), |_| {}, |e| e < stop, || {}, || {}) };
                     assert_eq!(end, if stop < r.end { stop } else { r.end });
                 }
                 for c in 0..g {
@@ -2150,6 +2193,411 @@ unsafe fn reduce_hi55(x:__m512i)->__m512i {
 }
 
 pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,0);for(stripe,p)in pairs.chunks_exact(LOCK).enumerate(){let coefficient=(stripe/STREAMS)%N;let bound=source_bounds::BOUNDS[coefficient];assert!(bound>0&&bound<=vb::SMS_SOURCE_BOUND);let norm=p.iter().map(|&x|(x as i16 as i64).abs()+((x>>16)as i16 as i64).abs()).sum::<i64>();assert!(bound*norm+acc_after_reduce_c(P)+32768<=bias(P),"public key exceeds relocated 8-pair step range: coefficient={coefficient} bound={bound} norm={norm}");}}
+
+// =============================================================================================
+// Wave 7 diagnostic kernels:
+//   Case 1 (`diag_wide16_bench`): software-pipelined 27-row wide_sink_rows (pfa1/pfa2/nopfa)
+//   Case 2 (`diag_chunk_recon_bench`): fused finish+ipass_d_c5, fused c4, single-branch+barrett ipass_a
+// =============================================================================================
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_pipe<const RED: bool, const FIRST: bool, const PFA_MODE: u8>(
+    kp: *const u32,
+    accp: *mut i32,
+    bias: *const i32,
+    blk: usize,
+    w0: *const i16,
+    r0: usize,
+    r1: usize,
+) {
+    let n = r1.saturating_sub(r0);
+    if n == 0 {
+        return;
+    }
+    let j0 = 27 * blk + r0;
+    let k = kp.add(j0 * STREAMS * LOCK);
+    let k2 = k.add(N * STREAMS * LOCK);
+    let a = accp.add(j0 * STREAMS * 16);
+    let b = bias.add(j0 * DIGITS);
+    let w = w0.add(32 * r0 + 10368);
+    let fold_m = if RED { _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i) } else { _mm512_setzero_si512() };
+    let fold_x = if RED { _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i) } else { _mm512_setzero_si512() };
+    macro_rules! run_pipe_plain {
+        ($pfa:ident) => {
+            core::arch::asm!(
+                sms_wide16_pipe!(plain, plain, $pfa),
+                a = inout(reg) a => _,
+                k = inout(reg) k => _,
+                k2 = inout(reg) k2 => _,
+                w = inout(reg) w => _,
+                n = inout(reg) n => _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm29") _,
+                out("zmm30") _,
+                options(nostack),
+            )
+        };
+    }
+    macro_rules! run_pipe_red {
+        ($pfa:ident) => {
+            core::arch::asm!(
+                sms_wide16_pipe!(plain, reduce, $pfa),
+                a = inout(reg) a => _,
+                k = inout(reg) k => _,
+                k2 = inout(reg) k2 => _,
+                w = inout(reg) w => _,
+                n = inout(reg) n => _,
+                in("zmm27") fold_m,
+                in("zmm28") fold_x,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm29") _,
+                out("zmm30") _,
+                options(nostack),
+            )
+        };
+    }
+    macro_rules! run_pipe_first {
+        ($pfa:ident) => {
+            core::arch::asm!(
+                sms_wide16_pipe!(first, plain, $pfa),
+                a = inout(reg) a => _,
+                k = inout(reg) k => _,
+                k2 = inout(reg) k2 => _,
+                w = inout(reg) w => _,
+                b = inout(reg) b => _,
+                n = inout(reg) n => _,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm29") _,
+                out("zmm30") _,
+                options(nostack),
+            )
+        };
+    }
+    macro_rules! run_pipe_red_first {
+        ($pfa:ident) => {
+            core::arch::asm!(
+                sms_wide16_pipe!(first, reduce, $pfa),
+                a = inout(reg) a => _,
+                k = inout(reg) k => _,
+                k2 = inout(reg) k2 => _,
+                w = inout(reg) w => _,
+                b = inout(reg) b => _,
+                n = inout(reg) n => _,
+                in("zmm27") fold_m,
+                in("zmm28") fold_x,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm29") _,
+                out("zmm30") _,
+                options(nostack),
+            )
+        };
+    }
+    match (RED, FIRST, PFA_MODE) {
+        (false, false, 0) => run_pipe_plain!(pfa1),
+        (false, false, 1) => run_pipe_plain!(pfa2),
+        (false, false, _) => run_pipe_plain!(nopfa),
+        (true, false, 0) => run_pipe_red!(pfa1),
+        (true, false, 1) => run_pipe_red!(pfa2),
+        (true, false, _) => run_pipe_red!(nopfa),
+        (false, true, 0) => run_pipe_first!(pfa1),
+        (false, true, 1) => run_pipe_first!(pfa2),
+        (false, true, _) => run_pipe_first!(nopfa),
+        (true, true, 0) => run_pipe_red_first!(pfa1),
+        (true, true, 1) => run_pipe_red_first!(pfa2),
+        (true, true, _) => run_pipe_red_first!(nopfa),
+    }
+}
+
+/// Wave 7 Case 1: full-volume `wide_sink_rows` A/B (`64` groups x `128` steps x `24` blocks x `27` rows)
+/// on 8 sibling-paired workers sharing a realistic 37 MiB key stream in L2/L3.
+/// VARIANT: 0 = base, 1 = pipe (pfa1), 2 = pipe (pfa2), 3 = pipe (nopfa).
+pub fn diag_wide16_bench<const VARIANT: u8>(
+    key_words: &[u32],
+    workers: usize,
+) -> u64 {
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct Z([i16; 32]);
+    let steps_per_half = 64usize; // 64 steps * 16 = 1024 pair batches per half (exact production half!)
+    let total_steps = 128usize;   // 128 steps * 16 = 2048 pair batches per group
+    let key_step_words = 2 * LOCK_WORDS; // 16 pair batches = 2 * 36288 u32
+    assert!(key_words.len() >= total_steps * key_step_words / 2);
+    let groups = 64usize;
+    let placement = crate::par::CorePlacement::for_sibling_pairs(workers);
+    let taken: Vec<std::sync::atomic::AtomicBool> = (0..workers).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let next_group = std::sync::atomic::AtomicUsize::new(0);
+    let checksum = std::sync::atomic::AtomicU64::new(0);
+    // Deterministic bias table (N * DIGITS i32).
+    let bias: Vec<i32> = (0..N * DIGITS).map(|i| ((i as i32 * 37) % 4000) - 2000).collect();
+    crate::par::pool().run(workers, |task| unsafe {
+        let worker = placement.as_ref().map_or(task, |p| p.claim(&taken));
+        let _guard = placement.as_ref().and_then(|p| p.pin(worker));
+        let stride_v = vb::r3pair_blk_vecs(16);
+        let mut wbuf: Vec<Z> = (0..6 * stride_v)
+            .map(|i| {
+                let mut a = [0i16; 32];
+                for lane in 0..32 {
+                    let v = ((i * 131 + lane * 17) as i32 % 18000) - 9000;
+                    a[lane] = v as i16;
+                }
+                Z(a)
+            })
+            .collect();
+        let mut acc = zeroed_slice::<SAcc>(1);
+        let acc_ptr = acc[0].v.as_mut_ptr() as *mut i32;
+        let b_ptr = bias.as_ptr();
+        let k_len = key_words.len();
+        let mut local_hash = 0u64;
+        loop {
+            let gi = next_group.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if gi >= groups {
+                break;
+            }
+            for s in 0..total_steps {
+                let first = (s % 13) == 0;
+                let red = (s % 5) == 4;
+                let k_off = ((s % steps_per_half) * key_step_words) % (k_len - key_step_words + 1);
+                let kp = key_words.as_ptr().add(k_off);
+                for kq in 0..4usize {
+                    for j in 0..6usize {
+                        let blk = 6 * kq + j;
+                        let w0 = wbuf.as_ptr().add(j * stride_v) as *const i16;
+                        match (VARIANT, red, first) {
+                            (0, false, false) => wide_sink_rows::<false, false>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (0, true, false) => wide_sink_rows::<true, false>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (0, false, true) => wide_sink_rows::<false, true>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (0, true, true) => wide_sink_rows::<true, true>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (1, false, false) => wide_sink_rows_pipe::<false, false, 0>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (1, true, false) => wide_sink_rows_pipe::<true, false, 0>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (1, false, true) => wide_sink_rows_pipe::<false, true, 0>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (1, true, true) => wide_sink_rows_pipe::<true, true, 0>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (2, false, false) => wide_sink_rows_pipe::<false, false, 1>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (2, true, false) => wide_sink_rows_pipe::<true, false, 1>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (2, false, true) => wide_sink_rows_pipe::<false, true, 1>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (2, true, true) => wide_sink_rows_pipe::<true, true, 1>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (_, false, false) => wide_sink_rows_pipe::<false, false, 2>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (_, true, false) => wide_sink_rows_pipe::<true, false, 2>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (_, false, true) => wide_sink_rows_pipe::<false, true, 2>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                            (_, true, true) => wide_sink_rows_pipe::<true, true, 2>(kp, acc_ptr, b_ptr, blk, w0, 0, 27),
+                        }
+                    }
+                }
+            }
+            // Hash SAcc after group to verify bit-exact equality across all 4 variants.
+            let mut h = (gi as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            for slot in &acc[0].v {
+                for stream in slot {
+                    for &x in stream {
+                        h = h.wrapping_mul(131).wrapping_add(x as u32 as u64);
+                    }
+                }
+            }
+            local_hash ^= h;
+            core::ptr::write_bytes(acc[0].v.as_mut_ptr(), 0, acc[0].v.len());
+            core::hint::black_box(&mut wbuf);
+        }
+        checksum.fetch_xor(local_hash, std::sync::atomic::Ordering::Relaxed);
+    });
+    checksum.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn record_repair_flags_8(
+    xs: [__m512i; 8],
+    m: usize,
+    threshold: __m512i,
+    d0: usize,
+    g: usize,
+    flags: &mut Vec<RepairFlag>,
+) {
+    for k in 0..4 {
+        let vx = xs[k];
+        let vy = xs[k + 4];
+        let mx = _mm512_cmp_epi16_mask(_mm512_abs_epi16(vx), threshold, _MM_CMPINT_NLT);
+        let my = _mm512_cmp_epi16_mask(_mm512_abs_epi16(vy), threshold, _MM_CMPINT_NLT);
+        if _kortestz_mask32_u8(mx, my) == 0 {
+            record_repair_flags_vec(vx, vy, m + 81 * k, mx, my, d0, g, flags);
+        }
+    }
+}
+
+/// Optimized `ipass_a_and_reconstruct_repair`: single-branch `vpmaxsw` threshold check
+/// (3.5x smaller code footprint, 1 branch instead of 4) + `barrett` replacing `vpermw` in `ipass_a`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn ipass_a_and_reconstruct_repair_opt<const HIGH: bool>(
+    b: &Batch32,
+    d0: usize,
+    chunk: usize,
+    d1: usize,
+    keys: &SmsKeys,
+    total: &mut Total,
+    g: usize,
+    flags: &mut Vec<RepairFlag>,
+) {
+    let (q, half, nhalf, bv, zap, za, zbp, zb, kp, k) = gen_small::ipass_a_sms_consts_barrett();
+    let p = b.v.as_ptr() as *const __m512i;
+    let (u0, v0) = digit_weight(d0);
+    let (u1, v1) = digit_weight(d1);
+    let pack = |a: i32, b: i32| _mm512_set1_epi32((a as u16 as u32 | ((b as u16 as u32) << 16)) as i32);
+    let (wu, wv) = (pack(u0, u1), pack(v0, v1));
+    debug_assert!(v0 as i16 != i16::MIN && v1 as i16 != i16::MIN);
+    let wv_neg = pack(-(v0 as i16 as i32), -(v1 as i16 as i32));
+    let high = |v: i32| (v - v as i16 as i32) / 65536;
+    let (hu, hv) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)));
+    let data = keys.repair.expect("repair public data required");
+    let nc = chunk_count(keys.elements);
+    let packed = data.limits[d0 * nc + chunk] as u16 as u32 | ((data.limits[d1 * nc + chunk] as u16 as u32) << 16);
+    let threshold = _mm512_set1_epi32(packed as i32);
+    for m in 0..81 {
+        let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4_barrett(p, m, q, half, nhalf, bv, zap, za, zbp, zb, kp, k);
+        let (x1, x3, x5, x7) = gen_small::ipass_a_sms_scaled_4_barrett(p, m + 81, q, half, nhalf, bv, zap, za, zbp, zb, kp, k);
+        let m01 = _mm512_max_epi16(_mm512_abs_epi16(x0), _mm512_abs_epi16(x1));
+        let m23 = _mm512_max_epi16(_mm512_abs_epi16(x2), _mm512_abs_epi16(x3));
+        let m45 = _mm512_max_epi16(_mm512_abs_epi16(x4), _mm512_abs_epi16(x5));
+        let m67 = _mm512_max_epi16(_mm512_abs_epi16(x6), _mm512_abs_epi16(x7));
+        let m_all = _mm512_max_epi16(_mm512_max_epi16(m01, m23), _mm512_max_epi16(m45, m67));
+        if _mm512_cmp_epi16_mask(m_all, threshold, _MM_CMPINT_NLT) != 0 {
+            record_repair_flags_8([x0, x1, x2, x3, x4, x5, x6, x7], m, threshold, d0, g, flags);
+        }
+        macro_rules! emit {
+            ($k:expr, $a:expr, $b:expr, $op:ident, $wvb:expr) => {{
+                let j = m + 81 * $k;
+                let pt = total.t[j].as_mut_ptr().cast::<__m512i>();
+                if HIGH {
+                    let low = $op(_mm512_madd_epi16($a, wu), _mm512_madd_epi16($b, wv));
+                    let high = $op(_mm512_madd_epi16($a, hu), _mm512_madd_epi16($b, hv));
+                    let ph = total.hi[j].as_mut_ptr().cast::<__m512i>();
+                    let (lo, hi) = split_add(_mm512_load_si512(pt), _mm512_load_si512(ph), low, high);
+                    _mm512_store_si512(pt, lo);
+                    _mm512_store_si512(ph, hi);
+                } else {
+                    let t = _mm512_dpwssd_epi32(_mm512_load_si512(pt), $a, wu);
+                    let t = _mm512_dpwssd_epi32(t, $b, $wvb);
+                    _mm512_store_si512(pt, t);
+                }
+            }};
+        }
+        emit!(0, x0, x7, _mm512_sub_epi32, wv_neg);
+        emit!(1, x1, x0, _mm512_add_epi32, wv);
+        emit!(2, x2, x1, _mm512_add_epi32, wv);
+        emit!(3, x3, x2, _mm512_add_epi32, wv);
+        emit!(4, x4, _mm512_add_epi16(x3, x7), _mm512_add_epi32, wv);
+        emit!(5, x5, x4, _mm512_add_epi32, wv);
+        emit!(6, x6, x5, _mm512_add_epi32, wv);
+        emit!(7, x7, x6, _mm512_add_epi32, wv);
+    }
+}
+
+/// Wave 7 Case 2: chunk reconstruction A/B (`4x` full commit chunk-recon volume = `4 * 64 * 20` chunks
+/// x `3` digit pairs) across 8 sibling-paired workers, checking bit-exact `Total` + `RepairFlag` hash!
+/// VARIANT: 0 = base, 1 = fuse finish->ipass_d_c5, 2 = ipassa-opt (1-branch + barrett), 3 = fuse finish+c4 + ipassa-opt.
+pub fn diag_chunk_recon_bench<const VARIANT: u8>(workers: usize) -> u64 {
+    let elements = 4096usize;
+    let nc = chunk_count(elements);
+    let limits = vec![4800i16; DIGITS * nc]; // high threshold so rare repair flags match production
+    let means = vec![0i32; DIGITS * nc * N];
+    let dummy_keys = SmsKeys {
+        pairs: &[],
+        mu: &[0u32; N],
+        mur: &[],
+        elements,
+        repair: Some(RepairKeys { digits: &[], means: &means, limits: &limits }),
+        parity: None,
+    };
+    let reps_per_worker = 4 * 64 * 20 / workers; // 4x full production chunk count (~15 ms/sample)
+    let placement = crate::par::CorePlacement::for_sibling_pairs(workers);
+    let taken: Vec<std::sync::atomic::AtomicBool> = (0..workers).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let checksum = std::sync::atomic::AtomicU64::new(0);
+    crate::par::pool().run(workers, |task| unsafe {
+        let worker = placement.as_ref().map_or(task, |p| p.claim(&taken));
+        let _guard = placement.as_ref().and_then(|p| p.pin(worker));
+        let mut acc = zeroed_slice::<SAcc>(1);
+        let mut pend = zeroed_slice::<Batch32>(1);
+        let mut total = zeroed_slice::<Total>(1);
+        let mut repair_flags = Vec::<RepairFlag>::new();
+        // Fill acc with realistic folded values |v| < 4e7 (so red_folded produces |u| < 9721).
+        let mut st = 0x1234_5678_9abc_def0u64 ^ ((worker as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        for slot in &mut acc[0].v {
+            for stream in slot.iter_mut() {
+                for x in stream.iter_mut() {
+                    st ^= st << 13;
+                    st ^= st >> 7;
+                    st ^= st << 17;
+                    *x = (st as i32) % 30_000_000;
+                }
+            }
+        }
+        let mut local_hash = 0u64;
+        for rep in 0..reps_per_worker {
+            let chunk = rep % nc;
+            for d in (0..CHUNKED - 1).step_by(2) {
+                let pd = &mut pend[0];
+                let p0 = (acc[0].v.as_ptr() as *const __m512i).add(1 + d);
+                let p1 = (acc[0].v.as_ptr() as *const __m512i).add(2 + d);
+                match VARIANT {
+                    0 | 2 => {
+                        for blk in 0..4 {
+                            finish_stream_pair_blk_interleaved(&mut acc[0], 1 + d, 2 + d, pd, blk);
+                            gen_small::intt_sms_scaled_blk_9721(pd, blk);
+                        }
+                    }
+                    1 => {
+                        for blk in 0..4 {
+                            gen_small::intt_sms_scaled_blk_9721_from_acc(p0, p1, pd, blk, FOLDED_RECIP);
+                        }
+                    }
+                    _ => {
+                        for blk in 0..4 {
+                            gen_small::intt_sms_scaled_blk_9721_fused_c4_from_acc(p0, p1, pd, blk, FOLDED_RECIP);
+                        }
+                    }
+                }
+                if VARIANT == 2 || VARIANT == 3 {
+                    if d < 4 {
+                        ipass_a_and_reconstruct_repair_opt::<false>(pd, d, chunk, d + 1, &dummy_keys, &mut total[0], 16, &mut repair_flags);
+                    } else {
+                        ipass_a_and_reconstruct_repair_opt::<true>(pd, d, chunk, d + 1, &dummy_keys, &mut total[0], 16, &mut repair_flags);
+                    }
+                } else {
+                    if d < 4 {
+                        ipass_a_and_reconstruct_repair::<false>(pd, d, chunk, d + 1, &dummy_keys, &mut total[0], 16, &mut repair_flags);
+                    } else {
+                        ipass_a_and_reconstruct_repair::<true>(pd, d, chunk, d + 1, &dummy_keys, &mut total[0], 16, &mut repair_flags);
+                    }
+                }
+            }
+            if rep == 0 {
+                let mut h = (worker as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                for row in &total[0].t {
+                    for &x in row { h = h.wrapping_mul(131).wrapping_add(x as u32 as u64); }
+                }
+                for row in &total[0].hi {
+                    for &x in row { h = h.wrapping_mul(131).wrapping_add(x as u32 as u64); }
+                }
+                for f in &repair_flags {
+                    h = h.wrapping_mul(131).wrapping_add((f.d as u64) << 24 | (f.m as u64) << 12 | (f.col as u64) << 4 ^ (f.residue as u16 as u64));
+                }
+                local_hash ^= h;
+            }
+            repair_flags.clear();
+            core::ptr::write_bytes(total[0].t.as_mut_ptr(), 0, N);
+            core::ptr::write_bytes(total[0].hi.as_mut_ptr(), 0, N);
+        }
+        checksum.fetch_xor(local_hash, std::sync::atomic::Ordering::Relaxed);
+    });
+    checksum.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 
 #[cfg(test)]mod fold_window_tests {
  use super::*;

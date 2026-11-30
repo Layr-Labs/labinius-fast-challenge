@@ -1839,16 +1839,15 @@ fn apply_images(images: &[F162], x: B128) -> F162 {
 }
 
 /// `L o (x -> d x)` as images: `L'(e_i) = L(d e_i)`.
-fn compose_scale(images: &[F162], d: B128) -> Vec<F162> {
+fn compose_scale(matrix: &[[u64; 16]; 24], d: B128) -> Vec<F162> {
     // Apply the same tiled linear map used by the long passes to the 128 scaled
     // basis words. This avoids 128 unpredictable bit tests for every image.
     let words: [B128; PACK] = core::array::from_fn(|i| B128(1u128 << i) * d);
-    let m = eq_matrices(images);
     let mut out = vec![F162::ZERO; PACK];
     unsafe {
         for t in 0..PACK / TILE {
             let mut mapped = [[_mm512_setzero_si512(); 8]; 3];
-            map_tile(words.as_ptr().add(TILE * t), &m, &mut mapped);
+            map_tile(words.as_ptr().add(TILE * t), matrix, &mut mapped);
             let lanes: [[[u64; 8]; 8]; 3] = core::mem::transmute(mapped);
             for g in 0..8 {
                 for i in 0..8 {
@@ -2458,6 +2457,8 @@ pub struct LeanSwitch<'a> {
     r_hi: &'a [B128],
     /// `L_k`, as the images of the 128 basis words.
     l: Vec<F162>,
+    /// The tile matrix of `l`, shared by scale composition and message evaluation.
+    l_matrix: [[u64; 16]; 24],
     /// `L'_k = L_k o (x -> d_k x)`.
     lp: Vec<F162>,
     /// Materialized p after the prefix rounds, word-sliced.
@@ -2582,12 +2583,14 @@ impl<'a> LeanSwitch<'a> {
             return None;
         }
         let l = batch.to_vec();
-        let lp = compose_scale(&l, b128_inv(B128::ONE + r_hi[0]));
+        let l_matrix = eq_matrices(&l);
+        let lp = compose_scale(&l_matrix, b128_inv(B128::ONE + r_hi[0]));
         Some(LeanSwitch {
             pi0,
             eq,
             r_hi,
             l,
+            l_matrix,
             lp,
             p: planes,
             prefix_weights: vec![F162::ONE; blocks.as_ref().map_or(2, Vec::len)],
@@ -2622,7 +2625,7 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let ml = eq_matrices(&self.l);
+        let ml = &self.l_matrix;
         let mlp = eq_matrices(&self.lp);
         let mut msg = [F162::ZERO; 2];
         let mut sums0 = [B128::ZERO; PACK];
@@ -2653,7 +2656,7 @@ impl<'a> LeanSwitch<'a> {
                     let b = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
                     _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
                 }
-                for (t, (sums, m)) in [(&sums0, &ml), (&sums1, &mlp)].into_iter().enumerate() {
+                for (t, (sums, m)) in [(&sums0, ml), (&sums1, &mlp)].into_iter().enumerate() {
                     let mut acc = [_mm512_setzero_si512(); 12];
                     let mut av = [[_mm512_setzero_si512(); 8]; 3];
                     for tile in 0..PACK / TILE {
@@ -2692,7 +2695,7 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let ml = eq_matrices(&self.l);
+        let ml = &self.l_matrix;
         let mlp = eq_matrices(&self.lp);
         let base_tasks = (1usize << k) * (PACK / TILE);
         let splits = if base_tasks < self.threads && scales.len() >= 2 {
@@ -2746,7 +2749,7 @@ impl<'a> LeanSwitch<'a> {
                         let b = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
                         _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
                     }
-                    for (t, (sums, m)) in [(&sums0, &ml), (&sums1, &mlp)].into_iter().enumerate() {
+                    for (t, (sums, m)) in [(&sums0, ml), (&sums1, &mlp)].into_iter().enumerate() {
                         let mut acc = [_mm512_setzero_si512(); 12];
                         let mut av = [[_mm512_setzero_si512(); 8]; 3];
                         map_tile(sums.as_ptr(), m, &mut av);
@@ -2799,10 +2802,10 @@ impl<'a> LeanSwitch<'a> {
             }
             return [e0, einf];
         }
-        let ml = eq_matrices(&self.l);
+        let ml = &self.l_matrix;
         let mlp = eq_matrices(&self.lp);
         let eq = self.eq.src();
-        dynamic_sum2(half, self.threads, |r| unsafe { message_range(eq, src, half, &ml, &mlp, r) })
+        dynamic_sum2(half, self.threads, |r| unsafe { message_range(eq, src, half, ml, &mlp, r) })
     }
 
     fn dst(&mut self) -> [*mut u64; 3] {
@@ -2831,14 +2834,14 @@ impl<'a> LeanSwitch<'a> {
     fn materialize_tail(&self) -> (Poly, Poly) {
         let n = 2 * TILE;
         let mut a = Poly::zero(n);
-        let matrix = eq_matrices(&self.l);
+        let matrix = &self.l_matrix;
         let eq = self.eq.src();
         let mut buf = EqTile([B128::ZERO; TILE]);
         unsafe {
             let dst = a.w.each_mut().map(|limb| limb.as_mut_ptr());
             for j in (0..n).step_by(TILE) {
                 let mut mapped = [[_mm512_setzero_si512(); 8]; 3];
-                map_tile(eq.tile(j, &mut buf), &matrix, &mut mapped);
+                map_tile(eq.tile(j, &mut buf), matrix, &mut mapped);
                 for g in 0..8 {
                     store_p(dst, j + 8 * g, mapped.each_ref().map(|limb| limb[g]));
                 }
@@ -2875,13 +2878,6 @@ impl<'a> LeanSwitch<'a> {
             self.round += 1;
             return;
         }
-        // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate.
-        for i in 0..PACK {
-            self.l[i] = self.l[i] + r * self.lp[i];
-        }
-        if !last {
-            self.lp = compose_scale(&self.l, b128_inv(B128::ONE + self.r_hi[self.round + 1]));
-        }
         if last {
             debug_assert_eq!(half, 1);
             let (p0, p1) = unsafe { (get_p(src, 0), get_p(src, 1)) };
@@ -2889,6 +2885,12 @@ impl<'a> LeanSwitch<'a> {
             self.round += 1;
             return;
         }
+        // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate.
+        for i in 0..PACK {
+            self.l[i] = self.l[i] + r * self.lp[i];
+        }
+        self.l_matrix = eq_matrices(&self.l);
+        self.lp = compose_scale(&self.l_matrix, b128_inv(B128::ONE + self.r_hi[self.round + 1]));
         if self.round == 0 {
             extend_prefix_weights(&mut self.prefix_weights[..2], r);
             self.round = 1;
@@ -2928,7 +2930,7 @@ impl<'a> LeanSwitch<'a> {
             // instead of a separate pass reading the 6 MB of planes back. F162 addition is exact
             // and order-free, so the message is the one the separate pass computes.
             if hh >= TILE && hh % chunk == 0 && chunk % TILE == 0 && hh >= PAR_FROM {
-                let ml = eq_matrices(&self.l);
+                let ml = &self.l_matrix;
                 let mlp = eq_matrices(&self.lp);
                 let eq = self.eq.src();
                 let lo_chunks = hh / chunk;
@@ -2949,7 +2951,7 @@ impl<'a> LeanSwitch<'a> {
                                 dst.map(|p| p as *mut u64), lo.clone());
                             materialize_prefix_range(words as *const B128, half, &weights,
                                 dst.map(|p| p as *mut u64), hi);
-                            let r = message_range(eq, Src::Planes(dst.map(|p| p as *const u64)), hh, &ml, &mlp, lo);
+                            let r = message_range(eq, Src::Planes(dst.map(|p| p as *const u64)), hh, ml, &mlp, lo);
                             m[0] += r[0];
                             m[1] += r[1];
                         }
@@ -3000,12 +3002,12 @@ impl<'a> LeanSwitch<'a> {
             self.round += 1;
             return;
         }
-        let ml = eq_matrices(&self.l);
+        let ml = &self.l_matrix;
         let mlp = eq_matrices(&self.lp);
         let eq = self.eq.src();
         let dst = dst.map(|p| p as usize);
         let m = dynamic_sum2(hh, self.threads, |range| unsafe {
-            fold_message_range(eq, src, dst.map(|p| p as *mut u64), half, hh, r, &ml, &mlp, range)
+            fold_message_range(eq, src, dst.map(|p| p as *mut u64), half, hh, r, ml, &mlp, range)
         });
         self.pending = Some(m);
         self.round += 1;
@@ -3286,9 +3288,9 @@ mod lean_tests {
     #[test]
     fn dense_tail_matches_at_the_prefix_boundary() {
         let mut x = 0x32af_19c4_ea26_fde5u128;
-        for log in [10, 11, 12] {
+        for (prefix_bits, log) in [(4, 10), (4, 11), (4, 12), (6, 12), (6, 13), (6, 14)] {
             let n = 1 << log;
-            let block = n / 16;
+            let block = n >> prefix_bits;
             let words: Vec<_> = (0..n).map(|_| B128(next(&mut x))).collect();
             let mut hi: Vec<_> = (0..log).map(|_| B128(next(&mut x))).collect();
             hi[3] = B128::ZERO;
@@ -3296,8 +3298,8 @@ mod lean_tests {
             let sets = words.chunks_exact(block)
                 .map(|w| partial_evals(w, &eq[..block])).collect();
             // Keep rows one tile long to exercise the second factor row at entry.
-            let prefix = hi[..4].iter().fold(B128::ONE, |a, &r| a * (B128::ONE + r));
-            let high = eq_expand_b128(&hi[4..log - 6]).into_iter().map(|r| prefix * r).collect();
+            let prefix = hi[..prefix_bits].iter().fold(B128::ONE, |a, &r| a * (B128::ONE + r));
+            let high = eq_expand_b128(&hi[prefix_bits..log - 6]).into_iter().map(|r| prefix * r).collect();
             let low = eq_expand_b128(&hi[log - 6..]);
             let factors = EqFactors { high, low, h: 6 };
             let mut field = || F162([next(&mut x) as u64, next(&mut x) as u64,
@@ -3307,6 +3309,7 @@ mod lean_tests {
             let mut sw = LeanSwitch::with_sets_factored(&words, factors, &hi, &batch, 1,
                 LeanSwitch::planes(n), sets).unwrap();
             for k in 0..log {
+                assert_eq!(sw.l_matrix, eq_matrices_ref(&sw.l), "matrix at round {k}");
                 assert_eq!(sw.msg(), reference.msg(), "log {log}, round {k}");
                 let r = match k % 3 {
                     0 => F162::ZERO,
@@ -3335,10 +3338,10 @@ mod lean_tests {
             let expected: Vec<_> = (0..PACK)
                 .map(|i| apply_images(&images, B128(1u128 << i) * d))
                 .collect();
-            assert_eq!(compose_scale(&images, d), expected, "scaled basis {d:?}");
+            assert_eq!(compose_scale(&eq_matrices(&images), d), expected, "scaled basis {d:?}");
         }
         let d = B128(next(&mut x));
-        let scaled = compose_scale(&images, d);
+        let scaled = compose_scale(&eq_matrices(&images), d);
         for _ in 0..8 {
             let w = B128(next(&mut x));
             assert_eq!(apply_images(&scaled, w), apply_images(&images, w * d));
@@ -3367,8 +3370,9 @@ mod live_byte_tests {
             .collect();
         for round in 0..24 {
             let d = B128(next() as u128 | ((next() as u128) << 64));
-            let composed = compose_scale(&images, d);
-            let (m, mp) = (eq_matrices(&images), eq_matrices(&composed));
+            let m = eq_matrices(&images);
+            let composed = compose_scale(&m, d);
+            let mp = eq_matrices(&composed);
             assert!(m[F162_LIVE_BYTES..].iter().flatten().all(|&x| x == 0));
             assert!(mp[F162_LIVE_BYTES..].iter().flatten().all(|&x| x == 0));
             for mode in 0..5 {

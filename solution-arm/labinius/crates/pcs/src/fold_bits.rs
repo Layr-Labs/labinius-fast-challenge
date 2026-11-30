@@ -1601,25 +1601,56 @@ pub mod neon {
                 let o0 = (w >> (16 * ($off % 4))) as u16 as usize;
                 let o1 = (w >> (16 * ($off % 4 + 1))) as u16 as usize;
                 let a0 = vld1q_u8(be.add(o0));
-                let a1 = vld1q_u8(bo.add(o0));
                 let b0 = vld1q_u8(be.add(o1));
+                let c0 = if ($off / 2) % 2 == 0 { fa3(&mut s0[0], a0, b0) } else { fa(&mut r0, a0, b0) };
+                let a1 = vld1q_u8(bo.add(o0));
                 let b1 = vld1q_u8(bo.add(o1));
-                if ($off / 2) % 2 == 0 {
-                    (fa3(&mut s0[0], a0, b0), fa3(&mut s1[0], a1, b1))
-                } else {
-                    (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1))
-                }
+                let c1 = if ($off / 2) % 2 == 0 { fa3(&mut s1[0], a1, b1) } else { fa(&mut r1, a1, b1) };
+                (c0, c1)
             }};
         }
-        macro_rules! level {
-            ($bit:literal, $lower:ident, $off:expr, $neg:literal) => {{
-                let (x0, x1) = $lower!($off, $neg);
-                let (y0, y1) = $lower!($off + (1 << $bit), $neg);
-                (fa3(&mut s0[$bit], x0, y0), fa3(&mut s1[$bit], x1, y1))
+        // Compute one lane's 4-term subtree before the other lane's: cuts peak live V-regs in
+        // `tree64` from 34 -> <=31 (eliminating all Q-spills in `pass<5>` with 0 extra ops).
+        macro_rules! four_lane {
+            ($base:expr, $s:ident, $r:ident, $o0:expr, $o1:expr, $o2:expr, $o3:expr) => {{
+                let a0 = vld1q_u8($base.add($o0));
+                let b0 = vld1q_u8($base.add($o1));
+                let x = fa3(&mut $s[0], a0, b0);
+                let a1 = vld1q_u8($base.add($o2));
+                let b1 = vld1q_u8($base.add($o3));
+                let y = fa(&mut $r, a1, b1);
+                fa3(&mut $s[1], x, y)
             }};
         }
-        macro_rules! four { ($off:expr, $neg:literal) => { level!(1, two, $off, $neg) }; }
-        macro_rules! eight { ($off:expr, $neg:literal) => { level!(2, four, $off, $neg) }; }
+        macro_rules! four {
+            ($off:expr, $neg:literal) => {{
+                let w = (t.add($off) as *const u64).read_unaligned();
+                let o0 = (w as u16) as usize;
+                let o1 = ((w >> 16) as u16) as usize;
+                let o2 = ((w >> 32) as u16) as usize;
+                let o3 = ((w >> 48) as u16) as usize;
+                let x0 = four_lane!(be, s0, r0, o0, o1, o2, o3);
+                let x1 = four_lane!(bo, s1, r1, o0, o1, o2, o3);
+                (x0, x1)
+            }};
+        }
+        macro_rules! eight {
+            ($off:expr, $neg:literal) => {{
+                let w0 = (t.add($off) as *const u64).read_unaligned();
+                let w1 = (t.add($off + 4) as *const u64).read_unaligned();
+                let x0 = four_lane!(be, s0, r0, (w0 as u16) as usize, ((w0 >> 16) as u16) as usize,
+                                    ((w0 >> 32) as u16) as usize, ((w0 >> 48) as u16) as usize);
+                let y0 = four_lane!(be, s0, r0, (w1 as u16) as usize, ((w1 >> 16) as u16) as usize,
+                                    ((w1 >> 32) as u16) as usize, ((w1 >> 48) as u16) as usize);
+                let c0 = fa3(&mut s0[2], x0, y0);
+                let x1 = four_lane!(bo, s1, r1, (w0 as u16) as usize, ((w0 >> 16) as u16) as usize,
+                                    ((w0 >> 32) as u16) as usize, ((w0 >> 48) as u16) as usize);
+                let y1 = four_lane!(bo, s1, r1, (w1 as u16) as usize, ((w1 >> 16) as u16) as usize,
+                                    ((w1 >> 32) as u16) as usize, ((w1 >> 48) as u16) as usize);
+                let c1 = fa3(&mut s1[2], x1, y1);
+                (c0, c1)
+            }};
+        }
         macro_rules! fix {
             ($c:expr, $neg:literal) => {
                 if $neg { vmvnq_u8($c) } else { $c }
@@ -1658,8 +1689,9 @@ pub mod neon {
                         e
                     }};
                 }
-                macro_rules! need_h {
+                macro_rules! maybe_flush_h {
                     () => {{
+                        hn += 1;
                         if hn == H_MAX {
                             flush::<HIGH>(hi, &h0);
                             flush::<HIGH>(hi.add(HIGH), &h1);
@@ -1674,15 +1706,13 @@ pub mod neon {
                     let (y0, y1) = tree32!();
                     let c0 = fa3(&mut s0[5], x0, y0);
                     let c1 = fa3(&mut s1[5], x1, y1);
-                    need_h!();
                     add_h!(fix!(c0, $neg), fix!(c1, $neg));
-                    hn += 1;
+                    maybe_flush_h!();
                 }
                 if ($n8 / 4) % 2 == 1 {
                     let (e0, e1) = tree32!();
-                    need_h!();
                     half5!(fix!(e0, $neg), fix!(e1, $neg), $neg);
-                    hn += 1;
+                    maybe_flush_h!();
                 }
                 let left = $n8 % 4;
                 if left != 0 {
@@ -1721,7 +1751,8 @@ pub mod neon {
                     let (x0, x1) = (vmvnq_u8(w0), vmvnq_u8(w1));
                     let c0 = fa3(&mut s0[5], e0, x0);
                     let c1 = fa3(&mut s1[5], e1, x1);
-                    need_h!();
+                    // Invariant: hn <= H_MAX - 1 = 6 before this final add_h!, so after
+                    // add_h! h <= 7 fits in HB = 3 bits and is flushed immediately below.
                     add_h!(fix!(c0, $neg), fix!(c1, $neg));
                     hn += 1;
                 } else {

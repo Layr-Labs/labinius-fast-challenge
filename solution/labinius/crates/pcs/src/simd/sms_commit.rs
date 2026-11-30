@@ -1695,6 +1695,17 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
 /// The commitment's rows: `rows[2c]` is column `c` modulo 9721 in the NTT domain (canonical),
 /// `rows[2c + 1]` its coefficients modulo TAIL_MODULUS.
 pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) -> Vec<[u32; N]> {
+    commit_columns_rows_in(keys, columns, workers, None)
+}
+
+/// [`commit_columns_rows`] into `rows`: an empty buffer of capacity at least `2 * columns.len()`
+/// whose pages the caller has already faulted in, off the critical path (an unsuitable buffer
+/// is replaced by a fresh one, pre-faulted here as usual).
+pub fn commit_columns_rows_into(keys: &SmsKeys, columns: &[&[B128]], workers: usize, rows: Vec<[u32; N]>) -> Vec<[u32; N]> {
+    commit_columns_rows_in(keys, columns, workers, Some(rows))
+}
+
+fn commit_columns_rows_in(keys: &SmsKeys, columns: &[&[B128]], workers: usize, given: Option<Vec<[u32; N]>>) -> Vec<[u32; N]> {
     assert!((DIGITS/2*chunk_count(keys.elements))as i64*HIGH_UPDATE_BOUND<HIGH_LIMIT,"split-total bound");
     assert!(!columns.is_empty(), "at least one witness column");
     let len = columns[0].len();
@@ -1707,14 +1718,18 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     assert_eq!(keys.pairs.len(), (np / LOCK) * LOCK_WORDS);
     let g = 16usize;
     let groups = columns.len().div_ceil(g);
-    let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
+    let (mut rows, faulted) = match given {
+        Some(r) if r.is_empty() && r.capacity() >= columns.len() * 2 => (r, true),
+        _ => (Vec::with_capacity(columns.len() * 2), false),
+    };
     let dst = rows.as_mut_ptr() as usize;
     // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
     // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
     // on the main thread before commit_paired starts.
     let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
     let pages = total_bytes.div_ceil(2 << 20);
-    if pages > 1 && workers > 1 {
+    if faulted {
+    } else if pages > 1 && workers > 1 {
         let runners = pages.min(workers);
         crate::par::pool().run(runners, |p| {
             let mut idx = p;

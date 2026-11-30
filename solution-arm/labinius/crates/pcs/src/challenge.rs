@@ -188,9 +188,14 @@ impl Stream {
                         h.update(&bytes[..(len - head) as usize]);
                         h.finalize_non_root()
                     } else {
+                        let piece = &bytes[(start - head) as usize..(start + len - head) as usize];
+                        #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+                        if len == PIECE {
+                            return x4::subtree_cv(piece, start);
+                        }
                         let mut h = Hasher::new();
                         h.set_input_offset(start);
-                        h.update(&bytes[(start - head) as usize..(start + len - head) as usize]);
+                        h.update(piece);
                         h.finalize_non_root()
                     }
                 })
@@ -220,6 +225,76 @@ impl Stream {
             offset: x,
             tail,
         };
+    }
+}
+
+/// blake3's hash mode over whole subtrees, four chunks (or parents) at a time with the four lane
+/// states in NEON registers and every `G` rotation one SVE2 `XAR` (`blake3_x4.S`, generated): the
+/// same compressions as the crate's `hash_many` (key = IV, chunk counters from the input offset,
+/// `CHUNK_START`/`CHUNK_END` on a chunk's first/last block, `PARENT` on parents, no `ROOT`), so the
+/// same chaining values; [`Stream::update_parallel`] uses it for its full pieces.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+mod x4 {
+    use blake3::hazmat::ChainingValue;
+    core::arch::global_asm!(include_str!("blake3_x4.S"));
+    extern "C" {
+        fn labinius_b3x4(inputs: *const *const u8, blocks: usize, counter: u64, increment: u64,
+            flags: u32, flags_start: u32, flags_end: u32, out: *mut u8);
+    }
+    const CHUNK: usize = 1024;
+    const CHUNK_START: u32 = 1;
+    const CHUNK_END: u32 = 2;
+    const PARENT: u32 = 4;
+
+    /// The non-root chaining value of the subtree of `bytes` (a power of two of at least four
+    /// chunks) at stream offset `start` (a multiple of its size).
+    pub(super) fn subtree_cv(bytes: &[u8], start: u64) -> ChainingValue {
+        let chunks = bytes.len() / CHUNK;
+        assert!(chunks >= 4 && chunks.is_power_of_two() && bytes.len() == chunks * CHUNK);
+        assert_eq!(start % bytes.len() as u64, 0);
+        let mut cvs = vec![[0u8; 32]; chunks];
+        let counter = start / CHUNK as u64;
+        unsafe {
+            for c in (0..chunks).step_by(4) {
+                let ins: [*const u8; 4] = core::array::from_fn(|k| bytes.as_ptr().add((c + k) * CHUNK));
+                labinius_b3x4(ins.as_ptr(), CHUNK / 64, counter + c as u64, 1, 0, CHUNK_START, CHUNK_END, cvs[c..].as_mut_ptr() as *mut u8);
+            }
+            let mut n = chunks;
+            let mut out = [[0u8; 32]; 4];
+            while n > 1 {
+                let parents = n / 2;
+                for p in (0..parents).step_by(4) {
+                    // Lanes past the last parent repeat it; their outputs are dropped.
+                    let ins: [*const u8; 4] = core::array::from_fn(|k| cvs[2 * (p + k).min(parents - 1)].as_ptr());
+                    labinius_b3x4(ins.as_ptr(), 1, 0, 0, PARENT, 0, 0, out.as_mut_ptr() as *mut u8);
+                    for k in 0..4.min(parents - p) {
+                        cvs[p + k] = out[k];
+                    }
+                }
+                n = parents;
+            }
+        }
+        cvs[0]
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use blake3::hazmat::HasherExt;
+        #[test]
+        fn subtree_cv_matches_the_crate() {
+            let mut x = 0x9e37_79b9_7f4a_7c15u64;
+            let data: Vec<u8> = (0..(1 << 18)).map(|_| { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x as u8 }).collect();
+            for size in [4096usize, 8192, 65536, 131072] {
+                for k in 0..4u64 {
+                    let start = (k + (1 << 20) / size as u64) * size as u64;
+                    let piece = &data[(k as usize * size) % data.len()..][..size];
+                    let mut h = blake3::Hasher::new();
+                    h.set_input_offset(start);
+                    h.update(piece);
+                    assert_eq!(super::subtree_cv(piece, start), h.finalize_non_root(), "size {size} start {start}");
+                }
+            }
+        }
     }
 }
 

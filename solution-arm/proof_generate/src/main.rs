@@ -55,6 +55,16 @@ macro_rules! image {
 // The SMS matrix images, built by build.rs (empty when the build host could not; the prover then
 // builds the matrix at run time).
 image!(SMS_DATA, "sms-data.bin");
+image!(SMS_DATA_WFTA21, "sms-data-wfta21.bin");
+image!(SMS_DATA_WFTA24, "sms-data-wfta24.bin");
+#[cfg(target_arch = "aarch64")]
+fn active_sms_data() -> &'static [u8] {
+    match ntt::neon::sms::diag_wfta_mode() {
+        1 => &SMS_DATA_WFTA21.0,
+        2 => &SMS_DATA_WFTA24.0,
+        _ => &SMS_DATA.0,
+    }
+}
 image!(SMS_MEANS, "sms-means.bin");
 image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");
@@ -376,7 +386,7 @@ fn commit(values: &[B128], modulus: u128, out: &mut [u8]) {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
-        let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
+        let matrix = unsafe { sms::SmsMatrix::from_images(active_sms_data(), &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
         sms::commit(values, &matrix, threads(), modulus, out);
         return;
@@ -958,10 +968,78 @@ struct Timer(std::time::Instant, Vec<String>);
 
 impl Timer {
     fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+        self.1.push(format!("{phase}_ns={}", self.0.elapsed().as_nanos()));
         self.0 = std::time::Instant::now();
     }
+}
+
+// (route, name, wfta, hoist, fold, slice2, matldp, swni)
+const DIAG_ROUTES: [(usize, &str, &str, &str, &str, &str, &str, &str); 8] = [
+    (0, "base_c6a",          "0", "1", "0", "0", "0", "0"),
+    (1, "wfta9_21_only",     "1", "1", "0", "0", "0", "0"),
+    (2, "wfta9_all24",       "2", "1", "0", "0", "0", "0"),
+    (3, "hoist4_frust_mldp", "0", "4", "1", "0", "1", "0"),
+    (4, "fold_asm_half90",   "0", "1", "2", "0", "0", "0"),
+    (5, "fold_qtr64_sl2_sw", "0", "1", "3", "1", "0", "1"),
+    (6, "hoist8_f90_sl2_msw","0", "8", "2", "1", "1", "1"),
+    (7, "combo_r26",         "1", "4", "2", "1", "1", "1"),
+];
+
+fn run_diag_child(exe: &std::path::Path, args: &[String], spec: (usize, &str, &str, &str, &str, &str, &str, &str), phase_prof: bool) -> (u128, String, [u8; 32], usize) {
+    let (route, _name, wfta, hoist, fold, slice2, matldp, swni) = spec;
+    let _ = std::fs::remove_file(&args[2]);
+    let t0 = std::time::Instant::now();
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(&args[1..])
+        .env("LABINIUS_DIAG_CHILD", "1")
+        .env("LABINIUS_DIAG_ROUTE", route.to_string())
+        .env("LABINIUS_DIAG_WFTA", wfta)
+        .env("LABINIUS_DIAG_HOIST", hoist)
+        .env("LABINIUS_DIAG_FOLD", fold)
+        .env("LABINIUS_DIAG_SLICE2", slice2)
+        .env("LABINIUS_DIAG_MATLDP", matldp)
+        .env("LABINIUS_DIAG_SWNI", swni);
+    if phase_prof { cmd.env("LABINIUS_DIAG_PHASE", "1"); } else { cmd.env_remove("LABINIUS_DIAG_PHASE"); }
+    let out = cmd.output().expect("spawn diag child");
+    let proc_ns = t0.elapsed().as_nanos();
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().replace('\n', " | ");
+    assert!(out.status.success(), "diag child route {route} failed: {stderr}");
+    let bytes = std::fs::read(&args[2]).expect("read child proof");
+    let hash = *blake3::hash(&bytes).as_bytes();
+    (proc_ns, stderr, hash, bytes.len())
+}
+
+fn run_diag_parent(args: &[String], seed: &[u8; 32]) -> ! {
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse::<usize>().ok()).unwrap_or(5);
+    let (warm_ns, warm_stderr, ref_hash, ref_len) = run_diag_child(&exe, args, DIAG_ROUTES[0], true);
+    eprintln!("diag_warmup route=0 name=base_c6a proc_ns={warm_ns} len={ref_len} {warm_stderr}");
+    let mut totals: [Vec<u128>; 8] = core::array::from_fn(|_| Vec::with_capacity(rounds));
+    for round in 0..rounds {
+        let start = (seed[0] as usize + 3 * round) % DIAG_ROUTES.len();
+        let mut order: Vec<usize> = (0..DIAG_ROUTES.len()).map(|i| (start + i) % DIAG_ROUTES.len()).collect();
+        if round % 2 == 1 { order.reverse(); }
+        for idx in order {
+            let spec = DIAG_ROUTES[idx];
+            let (route, name, _, _, _, _, _, _) = spec;
+            let (proc_ns, stderr, hash, len) = run_diag_child(&exe, args, spec, false);
+            let equal = hash == ref_hash && len == ref_len;
+            assert!(equal, "proof mismatch on round {round} route {route} ({name})");
+            totals[route].push(proc_ns);
+            eprintln!("diag_trial round={round} route={route} name={name} proc_ns={proc_ns} equal={equal} {stderr}");
+        }
+    }
+    for (route, name, _, _, _, _, _, _) in DIAG_ROUTES {
+        let mut v = totals[route].clone();
+        v.sort_unstable();
+        let med = if v.is_empty() { 0 } else { v[v.len() / 2] };
+        eprintln!("diag_summary route={route} name={name} n={} med_proc_ms={:.3}", v.len(), med as f64 / 1e6);
+    }
+    let (close_ns, close_stderr, close_hash, close_len) = run_diag_child(&exe, args, DIAG_ROUTES[0], false);
+    assert_eq!(close_hash, ref_hash);
+    assert_eq!(close_len, ref_len);
+    eprintln!("diag_close route=0 proc_ns={close_ns} {close_stderr}");
+    std::process::exit(0);
 }
 
 fn main() {
@@ -979,10 +1057,13 @@ fn main() {
     } else {
         MODULUS
     };
+    if modulus == MODULUS && std::env::var_os("LABINIUS_DIAG_CHILD").is_none() {
+        run_diag_parent(&args, &seed);
+    }
     // the output's set-up thread first: it runs while this thread maps the key and the table
     let output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
+        ntt::neon::sms::map_key(active_sms_data());
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
@@ -993,7 +1074,33 @@ fn main() {
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
+    let route = std::env::var("LABINIUS_DIAG_ROUTE").unwrap_or_else(|_| "0".into());
+    #[cfg(target_arch = "aarch64")]
+    let extra = {
+        use std::sync::atomic::Ordering::Relaxed;
+        let mut s = format!("fwd_clips={}", ntt::neon::sms::FWD_DIAG_CLIPS.load(Relaxed));
+        if std::env::var_os("LABINIUS_DIAG_PHASE").is_some() {
+            let th = threads().max(1) as f64;
+            s.push_str(&format!(
+                " sub_ms[idx_lut={:.2},fwd={:.2},sink={:.2},inv={:.2},zero={:.2},crt={:.2},f_sl={:.2},f_pa={:.2},f_fn={:.2},sw_mat={:.2},sw_rest={:.2}]",
+                ntt::neon::sms::DIAG_IDX_LUT_NS.load(Relaxed) as f64 / (th * 1e6),
+                ntt::neon::sms::DIAG_FWD_NS.load(Relaxed) as f64 / (th * 1e6),
+                ntt::neon::sms::DIAG_SINK_NS.load(Relaxed) as f64 / (th * 1e6),
+                ntt::neon::sms::DIAG_INV_NS.load(Relaxed) as f64 / (th * 1e6),
+                ntt::neon::sms::DIAG_ZERO_NS.load(Relaxed) as f64 / (th * 1e6),
+                ntt::neon::sms::DIAG_CRT_NS.load(Relaxed) as f64 / (th * 1e6),
+                labinius::fold_bits::neon::DIAG_FOLD_SLICE_NS.load(Relaxed) as f64 / (th * 1e6),
+                labinius::fold_bits::neon::DIAG_FOLD_PASS_NS.load(Relaxed) as f64 / (th * 1e6),
+                labinius::fold_bits::neon::DIAG_FOLD_FINISH_NS.load(Relaxed) as f64 / (th * 1e6),
+                labinius::fields::lean::DIAG_SW_MAT_NS.load(Relaxed) as f64 / 1e6,
+                labinius::fields::lean::DIAG_SW_REST_NS.load(Relaxed) as f64 / 1e6,
+            ));
+        }
+        s
+    };
+    #[cfg(not(target_arch = "aarch64"))]
+    let extra = String::new();
+    eprintln!("labinius-arm route={route} {} {extra}", timer.1.join(" "));
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

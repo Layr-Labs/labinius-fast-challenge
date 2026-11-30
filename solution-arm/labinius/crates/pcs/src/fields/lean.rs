@@ -79,6 +79,21 @@ impl EqFactors {
 
 /// The first equality block and the bit partials of each witness block.
 /// All blocks use the first block's weights; ratios restore the prefix coordinates.
+pub static DIAG_SW_PARTIALS_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_MAT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_REST_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn diag_sw_phase() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LABINIUS_DIAG_PHASE").is_some())
+}
+fn diag_mat_ldp() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LABINIUS_DIAG_MATLDP").ok().as_deref() == Some("1"))
+}
+fn diag_sw_ni() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LABINIUS_DIAG_SWNI").ok().as_deref() == Some("1"))
+}
 pub struct Prepared {
     eq: EqFactors,
     sets: Vec<Vec<B128>>,
@@ -251,6 +266,13 @@ impl<'a> Switch<'a> {
     }
 
     fn message(&self, half: usize) -> [F162; 2] {
+        let t_r = if diag_sw_phase() { Some(std::time::Instant::now()) } else { None };
+        let res = if diag_sw_ni() { self.message_impl::<true>(half) } else { self.message_impl::<false>(half) };
+        if let Some(t) = t_r { DIAG_SW_REST_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+        res
+    }
+    #[inline(never)]
+    fn message_impl<const NI: bool>(&self, half: usize) -> [F162; 2] {
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
         let p = &self.planes;
@@ -261,12 +283,10 @@ impl<'a> Switch<'a> {
             for base in (start..end).step_by(64) {
                 let count = (end - base).min(64);
                 self.prepared.eq.fill(base, &mut eq[..count]);
-                let m = neon::linear_message(
-                    &eq[..count],
-                    core::array::from_fn(|k| &p[k][base..base + count]),
-                    core::array::from_fn(|k| &p[k][half + base..half + base + count]),
-                    &l, &lp,
-                );
+                let lo_s = core::array::from_fn(|k| &p[k][base..base + count]);
+                let hi_s = core::array::from_fn(|k| &p[k][half + base..half + base + count]);
+                let m = if NI { neon::linear_message_noinline(&eq[..count], lo_s, hi_s, &l, &lp) }
+                        else { neon::linear_message(&eq[..count], lo_s, hi_s, &l, &lp) };
                 out[0] += m[0];
                 out[1] += m[1];
             }
@@ -314,6 +334,13 @@ impl<'a> Switch<'a> {
     }
 
     fn fold_message(&mut self, r: F162) -> [F162; 2] {
+        let t_r = if diag_sw_phase() { Some(std::time::Instant::now()) } else { None };
+        let res = if diag_sw_ni() { self.fold_message_impl::<true>(r) } else { self.fold_message_impl::<false>(r) };
+        if let Some(t) = t_r { DIAG_SW_REST_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
+        res
+    }
+    #[inline(never)]
+    fn fold_message_impl<const NI: bool>(&mut self, r: F162) -> [F162; 2] {
         let hh = self.half / 2;
         let l = &self.lt;
         let lp = ByteTables::new(&self.lp);
@@ -339,14 +366,12 @@ impl<'a> Switch<'a> {
                 let count = (end - base).min(64);
                 eq.fill(base, &mut tile[..count]);
                 let offset = base - start;
-                let m = neon::fold_linear_message(
-                    &tile[..count],
-                    [ &mut a0[offset..offset + count], &mut b0[offset..offset + count], &mut c0[offset..offset + count] ],
-                    [ &mut a1[offset..offset + count], &mut b1[offset..offset + count], &mut c1[offset..offset + count] ],
-                    [&ah0[base..base + count], &bh0[base..base + count], &ch0[base..base + count]],
-                    [&ah1[base..base + count], &bh1[base..base + count], &ch1[base..base + count]],
-                    r, &l, &lp,
-                );
+                let q0_s = [ &mut a0[offset..offset + count], &mut b0[offset..offset + count], &mut c0[offset..offset + count] ];
+                let q1_s = [ &mut a1[offset..offset + count], &mut b1[offset..offset + count], &mut c1[offset..offset + count] ];
+                let h0_s = [&ah0[base..base + count], &bh0[base..base + count], &ch0[base..base + count]];
+                let h1_s = [&ah1[base..base + count], &bh1[base..base + count], &ch1[base..base + count]];
+                let m = if NI { neon::fold_linear_message_noinline(&tile[..count], q0_s, q1_s, h0_s, h1_s, r, &l, &lp) }
+                        else { neon::fold_linear_message(&tile[..count], q0_s, q1_s, h0_s, h1_s, r, &l, &lp) };
                 out[0] += m[0]; out[1] += m[1];
             }
             out
@@ -459,6 +484,7 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let _t_mat = if diag_sw_phase() { Some(std::time::Instant::now()) } else { None };
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len.max(PLANE_RESERVE / core::mem::size_of::<u64>());
@@ -476,12 +502,14 @@ impl<'a> Switch<'a> {
             .zip(par::split_mut(p1, &edges)).zip(par::split_mut(p2, &edges));
         let weights = &weights;
         par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
-            neon::materialize_prefix(words, weights, start, [a, b, c])
+            if diag_mat_ldp() { neon::materialize_prefix_ldp(words, weights, start, [a, b, c]) }
+            else { neon::materialize_prefix(words, weights, start, [a, b, c]) }
         });
         if len != n {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        if let Some(t) = _t_mat { DIAG_SW_MAT_NS.fetch_add(t.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); }
     }
 
     pub fn final_eval(&self) -> F162 {
@@ -494,6 +522,22 @@ impl<'a> Switch<'a> {
 mod tests {
     use super::*;
     use super::super::crossfield::SwitchProver;
+
+    #[test]
+    fn materialize_prefix_ldp_matches_exact() {
+        let mut s = 0xCAFE_BABE_1234_5678u128;
+        let mut nx = || { s ^= s << 13; s ^= s >> 7; s ^= s << 17; s };
+        let rows = 64usize; let stride = 256usize;
+        let words: Vec<B128> = (0..rows * stride).map(|_| B128(nx())).collect();
+        let weights: Vec<F162> = (0..rows).map(|_| F162::from_b128(B128(nx()))).collect();
+        let mut o0: [Vec<u64>; 3] = core::array::from_fn(|_| vec![0u64; 160]);
+        let mut o1: [Vec<u64>; 3] = core::array::from_fn(|_| vec![0u64; 160]);
+        unsafe {
+            let [a0, b0, c0] = &mut o0; neon::materialize_prefix(&words, &weights, 16, [a0, b0, c0]);
+            let [a1, b1, c1] = &mut o1; neon::materialize_prefix_ldp(&words, &weights, 16, [a1, b1, c1]);
+        }
+        assert_eq!(o0, o1);
+    }
 
     #[test]
     fn prefix_switch_matches_materialized_transcript() {

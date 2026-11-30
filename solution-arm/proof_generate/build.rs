@@ -25,9 +25,11 @@ fn main() {
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
-    let [data, means, mu, meta, digits, mean_int, mean_side, phases] = sms_images();
+    let [data, means, mu, meta, digits, mean_int, mean_side, phases, data_w21, data_w24] = sms_images();
     for (name, bytes) in [
         ("sms-data.bin", data),
+        ("sms-data-wfta21.bin", data_w21),
+        ("sms-data-wfta24.bin", data_w24),
         ("sms-means.bin", means),
         ("sms-mu.bin", mu),
         ("sms-meta.bin", meta),
@@ -41,7 +43,7 @@ fn main() {
 }
 
 #[cfg(target_arch = "aarch64")]
-fn sms_images() -> [Vec<u8>; 8] {
+fn sms_images() -> [Vec<u8>; 10] {
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("aarch64") {
         return Default::default();
     }
@@ -50,11 +52,14 @@ fn sms_images() -> [Vec<u8>; 8] {
     println!("cargo:warning=SMS C104 hex certificate active: {}", m.certified);
     let use_phase = env::var("CARGO_CFG_TARGET_FEATURE")
         .is_ok_and(|features| features.split(',').any(|f| f == "sve"));
-    m.images(use_phase, true)
+    let [d, mn, mu, mt, dg, mi, ms, ph] = m.images(use_phase, true);
+    let d21 = m.data_image_wfta(use_phase, true, 1);
+    let d24 = m.data_image_wfta(use_phase, true, 2);
+    [d, mn, mu, mt, dg, mi, ms, ph, d21, d24]
 }
 
 #[cfg(not(target_arch = "aarch64"))]
-fn sms_images() -> [Vec<u8>; 8] {
+fn sms_images() -> [Vec<u8>; 10] {
     Default::default()
 }
 

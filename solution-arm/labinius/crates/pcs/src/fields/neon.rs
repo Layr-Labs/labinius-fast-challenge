@@ -1077,6 +1077,132 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
 }
 
 
+/// `mat_step2` on contiguous `ldp q, q` word pairs (`p0 = [w0_lo, w0_hi]`, `p1 = [w1_lo, w1_hi]`).
+/// Since `w[k]` and `v[k]` are broadcast (`vdupq_n_u64`), `pmul_lo(w, p0)` = `w * w0_lo` and
+/// `pmul_hi(w, p0)` = `w * w0_hi`, eliminating 2 V-uOps + 1 dispatch uOp + 2 cyc latency per `ld2`!
+#[inline(always)]
+unsafe fn mat_step2_ldp(
+    acc: &mut [[uint64x2_t; 4]; 2],
+    w: &[uint64x2_t; 3], p0: uint64x2_t, p1: uint64x2_t,
+    v: &[uint64x2_t; 3], q0: uint64x2_t, q1: uint64x2_t,
+) {
+    let a = &mut acc[0];
+    a[0] = veor3q_u64(a[0], pmul_lo(w[0], p0), pmul_lo(v[0], q0));
+    a[1] = veor3q_u64(veor3q_u64(a[1], pmul_hi(w[0], p0), pmul_lo(w[1], p0)), pmul_hi(v[0], q0), pmul_lo(v[1], q0));
+    a[2] = veor3q_u64(veor3q_u64(a[2], pmul_hi(w[1], p0), pmul_lo(w[2], p0)), pmul_hi(v[1], q0), pmul_lo(v[2], q0));
+    a[3] = veor3q_u64(a[3], pmul_hi(w[2], p0), pmul_hi(v[2], q0));
+    let b = &mut acc[1];
+    b[0] = veor3q_u64(b[0], pmul_lo(w[0], p1), pmul_lo(v[0], q1));
+    b[1] = veor3q_u64(veor3q_u64(b[1], pmul_hi(w[0], p1), pmul_lo(w[1], p1)), pmul_hi(v[0], q1), pmul_lo(v[1], q1));
+    b[2] = veor3q_u64(veor3q_u64(b[2], pmul_hi(w[1], p1), pmul_lo(w[2], p1)), pmul_hi(v[1], q1), pmul_lo(v[2], q1));
+    b[3] = veor3q_u64(b[3], pmul_hi(w[2], p1), pmul_hi(v[2], q1));
+}
+
+#[inline(always)]
+unsafe fn mat_step1_ldp(acc: &mut [[uint64x2_t; 4]; 2], w: &[uint64x2_t; 3], p0: uint64x2_t, p1: uint64x2_t) {
+    let a = &mut acc[0];
+    a[0] = veorq_u64(a[0], pmul_lo(w[0], p0));
+    a[1] = veor3q_u64(a[1], pmul_hi(w[0], p0), pmul_lo(w[1], p0));
+    a[2] = veor3q_u64(a[2], pmul_hi(w[1], p0), pmul_lo(w[2], p0));
+    a[3] = veorq_u64(a[3], pmul_hi(w[2], p0));
+    let b = &mut acc[1];
+    b[0] = veorq_u64(b[0], pmul_lo(w[0], p1));
+    b[1] = veor3q_u64(b[1], pmul_hi(w[0], p1), pmul_lo(w[1], p1));
+    b[2] = veor3q_u64(b[2], pmul_hi(w[1], p1), pmul_lo(w[2], p1));
+    b[3] = veorq_u64(b[3], pmul_hi(w[2], p1));
+}
+
+#[inline(never)]
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn materialize_prefix_ldp(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    let stride = words.len() / weights.len();
+    let [o0, o1, o2] = out;
+    let len = o0.len();
+    assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
+    let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
+    const PAIRS: usize = 74;
+    let z = vdupq_n_u64(0);
+    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
+    for first in (0..len).step_by(2 * PAIRS) {
+        let pairs = ((len - first) / 2).min(PAIRS);
+        for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
+            for g in 0..ws.len() {
+                let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
+                prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
+            }
+            let mut i = 0;
+            while i + 2 <= pairs {
+                let mut a = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
+                let mut b = if group == 0 { [[z; 4]; 2] } else { scratch[i + 1] };
+                let base = words.as_ptr().add(MAT_GROUP * group * stride + start + first + 2 * i) as *const u64;
+                let do_pf = i + 2 * MAT_AHEAD + 2 <= pairs;
+                macro_rules! two_rows_ldp {
+                    ($g:expr, $pf:expr) => {{
+                        let g = $g;
+                        let w: [uint64x2_t; 3] = core::array::from_fn(|j| whole(ws[g][j]));
+                        let v: [uint64x2_t; 3] = core::array::from_fn(|j| whole(ws[g + 1][j]));
+                        let row = base.add(2 * g * stride);
+                        let next = row.add(2 * stride);
+                        if $pf {
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                        }
+                        mat_step2_ldp(&mut a, &w, vld1q_u64(row), vld1q_u64(row.add(2)), &v, vld1q_u64(next), vld1q_u64(next.add(2)));
+                        mat_step2_ldp(&mut b, &w, vld1q_u64(row.add(4)), vld1q_u64(row.add(6)), &v, vld1q_u64(next.add(4)), vld1q_u64(next.add(6)));
+                    }};
+                }
+                if ws.len() == MAT_GROUP {
+                    if do_pf { for g in (0..MAT_GROUP).step_by(2) { two_rows_ldp!(g, true); } }
+                    else { for g in (0..MAT_GROUP).step_by(2) { two_rows_ldp!(g, false); } }
+                } else {
+                    let even = ws.len() & !1;
+                    if do_pf { for g in (0..even).step_by(2) { two_rows_ldp!(g, true); } }
+                    else { for g in (0..even).step_by(2) { two_rows_ldp!(g, false); } }
+                    if even < ws.len() {
+                        let row = base.add(2 * even * stride);
+                        mat_step1_ldp(&mut a, &ws[even], vld1q_u64(row), vld1q_u64(row.add(2)));
+                        mat_step1_ldp(&mut b, &ws[even], vld1q_u64(row.add(4)), vld1q_u64(row.add(6)));
+                    }
+                }
+                scratch[i] = a;
+                scratch[i + 1] = b;
+                i += 2;
+            }
+            if i < pairs {
+                let mut acc = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
+                for (g, w) in ws.iter().enumerate() {
+                    let q = MAT_GROUP * group + g;
+                    let row = words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64;
+                    mat_step1_ldp(&mut acc, w, vld1q_u64(row), vld1q_u64(row.add(2)));
+                }
+                scratch[i] = acc;
+            }
+        }
+        for (i, acc) in scratch[..pairs].iter().enumerate() {
+            let a = reduce(assemble_sb(acc[0].map(|v| to_u128(v))));
+            let b = reduce(assemble_sb(acc[1].map(|v| to_u128(v))));
+            let j = first + 2 * i;
+            for (dst, k) in [(&mut *o0, 0), (&mut *o1, 1), (&mut *o2, 2)] {
+                dst[j] = a.0[k]; dst[j + 1] = b.0[k];
+            }
+        }
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn linear_message_noinline(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3], l: &ByteTables, lp: &ByteTables) -> [F162; 2] {
+    linear_message(eq, lo, hi, l, lp)
+}
+
+#[inline(never)]
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn fold_linear_message_noinline(
+    eq: &[B128], q0: [&mut [u64]; 3], q1: [&mut [u64]; 3],
+    h0: [&[u64]; 3], h1: [&[u64]; 3], r: F162, l: &ByteTables, lp: &ByteTables,
+) -> [F162; 2] {
+    fold_linear_message(eq, q0, q1, h0, h1, r, l, lp)
+}
 #[target_feature(enable = "aes")]
 pub(super) unsafe fn linear_message(eq: &[B128], lo: [&[u64]; 3], hi: [&[u64]; 3], l: &ByteTables, lp: &ByteTables) -> [F162; 2] {
     let n = eq.len();

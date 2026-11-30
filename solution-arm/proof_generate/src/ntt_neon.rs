@@ -29,7 +29,6 @@ const BITS: usize = 512;
 
 /// One prime's constants in the order the passes read them. A twiddle `w` is stored as the pair
 /// `(w, round(w 2^15 / p))`, both centered.
-#[repr(C, align(64))]
 pub struct Kernel {
     /// `[p, round(2^26 / p), eps, eps', 0, 0, 0, 0]`, `eps = zeta^648`.
     k: [i16; 8],
@@ -38,7 +37,6 @@ pub struct Kernel {
     /// Levels 0 and 1 of a general transform, as pairs: `zeta^324, zeta^1620, zeta^162,
     /// zeta^810`.
     g: [i16; 8],
-    _pad0: [i16; 8],
     /// Levels 2 and 3, per level-1 node `n`: the radix-3 pairs of level-2 nodes `2n`, `2n + 1`,
     /// then the radix-2 pair of node `n`.
     b: [[i16; 16]; 4],
@@ -60,6 +58,10 @@ pub struct Kernel {
     /// Two vectors of level-five twiddle pairs per group of nine output slots.
     forward_diagonal: [[i16; 48]; 24],
     forward_diagonal_fixed: [i16; 8],
+    wfta_fixed: [[i16; 8]; 2],
+    wfta_tw: [[i16; 48]; 24],
+    wfta21_tw: [[i16; 48]; 24],
+    kc_wfta21: [[i16; 8]; 24],
     /// `round(2^31 / p)` for the reduction of the `i32` sums.
     v32: i32,
     /// Levels 0 to 2 and the level-3 twiddles of the binary transform as nibble tables
@@ -160,6 +162,40 @@ impl Kernel {
                 }
             }
         }
+        let mut wfta_fixed = [[0i16; 8]; 2];
+        let mut wfta_tw = [[0i16; 48]; 24];
+        let mut wfta21_tw = forward_diagonal;
+        let mut kc_wfta21 = kc_diagonal;
+        if p == 9721 {
+            let pp = p as u64;
+            let inv2 = (pp + 1) / 2;
+            let z9 = |k: usize| plan.root((216 * k) % 1944);
+            let neg_m = |v: u64| (pp - (v % pp)) % pp;
+            let c1 = (z9(1) + z9(8)) % pp * inv2 % pp;
+            let c2 = (z9(2) + z9(7)) % pp * inv2 % pp;
+            let c3 = (z9(4) + z9(5)) % pp * inv2 % pp;
+            let g1 = (z9(1) + pp - z9(8)) % pp * inv2 % pp;
+            let g2 = (z9(7) + pp - z9(2)) % pp * inv2 % pp;
+            let g3 = (z9(4) + pp - z9(5)) % pp * inv2 % pp;
+            wfta_fixed[0][0..2].copy_from_slice(&twiddle(p, neg_m(c3)));
+            wfta_fixed[0][2..4].copy_from_slice(&twiddle(p, neg_m(c1)));
+            wfta_fixed[0][4..6].copy_from_slice(&twiddle(p, neg_m(c2)));
+            wfta_fixed[1][0..2].copy_from_slice(&twiddle(p, neg_m(g3)));
+            wfta_fixed[1][2..4].copy_from_slice(&twiddle(p, neg_m(g1)));
+            wfta_fixed[1][4..6].copy_from_slice(&twiddle(p, neg_m(g2)));
+            for n in 0..24 {
+                for m in 0..3 {
+                    let e = plan.exps[4][3 * n + m] as usize / 9;
+                    for j in 1..=8 {
+                        wfta_tw[n][16 * m + 2 * (j - 1)..16 * m + 2 * j].copy_from_slice(&tw((e * j) % 1944));
+                    }
+                }
+                if n % 6 != 0 && n % 6 != 4 {
+                    wfta21_tw[n] = wfta_tw[n];
+                    kc_wfta21[n] = kc_band[n];
+                }
+            }
+        }
         let mut lut = [[[0i16; 16]; 6]; 4];
         for (n, tables) in lut.iter_mut().enumerate() {
             let tau = plan.root(plan.exps[1][n] as usize / 2);
@@ -190,7 +226,6 @@ impl Kernel {
             k,
             a,
             g,
-            _pad0: [0; 8],
             b,
             c: cc,
             d,
@@ -200,6 +235,10 @@ impl Kernel {
             t6,
             forward_diagonal,
             forward_diagonal_fixed,
+            wfta_fixed,
+            wfta_tw,
+            wfta21_tw,
+            kc_wfta21,
             v32: ((1u64 << 32) / p as u64).div_ceil(2) as i32,
             lut,
         }
@@ -879,7 +918,7 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_band_exact_wfta21, pass_tail_band_exact_wfta24, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_nochk_inline, pass_tail_guarded_wfta21_nomsr_inline, pass_tail_guarded_wfta21_nochk_inline, pass_tail_guarded_wfta24_nomsr_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]

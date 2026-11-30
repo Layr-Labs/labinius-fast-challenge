@@ -272,8 +272,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             }
         }
         let cv = t.cv.as_ptr() as *const i16;
-        let tail_blocks = core::hint::black_box(6usize);
-        for j in 0..tail_blocks {
+        // Group all four `kind == 0` scaled tails consecutively (avoiding DSB eviction by `j == 4`)
+        // and finish on `j == 0` (~27.6 KiB) so it remains warm in L1D when `sink.rows(0)` starts.
+        for &j in core::hint::black_box(&[4usize, 1, 2, 3, 5, 0]) {
             let kk = 6 * k + j;
             let (t4, t5, t6) = (
                 SMS_BAND_T4.0.as_ptr().add(4 * kk).cast::<u32>(),

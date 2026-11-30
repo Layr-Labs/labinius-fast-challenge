@@ -21,7 +21,7 @@ mod zero;
 /// The transform prime, by index into [`PRIMES`].
 const PB: usize = 1;
 const P1: u32 = PRIMES[PB];
-const PHASE_EXACT_K: u16 = 29623;
+pub(super) const PHASE_EXACT_K: u16 = 29623;
 const _: () = assert!((PHASE_EXACT_K as u32 * P1) & 0xffff == 0xffff);
 
 /// For an input in [-16384, 16384], this phase makes signed high

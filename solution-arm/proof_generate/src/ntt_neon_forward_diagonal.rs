@@ -218,15 +218,15 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
         "sub v5.8h, v31.8h, v19.8h",
         "mla v7.8h, v6.8h, v15.h[0]",
         "sqsub v19.8h, v28.8h, v19.8h",
+        "ldr q3, [{x}, #16]",
         "sqsub v22.8h, v0.8h, v22.8h",
         "sqadd v31.8h, v28.8h, v31.8h",
         "sqsub v28.8h, v28.8h, v5.8h",
-        "ldr q3, [{x}, #16]",
         "sub v2.8h, v8.8h, v25.8h",
         "sqadd v6.8h, v3.8h, v8.8h",
+        "ldr q8, [{x}, #32]",
         "sqsub v0.8h, v3.8h, v2.8h",
         "sub v5.8h, v20.8h, v4.8h",
-        "ldr q8, [{x}, #32]",
         "sqsub v25.8h, v3.8h, v25.8h",
         "sqadd v20.8h, v8.8h, v20.8h",
         "sqsub v3.8h, v8.8h, v4.8h",
@@ -239,8 +239,8 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
         "sqadd v9.8h, v12.8h, v11.8h",
         "sqsub v4.8h, v12.8h, v1.8h",
         "sqsub v11.8h, v12.8h, v5.8h",
-        "sub v1.8h, v29.8h, v7.8h",
         "ldr q12, [{x}, #128]",
+        "sub v1.8h, v29.8h, v7.8h",
         "sqadd v29.8h, v12.8h, v29.8h",
         "sqsub v5.8h, v12.8h, v7.8h",
         "sqsub v7.8h, v12.8h, v1.8h",
@@ -1089,8 +1089,8 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
         "sqadd v11.8h, v6.8h, v13.8h",
         "mla v10.8h, v8.8h, v15.h[2]",
         "mls v3.8h, v2.8h, v15.h[0]",
-        "sub v6.8h, v3.8h, v18.8h",
         "ldp q2, q7, [{x}, #112]",
+        "sub v6.8h, v3.8h, v18.8h",
         "sqadd v18.8h, v2.8h, v18.8h",
         "sqsub v13.8h, v2.8h, v3.8h",
         "sqadd v3.8h, v2.8h, v6.8h",
@@ -1100,8 +1100,8 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
         "sub v8.8h, v10.8h, v12.8h",
         "sqsub v2.8h, v7.8h, v10.8h",
         "sqadd v12.8h, v7.8h, v8.8h",
-        "srshr v10.8h, v28.8h, #13",
         "ldp q7, q8, [{c}, #0]",
+        "srshr v10.8h, v28.8h, #13",
         "mls v28.8h, v10.8h, v15.h[0]",
         "mul v10.8h, v26.8h, v7.h[0]",
         "sqrdmulh v26.8h, v26.8h, v7.h[1]",
@@ -1422,12 +1422,11 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
     status
 }
 
-macro_rules! forward_diagonal_nomsr_asm {
+macro_rules! forward_diagonal_nocheck_asm {
     ($x:expr, $y:expr, $kern:expr) => {{
         let x = $x;
         let y = $y;
         let kern = $kern;
-        let status: u64;
         core::arch::asm!(
         "ldr q14, [{t}]",
         "ldr q15, [{kc}, #0]",
@@ -1638,15 +1637,15 @@ macro_rules! forward_diagonal_nomsr_asm {
         "sub v5.8h, v31.8h, v19.8h",
         "mla v7.8h, v6.8h, v15.h[0]",
         "sqsub v19.8h, v28.8h, v19.8h",
+        "ldr q3, [{x}, #16]",
         "sqsub v22.8h, v0.8h, v22.8h",
         "sqadd v31.8h, v28.8h, v31.8h",
         "sqsub v28.8h, v28.8h, v5.8h",
-        "ldr q3, [{x}, #16]",
         "sub v2.8h, v8.8h, v25.8h",
         "sqadd v6.8h, v3.8h, v8.8h",
+        "ldr q8, [{x}, #32]",
         "sqsub v0.8h, v3.8h, v2.8h",
         "sub v5.8h, v20.8h, v4.8h",
-        "ldr q8, [{x}, #32]",
         "sqsub v25.8h, v3.8h, v25.8h",
         "sqadd v20.8h, v8.8h, v20.8h",
         "sqsub v3.8h, v8.8h, v4.8h",
@@ -1659,8 +1658,8 @@ macro_rules! forward_diagonal_nomsr_asm {
         "sqadd v9.8h, v12.8h, v11.8h",
         "sqsub v4.8h, v12.8h, v1.8h",
         "sqsub v11.8h, v12.8h, v5.8h",
-        "sub v1.8h, v29.8h, v7.8h",
         "ldr q12, [{x}, #128]",
+        "sub v1.8h, v29.8h, v7.8h",
         "sqadd v29.8h, v12.8h, v29.8h",
         "sqsub v5.8h, v12.8h, v7.8h",
         "sqsub v7.8h, v12.8h, v1.8h",
@@ -1717,9 +1716,9 @@ macro_rules! forward_diagonal_nomsr_asm {
         "mla v10.8h, v1.8h, v15.h[0]",
         "sub v20.8h, v20.8h, v10.8h",
         "sub v13.8h, v26.8h, v10.8h",
+        "ldp q1, q10, [{c}, #32]",
         "sub v26.8h, v26.8h, v20.8h",
         "srshr v20.8h, v23.8h, #13",
-        "ldp q1, q10, [{c}, #32]",
         "mls v23.8h, v20.8h, v15.h[0]",
         "mul v20.8h, v17.8h, v1.h[0]",
         "sqrdmulh v17.8h, v17.8h, v1.h[1]",
@@ -1772,9 +1771,9 @@ macro_rules! forward_diagonal_nomsr_asm {
         "sub v5.8h, v3.8h, v1.8h",
         "sub v10.8h, v21.8h, v1.8h",
         "sub v21.8h, v21.8h, v5.8h",
+        "ldp q1, q5, [{c}, #64]",
         "srshr v3.8h, v18.8h, #13",
         "mls v18.8h, v3.8h, v15.h[0]",
-        "ldp q1, q5, [{c}, #64]",
         "mul v3.8h, v30.8h, v1.h[0]",
         "sqrdmulh v30.8h, v30.8h, v1.h[1]",
         "mls v3.8h, v30.8h, v15.h[0]",
@@ -2173,10 +2172,10 @@ macro_rules! forward_diagonal_nomsr_asm {
         "mla v7.8h, v0.8h, v15.h[0]",
         "sub v20.8h, v20.8h, v7.8h",
         "sub v9.8h, v16.8h, v7.8h",
+        "ldp q0, q7, [{c}, #32]",
         "sub v16.8h, v16.8h, v20.8h",
         "srshr v20.8h, v25.8h, #13",
         "mls v25.8h, v20.8h, v15.h[0]",
-        "ldp q0, q7, [{c}, #32]",
         "mul v20.8h, v3.8h, v0.h[0]",
         "sqrdmulh v3.8h, v3.8h, v0.h[1]",
         "mls v20.8h, v3.8h, v15.h[0]",
@@ -2227,9 +2226,9 @@ macro_rules! forward_diagonal_nomsr_asm {
         "mla v8.8h, v7.8h, v15.h[0]",
         "sub v21.8h, v21.8h, v8.8h",
         "sub v5.8h, v23.8h, v8.8h",
+        "ldp q7, q8, [{c}, #64]",
         "sub v23.8h, v23.8h, v21.8h",
         "srshr v21.8h, v28.8h, #13",
-        "ldp q7, q8, [{c}, #64]",
         "mls v28.8h, v21.8h, v15.h[0]",
         "mul v21.8h, v24.8h, v7.h[0]",
         "sqrdmulh v24.8h, v24.8h, v7.h[1]",
@@ -2509,8 +2508,8 @@ macro_rules! forward_diagonal_nomsr_asm {
         "sqadd v11.8h, v6.8h, v13.8h",
         "mla v10.8h, v8.8h, v15.h[2]",
         "mls v3.8h, v2.8h, v15.h[0]",
-        "sub v6.8h, v3.8h, v18.8h",
         "ldp q2, q7, [{x}, #112]",
+        "sub v6.8h, v3.8h, v18.8h",
         "sqadd v18.8h, v2.8h, v18.8h",
         "sqsub v13.8h, v2.8h, v3.8h",
         "sqadd v3.8h, v2.8h, v6.8h",
@@ -2520,8 +2519,8 @@ macro_rules! forward_diagonal_nomsr_asm {
         "sub v8.8h, v10.8h, v12.8h",
         "sqsub v2.8h, v7.8h, v10.8h",
         "sqadd v12.8h, v7.8h, v8.8h",
-        "srshr v10.8h, v28.8h, #13",
         "ldp q7, q8, [{c}, #0]",
+        "srshr v10.8h, v28.8h, #13",
         "mls v28.8h, v10.8h, v15.h[0]",
         "mul v10.8h, v26.8h, v7.h[0]",
         "sqrdmulh v26.8h, v26.8h, v7.h[1]",
@@ -2628,8 +2627,8 @@ macro_rules! forward_diagonal_nomsr_asm {
         "sub v7.8h, v4.8h, v1.8h",
         "sub v6.8h, v5.8h, v1.8h",
         "sub v4.8h, v5.8h, v7.8h",
-        "srshr v1.8h, v17.8h, #13",
         "ldp q5, q7, [{c}, #64]",
+        "srshr v1.8h, v17.8h, #13",
         "mls v17.8h, v1.8h, v15.h[0]",
         "mul v1.8h, v19.8h, v5.h[0]",
         "sqrdmulh v19.8h, v19.8h, v5.h[1]",
@@ -2826,29 +2825,37 @@ macro_rules! forward_diagonal_nomsr_asm {
         "nop",
         "nop",
         "9:",
-        "mrs {status}, fpsr",
         x = inout(reg) x.as_ptr() => _,
         y = inout(reg) y.as_mut_ptr() => _,
         c = inout(reg) kern.forward_diagonal.as_ptr() => _,
         t = in(reg) kern.forward_diagonal_fixed.as_ptr(),
         kc = in(reg) kern.kc_diagonal.as_ptr(),
         out("x30") _,
-        status = lateout(reg) status,
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         options(nostack)
     );
-    status
     }};
+}
+
+#[inline(always)]
+pub unsafe fn pass_tail_guarded_diagonal_nocheck_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) {
+    forward_diagonal_nocheck_asm!(x, y, kern);
 }
 
 #[inline(never)]
 pub unsafe fn pass_tail_guarded_diagonal_nomsr(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    forward_diagonal_nomsr_asm!(x, y, kern)
+    forward_diagonal_nocheck_asm!(x, y, kern);
+    let status: u64;
+    core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+    status
 }
 
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_nomsr_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    forward_diagonal_nomsr_asm!(x, y, kern)
+    forward_diagonal_nocheck_asm!(x, y, kern);
+    let status: u64;
+    core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+    status
 }
 
 

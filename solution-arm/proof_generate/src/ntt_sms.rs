@@ -1655,9 +1655,69 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
     }
 }
 
+/// Sub-batch cadence for checking sticky `FPSR.QC` in the diagonal forward loop.
+/// Empirical saturation rate is ~0.083% per transform (~435 / 524,288), so `FPSR_SUB = 4`
+/// cuts `mrs fpsr` serialization barriers 4x (65,536 -> 16,384 per worker) while bounding
+/// redundant replay work to ~0.25% of transforms.
+const FPSR_SUB: usize = 4;
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn replay_range_diagonal_full(
+    wt: &[*const u8; LANES],
+    e: usize,
+    start: usize,
+    end: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in start..end {
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        let x = &mut xs[i];
+        lut_pass(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn replay_range_diagonal(
+    wt: &[(*const u8, usize); LANES],
+    elements: usize,
+    e: usize,
+    start: usize,
+    end: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    for i in start..end {
+        let at = pass_words(wt, elements, e, i);
+        indices_asm(&at, nib);
+        let x = &mut xs[i];
+        lut_pass(nib, sc, kern);
+        if pass_tail_guarded_diagonal_nomsr(sc, x, kern) & (1 << 27) != 0 {
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
 /// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
 /// Hoisted completely out of the generic `pass_words` path so LLVM emits zero bounds-check
 /// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
+/// Checks sticky `FPSR.QC` once per `FPSR_SUB`-transform sub-batch (since `indices_contiguous_inline`
+/// and `lut_pass_inline` execute no saturating ops), replaying per-transform on rare overflow.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_batch_diagonal_full(
@@ -1675,24 +1735,32 @@ unsafe fn forward_batch_diagonal_full(
     if count > 0 {
         prefetch_words_l1_s64(wt, e, 0);
     }
-    for i in 0..count {
-        if i + PF_L1 < count {
-            prefetch_words_l1_s64(wt, e, i + PF_L1);
+    let mut b = 0;
+    while b < count {
+        let b_end = (b + FPSR_SUB).min(count);
+        for i in b..b_end {
+            if i + PF_L1 < count {
+                prefetch_words_l1_s64(wt, e, i + PF_L1);
+            }
+            let ahead = i + PF_T;
+            if ahead < count {
+                prefetch_words_s64(wt, e, ahead);
+            } else {
+                prefetch_words_s64(next_wt, next_e, ahead - count);
+            }
+            let off = (e + 4 * (i / 4)) * 64;
+            let q = 2 * (i % 4);
+            indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+            let x = &mut xs[i];
+            lut_pass_inline(nib, sc, kern);
+            pass_tail_guarded_diagonal_nocheck_inline(sc, x, kern);
         }
-        let ahead = i + PF_T;
-        if ahead < count {
-            prefetch_words_s64(wt, e, ahead);
-        } else {
-            prefetch_words_s64(next_wt, next_e, ahead - count);
+        let status: u64;
+        core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+        if status & (1 << 27) != 0 {
+            replay_range_diagonal_full(wt, e, b, b_end, nib, xs, sc, kern);
         }
-        let off = (e + 4 * (i / 4)) * 64;
-        let q = 2 * (i % 4);
-        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
-        let x = &mut xs[i];
-        lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, x, kern);
-        }
+        b = b_end;
     }
 }
 
@@ -1715,23 +1783,31 @@ unsafe fn forward_batch_diagonal(
     if count > 0 {
         prefetch_words_l1(wt, e, 0);
     }
-    for i in 0..count {
-        if i + PF_L1 < count {
-            prefetch_words_l1(wt, e, i + PF_L1);
+    let mut b = 0;
+    while b < count {
+        let b_end = (b + FPSR_SUB).min(count);
+        for i in b..b_end {
+            if i + PF_L1 < count {
+                prefetch_words_l1(wt, e, i + PF_L1);
+            }
+            let ahead = i + PF_T;
+            if ahead < count {
+                prefetch_words(wt, e, ahead);
+            } else {
+                prefetch_words(&words[next_t], next_e, ahead - count);
+            }
+            let at = pass_words(wt, elements, e, i);
+            indices_asm_inline(&at, nib);
+            let x = &mut xs[i];
+            lut_pass_inline(nib, sc, kern);
+            pass_tail_guarded_diagonal_nocheck_inline(sc, x, kern);
         }
-        let ahead = i + PF_T;
-        if ahead < count {
-            prefetch_words(wt, e, ahead);
-        } else {
-            prefetch_words(&words[next_t], next_e, ahead - count);
+        let status: u64;
+        core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+        if status & (1 << 27) != 0 {
+            replay_range_diagonal(wt, elements, e, b, b_end, nib, xs, sc, kern);
         }
-        let at = pass_words(wt, elements, e, i);
-        indices_asm_inline(&at, nib);
-        let x = &mut xs[i];
-        lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, x, kern);
-        }
+        b = b_end;
     }
 }
 
@@ -2591,6 +2667,82 @@ mod leap_bench {
                 let w: &[[i16; 8]] = unsafe { core::slice::from_raw_parts(want.as_ptr() as *const [i16; 8], N) };
                 let g: &[[i16; 8]] = unsafe { core::slice::from_raw_parts(got.as_ptr() as *const [i16; 8], N) };
                 assert_eq!(w, g, "case {case}");
+            }
+        }
+    }
+
+    /// Sub-batch `FPSR.QC` hoisting (`FPSR_SUB = 4`) and its cold replay paths match both
+    /// per-transform guarded execution (bit-identical) and exact `pass_tail_band_exact_diagonal`
+    /// (congruent mod 9721) across random, sparse, and all-ones words.
+    #[test]
+    fn forward_batch_diagonal_subbatch_matches_exact() {
+        let kern = kernel(PB);
+        let mut st = 0x517cc1b727220a95u64;
+        let elems = 128usize;
+        let cols: Vec<Vec<u8>> = (0..LANES)
+            .map(|c| {
+                let mut v = vec![0u8; elems * 64];
+                for (k, b) in v.iter_mut().enumerate() {
+                    *b = match c {
+                        0 if k < 256 => 0xFF,
+                        1 if k < 256 => 0x00,
+                        _ => crate::ntt::tests::xorshift(&mut st) as u8,
+                    };
+                }
+                v
+            })
+            .collect();
+        let ptrs: [*const u8; LANES] = core::array::from_fn(|c| cols[c].as_ptr());
+        let words_s64: [(*const u8, usize); LANES] = core::array::from_fn(|c| (cols[c].as_ptr(), 64));
+        let mut words_k = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; K];
+        words_k[0] = words_s64;
+        let mut nib = Box::new([unsafe { vdupq_n_u8(0) }; N / 4]);
+        let mut sc = Box::new([unsafe { vdupq_n_s16(0) }; N]);
+        let mut xs_fast: Box<[[int16x8_t; N]; SWEEP]> = unsafe { Box::new(core::mem::zeroed()) };
+        let mut xs_gen: Box<[[int16x8_t; N]; SWEEP]> = unsafe { Box::new(core::mem::zeroed()) };
+        let mut xs_ref: Box<[[int16x8_t; N]; SWEEP]> = unsafe { Box::new(core::mem::zeroed()) };
+        let mut xs_exact: Box<[[int16x8_t; N]; SWEEP]> = unsafe { Box::new(core::mem::zeroed()) };
+        for count in [4usize, 8, 12, SWEEP] {
+            unsafe {
+                forward_batch_diagonal_full(&ptrs, &ptrs, 0, count, 0, &mut nib, &mut xs_fast, &mut sc, kern);
+                forward_batch_diagonal(&words_k, &words_s64, elems, 0, count, 0, 0, &mut nib, &mut xs_gen, &mut sc, kern);
+                core::arch::asm!("msr fpsr, xzr", options(nostack));
+                for i in 0..count {
+                    let at = pass_words(&words_s64, elems, 0, i);
+                    indices_asm(&at, &mut nib);
+                    lut_pass(&nib, &mut sc, kern);
+                    if pass_tail_guarded_diagonal_nomsr(&sc, &mut xs_ref[i], kern) & (1 << 27) != 0 {
+                        replay_tail_diagonal(&sc, &mut xs_ref[i], kern);
+                    }
+                    pass_tail_band_exact_diagonal(&sc, &mut xs_exact[i], kern);
+                    let f: &[[i16; 8]] = core::slice::from_raw_parts(xs_fast[i].as_ptr() as *const [i16; 8], N);
+                    let g: &[[i16; 8]] = core::slice::from_raw_parts(xs_gen[i].as_ptr() as *const [i16; 8], N);
+                    let r: &[[i16; 8]] = core::slice::from_raw_parts(xs_ref[i].as_ptr() as *const [i16; 8], N);
+                    let e: &[[i16; 8]] = core::slice::from_raw_parts(xs_exact[i].as_ptr() as *const [i16; 8], N);
+                    assert_eq!(f, r, "full != per-transform ref count={count} i={i}");
+                    assert_eq!(g, r, "generic != per-transform ref count={count} i={i}");
+                    for s in 0..N {
+                        for l in 0..8 {
+                            assert_eq!(
+                                (f[s][l] as i32 - e[s][l] as i32).rem_euclid(P1 as i32),
+                                0,
+                                "mod P1 mismatch count={count} i={i} s={s} l={l}"
+                            );
+                        }
+                    }
+                }
+                // Exercise the cold replay functions directly as well.
+                xs_fast[..count].fill([vdupq_n_s16(0); N]);
+                replay_range_diagonal_full(&ptrs, 0, 0, count, &mut nib, &mut xs_fast, &mut sc, kern);
+                xs_gen[..count].fill([vdupq_n_s16(0); N]);
+                replay_range_diagonal(&words_s64, elems, 0, 0, count, &mut nib, &mut xs_gen, &mut sc, kern);
+                for i in 0..count {
+                    let f: &[[i16; 8]] = core::slice::from_raw_parts(xs_fast[i].as_ptr() as *const [i16; 8], N);
+                    let g: &[[i16; 8]] = core::slice::from_raw_parts(xs_gen[i].as_ptr() as *const [i16; 8], N);
+                    let r: &[[i16; 8]] = core::slice::from_raw_parts(xs_ref[i].as_ptr() as *const [i16; 8], N);
+                    assert_eq!(f, r, "replay_full != ref count={count} i={i}");
+                    assert_eq!(g, r, "replay_gen != ref count={count} i={i}");
+                }
             }
         }
     }

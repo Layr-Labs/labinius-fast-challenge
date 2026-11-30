@@ -1211,6 +1211,11 @@ unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
     let inv = _mm512_set1_epi64(sms::inv_tail() as i64);
     const _:()=assert!(((3_619_418_999u64*9721-(1u64<<45))*9720*9720)<(1u64<<45));
     let magic = _mm512_set1_epi64(3_619_418_999);
+    const _: () = assert!(sms::P == 9721 && sms::inv_tail() < 9721);
+    const _: () = assert!((3 * 9721 - 1) * 9720 < (1u64 << 32));
+    const _: () = assert!(((3_619_418_999u64 * 9721 - (1u64 << 45)) * ((3 * 9721 - 1) * 9720)) < (1u64 << 45));
+    let q2 = _mm512_set1_epi64(2 * sms::P as i64);
+    let tm = _mm512_set1_epi64(sms::TAIL_MODULUS as i64);
     let pick = _mm512_loadu_si512(LIFT_BYTES.as_ptr() as *const _);
     let keep: __mmask64 = (1u64 << 40) - 1;
     let modq = |x: __m512i| -> __m512i {
@@ -1219,12 +1224,14 @@ unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
     };
     for j in 0..N / 8 {
         let a = _mm512_cvtepi16_epi64(_mm_loadu_si128(r.as_ptr().add(8 * j) as *const __m128i));
-        let a = _mm512_add_epi64(a, _mm512_and_si512(_mm512_srai_epi64::<63>(a), q));
         let t = _mm512_cvtepu32_epi64(_mm256_loadu_si256(tail.as_ptr().add(8 * j) as *const __m256i));
-        let d = _mm512_sub_epi64(a, modq(t));
-        let d = _mm512_add_epi64(d, _mm512_and_si512(_mm512_srai_epi64::<63>(d), q));
+        // `d = a + 2q - (t mod q)` with `a` in `[-q, q)` lies in `[1, 3q - 1]` and is congruent to
+        // `a - t`, so no sign fix-ups are needed: `d * inv <= (3q - 1)(q - 1) < 2^29` fits
+        // `mul_epu32`'s 32-bit operand, and Barrett's error `x * 447 / 2^45` stays below one
+        // there (asserted above), so `k` is the same `[0, q)` residue as before.
+        let d = _mm512_sub_epi64(_mm512_add_epi64(a, q2), modq(t));
         let k = modq(_mm512_mul_epu32(d, inv));
-        let value = _mm512_add_epi64(t, _mm512_mul_epu32(k,_mm512_set1_epi64(sms::TAIL_MODULUS as i64)));
+        let value = _mm512_add_epi64(t, _mm512_mul_epu32(k, tm));
         _mm512_mask_storeu_epi8(out.as_mut_ptr().add(40 * j) as *mut i8, keep, _mm512_permutexvar_epi8(pick, value));
     }
 }

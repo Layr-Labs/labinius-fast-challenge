@@ -1,4 +1,5 @@
 use super::bitmat::{transpose_tile, untranspose_planes, GF_IDENT};
+use super::inversion::b128_inv;
 use super::scalar::{B128, F162};
 use crate::simd::transpose_f162::transpose8x8_q;
 use std::arch::x86_64::*;
@@ -85,13 +86,54 @@ pub fn eq_expand_b128(r: &[B128]) -> Vec<B128> {
 
 /// The expansion in place, doubling from the back so no entry is read after it is written.
 pub fn eq_expand_b128_into(r: &[B128], t: &mut [B128]) {
+    eq_expand_b128_from(r, B128::ONE, t);
+}
+
+/// Propagate a common factor from the root. Each split maps x to (x + x*r, x*r).
+fn eq_expand_b128_from(r: &[B128], root: B128, t: &mut [B128]) {
     assert_eq!(t.len(), 1 << r.len());
-    t[0] = B128::ONE;
+    t[0] = root;
     for (round, &ri) in r.iter().enumerate() {
         for i in (0..1 << round).rev() {
             let hi = t[i] * ri;
             t[2 * i + 1] = hi;
             t[2 * i] = t[i] + hi;
+        }
+    }
+}
+
+#[cfg(test)]
+mod scaled_expansion_tests {
+    use super::*;
+
+    #[test]
+    fn seeded_entries_match_boolean_products() {
+        let mut state = 0xe4a6_7367_47ad_b390_16af_dd80_851d_574bu128;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            B128(state)
+        };
+        let dense: Vec<_> = (0..10).map(|_| next()).collect();
+        let mut mixed = dense.clone();
+        mixed[1] = B128::ZERO;
+        mixed[4] = B128::ONE;
+        for coords in [&dense, &mixed] {
+            for depth in [0, 1, 5, 9, 10] {
+                let r = &coords[..depth];
+                for root in [B128::ZERO, B128::ONE, B128(1 << 127), next()] {
+                    let mut table = vec![B128(u128::MAX); 1 << depth];
+                    eq_expand_b128_from(r, root, &mut table);
+                    for (index, &actual) in table.iter().enumerate() {
+                        let expected = r.iter().enumerate().fold(root, |value, (i, &ri)| {
+                            let high = index & (1 << (depth - 1 - i)) != 0;
+                            value * if high { ri } else { B128::ONE + ri }
+                        });
+                        assert_eq!(actual, expected, "depth {depth}, index {index}");
+                    }
+                }
+            }
         }
     }
 }
@@ -1164,10 +1206,9 @@ unsafe fn partials_blocks<const G: usize>(
     let rest = &r[prefix..];
     let h = rest.len() / 2;
     let scale = r[..prefix].iter().fold(B128::ONE, |a, &ri| a * (B128::ONE + ri));
-    let high: Vec<B128> = eq_expand_b128(&rest[..rest.len() - h])
-        .into_iter()
-        .map(|x| x * scale)
-        .collect();
+    let high_coords = &rest[..rest.len() - h];
+    let mut high = vec![B128::ZERO; 1 << high_coords.len()];
+    eq_expand_b128_from(high_coords, scale, &mut high);
     let low = eq_expand_b128(&rest[rest.len() - h..]);
     debug_assert_eq!(low.len() % TILE, 0, "a stretch is whole tiles");
     debug_assert_eq!(high.len() * low.len(), block_len);
@@ -1800,31 +1841,6 @@ mod partial_product_tests {
 
 use super::sumcheck::Poly;
 
-/// `x^-1` in `B128` (`x^(2^128 - 2)`); `x` must be nonzero.
-fn b128_inv(x: B128) -> B128 {
-    #[inline(always)]
-    fn sqn(mut a: B128, n: usize) -> B128 {
-        for _ in 0..n {
-            a = a * a;
-        }
-        a
-    }
-    let t1 = x;
-    let t2 = sqn(t1, 1) * t1;
-    let t3 = sqn(t2, 1) * t1;
-    let t6 = sqn(t3, 3) * t3;
-    let t7 = sqn(t6, 1) * t1;
-    let t14 = sqn(t7, 7) * t7;
-    let t15 = sqn(t14, 1) * t1;
-    let t30 = sqn(t15, 15) * t15;
-    let t31 = sqn(t30, 1) * t1;
-    let t62 = sqn(t31, 31) * t31;
-    let t63 = sqn(t62, 1) * t1;
-    let t126 = sqn(t63, 63) * t63;
-    let t127 = sqn(t126, 1) * t1;
-    t127 * t127
-}
-
 /// `L(x) = sum_k bit_k(x) images[k]`.
 fn apply_images(images: &[F162], x: B128) -> F162 {
     assert_eq!(images.len(), PACK);
@@ -2147,7 +2163,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 48;
+const MATERIALIZE_AHEAD: usize = 47;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {

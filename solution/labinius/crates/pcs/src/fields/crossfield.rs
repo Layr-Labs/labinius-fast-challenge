@@ -2876,9 +2876,7 @@ impl<'a> LeanSwitch<'a> {
             return;
         }
         // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate.
-        for i in 0..PACK {
-            self.l[i] = self.l[i] + r * self.lp[i];
-        }
+        super::scalar::add_scaled_images(&mut self.l, &self.lp, r);
         if !last {
             self.lp = compose_scale(&self.l, b128_inv(B128::ONE + self.r_hi[self.round + 1]));
         }

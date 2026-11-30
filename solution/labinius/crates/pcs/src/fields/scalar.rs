@@ -108,14 +108,90 @@ impl Mul for F162 {
                 p[i + j + 1] ^= (t >> 64) as u64;
             }
         }
-        let h00 = (p[2] >> 34) | (p[3] << 30);
-        let h01 = (p[3] >> 34) & ((1 << 17) - 1);
-        let h10 = (p[3] >> 51) | (p[4] << 13);
-        let h11 = (p[4] >> 51) | (p[5] << 13);
-        Self([
-            p[0] ^ h00 ^ h10,
-            p[1] ^ h01 ^ h11 ^ (h00 << 17),
-            (p[2] & M34) ^ (h01 << 17) ^ (h00 >> 47),
-        ])
+        reduce_product(p)
+    }
+}
+
+#[inline]
+fn reduce_product(p: [u64; 6]) -> F162 {
+    let h00 = (p[2] >> 34) | (p[3] << 30);
+    let h01 = (p[3] >> 34) & ((1 << 17) - 1);
+    let h10 = (p[3] >> 51) | (p[4] << 13);
+    let h11 = (p[4] >> 51) | (p[5] << 13);
+    F162([
+        p[0] ^ h00 ^ h10,
+        p[1] ^ h01 ^ h11 ^ (h00 << 17),
+        (p[2] & M34) ^ (h01 << 17) ^ (h00 >> 47),
+    ])
+}
+
+/// Accumulate images of a binary-linear map scaled by one common field element.
+pub(super) fn add_scaled_images(out: &mut [F162], images: &[F162], scale: F162) {
+    assert_eq!(out.len(), images.len());
+    let [a, b, c] = scale.0;
+    let (ab, ac, bc) = (a ^ b, a ^ c, b ^ c);
+    for (dst, image) in out.iter_mut().zip(images) {
+        let [x, y, z] = image.0;
+        let ax = clmul(a, x);
+        let by = clmul(b, y);
+        let cz = clmul(c, z);
+        // Coefficients of Y, Y^2, Y^3 for Y = X^64.
+        let odd_lo = clmul(ab, x ^ y) ^ ax ^ by;
+        let middle = clmul(ac, x ^ z) ^ ax ^ cz ^ by;
+        let odd_hi = clmul(bc, y ^ z) ^ by ^ cz;
+        *dst += reduce_product([
+            ax as u64,
+            (ax >> 64) as u64 ^ odd_lo as u64,
+            (odd_lo >> 64) as u64 ^ middle as u64,
+            (middle >> 64) as u64 ^ odd_hi as u64,
+            (odd_hi >> 64) as u64 ^ cz as u64,
+            (cz >> 64) as u64,
+        ]);
+    }
+}
+
+#[cfg(test)]
+mod scaled_image_tests {
+    use super::*;
+
+    fn basis(bit: usize) -> F162 {
+        let mut x = F162::ZERO;
+        x.0[bit / 64] = 1 << (bit % 64);
+        x
+    }
+
+    #[test]
+    fn scaled_images_match_all_basis_products_and_dense_updates() {
+        let images: Vec<_> = (0..162).map(basis).collect();
+        let mut sum = images.clone();
+        let mut expected = sum.clone();
+        let dense = F162([u64::MAX, u64::MAX, M34]);
+        for scale in (0..162).map(basis).chain([F162::ZERO, dense]) {
+            add_scaled_images(&mut sum, &images, scale);
+            for (dst, &image) in expected.iter_mut().zip(&images) {
+                *dst += image * scale;
+            }
+            assert_eq!(sum, expected);
+        }
+        let mut state = 0xd7b1_ed5a_39c4_f061u64;
+        let mut word = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut field = || F162([word(), word(), word() & M34]);
+        let mut dst: Vec<_> = (0..128).map(|_| field()).collect();
+        let mut reference = dst.clone();
+        for _ in 0..24 {
+            let scale = field();
+            let row: Vec<_> = (0..dst.len()).map(|_| field()).collect();
+            add_scaled_images(&mut dst, &row, scale);
+            for (v, x) in reference.iter_mut().zip(row) {
+                *v += scale * x;
+            }
+            assert_eq!(dst, reference);
+        }
+        add_scaled_images(&mut [], &[], dense);
     }
 }

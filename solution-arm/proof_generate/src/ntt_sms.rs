@@ -1738,18 +1738,6 @@ unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], ker
     lut_pass(nib, x, kern);
 }
 
-#[cfg(target_feature = "sve")]
-#[inline(always)]
-unsafe fn lut_pass_packed_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
-    super::weighted::pass_lut_weighted_packed_inline(nib, x);
-}
-
-#[cfg(not(target_feature = "sve"))]
-#[inline(always)]
-unsafe fn lut_pass_packed_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
-    lut_pass(nib, x, kern);
-}
-
 /// The batch's pass: each chunk's digit sums inverted to canonical coefficients, handed to
 /// `chunk(c, d, coefficients)`; on return `y` holds the base row's coefficients.
 /// Levels 4 to 6 of one transform, from the scratch `sc` into the sweep buffer slot `x`:
@@ -1877,6 +1865,9 @@ unsafe fn forward_batch_diagonal_full(
         }
         let off = (e + 4 * (i / 4)) * 64;
         let q = 2 * (i % 4);
+        #[cfg(target_feature = "sve")]
+        let mut first_bank = indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        #[cfg(not(target_feature = "sve"))]
         indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
         // Read FPSR.QC for transform i-1 after indices(i) (>480 non-saturating insns
         // > 320-entry ROB, while `sc` still holds lut(i-1) intact). On i == 0 FPSR
@@ -1889,9 +1880,17 @@ unsafe fn forward_batch_diagonal_full(
         );
         if status & (1 << 27) != 0 {
             replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+            #[cfg(target_feature = "sve")]
+            {
+                // The replay may clobber the handoff registers. Reload on this path.
+                first_bank = super::weighted::reload_lut_bank();
+            }
         }
         let x = xs.get_unchecked_mut(i);
-        lut_pass_packed_inline(nib, sc, kern);
+        #[cfg(target_feature = "sve")]
+        super::weighted::pass_lut_weighted_packed_inline(nib, sc, first_bank);
+        #[cfg(not(target_feature = "sve"))]
+        lut_pass(nib, sc, kern);
         pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
     }
     if count > 0 {

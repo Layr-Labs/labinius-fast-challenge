@@ -1444,7 +1444,7 @@ mod bitsliced {
 
     pub(super) fn prewarm(columns: usize, workers: usize) {
         let groups = columns.div_ceil(COL_GROUP);
-        let cap = terms_capacity(COL_GROUP, crate::challenge::DEFAULT_WEIGHT);
+        let cap = terms_capacity(COL_GROUP, crate::challenge::DEFAULT_WEIGHT) + FILL_SLACK;
         let mut terms: Vec<Vec<u16>> = Vec::with_capacity(groups);
         for _ in 0..groups {
             let mut v: Vec<u16> = Vec::with_capacity(cap);
@@ -1581,21 +1581,48 @@ mod bitsliced {
         // The capacity is the class [`prewarm`] stocked when the group's weights allow it.
         let weight = cs.iter().map(|c| c.weight).max().unwrap_or(0);
         let cap = (total_terms + PF_AHEAD).max(terms_capacity(GROUP, weight.max(crate::challenge::DEFAULT_WEIGHT)));
-        group.terms = Vec::with_capacity(cap);
-        core::ptr::write_bytes(group.terms.as_mut_ptr().add(total_terms), 0, PF_AHEAD);
+        // [`FILL_SLACK`] more: the pair-major fill stores whole vectors past each range's end.
+        group.terms = Vec::with_capacity(cap + FILL_SLACK);
         let terms_ptr = group.terms.as_mut_ptr();
-        for q in 0..PAIRS {
-            if group.mid[q] > group.offsets[q] {
-                *terms_ptr.add(group.mid[q] - 1) = 0;
-            }
-            if group.offsets[q + 1] > group.mid[q] {
-                *terms_ptr.add(group.offsets[q + 1] - 1) = 0;
-            }
-        }
-        let mut at: [[u32; PAIRS]; 2] = [
-            core::array::from_fn(|q| group.offsets[q] as u32),
-            core::array::from_fn(|q| group.mid[q] as u32),
-        ];
+        fill_pair_major(cs, &paired[..cs.len()], &group.offsets, &group.mid, terms_ptr);
+        core::ptr::write_bytes(terms_ptr.add(total_terms), 0, PF_AHEAD);
+        group.terms.set_len(total_terms + PF_AHEAD);
+        (group, negatives)
+    } }
+
+    /// Entries the pair-major fill may store past the schedule's end: one vector of offsets.
+    const FILL_SLACK: usize = 32;
+
+    /// The schedule's entries written pair by pair instead of term by term. Every term's run (and
+    /// its wrap) is a range `[qa, qb)` of slot pairs with entry `c + 16 q` (mod 2^16) at pair `q`:
+    /// per pair and sign, the runs meeting it are selected by two compares, packed by a compress
+    /// and stored as a whole vector at the range's next free entry. A store's tail past the
+    /// range lands where a later range (written later, in address order) or the slack goes, and
+    /// the odd range's padding entry is written last. Each range holds exactly the entries the
+    /// term-by-term fill puts there, in another order; the accumulation only counts them. (The
+    /// term-by-term fill spent ~65 us per group on its scattered per-pair cursor updates.)
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
+    unsafe fn fill_pair_major(
+        cs: &[ShortChallenge],
+        paired: &[(u32, u32)],
+        offsets: &[usize; PAIRS + 1],
+        mid: &[usize; PAIRS],
+        terms: *mut u16,
+    ) {
+        let n: usize = cs.iter().map(|c| c.weight).sum();
+        let cap = (2 * n).next_multiple_of(32) + 32;
+        // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
+        let mut qa = [vec![0u16; cap], vec![0u16; cap]];
+        let mut qb = [vec![0u16; cap], vec![0u16; cap]];
+        let mut cc = [vec![0u16; cap], vec![0u16; cap]];
+        let mut len = [0usize; 2];
+        let mut push = |sign: bool, a: usize, b: usize, c: u16| {
+            let s = sign as usize;
+            qa[s][len[s]] = a as u16;
+            qb[s][len[s]] = b as u16;
+            cc[s][len[s]] = c;
+            len[s] += 1;
+        };
         for (j, c) in cs.iter().enumerate() {
             let column = GUARD + j * STRIDE;
             let (moved, removed) = paired[j];
@@ -1607,40 +1634,41 @@ mod bitsliced {
                 let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
                 let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
                 let end = (m + 128).min(SLOTS);
-                // The plane of slot `2q` for the run starting at slot `m`: `column + 2q - m`, which
-                // is the guard before the run when `2q = m - 1`; the odd slot reads one plane
-                // further, the guard after the run when `2q + 1 = end`.
-                let q0 = m / 2;
-                let q1 = (end + 1) / 2;
-                let at_ptr = at[negative as usize].as_mut_ptr();
-                let mut val = (8 * (column + 2 * q0).wrapping_sub(m)) as u16;
-                for q in q0..q1 {
-                    let p = at_ptr.add(q);
-                    let idx = *p as usize;
-                    debug_assert!(idx < if negative { group.offsets[q + 1] } else { group.mid[q] });
-                    *p = idx as u32 + 1;
-                    *terms_ptr.add(idx) = val;
-                    val = val.wrapping_add(16);
-                }
+                // Pair `q` of the run reads plane `column + 2q - m`, offset `8 (column + 2q - m)`.
+                push(negative, m / 2, (end + 1) / 2, (8 * column).wrapping_sub(8 * m) as u16);
                 let wrap = (m + 128).saturating_sub(SLOTS);
                 if wrap != 0 {
-                    let q1 = (wrap + 1) / 2;
-                    let at_ptr = at[!negative as usize].as_mut_ptr();
-                    let mut val = (8 * (column + (end - m))) as u16;
-                    for q in 0..q1 {
-                        let p = at_ptr.add(q);
-                        let idx = *p as usize;
-                        debug_assert!(idx < if !negative { group.offsets[q + 1] } else { group.mid[q] });
-                        *p = idx as u32 + 1;
-                        *terms_ptr.add(idx) = val;
-                        val = val.wrapping_add(16);
-                    }
+                    push(!negative, 0, (wrap + 1) / 2, (8 * (column + (end - m))) as u16);
                 }
             }
         }
-        group.terms.set_len(total_terms + PF_AHEAD);
-        (group, negatives)
-    } }
+        let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
+        for q in 0..PAIRS {
+            let qv = _mm512_set1_epi16(q as i16);
+            let add = _mm512_set1_epi16((16 * q) as i16);
+            for s in 0..2 {
+                let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
+                let mut dst = terms.add(start);
+                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
+                for k in 0..vecs[s] {
+                    let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
+                    let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
+                    let hit = _mm512_mask_cmplt_epu16_mask(_mm512_cmple_epu16_mask(a, qv), qv, b);
+                    if hit == 0 {
+                        continue;
+                    }
+                    let v = _mm512_add_epi16(_mm512_loadu_si512(pc.add(32 * k) as *const __m512i), add);
+                    _mm512_storeu_si512(dst as *mut __m512i, _mm512_maskz_compress_epi16(hit, v));
+                    dst = dst.add(hit.count_ones() as usize);
+                }
+                let filled = dst.offset_from(terms.add(start)) as usize;
+                assert!(filled == limit - start || filled + 1 == limit - start, "the schedule's counts disagree");
+                if filled < limit - start {
+                    *dst = 0;
+                }
+            }
+        }
+    }
 
     fn plan<const GROUP: usize>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
         let jobs = challenges.len().div_ceil(GROUP);
@@ -2046,30 +2074,35 @@ mod bitsliced {
                 if !rest.is_empty() {
                     t = rest.as_ptr();
                     let n = rest.len();
-                    if n & 32 != 0 {
-                        let (c0, c1) = thirty_two!(0, $leaf);
-                        half_adders!(c0, c1, 5);
-                        t = t.add(32);
+                    let (mut c0, mut c1, mut has) = (zero, zero, false);
+                    macro_rules! merge {
+                        ($bit:literal, $tree:ident, $adv:literal) => {{
+                            if n & (1 << $bit) != 0 {
+                                let (x0, x1) = $tree!(0, $leaf);
+                                if $adv != 0 { t = t.add($adv); }
+                                if has {
+                                    c0 = csa(&mut s0[$bit], c0, x0);
+                                    c1 = csa(&mut s1[$bit], c1, x1);
+                                } else {
+                                    let (u0, u1) = (_mm512_and_si512(s0[$bit], x0), _mm512_and_si512(s1[$bit], x1));
+                                    s0[$bit] = _mm512_xor_si512(s0[$bit], x0);
+                                    s1[$bit] = _mm512_xor_si512(s1[$bit], x1);
+                                    (c0, c1, has) = (u0, u1, true);
+                                }
+                            } else if has {
+                                let (u0, u1) = (_mm512_and_si512(s0[$bit], c0), _mm512_and_si512(s1[$bit], c1));
+                                s0[$bit] = _mm512_xor_si512(s0[$bit], c0);
+                                s1[$bit] = _mm512_xor_si512(s1[$bit], c1);
+                                (c0, c1) = (u0, u1);
+                            }
+                        }};
                     }
-                    if n & 16 != 0 {
-                        let (c0, c1) = sixteen!(0, $leaf);
-                        half_adders!(c0, c1, 4, 5);
-                        t = t.add(16);
-                    }
-                    if n & 8 != 0 {
-                        let (c0, c1) = eight!(0, $leaf);
-                        half_adders!(c0, c1, 3, 4, 5);
-                        t = t.add(8);
-                    }
-                    if n & 4 != 0 {
-                        let (c0, c1) = four!(0, $leaf);
-                        half_adders!(c0, c1, 2, 3, 4, 5);
-                        t = t.add(4);
-                    }
-                    if n & 2 != 0 {
-                        let (c0, c1) = two!(0, $leaf);
-                        half_adders!(c0, c1, 1, 2, 3, 4, 5);
-                    }
+                    merge!(1, two, 2);
+                    merge!(2, four, 4);
+                    merge!(3, eight, 8);
+                    merge!(4, sixteen, 16);
+                    merge!(5, thirty_two, 0);
+                    add_carry64!(c0, c1);
                     step_pending!();
                 }
             }};
@@ -2286,14 +2319,8 @@ mod bitsliced {
                 let end_c = (pf_c + 2).min(pf_cols);
                 while pf_c < end_c {
                     let base = pf_base.add(pf_c * pf_col_words) as *const i8;
-                    if pf_c < 2 {
-                        for k in 0..128 {
-                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                        }
-                    } else {
-                        for k in 0..128 {
-                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                        }
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
                     }
                     pf_c += 1;
                 }
@@ -2615,7 +2642,7 @@ mod bitsliced {
     /// How long a team member waits for its sibling's half before leaving the team: a half
     /// takes tens of microseconds at the scored host's clock, so this is a lost CPU, not a
     /// slow half.
-    const TEAM_WAIT: std::time::Duration = std::time::Duration::from_micros(4000);
+    const TEAM_WAIT: std::time::Duration = std::time::Duration::from_micros(8000);
 
     // `Team::state`: claimed halves (bits 0-1), done halves (bits 2-3), phase (bits 8-31),
     // task (bits 32-63) or one of the markers below.
@@ -3021,6 +3048,19 @@ mod bitsliced {
                 // The slot of the CPU this runner is on, so that pinning it moves nothing.
                 let worker = placement.claim(taken);
                 let _guard = placement.pin(worker);
+                let init_t = worker / 2;
+                if init_t < sh.blocks && !sh.groups.is_empty() {
+                    let iblk = sh.blocks - 1 - init_t;
+                    let g0 = &sh.groups[0];
+                    let nh = g0.columns / 2;
+                    let (c0, c1) = if worker & 1 == 0 { (0, nh) } else { (nh, g0.columns) };
+                    for j in c0..c1 {
+                        let base = sh.words.as_ptr().add((g0.first + j) * sh.column_words + iblk * LANES) as *const i8;
+                        for k in 0..128 {
+                            _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
+                        }
+                    }
+                }
                 let (mut ran, detached) = run_team::<GROUP, WIRE>(
                     &team[worker / 2],
                     sh,
@@ -3095,8 +3135,8 @@ mod bitsliced {
       for fixture in 0..12{
        for slot in 0..SLOTS {let counts:[u16;LANES]=core::array::from_fn(|lane|{state^=state<<13;state^=state>>7;state^=state<<17;match fixture{0=>0,1=>32767,2=>16384,3=>if (lane+slot)&1==0{0}else{32767},_=>(state&32767)as u16}});
         for bit in 0..BITS {let bits:[u64;8]=core::array::from_fn(|word|{let mut v=0;for b in 0..64{v|=(((counts[64*word+b]>>bit)&1)as u64)<<b;}v});acc[slot*BITS+bit]=core::mem::transmute(bits);}}
-       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS);old.set_len(LANES/4);
-       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS);
+       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS,core::ptr::null(),0,0);old.set_len(LANES/4);
+       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS,core::ptr::null(),0,0);
        assert!(got[..32].iter().chain(got[32+LANES/4*N..].iter()).all(|&x|x==0x1a2b3c4d));
        for (i,e)in old.iter().enumerate(){for j in 0..N{assert_eq!(got[32+i*N+j],e.v[j]as i32,"fixture={fixture} e={i} j={j}");}}
       }

@@ -2156,22 +2156,27 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     // the challenges (the main thread used to issue them itself, before the sampling).
     #[cfg(target_arch = "x86_64")]
     let fold_prefetch = {
-        const PF_BLOCKS: usize = 16;
-        const PF_CHUNKS: usize = 16;
+        // The fold's first tasks are blocks `BLOCKS - 1 - t` (t = 0, 1, ...), each across the
+        // column groups in order; its workers prefetch group 0 of their first block themselves.
+        // Groups 1..=PF_GROUPS of the first PF_TASKS blocks come in here, one (task, group) per
+        // idle chunk, earliest groups first. A column holds COLUMN_LEN words in BLOCKS blocks of
+        // 512 words (8 KiB).
+        const PF_TASKS: usize = 4;
+        const PF_GROUPS: usize = 8;
+        const GROUP_COLS: usize = 32;
         let at = values.as_ptr() as usize;
-        let col_words = COLUMN_LEN / 128;
-        let blocks = col_words / 512;
-        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
+        let blocks = COLUMN_LEN / 512;
+        labinius::par::pool().idle(PF_TASKS * PF_GROUPS, move |c| unsafe {
             use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
-            let lo = blocks.saturating_sub(PF_BLOCKS);
-            let per = (blocks - lo).div_ceil(PF_CHUNKS);
-            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
-            for b in b0..b1 {
-                for j in 0..32usize {
-                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
-                    for k in 0..128 {
-                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
-                    }
+            let (task, group) = (c % PF_TASKS, 1 + c / PF_TASKS);
+            if task >= blocks || (group + 1) * GROUP_COLS > COLUMNS {
+                return;
+            }
+            let blk = blocks - 1 - task;
+            for j in group * GROUP_COLS..(group + 1) * GROUP_COLS {
+                let base = (at + (j * COLUMN_LEN + blk * 512) * core::mem::size_of::<B128>()) as *const i8;
+                for k in 0..128 {
+                    _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
                 }
             }
         })

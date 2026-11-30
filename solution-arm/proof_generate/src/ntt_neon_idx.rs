@@ -588,6 +588,17 @@ macro_rules! indices_contiguous_body {
         let b0 = $b0;
         let b1 = $b1;
         let idx = $idx;
+        let q16: int16x8_t;
+        let q17: int16x8_t;
+        let q18: int16x8_t;
+        let q19: int16x8_t;
+        let q20: int16x8_t;
+        let q21: int16x8_t;
+        let q22: int16x8_t;
+        let q23: int16x8_t;
+        let q24: int16x8_t;
+        let q25: int16x8_t;
+        let q26: int16x8_t;
         core::arch::asm!(
         "movi v28.16b, #0x0f",
         "movi v29.16b, #0x55",
@@ -1052,42 +1063,71 @@ macro_rules! indices_contiguous_body {
         "shl v5.16b, v24.16b, #2",
         "bif v12.16b, v24.16b, v30.16b",
         "bit v5.16b, v26.16b, v30.16b",
+        "ldr q26, [{lut}, #160]",
         "and v19.16b, v4.16b, v28.16b",
         "stp q21, q20, [{ix}, #800]",
+        "ldp q20, q21, [{lut}, #64]",
         "ushr v11.16b, v4.16b, #4",
+        "stp q19, q11, [{ix}, #544]",
+        "ldp q18, q19, [{lut}, #32]",
         "ushr v15.16b, v14.16b, #4",
         "and v17.16b, v14.16b, v28.16b",
         "stp q17, q15, [{ix}, #96]",
+        "ldp q16, q17, [{lut}, #0]",
         "and v0.16b, v8.16b, v28.16b",
         "ushr v7.16b, v8.16b, #4",
         "stp q0, q7, [{ix2}, #176]",
         "ushr v27.16b, v25.16b, #4",
         "and v9.16b, v25.16b, v28.16b",
+        "ldp q24, q25, [{lut}, #128]",
         "ushr v13.16b, v12.16b, #4",
         "and v22.16b, v12.16b, v28.16b",
         "ushr v3.16b, v6.16b, #4",
         "stp q22, q13, [{ix2}, #208]",
+        "ldp q22, q23, [{lut}, #96]",
         "and v1.16b, v6.16b, v28.16b",
-        "and v18.16b, v5.16b, v28.16b",
+        "and v4.16b, v5.16b, v28.16b",
         "ushr v2.16b, v5.16b, #4",
         "stp q9, q27, [{ix}, #224]",
-        "stp q18, q2, [{ix2}, #80]",
+        "stp q4, q2, [{ix2}, #80]",
         "stp q1, q3, [{ix}, #480]",
-        "stp q19, q11, [{ix}, #544]",
+        lut = in(reg) super::weighted::first_lut_bank_ptr(),
         b0 = in(reg) b0,
         b1 = in(reg) b1,
         ix = in(reg) idx.as_mut_ptr(),
         ix2 = in(reg) (idx.as_mut_ptr() as *mut u8).add(1024),
-        out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+        out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+        lateout("v16") q16,
+        lateout("v17") q17,
+        lateout("v18") q18,
+        lateout("v19") q19,
+        lateout("v20") q20,
+        lateout("v21") q21,
+        lateout("v22") q22,
+        lateout("v23") q23,
+        lateout("v24") q24,
+        lateout("v25") q25,
+        lateout("v26") q26,
+        out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         options(nostack)
-    );
+        );
+        [q16, q17, q18, q19, q20, q21, q22, q23, q24, q25, q26]
     }};
 }
 
+/// Pack the full-stride indices and leave the first weighted table bank in the late dead
+/// vector registers. Only load a table lane once its last index store or use has completed.
 #[cfg(target_feature = "sve")]
 #[inline(always)]
-pub unsafe fn indices_contiguous_inline(b0: *const u8, b1: *const u8, idx: &mut [uint8x16_t; GROUPS]) {
-    indices_contiguous_body!(b0, b1, idx);
+pub unsafe fn indices_contiguous_inline(
+    b0: *const u8,
+    b1: *const u8,
+    idx: &mut [uint8x16_t; GROUPS],
+) -> super::weighted::LutBank {
+    indices_contiguous_body!(b0, b1, idx)
 }
 
 #[cfg(not(target_feature = "sve"))]

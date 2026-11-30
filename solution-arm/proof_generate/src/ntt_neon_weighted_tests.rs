@@ -274,6 +274,18 @@ fn weighted_lut_matches_scalar() {
                 assert_eq!(*got, expected);
                 x
             };
+            #[cfg(target_feature = "sve")]
+            {
+                let mut packed = [vdupq_n_u8(0); GROUPS];
+                let mut actual = [vdupq_n_s16(i16::MIN); N];
+                let handoff = indices_contiguous_inline(ptrs[0], ptrs[LANES / 2], &mut packed);
+                for first in [handoff, super::reload_lut_bank()] {
+                    super::pass_lut_weighted_packed_inline(&packed, &mut actual, first);
+                    let got: &[[i16; LANES]; N] = core::mem::transmute(&actual);
+                    assert_eq!(*got, expected, "packed case {case}");
+                    actual.fill(vdupq_n_s16(i16::MIN));
+                }
+            }
             let mut y = [vdupq_n_s16(0); N];
             let status = pass_tail_guarded(&x, &mut y, kern);
             if status & (1 << 27) != 0 {

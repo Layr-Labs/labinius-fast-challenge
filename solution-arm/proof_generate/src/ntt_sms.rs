@@ -465,7 +465,7 @@ const KEY_SCALE: i64 = crate::ntt::pow_mod(super::FOLD as u64, P1 as u64 - 2, P1
 const _: () = assert!(KEY_SCALE * super::FOLD as i64 % P1 as i64 == 1 && KEY_SCALE == 9691);
 
 /// Elements per vector of the key image, and of a tile of the slot-wise products.
-const LOCK: usize = 8;
+const LOCK: usize = 16;
 /// Elements transformed per pass over the accumulators: two tiles, so that each accumulator is
 /// read and written once per two tiles.
 /// The accumulators of slot `s`, row `r`: `acc[idx..idx + 4]`, two columns per `i64` pair.

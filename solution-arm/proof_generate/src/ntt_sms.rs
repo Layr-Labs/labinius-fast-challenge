@@ -1101,6 +1101,200 @@ unsafe fn replay_terminal_seq(
     sink_sve_seq_peel::<true>(xs, keys, acc, groups, compact);
 }
 
+/// Optimized sequential-key sink with L1D quad prefetch on `xs[e..e+7][s+4]` (+64 B) and `kp`,
+/// zero wasted `mov`s in `4:`, and all 16 `movi #0` accumulator clears overlapped with narrow.
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+unsafe fn sink_sve_seq_peel_pf(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    compact: *mut int16x8_t,
+) -> bool {
+    const XS: usize = N * 16;
+    const _: () = assert!(ROWS == 5 && LOCK == 8);
+    debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
+    let status: u64;
+    core::arch::asm!(
+        "mrs {saved}, fpsr",
+        "msr fpsr, xzr",
+        "ldr q5, [{coefficients}]",
+        "movi v12.16b, #0", "movi v13.16b, #0", "movi v14.16b, #0", "movi v15.16b, #0",
+        "movi v16.16b, #0", "movi v17.16b, #0", "movi v18.16b, #0", "movi v19.16b, #0",
+        "movi v20.16b, #0", "movi v21.16b, #0", "movi v22.16b, #0", "movi v23.16b, #0",
+        "movi v24.16b, #0", "movi v25.16b, #0", "movi v26.16b, #0", "movi v27.16b, #0",
+        "2:",
+        "ldp q8, q9, [{a}, #0]",
+        "ldp q10, q11, [{a}, #32]",
+        "mov {zp}, {z}",
+        "ldp q0, q1, [{kp}]",
+        "ldp q2, q3, [{kp}, #32]",
+        "ldr q4, [{kp}, #64]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "subs {n}, {groups}, #1",
+        "b.eq 4f",
+        "3:",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "prfm pldl1keep, [{zp}, #64]",
+        "prfm pldl1keep, [{zp}, #{xs1p}]",
+        "prfm pldl1keep, [{zp}, #{xs2p}]",
+        "prfm pldl1keep, [{zp}, #{xs3p}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
+        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "prfm pldl1keep, [{zp}, #64]",
+        "prfm pldl1keep, [{zp}, #{xs1p}]",
+        "prfm pldl1keep, [{zp}, #{xs2p}]",
+        "prfm pldl1keep, [{zp}, #{xs3p}]",
+        "add {zp}, {zp}, {xs4}",
+        "add {kp}, {kp}, #80",
+        "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
+        "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
+        "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
+        "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
+        "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
+        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
+        "ldp q0, q1, [{kp}]",
+        "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
+        "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #32]",
+        "sdot z26.d, z28.h, z4.h[1]", "sdot z27.d, z29.h, z4.h[1]",
+        "ldr q4, [{kp}, #64]",
+        "prfm pldl1keep, [{kp}, #320]",
+        "subs {n}, {n}, #1",
+        "b.ne 3b",
+        "4:",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "prfm pldl1keep, [{zp}, #64]",
+        "prfm pldl1keep, [{zp}, #{xs1p}]",
+        "prfm pldl1keep, [{zp}, #{xs2p}]",
+        "prfm pldl1keep, [{zp}, #{xs3p}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
+        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "prfm pldl1keep, [{zp}, #64]",
+        "prfm pldl1keep, [{zp}, #{xs1p}]",
+        "prfm pldl1keep, [{zp}, #{xs2p}]",
+        "prfm pldl1keep, [{zp}, #{xs3p}]",
+        "add {kp}, {kp}, #80",
+        "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
+        "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
+        "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
+        "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
+        "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
+        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
+        "sqxtn v6.2s, v12.2d",        "sqxtn2 v6.4s, v13.2d",
+        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
+        "sqxtn v7.2s, v16.2d",        "sqxtn2 v7.4s, v17.2d",
+        "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
+        "sqxtn v30.2s, v20.2d",       "sqxtn2 v30.4s, v21.2d",
+        "sqxtn v1.2s, v14.2d",        "sqxtn2 v1.4s, v15.2d",
+        "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
+        "sqxtn v31.2s, v24.2d",       "sqxtn2 v31.4s, v25.2d",
+        "sqxtn v2.2s, v18.2d",        "sqxtn2 v2.4s, v19.2d",
+        "sdot z26.d, z28.h, z4.h[1]", "sdot z27.d, z29.h, z4.h[1]",
+        "sqxtn v3.2s, v22.2d",        "sqxtn2 v3.4s, v23.2d",
+        "stp q8, q9, [{a}, #0]",
+        "stp q10, q11, [{a}, #32]",
+        "sqrdmulh v12.4s, v6.4s, v5.s[1]",  "sqrdmulh v13.4s, v1.4s, v5.s[1]",
+        "sqxtn v4.2s, v26.2d",              "sqxtn2 v4.4s, v27.2d",
+        "movi v20.16b, #0", "movi v21.16b, #0", "movi v22.16b, #0", "movi v23.16b, #0",
+        "sqrdmulh v14.4s, v7.4s, v5.s[1]",  "sqrdmulh v15.4s, v2.4s, v5.s[1]",
+        "mls v6.4s, v12.4s, v5.s[2]",       "mls v1.4s, v13.4s, v5.s[2]",
+        "movi v24.16b, #0", "movi v25.16b, #0", "movi v26.16b, #0", "movi v27.16b, #0",
+        "sqrdmulh v16.4s, v30.4s, v5.s[1]", "sqrdmulh v17.4s, v3.4s, v5.s[1]",
+        "mls v7.4s, v14.4s, v5.s[2]",       "mls v2.4s, v15.4s, v5.s[2]",
+        "uzp1 v6.8h, v6.8h, v1.8h",
+        "str q6, [{compact}, #0]",
+        "sqrdmulh v18.4s, v31.4s, v5.s[1]", "sqrdmulh v19.4s, v4.4s, v5.s[1]",
+        "mls v30.4s, v16.4s, v5.s[2]",      "mls v3.4s, v17.4s, v5.s[2]",
+        "uzp1 v7.8h, v7.8h, v2.8h",
+        "str q7, [{compact}, #{row1}]",
+        "movi v12.16b, #0", "movi v13.16b, #0", "movi v14.16b, #0", "movi v15.16b, #0",
+        "mls v31.4s, v18.4s, v5.s[2]",      "mls v4.4s, v19.4s, v5.s[2]",
+        "uzp1 v30.8h, v30.8h, v3.8h",
+        "str q30, [{compact}, #{row2}]",
+        "movi v16.16b, #0", "movi v17.16b, #0", "movi v18.16b, #0", "movi v19.16b, #0",
+        "uzp1 v31.8h, v31.8h, v4.8h",
+        "str q31, [{compact}, #{row3}]",
+        "add {compact}, {compact}, #16",
+        "add {a}, {a}, #64",
+        "add {z}, {z}, #16",
+        "subs {slots}, {slots}, #1",
+        "b.ne 2b",
+        "mrs {status}, fpsr",
+        "msr fpsr, {saved}",
+        a = inout(reg) acc.as_mut_ptr() => _,
+        z = inout(reg) xs.as_ptr() => _,
+        kp = inout(reg) keys => _,
+        slots = inout(reg) N => _,
+        groups = in(reg) groups,
+        xs4 = in(reg) 4 * XS,
+        xs1 = const XS,
+        xs2 = const 2 * XS,
+        xs3 = const 3 * XS,
+        xs1p = const XS + 64,
+        xs2p = const 2 * XS + 64,
+        xs3p = const 3 * XS + 64,
+        zp = out(reg) _,
+        n = out(reg) _,
+        saved = out(reg) _,
+        status = lateout(reg) status,
+        coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
+        compact = inout(reg) compact => _,
+        row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+        out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+        out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+        out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+        out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        options(nostack),
+    );
+    status & (1 << 27) != 0
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn sink_terminal_compact_seq_pf(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
+    let compact = narrowed.as_mut_ptr().cast();
+    if sink_sve_seq_peel_pf(xs, keys, base_acc, groups, compact) {
+        replay_terminal_seq(xs, keys, base_acc, groups, compact);
+    }
+}
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink_terminal_compact_seq(
@@ -1113,6 +1307,12 @@ unsafe fn sink_terminal_compact_seq(
     }
 }
 
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn sink_terminal_compact_seq_pf(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) { sink_terminal_compact_seq(xs, keys, base_acc, groups, narrowed); }
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
 unsafe fn sink_terminal_compact_seq(
@@ -1550,6 +1750,16 @@ unsafe fn lut_pass(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Ke
 
 #[cfg(target_feature = "sve")]
 #[inline(always)]
+unsafe fn lut_pass_u16_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_u16_inline(nib, x);
+}
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_u16_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
+    lut_pass(nib, x, kern);
+}
+#[cfg(target_feature = "sve")]
+#[inline(always)]
 unsafe fn lut_pass_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
     super::weighted::pass_lut_weighted_inline(nib, x);
 }
@@ -1604,11 +1814,48 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
     pass_tail_band_exact(sc, x, kern);
 }
 
+pub static FWD_DIAG_CLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn diag_cm_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LABINIUS_DIAG_CM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
+    FWD_DIAG_CLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     pass_tail_band_exact_diagonal(sc, x, kern);
     core::arch::asm!("msr fpsr, xzr", options(nostack));
+}
+
+fn dczva_64_supported() -> bool {
+    static OK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *OK.get_or_init(|| unsafe {
+        let dczid: u64;
+        core::arch::asm!("mrs {v}, dczid_el0", v = out(reg) dczid, options(nomem, nostack, preserves_flags));
+        (dczid & 0x1f) == 4
+    })
+}
+
+#[inline(always)]
+unsafe fn zero_xs_dczva(x: &mut [int16x8_t; N]) {
+    let p = x.as_mut_ptr() as *mut u8;
+    debug_assert_eq!(p as usize & 63, 0);
+    core::arch::asm!(
+        "2:",
+        "dc zva, {p}",
+        "add {p}, {p}, #64",
+        "dc zva, {p}",
+        "add {p}, {p}, #64",
+        "dc zva, {p}",
+        "add {p}, {p}, #64",
+        "subs {n}, {n}, #1",
+        "b.ne 2b",
+        p = inout(reg) p => _,
+        n = inout(reg) 54usize => _,
+        options(nostack)
+    );
 }
 
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
@@ -1692,6 +1939,145 @@ unsafe fn forward_batch_diagonal_full(
         lut_pass_inline(nib, sc, kern);
         if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn replay_group4_s64<const U16: bool>(
+    wt: &[*const u8; LANES],
+    e: usize,
+    b0: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    let mut any_clipped = false;
+    for j in 0..4usize {
+        let i = b0 + j;
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        if U16 {
+            indices_contiguous_u16_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+            lut_pass_u16_inline(nib, sc, kern);
+        } else {
+            indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+            lut_pass_inline(nib, sc, kern);
+        }
+        let x = &mut xs[i];
+        if j == 3 && !any_clipped {
+            replay_tail_diagonal(sc, x, kern);
+        } else if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+            any_clipped = true;
+            replay_tail_diagonal(sc, x, kern);
+        }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_full_opt<const U16: bool, const HOIST4: bool, const DCZVA: bool>(
+    wt: &[*const u8; LANES],
+    next_wt: &[*const u8; LANES],
+    e: usize,
+    count: usize,
+    next_e: usize,
+    nib: &mut [uint8x16_t; N / 4],
+    xs: &mut [[int16x8_t; N]; SWEEP],
+    sc: &mut [int16x8_t; N],
+    kern: &Kernel,
+) {
+    let use_zva = DCZVA && dczva_64_supported();
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 {
+        prefetch_words_l1_s64(wt, e, 0);
+    }
+    if HOIST4 {
+        let full4 = count & !3;
+        let mut b0 = 0usize;
+        while b0 < full4 {
+            for j in 0..4usize {
+                let i = b0 + j;
+                if i + PF_L1 < count {
+                    prefetch_words_l1_s64(wt, e, i + PF_L1);
+                }
+                let ahead = i + PF_T;
+                if ahead < count {
+                    prefetch_words_s64(wt, e, ahead);
+                } else {
+                    prefetch_words_s64(next_wt, next_e, ahead - count);
+                }
+                let off = (e + 4 * (i / 4)) * 64;
+                let q = 2 * (i % 4);
+                if U16 {
+                    indices_contiguous_u16_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+                    lut_pass_u16_inline(nib, sc, kern);
+                } else {
+                    indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+                    lut_pass_inline(nib, sc, kern);
+                }
+                let x = &mut xs[i];
+                if use_zva {
+                    zero_xs_dczva(x);
+                }
+                pass_tail_guarded_diagonal_nochk_inline(sc, x, kern);
+            }
+            let status: u64;
+            core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+            if status & (1 << 27) != 0 {
+                replay_group4_s64::<U16>(wt, e, b0, nib, xs, sc, kern);
+            }
+            b0 += 4;
+        }
+        for i in full4..count {
+            if i + PF_L1 < count { prefetch_words_l1_s64(wt, e, i + PF_L1); }
+            let ahead = i + PF_T;
+            if ahead < count { prefetch_words_s64(wt, e, ahead); } else { prefetch_words_s64(next_wt, next_e, ahead - count); }
+            let off = (e + 4 * (i / 4)) * 64;
+            let q = 2 * (i % 4);
+            if U16 {
+                indices_contiguous_u16_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+                lut_pass_u16_inline(nib, sc, kern);
+            } else {
+                indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+                lut_pass_inline(nib, sc, kern);
+            }
+            let x = &mut xs[i];
+            if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+                replay_tail_diagonal(sc, x, kern);
+            }
+        }
+    } else {
+        for i in 0..count {
+            if i + PF_L1 < count {
+                prefetch_words_l1_s64(wt, e, i + PF_L1);
+            }
+            let ahead = i + PF_T;
+            if ahead < count {
+                prefetch_words_s64(wt, e, ahead);
+            } else {
+                prefetch_words_s64(next_wt, next_e, ahead - count);
+            }
+            let off = (e + 4 * (i / 4)) * 64;
+            let q = 2 * (i % 4);
+            if U16 {
+                indices_contiguous_u16_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+                lut_pass_u16_inline(nib, sc, kern);
+            } else {
+                indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+                lut_pass_inline(nib, sc, kern);
+            }
+            let x = &mut xs[i];
+            if use_zva {
+                zero_xs_dczva(x);
+            }
+            if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+                replay_tail_diagonal(sc, x, kern);
+            }
         }
     }
 }
@@ -1781,7 +2167,13 @@ unsafe fn sums_k<const V: u8>(
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    match diag_cm_mode() {
+                        1 => forward_batch_diagonal_full_opt::<true, false, false>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        2 => forward_batch_diagonal_full_opt::<false, true, false>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        4 => forward_batch_diagonal_full_opt::<false, true, true>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        5 => forward_batch_diagonal_full_opt::<true, true, false>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        _ => forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                    }
                 } else {
                     forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }
@@ -1804,7 +2196,12 @@ unsafe fn sums_k<const V: u8>(
                 }
             }
             if a.seq_keys {
-                sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
+                let cm = diag_cm_mode();
+                if cm == 3 || cm == 5 {
+                    sink_terminal_compact_seq_pf(xs, keys, &mut base_accs[t], groups, narrowed);
+                } else {
+                    sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
+                }
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             }

@@ -1144,6 +1144,7 @@ pub mod neon {
         /// pad planes (zero for positive, all-ones for negative: neither adds anything), as
         /// offsets from that pair's base.
         tail: Vec<[[u16; SUB]; 2]>,
+        fast_pass: bool,
     }
 
     /// The number of groups of `columns` columns.
@@ -1270,7 +1271,8 @@ pub mod neon {
                 let [p0,p1,n0,n1] = win[s / 2];
                 [p1-p0-guard(0), n1-n0-guard(1), guard(1)]
             }).collect();
-            Group { first, columns: cs.len(), leaves, list, win, tail }
+            let fast_pass = win.iter().all(|w| ((w[1] - w[0]) as usize / SUB) < 60 && ((w[3] - w[2]) as usize / SUB) < 52);
+            Group { first, columns: cs.len(), leaves, list, win, tail, fast_pass }
         }
     }
 
@@ -2071,6 +2073,35 @@ pub mod neon {
                 core::ptr::copy_nonoverlapping(planes.add(MIRROR_FROM), halo, PLANES - MIRROR_FROM);
             }
             let base = halo.cast::<u8>();
+            #[cfg(target_os = "linux")]
+            if HIGH == 5 && g.fast_pass && diag_fold_mode() == 1 {
+                labinius_fold_pass_h5_half(
+                    base,
+                    g.list[0].as_ptr(),
+                    g.list[1].as_ptr(),
+                    g.win.as_ptr().cast(),
+                    g.tail.as_ptr().cast(),
+                    lo,
+                    hi,
+                    PAIRS,
+                );
+            } else {
+                for i in 0..PAIRS {
+                    let w = *g.win.get_unchecked(i);
+                    let be = base.wrapping_add(32 * i);
+                    pass::<HIGH>(
+                        be,
+                        g.list[0].as_ptr().add(w[0] as usize),
+                        (w[1] - w[0]) as usize / SUB,
+                        g.list[1].as_ptr().add(w[2] as usize),
+                        (w[3] - w[2]) as usize / SUB,
+                        g.tail.get_unchecked(i),
+                        lo.add(2 * LO * i),
+                        hi.add(2 * HIGH * i),
+                    );
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);
@@ -2239,6 +2270,20 @@ pub mod neon {
         Some(checkpoints)
     }
 
+    #[cfg(target_os = "linux")]
+    core::arch::global_asm!(include_str!("fold_pass_h5.S"));
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn labinius_fold_pass_h5_half(
+            base: *const u8, pos_list: *const u16, neg_list: *const u16,
+            win: *const u16, tail: *const u16, lo: *mut V, hi: *mut V, pairs: usize,
+        );
+    }
+
+    fn diag_fold_mode() -> u8 {
+        static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *M.get_or_init(|| std::env::var("LABINIUS_DIAG_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
     #[inline(never)]
     unsafe fn fold_block_static<const HIGH: usize, const WIDTH: i32>(
         words: *const u128,
@@ -2282,6 +2327,35 @@ pub mod neon {
                 core::ptr::copy_nonoverlapping(planes.add(MIRROR_FROM), halo, PLANES - MIRROR_FROM);
             }
             let base = halo.cast::<u8>();
+            #[cfg(target_os = "linux")]
+            if HIGH == 5 && g.fast_pass && diag_fold_mode() == 1 {
+                labinius_fold_pass_h5_half(
+                    base,
+                    g.list[0].as_ptr(),
+                    g.list[1].as_ptr(),
+                    g.win.as_ptr().cast(),
+                    g.tail.as_ptr().cast(),
+                    lo,
+                    hi,
+                    PAIRS,
+                );
+            } else {
+                for i in 0..PAIRS {
+                    let w = *g.win.get_unchecked(i);
+                    let be = base.wrapping_add(32 * i);
+                    pass::<HIGH>(
+                        be,
+                        g.list[0].as_ptr().add(w[0] as usize),
+                        (w[1] - w[0]) as usize / SUB,
+                        g.list[1].as_ptr().add(w[2] as usize),
+                        (w[3] - w[2]) as usize / SUB,
+                        g.tail.get_unchecked(i),
+                        lo.add(2 * LO * i),
+                        hi.add(2 * HIGH * i),
+                    );
+                }
+            }
+            #[cfg(not(target_os = "linux"))]
             for i in 0..PAIRS {
                 let w = *g.win.get_unchecked(i);
                 let be = base.wrapping_add(32 * i);

@@ -759,7 +759,7 @@ macro_rules! tail27_l4_scaled {
             bfly!(1, 10, 19, 29),
             level4_mem!(plain 7, 16, 25, 448, 1024, 1600, 29, "zmm31"),
             bfly!(4, 13, 22, 28),
-            level4_mem!(lut 2, 11, 20, 128, 704, 1280, 28, "zmm31"),
+            level4_mem!(bar 2, 11, 20, 128, 704, 1280, 28, "zmm31"),
             bfly!(7, 16, 25, 29),
             level4_mem!(plain 5, 14, 23, 320, 896, 1472, 29, "zmm31"),
             bfly!(2, 11, 20, 28),
@@ -770,69 +770,106 @@ macro_rules! tail27_l4_scaled {
     };
 }
 
-/// Level 4 for band 0 (`j = 0`).
+/// Level 4 for band 0 (`j = 0`), software-pipelined with alternating zmm28/zmm29.
+macro_rules! band0_prep {
+    (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
+        concat!(
+            "vmovdqa64 zmm", $a0, ", [{i}+", $o0, "]\n",
+            "vmovdqa64 zmm", $a1, ", [{i}+", $o1, "]\n",
+            "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
+            "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
+            "vpmullw zmm30, zmm", $t, ", zmm31\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", [{c}+64]\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
+        )
+    };
+    (bar $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
+        concat!(
+            band0_prep!(plain $a0, $a1, $a2, $o0, $o1, $o2, $t),
+            bar_a0!($a0),
+        )
+    };
+}
 macro_rules! tail27_l4_band0 {
     () => {
         concat!(
-            "vmovdqa64 zmm0, [{i}+0]\nvmovdqa64 zmm9, [{i}+576]\nvmovdqa64 zmm18, [{i}+1152]\n",
-            "vpsubw zmm28, zmm9, zmm18\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            band0_prep!(plain 0, 9, 18, 0, 576, 1152, 28),
+            band0_prep!(plain 3, 12, 21, 192, 768, 1344, 29),
             bfly!(0, 9, 18, 28),
-            "vmovdqa64 zmm1, [{i}+64]\nvmovdqa64 zmm10, [{i}+640]\nvmovdqa64 zmm19, [{i}+1216]\n",
-            bar_a0!(1),
-            "vpsubw zmm28, zmm10, zmm19\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
-            bfly!(1, 10, 19, 28),
-            "vmovdqa64 zmm2, [{i}+128]\nvmovdqa64 zmm11, [{i}+704]\nvmovdqa64 zmm20, [{i}+1280]\n",
-            bar_a0!(2),
-            "vpsubw zmm28, zmm11, zmm20\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
-            bfly!(2, 11, 20, 28),
-            "vmovdqa64 zmm3, [{i}+192]\nvmovdqa64 zmm12, [{i}+768]\nvmovdqa64 zmm21, [{i}+1344]\n",
-            "vpsubw zmm28, zmm12, zmm21\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
-            bfly!(3, 12, 21, 28),
-            "vmovdqa64 zmm4, [{i}+256]\nvmovdqa64 zmm13, [{i}+832]\nvmovdqa64 zmm22, [{i}+1408]\n",
-            "vpsubw zmm28, zmm13, zmm22\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
-            bfly!(4, 13, 22, 28),
-            "vmovdqa64 zmm5, [{i}+320]\nvmovdqa64 zmm14, [{i}+896]\nvmovdqa64 zmm23, [{i}+1472]\n",
-            "vpsubw zmm28, zmm14, zmm23\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
-            bfly!(5, 14, 23, 28),
-            "vmovdqa64 zmm6, [{i}+384]\nvmovdqa64 zmm15, [{i}+960]\nvmovdqa64 zmm24, [{i}+1536]\n",
-            "vpsubw zmm28, zmm15, zmm24\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            band0_prep!(plain 6, 15, 24, 384, 960, 1536, 28),
+            bfly!(3, 12, 21, 29),
+            band0_prep!(bar 1, 10, 19, 64, 640, 1216, 29),
             bfly!(6, 15, 24, 28),
-            "vmovdqa64 zmm7, [{i}+448]\nvmovdqa64 zmm16, [{i}+1024]\nvmovdqa64 zmm25, [{i}+1600]\n",
-            "vpsubw zmm28, zmm16, zmm25\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
-            bfly!(7, 16, 25, 28),
-            "vmovdqa64 zmm8, [{i}+512]\nvmovdqa64 zmm17, [{i}+1088]\nvmovdqa64 zmm26, [{i}+1664]\n",
-            "vpsubw zmm28, zmm17, zmm26\nvpmullw zmm30, zmm28, zmm31\nvpmulhw zmm28, zmm28, [{c}+64]\nvpmulhw zmm30, zmm30, zmm27\nvpsubw zmm28, zmm28, zmm30\n",
+            band0_prep!(plain 4, 13, 22, 256, 832, 1408, 28),
+            bfly!(1, 10, 19, 29),
+            band0_prep!(plain 7, 16, 25, 448, 1024, 1600, 29),
+            bfly!(4, 13, 22, 28),
+            band0_prep!(bar 2, 11, 20, 128, 704, 1280, 28),
+            bfly!(7, 16, 25, 29),
+            band0_prep!(plain 5, 14, 23, 320, 896, 1472, 29),
+            bfly!(2, 11, 20, 28),
+            band0_prep!(plain 8, 17, 26, 512, 1088, 1664, 28),
+            bfly!(5, 14, 23, 29),
             bfly!(8, 17, 26, 28),
         )
     };
 }
 
-/// Level 4 for band 4 (`j = 4`) with cyclic register rename `(0..8 -> 18..26, 9..17 -> 0..8,
-/// 18..26 -> 9..17)`: bit-identical arithmetic to `tail27_sms_band4`, placing outputs directly
-/// in the register layout consumed by the shared Level 5 + Level 6 body.
+/// Level 4 for band 4 (`j = 4`) with cyclic register rename, software-pipelined with alternating zmm28/zmm29.
+macro_rules! band4_prep {
+    (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
+        concat!(
+            "vmovdqa64 zmm", $a0, ", [{i}+", $o0, "]\n",
+            "vmovdqa64 zmm", $a1, ", [{i}+", $o1, "]\n",
+            "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
+            "vpaddw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
+            "vpmullw zmm30, zmm", $t, ", [{c}+640]\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", [{c}+576]\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
+        )
+    };
+    (bar $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
+        concat!(
+            band4_prep!(plain $a0, $a1, $a2, $o0, $o1, $o2, $t),
+            bar_a0!($a0),
+        )
+    };
+}
+macro_rules! band4_bfly {
+    ($a0:literal, $a1:literal, $a2:literal, $t:literal) => {
+        concat!(
+            "vpsubw zmm30, zmm", $a2, ", zmm", $a1, "\n",
+            "vpsubw zmm", $a2, ", zmm", $a0, ", zmm", $a2, "\n",
+            "vpaddw zmm", $a2, ", zmm", $a2, ", zmm", $t, "\n",
+            "vpaddw zmm", $a1, ", zmm", $a0, ", zmm", $a1, "\n",
+            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm", $t, "\n",
+            "vpaddw zmm", $a0, ", zmm", $a0, ", zmm30\n",
+        )
+    };
+}
 macro_rules! tail27_l4_band4_renamed {
     () => {
         concat!(
-            "vmovdqa64 zmm18, [{i}+0]\nvmovdqa64 zmm0, [{i}+576]\nvmovdqa64 zmm9, [{i}+1152]\n",
-            band4_fold!(18, 0, 9),
-            "vmovdqa64 zmm19, [{i}+64]\nvmovdqa64 zmm1, [{i}+640]\nvmovdqa64 zmm10, [{i}+1216]\n",
-            bar_a0!(19),
-            band4_fold!(19, 1, 10),
-            "vmovdqa64 zmm20, [{i}+128]\nvmovdqa64 zmm2, [{i}+704]\nvmovdqa64 zmm11, [{i}+1280]\n",
-            bar_a0!(20),
-            band4_fold!(20, 2, 11),
-            "vmovdqa64 zmm21, [{i}+192]\nvmovdqa64 zmm3, [{i}+768]\nvmovdqa64 zmm12, [{i}+1344]\n",
-            band4_fold!(21, 3, 12),
-            "vmovdqa64 zmm22, [{i}+256]\nvmovdqa64 zmm4, [{i}+832]\nvmovdqa64 zmm13, [{i}+1408]\n",
-            band4_fold!(22, 4, 13),
-            "vmovdqa64 zmm23, [{i}+320]\nvmovdqa64 zmm5, [{i}+896]\nvmovdqa64 zmm14, [{i}+1472]\n",
-            band4_fold!(23, 5, 14),
-            "vmovdqa64 zmm24, [{i}+384]\nvmovdqa64 zmm6, [{i}+960]\nvmovdqa64 zmm15, [{i}+1536]\n",
-            band4_fold!(24, 6, 15),
-            "vmovdqa64 zmm25, [{i}+448]\nvmovdqa64 zmm7, [{i}+1024]\nvmovdqa64 zmm16, [{i}+1600]\n",
-            band4_fold!(25, 7, 16),
-            "vmovdqa64 zmm26, [{i}+512]\nvmovdqa64 zmm8, [{i}+1088]\nvmovdqa64 zmm17, [{i}+1664]\n",
-            band4_fold!(26, 8, 17),
+            band4_prep!(plain 18, 0, 9, 0, 576, 1152, 28),
+            band4_prep!(plain 21, 3, 12, 192, 768, 1344, 29),
+            band4_bfly!(18, 0, 9, 28),
+            band4_prep!(plain 24, 6, 15, 384, 960, 1536, 28),
+            band4_bfly!(21, 3, 12, 29),
+            band4_prep!(bar 19, 1, 10, 64, 640, 1216, 29),
+            band4_bfly!(24, 6, 15, 28),
+            band4_prep!(plain 22, 4, 13, 256, 832, 1408, 28),
+            band4_bfly!(19, 1, 10, 29),
+            band4_prep!(plain 25, 7, 16, 448, 1024, 1600, 29),
+            band4_bfly!(22, 4, 13, 28),
+            band4_prep!(bar 20, 2, 11, 128, 704, 1280, 28),
+            band4_bfly!(25, 7, 16, 29),
+            band4_prep!(plain 23, 5, 14, 320, 896, 1472, 29),
+            band4_bfly!(20, 2, 11, 28),
+            band4_prep!(plain 26, 8, 17, 512, 1088, 1664, 28),
+            band4_bfly!(23, 5, 14, 29),
+            band4_bfly!(26, 8, 17, 28),
         )
     };
 }
@@ -842,21 +879,15 @@ macro_rules! tail27_l4_band4_renamed {
 macro_rules! tail27_l56_shared {
     () => {
         concat!(
-            "vpsrlw zmm28, zmm0, 11\n",
-            "vpermw zmm28, zmm28, zmmword ptr [{c}+512]\n",
-            "vpaddw zmm0, zmm0, zmm28\n",
+            bar_a0!(0),
             mont_mem!("t5", "", 3, 6, 28, "zmm31"),
             pfw1!(1728),
-            "vpsrlw zmm29, zmm18, 11\n",
-            "vpermw zmm29, zmm29, zmmword ptr [{c}+512]\n",
-            "vpaddw zmm18, zmm18, zmm29\n",
+            bar_a0!(18),
             mont_mem!("t5", "+16", 21, 24, 29, "zmm31"),
             pfw1!(2304),
             bfly!(0, 3, 6, 28),
             pfw1!(2880),
-            "vpsrlw zmm28, zmm9, 11\n",
-            "vpermw zmm28, zmm28, zmmword ptr [{c}+512]\n",
-            "vpaddw zmm9, zmm9, zmm28\n",
+            bar_a0!(9),
             mont_mem!("t5", "+32", 12, 15, 28, "zmm31"),
             pfw1!(1920),
             bfly!(18, 21, 24, 29),
@@ -928,23 +959,28 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
     core::arch::asm!(
         "vmovdqa64 zmm27, [{c}]",
         "vmovdqa64 zmm31, [{c}+128]",
+        ".p2align 6",
         "2:",
         "test {kind}, {kind}",
-        "jz 4f",
-        "cmp {kind}, 1",
-        "je 3f",
-        tail27_l4_band4_renamed!(),
-        "jmp 5f",
-        "3:",
-        tail27_l4_band0!(),
-        "jmp 5f",
-        "4:",
+        "jnz 3f",
         tail27_l4_scaled!(),
         "5:",
         tail27_l56_shared!(),
         "add {i}, 1728",
         "dec {n}",
         "jnz 2b",
+        "jmp 6f",
+        ".p2align 6",
+        "3:",
+        "cmp {kind}, 1",
+        "jne 4f",
+        tail27_l4_band0!(),
+        "jmp 5b",
+        ".p2align 6",
+        "4:",
+        tail27_l4_band4_renamed!(),
+        "jmp 5b",
+        "6:",
         i = inout(reg) bp => _,
         n = inout(reg) n => _,
         kind = in(reg) kind,

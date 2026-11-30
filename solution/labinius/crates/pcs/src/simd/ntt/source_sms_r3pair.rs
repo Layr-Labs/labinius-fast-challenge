@@ -258,25 +258,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let ip2 = core::ptr::addr_of!((*idx.add(h_b)).r12).cast::<u8>();
                             let bp_a = wbuf.add(32 * 27 * h_a);
                             let bp_b = wbuf.add(32 * 27 * h_b);
-                            // The leader's next-row T0 prefetch (M-r3pf), per pair: the next pair's two
-                            // rows, or the next band's first pair after the last pair.
-                            let (nh, nbase) = if m + 1 < pairs {
-                                (h_a + 2, 9 * band)
-                            } else if band + 1 < 3 {
-                                (0, 9 * (band + 1))
-                            } else {
-                                (0, 0)
-                            };
-                            let np0_a = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
-                            let np0_b = core::ptr::addr_of!((*idx.add(nh + 1)).r0).cast::<i8>();
-                            let np12_a = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
-                            let np12_b = core::ptr::addr_of!((*idx.add(nh + 1)).r12).cast::<i8>();
                             for i in 9 * band..9 * band + 9 {
-                                let ni = nbase + (i - 9 * band);
-                                _mm_prefetch::<_MM_HINT_T0>(np0_a.add(64 * ni));
-                                _mm_prefetch::<_MM_HINT_T0>(np12_a.add(64 * ni));
-                                _mm_prefetch::<_MM_HINT_T0>(np0_b.add(64 * ni));
-                                _mm_prefetch::<_MM_HINT_T0>(np12_b.add(64 * ni));
                                 let r1 = _mm512_load_si512(ip1.add(64 * i) as *const __m512i);
                                 let r2 = _mm512_load_si512(ip2.add(64 * i) as *const __m512i);
 
@@ -355,21 +337,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                         let h = H - 1;
                         let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
                         let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
-                        let (nh, nbase) = if h + 1 < H {
-                            (h + 1, 9 * band)
-                        } else if band + 1 < 3 {
-                            (0, 9 * (band + 1))
-                        } else {
-                            (0, 0)
-                        };
-                        let np0 = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
-                        let np12 = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
                         let bp = wbuf.add(32 * 27 * h);
                         for off in 0..9usize {
                             let i = 9 * band + off;
-                            let ni = nbase + off;
-                            _mm_prefetch::<_MM_HINT_T0>(np0.add(64 * ni));
-                            _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * ni));
                             let nx = ldb(ip0, i);
                             let ny = _mm512_srli_epi16::<4>(nx);
                             let raw = _mm512_load_si512(ip12.add(64 * i) as *const __m512i);
@@ -444,6 +414,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         }
     }
 }
+
 
 #[cfg(test)]
 mod sms_r3pair_source_guards {

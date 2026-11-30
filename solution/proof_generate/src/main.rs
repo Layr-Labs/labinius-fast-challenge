@@ -1573,6 +1573,11 @@ struct OutputState {
     /// Faulting the pages in failed (a kernel without `MADV_POPULATE_WRITE`): the encoding
     /// faults them itself.
     populate_failed: std::sync::atomic::AtomicBool,
+    /// Incremental commitment-region pre-population run opportunistically inside `commit_paired`
+    /// idle slack (single-writer lock prevents ext4 inode contention while keeping startup
+    /// workers free to launch `commit_paired` together).
+    commit_pop_busy: std::sync::atomic::AtomicBool,
+    commit_pop_step: std::sync::atomic::AtomicUsize,
 }
 
 struct Mapped {
@@ -1582,6 +1587,8 @@ struct Mapped {
 
 /// Bytes of the proof file each idle chunk faults in: one huge page.
 const POPULATE_CHUNK: usize = 2 << 20;
+/// Slice size for opportunistic commitment-region pre-population during `commit_paired` waits.
+const COMMIT_POP_CHUNK: usize = 128 << 10;
 
 impl OutputState {
     #[cfg(target_os = "linux")]
@@ -1664,17 +1671,67 @@ impl OutputState {
         }
     }
 
-    /// Fault in the file's first pages through the commitment's end, in one call on one worker
-    /// (parallel pieces of one file contend on its inode). Advisory: a page left out is
-    /// faulted in by the lift's first write to it.
-    fn populate_commitment(&self) {
-        let Some(m) = self.mapped() else { return };
+    fn commit_pop_total_steps(&self) -> usize {
         let len = self.layout.commitment_at() + self.layout.commitment_bytes;
-        #[cfg(target_os = "linux")]
-        unsafe {
-            sys::madvise(m.addr as *mut _, len, sys::MADV_POPULATE_WRITE)
+        1 + len.div_ceil(COMMIT_POP_CHUNK)
+    }
+
+    /// Perform one non-blocking slice of proof-file creation / commitment-region pre-population.
+    /// Returns `true` if a slice was executed by this caller.
+    fn step_populate_commitment(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let total = self.commit_pop_total_steps();
+        if self.commit_pop_step.load(Ordering::Acquire) >= total {
+            return false;
+        }
+        if self
+            .commit_pop_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let step = self.commit_pop_step.load(Ordering::Relaxed);
+        let did_work = if step < total {
+            if step == 0 {
+                let _ = self.mapped();
+            } else if !self.populate_failed.load(Ordering::Relaxed) {
+                if let Some(m) = self.mapped() {
+                    let end_total = self.layout.commitment_at() + self.layout.commitment_bytes;
+                    let at = (step - 1) * COMMIT_POP_CHUNK;
+                    let len = COMMIT_POP_CHUNK.min(end_total.saturating_sub(at));
+                    #[cfg(target_os = "linux")]
+                    if len > 0
+                        && unsafe {
+                            sys::madvise((m.addr + at) as *mut _, len, sys::MADV_POPULATE_WRITE)
+                        } != 0
+                    {
+                        self.populate_failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = (m, at, len);
+                }
+            }
+            self.commit_pop_step.store(step + 1, Ordering::Release);
+            true
+        } else {
+            false
         };
-        let _ = (m, len);
+        self.commit_pop_busy.store(false, Ordering::Release);
+        did_work
+    }
+
+    /// Finish any remaining slices of commitment-region pre-population before `commitment_into_sms`.
+    fn finish_populate_commitment(&self) {
+        use std::sync::atomic::Ordering;
+        let total = self.commit_pop_total_steps();
+        if self.commit_pop_step.load(Ordering::Acquire) >= total {
+            return;
+        }
+        while self.commit_pop_step.load(Ordering::Acquire) < total {
+            if !self.step_populate_commitment() {
+                core::hint::spin_loop();
+            }
+        }
     }
 }
 
@@ -1686,20 +1743,17 @@ impl Output {
             layout,
             map: std::sync::OnceLock::new(),
             populate_failed: std::sync::atomic::AtomicBool::new(false),
+            commit_pop_busy: std::sync::atomic::AtomicBool::new(false),
+            commit_pop_step: std::sync::atomic::AtomicUsize::new(0),
         });
-        // Idle work for the workers while the key is set up: create and map the file, build
-        // the challenge sampler's tables (needed ~290 ms in, by the folding challenges), read
-        // the CPU topology the commitment's placement asks for, and fault in the file's pages
-        // up to the commitment's end, which the commitment's lift writes in place (it used to
-        // fill a separate buffer of its own that the encoding then copied into the file).
-        let worker_state = state.clone();
+        // Warm topology and per-worker huge-page carve chunks at startup without running
+        // `MADV_POPULATE_WRITE` on a worker right as `commit_paired` starts (which delayed
+        // one worker and its SMT sibling by ~1.7-2.3 ms on every run). Proof-file creation
+        // and commitment-region pre-population run incrementally inside `commit_paired`'s
+        // idle sibling-wait and tail slack instead.
         let warm_workers = threads().saturating_sub(1);
-        let job = labinius::par::pool().idle(2 + warm_workers, move |i| match i {
-            0 => {
-                worker_state.chunk(0);
-                worker_state.populate_commitment();
-            }
-            1 => labinius::par::warm_topology(),
+        let job = labinius::par::pool().idle(1 + warm_workers, move |i| match i {
+            0 => labinius::par::warm_topology(),
             _ => {
                 #[cfg(target_os = "linux")]
                 huge::warm_carve();
@@ -1719,6 +1773,7 @@ impl Output {
         if bytes != self.state.layout.commitment_bytes {
             return None;
         }
+        self.state.finish_populate_commitment();
         self.state.mapped()?;
         Some(CommitmentData::Mapped(self.state.clone()))
     }
@@ -1930,7 +1985,9 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sms_built.keys()
             }
         };
-        labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers)
+        labinius::simd::commit::sms::commit_columns_rows_with_idle(&keys, &columns, workers, || {
+            output.map_or(false, |o| o.state.step_populate_commitment())
+        })
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2583,7 +2640,7 @@ mod tests {
         let addr = unsafe { sys::mmap(core::ptr::null_mut(),layout.len(),sys::PROT_READ|sys::PROT_WRITE,sys::MAP_PRIVATE|sys::MAP_ANONYMOUS,-1,0) };
         assert!(addr as isize != -1 && !addr.is_null());
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(),(addr as *mut u8).add(layout.folded_at()),bytes.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false),commit_pop_busy:std::sync::atomic::AtomicBool::new(false),commit_pop_step:std::sync::atomic::AtomicUsize::new(0) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         parts.folded=FoldedData::Encoded(state.clone());
         let mut copied=vec![0xA5u8;layout.len()];
@@ -2617,7 +2674,7 @@ mod tests {
         assert!(addr as isize != -1 && !addr.is_null());
         // Poison the whole mapping, then lift the commitment's bytes into its region only.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0xA5, layout.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false),commit_pop_busy:std::sync::atomic::AtomicBool::new(false),commit_pop_step:std::sync::atomic::AtomicUsize::new(0) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         let mut mapped = CommitmentData::Mapped(state.clone());
         unsafe { mapped.bytes_mut().copy_from_slice(&commitment); }

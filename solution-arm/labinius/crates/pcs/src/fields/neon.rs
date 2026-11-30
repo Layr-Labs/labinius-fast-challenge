@@ -141,17 +141,8 @@ pub(super) struct ByteTables {
 impl ByteTables {
     pub(super) fn new(batch: &[F162]) -> Self {
         assert_eq!(batch.len(), 128);
-        // Every entry is written below (entry 0 of each byte explicitly), so no zero fill.
-        let mut lo: Vec<u128> = Vec::with_capacity(16 * 256);
-        let mut top: Vec<u64> = Vec::with_capacity(16 * 256);
-        unsafe {
-            lo.set_len(16 * 256);
-            top.set_len(16 * 256);
-        }
-        for b in 0..16 {
-            lo[256 * b] = 0;
-            top[256 * b] = 0;
-        }
+        let mut lo = vec![0u128; 16 * 256];
+        let mut top = vec![0u64; 16 * 256];
         // Entry `s` is the sum of `batch[8 b + i]` over the set bits `i` of `s`: each doubling
         // step XORs one more batch element into a copy of the entries built so far.
         for b in 0..16 {
@@ -489,7 +480,167 @@ pub(super) fn dot_lifted2_pre(eq: &LiftedEq, b0: &[B128], b1: &[B128]) -> [F162;
 }
 
 #[inline(never)]
+pub(super) fn dot_lifted4_pre_asm(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
+    #[cfg(target_feature = "sha3")]
+    {
+        let pairs = eq.pairs.len();
+        debug_assert!(b.iter().all(|c| c.len() == 2 * pairs + usize::from(eq.tail.is_some())));
+        unsafe {
+            let mut acc = [[vdupq_n_u64(0); 5]; 4];
+            if pairs > 0 {
+                let ep = eq.pairs.as_ptr() as *const u64;
+                let p0 = b[0].as_ptr() as *const u64;
+                let p1 = b[1].as_ptr() as *const u64;
+                let p2 = b[2].as_ptr() as *const u64;
+                let p3 = b[3].as_ptr() as *const u64;
+                core::arch::asm!(
+                    "movi v0.16b, #0",
+                    "movi v1.16b, #0",
+                    "movi v2.16b, #0",
+                    "movi v3.16b, #0",
+                    "movi v4.16b, #0",
+                    "movi v5.16b, #0",
+                    "movi v6.16b, #0",
+                    "movi v7.16b, #0",
+                    "movi v8.16b, #0",
+                    "movi v9.16b, #0",
+                    "movi v10.16b, #0",
+                    "movi v11.16b, #0",
+                    "movi v12.16b, #0",
+                    "movi v13.16b, #0",
+                    "movi v14.16b, #0",
+                    "movi v15.16b, #0",
+                    "movi v16.16b, #0",
+                    "movi v17.16b, #0",
+                    "movi v18.16b, #0",
+                    "movi v19.16b, #0",
+                    "2:",
+                    "prfm pldl2strm, [{ep}, #320]",
+                    "prfm pldl2strm, [{p0}, #256]",
+                    "prfm pldl2strm, [{p1}, #256]",
+                    "prfm pldl2strm, [{p2}, #256]",
+                    "prfm pldl2strm, [{p3}, #256]",
+                    "ldp q20, q21, [{ep}]",
+                    "ldp q22, q23, [{ep}, #32]",
+                    "ldr q24, [{ep}, #64]",
+                    "add {ep}, {ep}, #80",
+                    "ld2 {{v25.2d, v26.2d}}, [{p0}], #32",
+                    "eor v27.16b, v25.16b, v26.16b",
+                    "pmull v28.1q, v20.1d, v25.1d",
+                    "pmull2 v29.1q, v20.2d, v25.2d",
+                    "pmull v30.1q, v21.1d, v26.1d",
+                    "pmull2 v31.1q, v21.2d, v26.2d",
+                    "eor3 v0.16b, v0.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v22.1d, v27.1d",
+                    "pmull2 v29.1q, v22.2d, v27.2d",
+                    "eor3 v1.16b, v1.16b, v30.16b, v31.16b",
+                    "pmull v30.1q, v23.1d, v25.1d",
+                    "pmull2 v31.1q, v23.2d, v25.2d",
+                    "eor3 v2.16b, v2.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v24.1d, v26.1d",
+                    "pmull2 v29.1q, v24.2d, v26.2d",
+                    "eor3 v3.16b, v3.16b, v30.16b, v31.16b",
+                    "eor3 v4.16b, v4.16b, v28.16b, v29.16b",
+                    "ld2 {{v25.2d, v26.2d}}, [{p1}], #32",
+                    "eor v27.16b, v25.16b, v26.16b",
+                    "pmull v28.1q, v20.1d, v25.1d",
+                    "pmull2 v29.1q, v20.2d, v25.2d",
+                    "pmull v30.1q, v21.1d, v26.1d",
+                    "pmull2 v31.1q, v21.2d, v26.2d",
+                    "eor3 v5.16b, v5.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v22.1d, v27.1d",
+                    "pmull2 v29.1q, v22.2d, v27.2d",
+                    "eor3 v6.16b, v6.16b, v30.16b, v31.16b",
+                    "pmull v30.1q, v23.1d, v25.1d",
+                    "pmull2 v31.1q, v23.2d, v25.2d",
+                    "eor3 v7.16b, v7.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v24.1d, v26.1d",
+                    "pmull2 v29.1q, v24.2d, v26.2d",
+                    "eor3 v8.16b, v8.16b, v30.16b, v31.16b",
+                    "eor3 v9.16b, v9.16b, v28.16b, v29.16b",
+                    "ld2 {{v25.2d, v26.2d}}, [{p2}], #32",
+                    "eor v27.16b, v25.16b, v26.16b",
+                    "pmull v28.1q, v20.1d, v25.1d",
+                    "pmull2 v29.1q, v20.2d, v25.2d",
+                    "pmull v30.1q, v21.1d, v26.1d",
+                    "pmull2 v31.1q, v21.2d, v26.2d",
+                    "eor3 v10.16b, v10.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v22.1d, v27.1d",
+                    "pmull2 v29.1q, v22.2d, v27.2d",
+                    "eor3 v11.16b, v11.16b, v30.16b, v31.16b",
+                    "pmull v30.1q, v23.1d, v25.1d",
+                    "pmull2 v31.1q, v23.2d, v25.2d",
+                    "eor3 v12.16b, v12.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v24.1d, v26.1d",
+                    "pmull2 v29.1q, v24.2d, v26.2d",
+                    "eor3 v13.16b, v13.16b, v30.16b, v31.16b",
+                    "eor3 v14.16b, v14.16b, v28.16b, v29.16b",
+                    "ld2 {{v25.2d, v26.2d}}, [{p3}], #32",
+                    "eor v27.16b, v25.16b, v26.16b",
+                    "pmull v28.1q, v20.1d, v25.1d",
+                    "pmull2 v29.1q, v20.2d, v25.2d",
+                    "pmull v30.1q, v21.1d, v26.1d",
+                    "pmull2 v31.1q, v21.2d, v26.2d",
+                    "eor3 v15.16b, v15.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v22.1d, v27.1d",
+                    "pmull2 v29.1q, v22.2d, v27.2d",
+                    "eor3 v16.16b, v16.16b, v30.16b, v31.16b",
+                    "pmull v30.1q, v23.1d, v25.1d",
+                    "pmull2 v31.1q, v23.2d, v25.2d",
+                    "eor3 v17.16b, v17.16b, v28.16b, v29.16b",
+                    "pmull v28.1q, v24.1d, v26.1d",
+                    "pmull2 v29.1q, v24.2d, v26.2d",
+                    "eor3 v18.16b, v18.16b, v30.16b, v31.16b",
+                    "eor3 v19.16b, v19.16b, v28.16b, v29.16b",
+                    "subs {n}, {n}, #1",
+                    "b.ne 2b",
+                    "stp q0, q1, [{out}, #0]",
+                    "stp q2, q3, [{out}, #32]",
+                    "stp q4, q5, [{out}, #64]",
+                    "stp q6, q7, [{out}, #96]",
+                    "stp q8, q9, [{out}, #128]",
+                    "stp q10, q11, [{out}, #160]",
+                    "stp q12, q13, [{out}, #192]",
+                    "stp q14, q15, [{out}, #224]",
+                    "stp q16, q17, [{out}, #256]",
+                    "stp q18, q19, [{out}, #288]",
+                    ep = inout(reg) ep => _,
+                    p0 = inout(reg) p0 => _,
+                    p1 = inout(reg) p1 => _,
+                    p2 = inout(reg) p2 => _,
+                    p3 = inout(reg) p3 => _,
+                    n = inout(reg) pairs => _,
+                    out = in(reg) acc.as_mut_ptr(),
+                    out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                    options(nostack),
+                );
+            }
+            core::array::from_fn(|c| {
+                let a = acc[c];
+                let mut out = reduce(assemble([to_u128(a[0]), to_u128(a[1]), 0, to_u128(a[2]), to_u128(a[3]), to_u128(a[4])]));
+                if let Some(t) = eq.tail {
+                    out += t * F162::from_b128(b[c][2 * pairs]);
+                }
+                out
+            })
+        }
+    }
+    #[cfg(not(target_feature = "sha3"))]
+    { dot_lifted4_pre_orig(eq, b) }
+}
+
+#[inline(never)]
 pub(super) fn dot_lifted4_pre(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
+    let rw_mode: u8 = std::env::var("LABINIUS_DIAG_RW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    if rw_mode == 1 {
+        dot_lifted4_pre_asm(eq, b)
+    } else {
+        dot_lifted4_pre_orig(eq, b)
+    }
+}
+
+#[inline(never)]
+fn dot_lifted4_pre_orig(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
     let pairs = eq.pairs.len();
     debug_assert!(b.iter().all(|c| c.len() == 2 * pairs + usize::from(eq.tail.is_some())));
     unsafe {
@@ -596,98 +747,6 @@ pub(super) unsafe fn scaled_pair(r0: &[*const B128], r1: &[*const B128], sv: &[[
         B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
     }
     (ghash_reduce(l0, m0, h0), ghash_reduce(l1, m1, h1))
-}
-
-/// `sum_q rows[q][bit] * scale[q]` for one row set: [`scaled_pair`]'s accumulation for a single
-/// list, two terms per `EOR3`, one GHASH reduction at the end.
-///
-/// # Safety
-/// The CPU must have PMULL and SHA3; every `r[q]` addresses at least `bit + 1` words.
-#[target_feature(enable = "aes,sha3")]
-pub(super) unsafe fn scaled_one(r: &[*const B128], sv: &[[uint64x2_t; 2]], bit: usize) -> B128 {
-    let n = sv.len();
-    debug_assert!(r.len() == n && n >= 1);
-    let z = vdupq_n_u64(0);
-    let (mut l0, mut m0, mut h0, mut l1, mut m1, mut h1) = (z, z, z, z, z, z);
-    let ld = |p: *const B128| vld1q_u64(p.add(bit) as *const u64);
-    let mut q = 0;
-    while q + 4 <= n {
-        let ([sa, wa], [sb, wb], [sc, wc], [sd, wd]) = (sv[q], sv[q + 1], sv[q + 2], sv[q + 3]);
-        let (xa, xb, xc, xd) = (ld(r[q]), ld(r[q + 1]), ld(r[q + 2]), ld(r[q + 3]));
-        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
-        h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
-        m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
-        l1 = veor3q_u64(l1, pmul_lo(xc, sc), pmul_lo(xd, sd));
-        h1 = veor3q_u64(h1, pmul_hi(xc, sc), pmul_hi(xd, sd));
-        m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(xc, wc), pmul_hi(xc, wc)), pmul_lo(xd, wd), pmul_hi(xd, wd));
-        q += 4;
-    }
-    while q < n {
-        let [sa, wa] = sv[q];
-        let xa = ld(r[q]);
-        l0 = veorq_u64(l0, pmul_lo(xa, sa));
-        h0 = veorq_u64(h0, pmul_hi(xa, sa));
-        m0 = veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa));
-        q += 1;
-    }
-    let (l, m, h) = (veorq_u64(l0, l1), veorq_u64(m0, m1), veorq_u64(h0, h1));
-    let zero = vdupq_n_u64(0);
-    let rr = vdupq_n_u64(0x87);
-    let l = veorq_u64(l, vextq_u64::<1>(zero, m));
-    let h = veorq_u64(h, vextq_u64::<1>(m, zero));
-    let r0 = pmul_lo(h, rr);
-    let r1 = pmul_hi(h, rr);
-    let r2 = pmul_hi(r1, rr);
-    B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
-}
-
-/// Two 64 x 64 bit transposes at once, one per lane: afterwards bit `j` of lane `h` of `x[b]` is
-/// bit `b` of lane `h` of the input `x[j]` (six rounds of masked block swaps).
-#[inline(always)]
-unsafe fn transpose64x2(x: &mut [uint64x2_t; 64]) {
-    macro_rules! round {
-        ($s:literal, $m:expr) => {{
-            let m = vdupq_n_u64($m);
-            for j in 0..64 {
-                if j & $s == 0 {
-                    let k = j | $s;
-                    let t = vandq_u64(veorq_u64(vshrq_n_u64::<$s>(x[j]), x[k]), m);
-                    x[k] = veorq_u64(x[k], t);
-                    x[j] = veorq_u64(x[j], vshlq_n_u64::<$s>(t));
-                }
-            }
-        }};
-    }
-    round!(32, 0x0000_0000_FFFF_FFFF);
-    round!(16, 0x0000_FFFF_0000_FFFF);
-    round!(8, 0x00FF_00FF_00FF_00FF);
-    round!(4, 0x0F0F_0F0F_0F0F_0F0F);
-    round!(2, 0x3333_3333_3333_3333);
-    round!(1, 0x5555_5555_5555_5555);
-}
-
-/// The 128 x 128 bit transpose: bit `j` of `out[b]` is bit `b` of `rows[j]`. The four 64 x 64
-/// blocks go through [`transpose64x2`] two at a time (low halves of rows `j` and `64 + j` in one
-/// register, high halves in another), which leaves each output row whole in one register.
-pub(super) unsafe fn transpose128(rows: &[B128; 128]) -> [B128; 128] {
-    let r = rows.as_ptr() as *const u64;
-    let mut x = [vdupq_n_u64(0); 64];
-    let mut y = [vdupq_n_u64(0); 64];
-    for j in 0..64 {
-        let a = vld1q_u64(r.add(2 * j));
-        let c = vld1q_u64(r.add(2 * (64 + j)));
-        x[j] = vzip1q_u64(a, c);
-        y[j] = vzip2q_u64(a, c);
-    }
-    transpose64x2(&mut x);
-    transpose64x2(&mut y);
-    let mut out = [B128::ZERO; 128];
-    let o = out.as_mut_ptr() as *mut u64;
-    for b in 0..64 {
-        vst1q_u64(o.add(2 * b), x[b]);
-        vst1q_u64(o.add(2 * (64 + b)), y[b]);
-    }
-    out
 }
 
 /// The scales of [`scaled_pair`]: each as `[s, s with its limbs swapped]`.
@@ -912,6 +971,8 @@ extern "C" {
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_v1_r33(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -992,8 +1053,14 @@ pub(super) fn partial_evals_sums(
             if count == PASS {
                 // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
                 // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                let sw_mode: u8 = std::env::var("LABINIUS_DIAG_SW").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+                if sw_mode == 1 {
+                    labinius_partials_blocks_v1_r33(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                } else {
+                    labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
@@ -1416,25 +1483,6 @@ mod tests {
         }
     }
 
-
-    #[test]
-    fn transpose128_is_the_bit_transpose() {
-        let mut state = 0x9e37_79b9_7f4a_7c15u128;
-        for _ in 0..4 {
-            let rows: [B128; 128] = core::array::from_fn(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                B128(state)
-            });
-            let t = unsafe { transpose128(&rows) };
-            for b in 0..128 {
-                for j in 0..128 {
-                    assert_eq!((t[b].0 >> j) & 1, (rows[j].0 >> b) & 1, "b={b} j={j}");
-                }
-            }
-        }
-    }
 
     #[test]
     fn lifted_eq_from_point_par_matches_eq_table() {

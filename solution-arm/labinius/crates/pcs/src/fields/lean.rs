@@ -38,27 +38,18 @@ fn inverses(xs: &[B128]) -> Vec<B128> {
     out
 }
 
-/// `scales[q]` = the product of `ratios[i]` over the set bits `len - 1 - i` of `q`, built by
-/// doubling (each ratio in turn appends one low index bit): one product per entry instead of
-/// `len` per entry. Field products are exact, so the values are the ones the per-entry fold gives.
 fn scales(ratios: &[B128]) -> Vec<B128> {
-    let mut out = vec![B128::ONE];
-    for &r in ratios {
-        out = out.iter().flat_map(|&e| [e, e * r]).collect();
-    }
-    out
+    (0..1usize << ratios.len())
+        .map(|q| {
+            ratios.iter().enumerate().fold(B128::ONE, |a, (i, &r)| {
+                if q & (1 << (ratios.len() - 1 - i)) != 0 { a * r } else { a }
+            })
+        })
+        .collect()
 }
 
-/// `compose[i] = map(x^i d)`: the monomial multiples by repeated doubling in GF(2^128)
-/// (`x^{i+1} d = (x^i d) << 1`, reduced by the GHASH polynomial), the same elements as
-/// `B128(1 << i) * d`.
 fn compose(map: &ByteTables, d: B128) -> Vec<F162> {
-    let mut m = d.0;
-    (0..PACK).map(|_| {
-        let y = map.apply(B128(m));
-        m = (m << 1) ^ (((m >> 127) as u128).wrapping_neg() & 0x87);
-        y
-    }).collect()
+    (0..PACK).map(|i| map.apply(B128(1u128 << i) * d)).collect()
 }
 
 struct EqFactors {
@@ -96,6 +87,9 @@ pub struct Prepared {
     prefix: usize,
 }
 
+pub static DIAG_SW_P_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
         Self::with_prefix(words, r, PREFIX)
@@ -115,6 +109,7 @@ impl Prepared {
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
         // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
         // sums are added up per block afterwards, on the workers.
+        let t_sw_p = std::time::Instant::now();
         let step = 8 * neon::PASS;
         let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
             let mut at = start;
@@ -126,25 +121,18 @@ impl Prepared {
         });
         let parts = &parts;
         let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
+        DIAG_SW_P_NS.store(t_sw_p.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
         Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
-    /// `sum_g scale_g sets[g]`, bit by bit on the workers: each bit's products left unreduced and
-    /// reduced once (GF(2^128) products are linear in the reduction), the sum the per-set
-    /// products give.
     pub fn partials(&self) -> Vec<B128> {
-        let scale = scales(&self.ratios[..self.prefix]);
-        debug_assert_eq!(scale.len(), self.sets.len());
-        let sv = neon::scale_vectors(&scale);
-        let rows: Vec<usize> = self.sets.iter().map(|s| s.as_ptr() as usize).collect();
-        let (sv, rows) = (&sv, &rows);
-        par::map_blocks(PACK, par::workers(PACK, 16), 16, |_, start, end| {
-            let r: Vec<*const B128> = rows.iter().map(|&p| p as *const B128).collect();
-            (start..end).map(|bit| unsafe { neon::scaled_one(&r, sv, bit) }).collect::<Vec<_>>()
-        })
-        .into_iter()
-        .flatten()
-        .collect()
+        let mut out = vec![B128::ZERO; PACK];
+        for (set, scale) in self.sets.iter().zip(scales(&self.ratios[..self.prefix])) {
+            for (o, &s) in out.iter_mut().zip(set) {
+                *o = *o + s * scale;
+            }
+        }
+        out
     }
 }
 
@@ -207,9 +195,8 @@ impl<'a> Switch<'a> {
         let suffix = prefix - k - 1;
         let scale = scales(&self.prepared.ratios[k + 1..prefix]);
         let weights = eq_expand_f162(&self.prefix_r[..k]);
-        // The maps' images of the basis: `l(x) = sum_b x_b l[b]`, the vectors the byte tables
-        // `lt` (and the tables of `lp`) are built from.
-        let (lv, lpv) = (&self.l, &self.lp);
+        let l = &self.lt;
+        let lp = ByteTables::new(&self.lp);
         let tasks = weights.len() * PACK;
         // Scale 0 is one; the others multiply through `scaled_pair` with one reduction per sum.
         let sv = neon::scale_vectors(&scale[1..]);
@@ -231,11 +218,9 @@ impl<'a> Switch<'a> {
                     r0.push(self.prepared.sets[g0 | q].as_ptr());
                     r1.push(self.prepared.sets[g1 | q].as_ptr());
                 }
-                // `sum_j l(s0_j) x^j = sum_b l[b] T_b` with `T_b = sum_j bit_b(s0_j) x^j`: the bit
-                // transpose of the rows `s0_j`, then one dot product against the basis images, in
-                // place of an `l` lookup per row (rows outside this task's bits are zero).
-                let mut rows0 = [B128::ZERO; PACK];
-                let mut rows1 = [B128::ZERO; PACK];
+                let mut a = [F162::ZERO; PACK];
+                let mut d = a;
+                let mut basis = [B128::ZERO; PACK];
                 for j in 0..count {
                     let bit = first + j;
                     let mut s0 = self.prepared.sets[g0][bit];
@@ -245,12 +230,12 @@ impl<'a> Switch<'a> {
                         s0 = s0 + t0;
                         s1 = s1 + t1;
                     }
-                    rows0[bit] = s0;
-                    rows1[bit] = s0 + s1;
+                    a[j] = l.apply(s0);
+                    d[j] = lp.apply(s0 + s1);
+                    basis[j] = B128(1u128 << bit);
                 }
-                let (t0, t1) = unsafe { (neon::transpose128(&rows0), neon::transpose128(&rows1)) };
-                msg[0] += weights[z] * neon::dot_lifted(lv, &t0);
-                msg[1] += weights[z] * neon::dot_lifted(lpv, &t1);
+                msg[0] += weights[z] * neon::dot_lifted(&a[..count], &basis[..count]);
+                msg[1] += weights[z] * neon::dot_lifted(&d[..count], &basis[..count]);
                 task += count;
             }
             msg
@@ -479,6 +464,7 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let t_sw_m = std::time::Instant::now();
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len;
@@ -502,6 +488,7 @@ impl<'a> Switch<'a> {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        DIAG_SW_M_NS.store(t_sw_m.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn final_eval(&self) -> F162 {

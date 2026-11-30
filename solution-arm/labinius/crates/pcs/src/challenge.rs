@@ -623,85 +623,7 @@ pub fn canonical_inf_norm_sq(c: &ShortChallenge) -> f64 {
 /// Build the public phase and signing tables off the prover's critical path.
 pub fn warm() {
     LazyLock::force(&PHASE);
-    #[cfg(target_arch = "aarch64")]
-    LazyLock::force(&PHASE32);
     LazyLock::force(&SIGN_KEY);
-}
-
-/// Roots per row of [`PHASE32`]: the [`HALF`] roots padded with zeros to six blocks of sixteen.
-#[cfg(target_arch = "aarch64")]
-const LANES32: usize = 96;
-
-/// [`PHASE`] rounded to `f32`, both signs: row `(s * N162 + p)` holds `(-1)^s exp(2 pi i p u_k / 243)`
-/// as [`LANES32`] real parts then [`LANES32`] imaginary parts (pad lanes zero), so a term's sign
-/// picks its row instead of costing a vector op per lane.
-#[cfg(target_arch = "aarch64")]
-static PHASE32: LazyLock<Vec<f32>> = LazyLock::new(|| {
-    let (re, im) = &*PHASE;
-    let mut t = vec![0.0f32; 2 * N162 * 2 * LANES32];
-    for sign in 0..2 {
-        for p in 0..N162 {
-            let row = &mut t[(sign * N162 + p) * 2 * LANES32..][..2 * LANES32];
-            for k in 0..HALF {
-                let (r, i) = (re[p * LANES + k] as f32, im[p * LANES + k] as f32);
-                row[k] = if sign == 0 { r } else { -r };
-                row[LANES32 + k] = if sign == 0 { i } else { -i };
-            }
-        }
-    }
-    t
-});
-
-/// Slack of the `f32` screen in [`within_neon`], in units of `|c(zeta^u)|^2`. A root's `f32` sum
-/// of 28 or fewer rounded phase terms is within `28 * 2^-24 + 28 * 28 * 2^-24 < 5e-5` of the exact
-/// sum in each of the real and imaginary parts (every term and partial sum is at most 28 in
-/// modulus), and the `f64` sum `within_blocks` uses is within `1e-12` of it, so the two squared
-/// moduli differ by less than `2 * 2 * 28 * 5e-5 + 784 * 2^-23 < 0.006`; outside this band the
-/// screen decides as the `f64` comparison does, inside it the `f64` kernel decides.
-#[cfg(target_arch = "aarch64")]
-const SCREEN_SLACK: f64 = 0.0625;
-
-/// The `f32` screen of [`within_neon`]: `Some(false)` once a root is clearly over the bound,
-/// `Some(true)` when every root is clearly within it, `None` when some root lies in the slack band
-/// and none is clearly over (then the exact `f64` evaluation decides).
-#[cfg(target_arch = "aarch64")]
-#[inline(always)]
-unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
-    use core::arch::aarch64::*;
-    let t = PHASE32.as_ptr();
-    let hi = vdupq_n_f32((bound_sq + SCREEN_SLACK) as f32);
-    let lo = vdupq_n_f32((bound_sq - SCREEN_SLACK) as f32);
-    let mut unsure = vdupq_n_u32(0);
-    let mut rows = [t; MAX_WEIGHT];
-    for i in 0..c.weight {
-        let sign = ((c.signs >> i) & 1) as usize;
-        rows[i] = t.add((sign * N162 + c.positions[i] as usize) * 2 * LANES32);
-    }
-    let mut off = 0;
-    while off < LANES32 {
-        let z = vdupq_n_f32(0.0);
-        let (mut r0, mut r1, mut r2, mut r3) = (z, z, z, z);
-        let (mut i0, mut i1, mut i2, mut i3) = (z, z, z, z);
-        for &row in &rows[..c.weight] {
-            let r = vld1q_f32_x4(row.add(off));
-            let m = vld1q_f32_x4(row.add(LANES32 + off));
-            r0 = vaddq_f32(r0, r.0); r1 = vaddq_f32(r1, r.1); r2 = vaddq_f32(r2, r.2); r3 = vaddq_f32(r3, r.3);
-            i0 = vaddq_f32(i0, m.0); i1 = vaddq_f32(i1, m.1); i2 = vaddq_f32(i2, m.2); i3 = vaddq_f32(i3, m.3);
-        }
-        let sq = [
-            vaddq_f32(vmulq_f32(r0, r0), vmulq_f32(i0, i0)),
-            vaddq_f32(vmulq_f32(r1, r1), vmulq_f32(i1, i1)),
-            vaddq_f32(vmulq_f32(r2, r2), vmulq_f32(i2, i2)),
-            vaddq_f32(vmulq_f32(r3, r3), vmulq_f32(i3, i3)),
-        ];
-        let over = vorrq_u32(vorrq_u32(vcgtq_f32(sq[0], hi), vcgtq_f32(sq[1], hi)), vorrq_u32(vcgtq_f32(sq[2], hi), vcgtq_f32(sq[3], hi)));
-        if vmaxvq_u32(over) != 0 {
-            return Some(false);
-        }
-        unsure = vorrq_u32(unsure, vorrq_u32(vorrq_u32(vcgtq_f32(sq[0], lo), vcgtq_f32(sq[1], lo)), vorrq_u32(vcgtq_f32(sq[2], lo), vcgtq_f32(sq[3], lo))));
-        off += 16;
-    }
-    if vmaxvq_u32(unsure) != 0 { None } else { Some(true) }
 }
 
 /// `canonical_inf_norm_sq(c) <= bound_sq`, one block of roots at a time so that a rejection stops
@@ -709,16 +631,7 @@ unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
 /// bound the great majority of attempts die in the first block.
 fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
     #[cfg(target_arch = "aarch64")]
-    return unsafe {
-        // The f32 screen decides every attempt away from the bound (sixteen roots per block, half
-        // the vector work of f64 and no sign ops); the f64 kernel decides the rest exactly.
-        if c.weight <= 28 && bound_sq < 4096.0 {
-            if let Some(d) = screen_f32(c, bound_sq) {
-                return d;
-            }
-        }
-        within_neon(c, bound_sq)
-    };
+    return unsafe { within_neon(c, bound_sq) };
     #[cfg(not(target_arch = "aarch64"))]
     unsafe { within_blocks(c, bound_sq) }
 }

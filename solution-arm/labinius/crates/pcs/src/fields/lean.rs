@@ -5,6 +5,64 @@ use crate::par;
 
 const PACK: usize = 128;
 const PREFIX: usize = 8;
+pub static DIAG_SW_P_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+fn diag_sw_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_SW").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+const GHASH_MOD_R35: u128 = (1 << 7) | (1 << 2) | (1 << 1) | 1;
+#[inline(always)]
+fn mul_x_r35(v: u128) -> u128 {
+    let mask = ((v as i128) >> 127) as u128;
+    (v << 1) ^ (mask & GHASH_MOD_R35)
+}
+fn scales_r35(ratios: &[B128]) -> Vec<B128> {
+    let mut out = vec![B128::ONE; 1usize << ratios.len()];
+    let mut half = 1usize;
+    for &r in ratios.iter().rev() {
+        for q in 0..half {
+            out[q + half] = out[q] * r;
+        }
+        half <<= 1;
+    }
+    out
+}
+fn compose_nibble_r35(l: &[F162], d: B128) -> Vec<F162> {
+    assert_eq!(l.len(), PACK);
+    let mut lo = [[0u128; 16]; 32];
+    let mut top = [[0u64; 16]; 32];
+    for nb in 0..32 {
+        let tl = &mut lo[nb];
+        let tt = &mut top[nb];
+        for i in 0..4 {
+            let x = l[4 * nb + i];
+            let xl = x.0[0] as u128 | ((x.0[1] as u128) << 64);
+            let xt = x.0[2];
+            let n = 1usize << i;
+            for k in 0..n {
+                tl[n + k] = tl[k] ^ xl;
+                tt[n + k] = tt[k] ^ xt;
+            }
+        }
+    }
+    let mut out = Vec::with_capacity(PACK);
+    let mut v = d.0;
+    for _ in 0..PACK {
+        let mut acc_lo = 0u128;
+        let mut acc_top = 0u64;
+        let mut tmp = v;
+        for nb in 0..32 {
+            let idx = (tmp & 0xf) as usize;
+            acc_lo ^= lo[nb][idx];
+            acc_top ^= top[nb][idx];
+            tmp >>= 4;
+        }
+        out.push(F162([acc_lo as u64, (acc_lo >> 64) as u64, acc_top]));
+        v = mul_x_r35(v);
+    }
+    out
+}
 const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
 const DENSE_HALF: usize = 2048;
@@ -42,6 +100,7 @@ fn inverses(xs: &[B128]) -> Vec<B128> {
 /// doubling (each ratio in turn appends one low index bit): one product per entry instead of
 /// `len` per entry. Field products are exact, so the values are the ones the per-entry fold gives.
 fn scales(ratios: &[B128]) -> Vec<B128> {
+    if diag_sw_mode() == 1 { return scales_r35(ratios); }
     let mut out = vec![B128::ONE];
     for &r in ratios {
         out = out.iter().flat_map(|&e| [e, e * r]).collect();
@@ -102,6 +161,7 @@ impl Prepared {
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {
+        let t_swp = std::time::Instant::now();
         assert_eq!(words.len(), 1usize << r.len());
         if !neon::pmull() || r.len() < 3 || r.contains(&B128::ONE) {
             return None;
@@ -126,6 +186,7 @@ impl Prepared {
         });
         let parts = &parts;
         let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
+        DIAG_SW_P_NS.store(t_swp.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
         Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
@@ -155,7 +216,7 @@ pub struct Switch<'a> {
     prepared: Prepared,
     l: Vec<F162>,
     lp: Vec<F162>,
-    lt: ByteTables,
+    lt: Option<ByteTables>,
     prefix_r: Vec<F162>,
     planes: [Vec<u64>; 3],
     /// Dense tail: once the live length is at most `dense_half`, the equality polynomial is kept as
@@ -178,8 +239,13 @@ impl<'a> Switch<'a> {
 
     #[doc(hidden)]
     pub fn with_dense_half(words: &'a [B128], prepared: Prepared, batch: &[F162], dense_half: usize) -> Self {
-        let lt = ByteTables::new(batch);
-        let lp = compose(&lt, prepared.inverses[0]);
+        let (lt, lp) = if diag_sw_mode() == 1 && prepared.prefix > 0 {
+            (None, compose_nibble_r35(batch, prepared.inverses[0]))
+        } else {
+            let t = ByteTables::new(batch);
+            let p = compose(&t, prepared.inverses[0]);
+            (Some(t), p)
+        };
         let prefix_r = vec![F162::ZERO; prepared.prefix];
         let mut out = Self {
             words,
@@ -202,6 +268,7 @@ impl<'a> Switch<'a> {
     }
 
     fn prefix_message(&self) -> [F162; 2] {
+        if diag_sw_mode() == 1 { return self.prefix_message_r35(); }
         let k = self.round;
         let prefix = self.prepared.prefix;
         let suffix = prefix - k - 1;
@@ -258,6 +325,62 @@ impl<'a> Switch<'a> {
         sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
+    fn prefix_message_r35(&self) -> [F162; 2] {
+        let k = self.round;
+        let prefix = self.prepared.prefix;
+        let suffix = prefix - k - 1;
+        let scale = scales_r35(&self.prepared.ratios[k + 1..prefix]);
+        let weights = eq_expand_f162(&self.prefix_r[..k]);
+        let n_w = weights.len();
+        let tasks = n_w * PACK;
+        let sv = neon::scale_vectors(&scale[1..]);
+        let sv = &sv;
+        let mut s0_all = vec![[B128::ZERO; PACK]; n_w];
+        let mut sd_all = vec![[B128::ZERO; PACK]; n_w];
+        let s0_addr = s0_all.as_mut_ptr() as usize;
+        let sd_addr = sd_all.as_mut_ptr() as usize;
+        par::for_blocks(tasks, par::workers(tasks, 16), 16, |_, start, end| {
+            let mut r0: Vec<*const B128> = Vec::with_capacity(scale.len());
+            let mut r1: Vec<*const B128> = Vec::with_capacity(scale.len());
+            let mut task = start;
+            while task < end {
+                let z = task / PACK;
+                let first = task % PACK;
+                let count = (PACK - first).min(end - task);
+                let g0 = z << (prefix - k);
+                let g1 = g0 | (1 << suffix);
+                r0.clear(); r1.clear();
+                for q in 1..scale.len() {
+                    r0.push(self.prepared.sets[g0 | q].as_ptr());
+                    r1.push(self.prepared.sets[g1 | q].as_ptr());
+                }
+                let base0 = &self.prepared.sets[g0];
+                let base1 = &self.prepared.sets[g1];
+                let dst0 = unsafe { (s0_addr as *mut [B128; PACK]).add(z) };
+                let dstd = unsafe { (sd_addr as *mut [B128; PACK]).add(z) };
+                for bit in first..first + count {
+                    let mut a = base0[bit];
+                    let mut b = base1[bit];
+                    if !sv.is_empty() {
+                        let (t0, t1) = unsafe { neon::scaled_pair(&r0, &r1, sv, bit) };
+                        a = a + t0;
+                        b = b + t1;
+                    }
+                    unsafe { (*dst0)[bit] = a; (*dstd)[bit] = a + b; }
+                }
+                task += count;
+            }
+        });
+        let mut msg = [F162::ZERO; 2];
+        for z in 0..n_w {
+            let t0 = unsafe { neon::transpose128(&s0_all[z]) };
+            let td = unsafe { neon::transpose128(&sd_all[z]) };
+            msg[0] += weights[z] * neon::dot_lifted(&self.l, &t0);
+            msg[1] += weights[z] * neon::dot_lifted(&self.lp, &td);
+        }
+        msg
+    }
+
     pub fn msg(&mut self) -> [F162; 2] {
         self.half /= 2;
         if let Some(m) = self.pending.take() { return m; }
@@ -271,7 +394,7 @@ impl<'a> Switch<'a> {
     }
 
     fn message(&self, half: usize) -> [F162; 2] {
-        let l = &self.lt;
+        let l = self.lt.as_ref().unwrap();
         let lp = ByteTables::new(&self.lp);
         let p = &self.planes;
         let parts = par::workers(half, 1 << 9);
@@ -300,8 +423,13 @@ impl<'a> Switch<'a> {
             for (l, &lp) in self.l.iter_mut().zip(&self.lp) {
                 *l += r * lp;
             }
-            self.lt = ByteTables::new(&self.l);
-            self.lp = compose(&self.lt, self.prepared.inverses[self.round + 1]);
+            if diag_sw_mode() == 1 && self.round + 1 < self.prepared.prefix {
+                self.lp = compose_nibble_r35(&self.l, self.prepared.inverses[self.round + 1]);
+            } else {
+                let lt = ByteTables::new(&self.l);
+                self.lp = compose(&lt, self.prepared.inverses[self.round + 1]);
+                self.lt = Some(lt);
+            }
         }
         if self.round < self.prepared.prefix {
             self.prefix_r[self.round] = r;
@@ -335,7 +463,7 @@ impl<'a> Switch<'a> {
 
     fn fold_message(&mut self, r: F162) -> [F162; 2] {
         let hh = self.half / 2;
-        let l = &self.lt;
+        let l = self.lt.as_ref().unwrap();
         let lp = ByteTables::new(&self.lp);
         let eq = &self.prepared.eq;
         let parts = par::workers(hh, 1 << 9);
@@ -452,7 +580,7 @@ impl<'a> Switch<'a> {
         if half == 0 {
             return;
         }
-        let (l, lp) = (&self.lt, &ByteTables::new(&self.lp));
+        let (l, lp) = (self.lt.as_ref().unwrap(), &ByteTables::new(&self.lp));
         let eq = &self.prepared.eq;
         let parts = par::workers(half, 1 << 12);
         let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
@@ -479,6 +607,7 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let t_swm = std::time::Instant::now();
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len;
@@ -502,6 +631,7 @@ impl<'a> Switch<'a> {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        DIAG_SW_M_NS.store(t_swm.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn final_eval(&self) -> F162 {

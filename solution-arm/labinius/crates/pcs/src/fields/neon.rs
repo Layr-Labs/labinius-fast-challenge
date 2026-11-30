@@ -912,6 +912,14 @@ extern "C" {
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_v1_r35(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+}
+
+#[cfg(target_os = "linux")]
+fn diag_sw_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_SW").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -992,8 +1000,13 @@ pub(super) fn partial_evals_sums(
             if count == PASS {
                 // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
                 // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                if diag_sw_mode() == 1 {
+                    labinius_partials_blocks_v1_r35(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                } else {
+                    labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {

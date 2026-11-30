@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) struct ProofParts {
     pub modulus: u128,
     pub commitment: Vec<u8>,
+    pub commitment_in_place: bool,
     pub partials: Vec<u128>,
     pub rounds: Vec<[[u64; 3]; 2]>,
     pub opened: [u64; 3],
@@ -37,7 +38,7 @@ impl Layout {
     }
     fn parts(p: &ProofParts) -> Self {
         Self {
-            commitment: p.commitment.len(),
+            commitment: if p.commitment_in_place { COLUMNS * rq::N * rq::coefficient_bytes(p.modulus) } else { p.commitment.len() },
             partials: p.partials.len(),
             rounds: p.rounds.len(),
             row: p.row.len(),
@@ -64,7 +65,7 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
     let mut at = 0;
     put(&mut at, &1u32.to_le_bytes());
     put(&mut at, &p.modulus.to_le_bytes());
-    put(&mut at, &(p.commitment.len() as u64).to_le_bytes());
+    put(&mut at, &(layout.commitment as u64).to_le_bytes());
     assert_eq!(at, Layout::HEAD);
     let mut at = layout.middle_at();
     put(&mut at, &(p.partials.len() as u64).to_le_bytes());
@@ -119,7 +120,7 @@ unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_
     let mut at = 0;
     put(&mut at, &1u32.to_le_bytes());
     put(&mut at, &p.modulus.to_le_bytes());
-    put(&mut at, &(p.commitment.len() as u64).to_le_bytes());
+    put(&mut at, &(layout.commitment as u64).to_le_bytes());
     let mut at = layout.middle_at();
     put(&mut at, &(p.partials.len() as u64).to_le_bytes());
     for x in &p.partials { put(&mut at, &x.to_le_bytes()); }
@@ -198,6 +199,7 @@ const CHUNK: usize = 2 << 20;
 struct State {
     /// The commitment buffer's pages are faulted in: the commit may write it.
     buffer_ready: std::sync::atomic::AtomicBool,
+    commit_pages_ready: std::sync::atomic::AtomicBool,
     path: String,
     layout: Layout,
     map: OnceLock<Option<Mapped>>,
@@ -252,7 +254,7 @@ impl Output {
     pub fn start(path: &str, q: u128) -> Self {
         let layout = Layout::instance(q);
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        let state = Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(false), path: path.to_owned(), layout, map: OnceLock::new(), claimed });
+        let state = Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(false), commit_pages_ready: std::sync::atomic::AtomicBool::new(true), path: path.to_owned(), layout, map: OnceLock::new(), claimed });
         let mut commitment = vec![0u8; layout.commitment];
         let addr = commitment.as_mut_ptr() as usize;
         let bytes = commitment.len();
@@ -276,6 +278,46 @@ impl Output {
             }
         });
         Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
+    }
+    /// IO=1: create & map proof file immediately (no 3.3 MiB commitment Vec alloc or prefault wait),
+    /// then fault chunks 0..1 in background well before commit's finalize_batch writes them.
+    pub fn start_direct(path: &str, q: u128) -> Self {
+        let layout = Layout::instance(q);
+        let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let state = Arc::new(State {
+            buffer_ready: std::sync::atomic::AtomicBool::new(false),
+            commit_pages_ready: std::sync::atomic::AtomicBool::new(false),
+            path: path.to_owned(),
+            layout,
+            map: OnceLock::new(),
+            claimed,
+        });
+        let worker = Arc::downgrade(&state);
+        let setup = std::thread::spawn(move || {
+            if let Some(state) = worker.upgrade() {
+                let _ = state.mapped();
+                state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+                let c_chunks = (Layout::HEAD + state.layout.commitment).div_ceil(CHUNK).min(state.claimed.len());
+                for i in 0..c_chunks {
+                    state.populate_once(i);
+                }
+                state.commit_pages_ready.store(true, std::sync::atomic::Ordering::Release);
+            }
+        });
+        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(None) }
+    }
+    pub fn commit_pages_waiter(&self) -> Box<dyn Fn() + Send + Sync> {
+        let state = self.state.clone();
+        Box::new(move || {
+            while !state.commit_pages_ready.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
+        })
+    }
+    pub unsafe fn commitment_mmap_slice(&self) -> Option<&mut [u8]> {
+        self.wait_setup();
+        let map = self.state.mapped()?;
+        Some(core::slice::from_raw_parts_mut((map.addr + Layout::HEAD) as *mut u8, self.state.layout.commitment))
     }
     /// Waits until the commitment buffer is faulted in; the proof file may still be in the works.
     pub fn wait_setup(&self) {

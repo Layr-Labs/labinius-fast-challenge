@@ -879,12 +879,12 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline, pass_tail_guarded_diagonal_loop6_ov40_nomsr_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
 mod idx;
-pub use idx::{indices_asm, indices_asm_inline, indices_contiguous_inline};
+pub use idx::{indices_asm, indices_asm_inline, indices_contiguous_inline, indices_contiguous_inline_r35};
 pub use asm::{pass_c_asm, pass_d_asm, pass_d_out, pass_lut_asm, pass_lut_loop, pass_tail, pass_tail_calls, pass_tail_calls_b, pass_tail_band_exact, pass_tail_calls_c, pass_tail_guarded};
 
 /// The transform of `-s` for the eight columns' element whose masks are `m`, in `x`, within
@@ -1750,6 +1750,32 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
         }
     }
     inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+}
+
+#[inline(always)]
+pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag_r35(
+    narrowed: [&[int16x8_t; N]; 2],
+    x: [&mut [int16x8_t; N]; 2],
+    inv: &LazyInverse,
+) {
+    let [x0, x1] = x;
+    let xs = [x0.as_mut_ptr(), x1.as_mut_ptr()];
+    let (ldc, lkc) = (inv.l654_diag_c.as_ptr(), inv.l654_kc.as_ptr());
+    let ldf = &inv.l654_diag_fixed as *const [i16; 8];
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    inv_asm::inv_l654_diag_nofpsr_r35(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+    inv_asm::inv_l654_diag_nofpsr_r35(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    let status: u64;
+    core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
+    if status & (1 << 27) != 0 {
+        let lc = inv.l654_c.as_ptr();
+        let mut tmp = [vdupq_n_s16(0); N];
+        for h in 0..2 {
+            ungauge_narrowed_row(narrowed[h], &mut tmp);
+            inv_asm::inv_l654_exact(tmp.as_ptr(), xs[h], lc, lkc);
+        }
+    }
+    inv_asm::inv_l3210_odd_pair_opt_r35(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
 }
 
 /// The last inverse outputs reach the callback as four degree-324 pairs.

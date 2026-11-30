@@ -25,9 +25,12 @@ mod imp {
     // Simple spin-locked cache of 2 MiB-aligned huge-page blocks (at most 32 entries).
     // Never unmaps back to the OS: the prover exits via process::exit(0) after writing proof.
     const CAP: usize = 16;
+    const ALL_CAP: usize = 64;
     static LOCK: AtomicBool = AtomicBool::new(false);
     static mut COUNT: usize = 0;
     static mut FREE: [(*mut u8, usize); CAP] = [(core::ptr::null_mut(), 0); CAP];
+    static mut ALL_COUNT: usize = 0;
+    static mut ALL: [(usize, usize); ALL_CAP] = [(0, 0); ALL_CAP];
 
     #[inline(always)]
     fn lock() {
@@ -111,6 +114,16 @@ mod imp {
             unlock();
             return;
         }
+        // Remove from ALL before munmap so all_regions() never holds unmapped addresses
+        let addr = ptr as usize;
+        let mut k = 0;
+        while k < ALL_COUNT {
+            let (a, s) = ALL[k];
+            if a >= addr && a + s <= addr + len {
+                ALL_COUNT -= 1;
+                ALL[k] = ALL[ALL_COUNT];
+            } else { k += 1; }
+        }
         unlock();
         munmap(ptr, len);
     }
@@ -138,6 +151,12 @@ mod imp {
             munmap((aligned + len) as *mut u8, tail);
         }
         madvise(aligned as *mut u8, len, MADV_HUGEPAGE);
+        lock();
+        if ALL_COUNT < ALL_CAP {
+            ALL[ALL_COUNT] = (aligned, len);
+            ALL_COUNT += 1;
+        }
+        unlock();
         aligned as *mut u8
     }
 
@@ -147,6 +166,17 @@ mod imp {
             lock();
             for i in 0..COUNT {
                 out.push((FREE[i].0 as usize, FREE[i].1));
+            }
+            unlock();
+        }
+        out
+    }
+    pub fn all_regions() -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(ALL_CAP);
+        unsafe {
+            lock();
+            for i in 0..ALL_COUNT {
+                out.push(ALL[i]);
             }
             unlock();
         }
@@ -223,3 +253,7 @@ unsafe impl GlobalAlloc for Allocator {
 pub fn free_regions() -> Vec<(usize, usize)> { imp::free_regions() }
 #[cfg(not(target_os = "linux"))]
 pub fn free_regions() -> Vec<(usize, usize)> { Vec::new() }
+#[cfg(target_os = "linux")]
+pub fn all_regions() -> Vec<(usize, usize)> { imp::all_regions() }
+#[cfg(not(target_os = "linux"))]
+pub fn all_regions() -> Vec<(usize, usize)> { Vec::new() }

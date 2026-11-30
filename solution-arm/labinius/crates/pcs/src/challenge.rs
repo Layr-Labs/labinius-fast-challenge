@@ -418,7 +418,43 @@ impl Transcript {
     }
 }
 
+fn diag_sw_mode_ch() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_SW").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 fn derive(state: &Stream, counter: u64, label: &[u8]) -> blake3::OutputReader {
+    if diag_sw_mode_ch() == 1 {
+        let suffix_len = 16 + label.len();
+        let mut stack = [0u8; 64];
+        let packed = if suffix_len <= stack.len() {
+            stack[..8].copy_from_slice(&counter.to_le_bytes());
+            stack[8..16].copy_from_slice(&(label.len() as u64).to_le_bytes());
+            stack[16..suffix_len].copy_from_slice(label);
+            Some(&stack[..suffix_len])
+        } else { None };
+        if state.depth == 0 {
+            let mut tail = state.tail.clone();
+            if let Some(buf) = packed { tail.update(buf); } else {
+                tail.update(&counter.to_le_bytes());
+                tail.update(&(label.len() as u64).to_le_bytes());
+                tail.update(label);
+            }
+            return tail.finalize_xof();
+        }
+        if (suffix_len as u64) <= state.lowest() - state.tail.count() {
+            let mut tail = state.tail.clone();
+            if let Some(buf) = packed { tail.update(buf); } else {
+                tail.update(&counter.to_le_bytes());
+                tail.update(&(label.len() as u64).to_le_bytes());
+                tail.update(label);
+            }
+            let mut right = tail.finalize_non_root();
+            for i in (1..state.depth).rev() {
+                right = hazmat::merge_subtrees_non_root(&state.left[i], &right, Mode::Hash);
+            }
+            return hazmat::merge_subtrees_root_xof(&state.left[0], &right, Mode::Hash);
+        }
+    }
     let mut state = state.clone();
     state.update(&counter.to_le_bytes());
     state.update(&(label.len() as u64).to_le_bytes());

@@ -1763,3 +1763,535 @@ fn predicate_class_matches_facet_for_every_centered_pair() {
         }
     }
 }
+
+
+static PRED_PAIR_CONSTS: [i16; 8] = [super::PHASE_EXACT_K as i16, 1, 2, 0, 0, 0, 0, 0];
+
+/// Two-class fused phase predicate: processes `(class, class + 1)` together using contiguous
+/// `ldp`/`stp` on `raw`/`carry`, pure-SIMD `ldr q` + lane `dup` on `phase` (zero M0 cross-domain
+/// GPR->SIMD transfers), shared `PAIR_WEIGHTS` loads, and balanced cold `mla`/`mls` for carry
+/// accumulation and pair-weight linear combinations.
+#[inline(always)]
+unsafe fn predicate_exact_pair_c726<const SVE: bool, const FIRST: bool>(
+    raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize,
+    side0: [i16; 2], side1: [i16; 2],
+) -> (([int16x8_t; 2], uint16x8_t), ([int16x8_t; 2], uint16x8_t)) {
+    let mut fwd0_lo = vdupq_n_s32(i32::from(side0[0]));
+    let mut fwd0_hi = fwd0_lo;
+    let mut rev0_lo = vdupq_n_s32(i32::from(side0[1]));
+    let mut rev0_hi = rev0_lo;
+    let mut mass0 = vdupq_n_u16(0);
+    let mut fwd1_lo = vdupq_n_s32(i32::from(side1[0]));
+    let mut fwd1_hi = fwd1_lo;
+    let mut rev1_lo = vdupq_n_s32(i32::from(side1[1]));
+    let mut rev1_hi = rev1_lo;
+    let mut mass1 = vdupq_n_u16(0);
+    core::arch::asm!(
+        ".if {sve}",
+        "ptrue p0.h, vl8",
+        ".endif",
+        "2:",
+        "ldr q24, [{phase_lo}], #16",
+        "ldr q23, [{phase_hi}], #16",
+        "ldp q8, q10, [{raw_lo}]",
+        "ldp q9, q11, [{raw_hi}]",
+        "ldp q19, q12, [{raw_lo}, #64]",
+        "ldp q20, q13, [{raw_hi}, #64]",
+        "add {raw_lo}, {raw_lo}, #128",
+        "add {raw_hi}, {raw_hi}, #128",
+        "dup v25.8h, v24.h[0]",
+        "dup v26.8h, v23.h[0]",
+        "dup v29.8h, v24.h[4]",
+        "dup v30.8h, v23.h[4]",
+        "mla v25.8h, v8.8h, v5.h[0]",
+        "mla v26.8h, v9.8h, v5.h[0]",
+        "dup v21.8h, v24.h[1]",
+        "dup v22.8h, v23.h[1]",
+        "mla v29.8h, v19.8h, v5.h[0]",
+        "mla v30.8h, v20.8h, v5.h[0]",
+        "dup v31.8h, v24.h[5]",
+        "dup v2.8h, v23.h[5]",
+        ".if {sve}",
+        "smulh z8.h, z25.h, z6.h",
+        "smulh z9.h, z26.h, z6.h",
+        "smulh z19.h, z29.h, z6.h",
+        "smulh z20.h, z30.h, z6.h",
+        ".else",
+        "sqdmulh v8.8h, v25.8h, v6.8h",
+        "sqdmulh v9.8h, v26.8h, v6.8h",
+        "sqdmulh v19.8h, v29.8h, v6.8h",
+        "sqdmulh v20.8h, v30.8h, v6.8h",
+        "sshr v8.8h, v8.8h, #1",
+        "sshr v9.8h, v9.8h, #1",
+        "sshr v19.8h, v19.8h, #1",
+        "sshr v20.8h, v20.8h, #1",
+        ".endif",
+        // Interleave Class A facet ALU with Class B phase mla+smulh
+        "mla v21.8h, v10.8h, v5.h[0]",
+        "mla v22.8h, v11.8h, v5.h[0]",
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "mla v31.8h, v12.8h, v5.h[0]",
+        "mla v2.8h, v13.8h, v5.h[0]",
+        "add v29.8h, v19.8h, v20.8h",
+        "sabd v30.8h, v19.8h, v20.8h",
+        ".if {sve}",
+        "smulh z10.h, z21.h, z6.h",
+        "smulh z11.h, z22.h, z6.h",
+        ".else",
+        "sqdmulh v10.8h, v21.8h, v6.8h",
+        "sqdmulh v11.8h, v22.8h, v6.8h",
+        "sshr v10.8h, v10.8h, #1",
+        "sshr v11.8h, v11.8h, #1",
+        ".endif",
+        "abs v25.8h, v24.8h",
+        "abs v26.8h, v29.8h",
+        ".if {sve}",
+        "smulh z12.h, z31.h, z6.h",
+        "smulh z13.h, z2.h, z6.h",
+        ".else",
+        "sqdmulh v12.8h, v31.8h, v6.8h",
+        "sqdmulh v13.8h, v2.8h, v6.8h",
+        "sshr v12.8h, v12.8h, #1",
+        "sshr v13.8h, v13.8h, #1",
+        ".endif",
+        "shadd v21.8h, v25.8h, v23.8h",
+        "shadd v22.8h, v26.8h, v30.8h",
+        "add v31.8h, v25.8h, v21.8h",
+        "add v25.8h, v26.8h, v22.8h",
+        "smax v26.8h, v31.8h, v25.8h",
+        "smax v21.8h, v31.8h, v23.8h",
+        "smax v22.8h, v25.8h, v30.8h",
+        ".if {sve}",
+        "cmpgt p1.h, p0/z, z26.h, z16.h",
+        "b.ne 4f",
+        ".else",
+        "cmgt v26.8h, v26.8h, v16.8h",
+        "umaxv h26, v26.8h",
+        "fmov w12, s26",
+        "tbnz w12, #0, 4f",
+        ".endif",
+        "3:",
+        // Interleave Class A mass + syndrome smlal with Class B facet ALU
+        "ldr d2, [{weights}], #8",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "uqsub v22.8h, v22.8h, v17.8h",
+        "usra v3.8h, v21.8h, #2",
+        "usra v3.8h, v22.8h, #2",
+        "sub v25.8h, v8.8h, v19.8h",
+        "add v21.8h, v25.8h, v8.8h",
+        "sub v22.8h, v25.8h, v19.8h",
+        "add v24.8h, v10.8h, v11.8h",
+        "sabd v23.8h, v10.8h, v11.8h",
+        "smlal v7.4s, v22.4h, v2.h[0]",
+        "smlal2 v1.4s, v22.8h, v2.h[0]",
+        "add v29.8h, v12.8h, v13.8h",
+        "sabd v30.8h, v12.8h, v13.8h",
+        "smlal v0.4s, v21.4h, v2.h[1]",
+        "smlal2 v28.4s, v21.8h, v2.h[1]",
+        "sub v25.8h, v9.8h, v20.8h",
+        "abs v21.8h, v24.8h",
+        "abs v22.8h, v29.8h",
+        "add v26.8h, v25.8h, v9.8h",
+        "sub v25.8h, v25.8h, v20.8h",
+        "smlal v7.4s, v25.4h, v2.h[2]",
+        "smlal2 v1.4s, v25.8h, v2.h[2]",
+        "shadd v31.8h, v21.8h, v23.8h",
+        "shadd v25.8h, v22.8h, v30.8h",
+        "smlal v0.4s, v26.4h, v2.h[3]",
+        "smlal2 v28.4s, v26.8h, v2.h[3]",
+        "add v31.8h, v21.8h, v31.8h",
+        "add v25.8h, v22.8h, v25.8h",
+        "smax v26.8h, v31.8h, v25.8h",
+        "smax v21.8h, v31.8h, v23.8h",
+        "smax v22.8h, v25.8h, v30.8h",
+        ".if {sve}",
+        "cmpgt p1.h, p0/z, z26.h, z16.h",
+        "b.ne 8f",
+        ".else",
+        "cmgt v26.8h, v26.8h, v16.8h",
+        "umaxv h26, v26.8h",
+        "fmov w12, s26",
+        "tbnz w12, #0, 8f",
+        ".endif",
+        "9:",
+        // Interleave Class B mass + syndrome smlal with contiguous carry ldp/add+mla/stp
+        ".if {first}",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "uqsub v22.8h, v22.8h, v17.8h",
+        "usra v27.8h, v21.8h, #2",
+        "usra v27.8h, v22.8h, #2",
+        "stp q8, q10, [{carry_lo}]",
+        "stp q9, q11, [{carry_hi}]",
+        "sub v23.8h, v10.8h, v12.8h",
+        "sub v24.8h, v11.8h, v13.8h",
+        "add v21.8h, v23.8h, v10.8h",
+        "sub v23.8h, v23.8h, v12.8h",
+        "smlal v14.4s, v23.4h, v2.h[0]",
+        "smlal2 v15.4s, v23.8h, v2.h[0]",
+        "add v22.8h, v24.8h, v11.8h",
+        "sub v24.8h, v24.8h, v13.8h",
+        "stp q19, q12, [{carry_lo}, #64]",
+        "stp q20, q13, [{carry_hi}, #64]",
+        "add {carry_lo}, {carry_lo}, #128",
+        "add {carry_hi}, {carry_hi}, #128",
+        "smlal v18.4s, v21.4h, v2.h[1]",
+        "smlal2 v4.4s, v21.8h, v2.h[1]",
+        "smlal v14.4s, v24.4h, v2.h[2]",
+        "smlal2 v15.4s, v24.8h, v2.h[2]",
+        "smlal v18.4s, v22.4h, v2.h[3]",
+        "smlal2 v4.4s, v22.8h, v2.h[3]",
+        ".else",
+        "ldp q25, q26, [{carry_lo}]",
+        "ldp q29, q30, [{carry_hi}]",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "uqsub v22.8h, v22.8h, v17.8h",
+        "usra v27.8h, v21.8h, #2",
+        "usra v27.8h, v22.8h, #2",
+        "sub v23.8h, v10.8h, v12.8h",
+        "sub v24.8h, v11.8h, v13.8h",
+        "add v21.8h, v23.8h, v10.8h",
+        "sub v23.8h, v23.8h, v12.8h",
+        "mla v25.8h, v8.8h, v5.h[1]",
+        "mla v26.8h, v10.8h, v5.h[1]",
+        "mla v29.8h, v9.8h, v5.h[1]",
+        "mla v30.8h, v11.8h, v5.h[1]",
+        "smlal v14.4s, v23.4h, v2.h[0]",
+        "smlal2 v15.4s, v23.8h, v2.h[0]",
+        "add v22.8h, v24.8h, v11.8h",
+        "sub v24.8h, v24.8h, v13.8h",
+        "stp q25, q26, [{carry_lo}]",
+        "stp q29, q30, [{carry_hi}]",
+        "ldp q25, q26, [{carry_lo}, #64]",
+        "ldp q29, q30, [{carry_hi}, #64]",
+        "smlal v18.4s, v21.4h, v2.h[1]",
+        "smlal2 v4.4s, v21.8h, v2.h[1]",
+        "add v25.8h, v25.8h, v19.8h",
+        "add v26.8h, v26.8h, v12.8h",
+        "add v29.8h, v29.8h, v20.8h",
+        "add v30.8h, v30.8h, v13.8h",
+        "smlal v14.4s, v24.4h, v2.h[2]",
+        "smlal2 v15.4s, v24.8h, v2.h[2]",
+        "stp q25, q26, [{carry_lo}, #64]",
+        "stp q29, q30, [{carry_hi}, #64]",
+        "add {carry_lo}, {carry_lo}, #128",
+        "add {carry_hi}, {carry_hi}, #128",
+        "smlal v18.4s, v22.4h, v2.h[3]",
+        "smlal2 v4.4s, v22.8h, v2.h[3]",
+        ".endif",
+        "subs {left}, {left}, #1",
+        "b.ne 2b",
+        // Final site (site = 80): ldr s loads exact 4 bytes (2 i16s, zero OOB)
+        "ldr s24, [{phase_lo}]",
+        "ldr s23, [{phase_hi}]",
+        "ldp q8, q10, [{raw_lo}]",
+        "ldp q9, q11, [{raw_hi}]",
+        "dup v25.8h, v24.h[0]",
+        "dup v26.8h, v23.h[0]",
+        "dup v21.8h, v24.h[1]",
+        "dup v22.8h, v23.h[1]",
+        "mla v25.8h, v8.8h, v5.h[0]",
+        "mla v26.8h, v9.8h, v5.h[0]",
+        "mla v21.8h, v10.8h, v5.h[0]",
+        "mla v22.8h, v11.8h, v5.h[0]",
+        ".if {sve}",
+        "smulh z8.h, z25.h, z6.h",
+        "smulh z9.h, z26.h, z6.h",
+        "smulh z10.h, z21.h, z6.h",
+        "smulh z11.h, z22.h, z6.h",
+        ".else",
+        "sqdmulh v8.8h, v25.8h, v6.8h",
+        "sqdmulh v9.8h, v26.8h, v6.8h",
+        "sqdmulh v10.8h, v21.8h, v6.8h",
+        "sqdmulh v11.8h, v22.8h, v6.8h",
+        "sshr v8.8h, v8.8h, #1",
+        "sshr v9.8h, v9.8h, #1",
+        "sshr v10.8h, v10.8h, #1",
+        "sshr v11.8h, v11.8h, #1",
+        ".endif",
+        // Tail Class A facet
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "abs v21.8h, v24.8h",
+        "shadd v26.8h, v21.8h, v23.8h",
+        "add v31.8h, v21.8h, v26.8h",
+        "smax v21.8h, v31.8h, v23.8h",
+        ".if {sve}",
+        "cmpgt p1.h, p0/z, z31.h, z16.h",
+        "b.ne 5f",
+        ".else",
+        "cmgt v26.8h, v31.8h, v16.8h",
+        "umaxv h2, v26.8h",
+        "fmov w12, s2",
+        "tbnz w12, #0, 5f",
+        ".endif",
+        "6:",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "usra v3.8h, v21.8h, #2",
+        // Tail Class B facet
+        "add v24.8h, v10.8h, v11.8h",
+        "sabd v23.8h, v10.8h, v11.8h",
+        "abs v21.8h, v24.8h",
+        "shadd v26.8h, v21.8h, v23.8h",
+        "add v31.8h, v21.8h, v26.8h",
+        "smax v21.8h, v31.8h, v23.8h",
+        ".if {sve}",
+        "cmpgt p1.h, p0/z, z31.h, z16.h",
+        "b.ne 10f",
+        ".else",
+        "cmgt v26.8h, v31.8h, v16.8h",
+        "umaxv h2, v26.8h",
+        "fmov w12, s2",
+        "tbnz w12, #0, 10f",
+        ".endif",
+        "11:",
+        "uqsub v21.8h, v21.8h, v17.8h",
+        "usra v27.8h, v21.8h, #2",
+        "ldr d2, [{tail_weights}]",
+        "smlal v7.4s, v8.4h, v2.h[0]",
+        "smlal2 v1.4s, v8.8h, v2.h[0]",
+        "smlal v0.4s, v8.4h, v2.h[1]",
+        "smlal2 v28.4s, v8.8h, v2.h[1]",
+        "smlal v7.4s, v9.4h, v2.h[2]",
+        "smlal2 v1.4s, v9.8h, v2.h[2]",
+        "smlal v0.4s, v9.4h, v2.h[3]",
+        "smlal2 v28.4s, v9.8h, v2.h[3]",
+        "smlal v14.4s, v10.4h, v2.h[0]",
+        "smlal2 v15.4s, v10.8h, v2.h[0]",
+        "smlal v18.4s, v10.4h, v2.h[1]",
+        "smlal2 v4.4s, v10.8h, v2.h[1]",
+        "smlal v14.4s, v11.4h, v2.h[2]",
+        "smlal2 v15.4s, v11.8h, v2.h[2]",
+        "smlal v18.4s, v11.4h, v2.h[3]",
+        "smlal2 v4.4s, v11.8h, v2.h[3]",
+        ".if {first}",
+        "stp q8, q10, [{carry_lo}]",
+        "stp q9, q11, [{carry_hi}]",
+        ".else",
+        "ldp q21, q22, [{carry_lo}]",
+        "ldp q23, q24, [{carry_hi}]",
+        "add v21.8h, v21.8h, v8.8h",
+        "add v22.8h, v22.8h, v10.8h",
+        "add v23.8h, v23.8h, v9.8h",
+        "add v24.8h, v24.8h, v11.8h",
+        "stp q21, q22, [{carry_lo}]",
+        "stp q23, q24, [{carry_hi}]",
+        ".endif",
+        "b 7f",
+        // Out-of-line fixup 4: Class A pair (v8, v9, v21) & (v19, v20, v22)
+        "4:",
+        "cmgt v2.8h, v31.8h, v16.8h",
+        "cmlt v24.8h, v24.8h, #0",
+        "bsl v24.16b, v6.16b, v16.16b",
+        "and v24.16b, v2.16b, v24.16b",
+        "sub v26.8h, v16.8h, v31.8h",
+        "add v26.8h, v26.8h, v16.8h",
+        "sub v23.8h, v16.8h, v23.8h",
+        "smax v23.8h, v26.8h, v23.8h",
+        "bit v21.16b, v23.16b, v2.16b",
+        "abs v26.8h, v8.8h",
+        "abs v23.8h, v9.8h",
+        "cmgt v26.8h, v23.8h, v26.8h",
+        "bic v31.16b, v24.16b, v26.16b",
+        "and v24.16b, v26.16b, v24.16b",
+        "sub v8.8h, v8.8h, v31.8h",
+        "sub v9.8h, v9.8h, v24.8h",
+        "cmgt v2.8h, v25.8h, v16.8h",
+        "cmlt v29.8h, v29.8h, #0",
+        "bsl v29.16b, v6.16b, v16.16b",
+        "and v29.16b, v2.16b, v29.16b",
+        "sub v26.8h, v16.8h, v25.8h",
+        "add v26.8h, v26.8h, v16.8h",
+        "sub v30.8h, v16.8h, v30.8h",
+        "smax v30.8h, v26.8h, v30.8h",
+        "bit v22.16b, v30.16b, v2.16b",
+        "abs v26.8h, v19.8h",
+        "abs v30.8h, v20.8h",
+        "cmgt v26.8h, v30.8h, v26.8h",
+        "bic v25.16b, v29.16b, v26.16b",
+        "and v29.16b, v26.16b, v29.16b",
+        "sub v19.8h, v19.8h, v25.8h",
+        "sub v20.8h, v20.8h, v29.8h",
+        "b 3b",
+        // Out-of-line fixup 8: Class B pair (v10, v11, v21) & (v12, v13, v22)
+        "8:",
+        "cmgt v2.8h, v31.8h, v16.8h",
+        "cmlt v24.8h, v24.8h, #0",
+        "bsl v24.16b, v6.16b, v16.16b",
+        "and v24.16b, v2.16b, v24.16b",
+        "sub v26.8h, v16.8h, v31.8h",
+        "add v26.8h, v26.8h, v16.8h",
+        "sub v23.8h, v16.8h, v23.8h",
+        "smax v23.8h, v26.8h, v23.8h",
+        "bit v21.16b, v23.16b, v2.16b",
+        "abs v26.8h, v10.8h",
+        "abs v23.8h, v11.8h",
+        "cmgt v26.8h, v23.8h, v26.8h",
+        "bic v31.16b, v24.16b, v26.16b",
+        "and v24.16b, v26.16b, v24.16b",
+        "sub v10.8h, v10.8h, v31.8h",
+        "sub v11.8h, v11.8h, v24.8h",
+        "cmgt v2.8h, v25.8h, v16.8h",
+        "cmlt v29.8h, v29.8h, #0",
+        "bsl v29.16b, v6.16b, v16.16b",
+        "and v29.16b, v2.16b, v29.16b",
+        "sub v26.8h, v16.8h, v25.8h",
+        "add v26.8h, v26.8h, v16.8h",
+        "sub v30.8h, v16.8h, v30.8h",
+        "smax v30.8h, v26.8h, v30.8h",
+        "bit v22.16b, v30.16b, v2.16b",
+        "abs v26.8h, v12.8h",
+        "abs v30.8h, v13.8h",
+        "cmgt v26.8h, v30.8h, v26.8h",
+        "bic v25.16b, v29.16b, v26.16b",
+        "and v29.16b, v26.16b, v29.16b",
+        "sub v12.8h, v12.8h, v25.8h",
+        "sub v13.8h, v13.8h, v29.8h",
+        "ldr d2, [{weights}, #-8]",
+        "b 9b",
+        // Out-of-line fixup 5: Tail Class A (v8, v9, v21)
+        "5:",
+        "cmgt v2.8h, v31.8h, v16.8h",
+        "cmlt v24.8h, v24.8h, #0",
+        "bsl v24.16b, v6.16b, v16.16b",
+        "and v24.16b, v2.16b, v24.16b",
+        "sub v26.8h, v16.8h, v31.8h",
+        "add v26.8h, v26.8h, v16.8h",
+        "sub v23.8h, v16.8h, v23.8h",
+        "smax v23.8h, v26.8h, v23.8h",
+        "bit v21.16b, v23.16b, v2.16b",
+        "abs v26.8h, v8.8h",
+        "abs v23.8h, v9.8h",
+        "cmgt v26.8h, v23.8h, v26.8h",
+        "bic v31.16b, v24.16b, v26.16b",
+        "and v24.16b, v26.16b, v24.16b",
+        "sub v8.8h, v8.8h, v31.8h",
+        "sub v9.8h, v9.8h, v24.8h",
+        "b 6b",
+        // Out-of-line fixup 10: Tail Class B (v10, v11, v21)
+        "10:",
+        "cmgt v2.8h, v31.8h, v16.8h",
+        "cmlt v24.8h, v24.8h, #0",
+        "bsl v24.16b, v6.16b, v16.16b",
+        "and v24.16b, v2.16b, v24.16b",
+        "sub v26.8h, v16.8h, v31.8h",
+        "add v26.8h, v26.8h, v16.8h",
+        "sub v23.8h, v16.8h, v23.8h",
+        "smax v23.8h, v26.8h, v23.8h",
+        "bit v21.16b, v23.16b, v2.16b",
+        "abs v26.8h, v10.8h",
+        "abs v23.8h, v11.8h",
+        "cmgt v26.8h, v23.8h, v26.8h",
+        "bic v31.16b, v24.16b, v26.16b",
+        "and v24.16b, v26.16b, v24.16b",
+        "sub v10.8h, v10.8h, v31.8h",
+        "sub v11.8h, v11.8h, v24.8h",
+        "b 11b",
+        "7:",
+        sve = const { SVE as u8 },
+        first = const { FIRST as u8 },
+        raw_lo = inout(reg) raw.add(class) => _,
+        raw_hi = inout(reg) raw.add(class + MATE) => _,
+        carry_lo = inout(reg) carry.add(class) => _,
+        carry_hi = inout(reg) carry.add(class + MATE) => _,
+        phase_lo = inout(reg) phase.add(class) => _,
+        phase_hi = inout(reg) phase.add(class + MATE) => _,
+        weights = inout(reg) PAIR_WEIGHTS.as_ptr() => _,
+        tail_weights = in(reg) MATE_WEIGHTS[SITES - 1].as_ptr(),
+        left = inout(reg) 40_usize => _,
+        in("v5") vld1q_s16(PRED_PAIR_CONSTS.as_ptr()),
+        in("v6") vdupq_n_s16(-(P as i16)),
+        in("v16") vdupq_n_s16(P as i16),
+        in("v17") vdupq_n_u16((PIVOT - 3) as u16),
+        inout("v7") fwd0_lo, inout("v1") fwd0_hi,
+        inout("v0") rev0_lo, inout("v28") rev0_hi, inout("v3") mass0,
+        inout("v14") fwd1_lo, inout("v15") fwd1_hi,
+        inout("v18") rev1_lo, inout("v4") rev1_hi, inout("v27") mass1,
+        out("x12") _,
+        out("v2") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v19") _, out("v20") _, out("v21") _,
+        out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _,
+        out("v29") _, out("v30") _, out("v31") _,
+        out("p0") _, out("p1") _,
+        options(nostack),
+    );
+    let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
+    (
+        ([vuzp1q_s16(reduce(fwd0_lo), reduce(fwd0_hi)),
+          vuzp1q_s16(reduce(rev0_lo), reduce(rev0_hi))], mass0),
+        ([vuzp1q_s16(reduce(fwd1_lo), reduce(fwd1_hi)),
+          vuzp1q_s16(reduce(rev1_lo), reduce(rev1_hi))], mass1),
+    )
+}
+
+pub(super) unsafe fn linear_row_c726(
+    raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
+    row: usize, ctx: &Repair, dev: *mut int32x4_t, first: bool,
+) {
+    let wide = dev.cast::<i32>();
+    let raw_ptr = raw.as_mut_ptr();
+    let phase = ctx.a.phase_residues(ctx.c, row);
+    debug_assert!(phase.is_none() || sides.is_some());
+    if let Some(sides) = sides {
+        if let Some(phase) = phase {
+            let phase_ptr = phase.as_ptr();
+            for pair in 0..2 {
+                let c0 = 2 * pair;
+                let c1 = c0 + 1;
+                let ((side0, mass0), (side1, mass1)) = if first {
+                    predicate_exact_pair_c726::<{ cfg!(target_feature = "sve") }, true>(
+                        raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
+                    )
+                } else {
+                    predicate_exact_pair_c726::<{ cfg!(target_feature = "sve") }, false>(
+                        raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
+                    )
+                };
+                #[inline(always)]
+                unsafe fn check_class(
+                    raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
+                    side: [int16x8_t; 2], mass: uint16x8_t, row: usize, ctx: &Repair, wide: *mut i32,
+                ) {
+                    let either = vreinterpretq_u16_s16(vorrq_s16(side[0], side[1]));
+                    let dirty = vtstq_u16(either, either);
+                    let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
+                    if vmaxvq_u16(demand) != 0 {
+                        materialize_phase_class(raw_ptr, phase_ptr, class);
+                        let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
+                        recover(r, class, side, mass, demand, row, ctx, wide);
+                    }
+                }
+                check_class(raw_ptr, phase_ptr, c0, side0, mass0, row, ctx, wide);
+                check_class(raw_ptr, phase_ptr, c1, side1, mass1, row, ctx, wide);
+            }
+        } else {
+            for (class, &mean) in sides.iter().enumerate() {
+                let (side, mass) = {
+                    #[cfg(target_feature = "sve")]
+                    { predicate_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean) }
+                    #[cfg(not(target_feature = "sve"))]
+                    { linear_class::<true>(raw_ptr, means.as_ptr(), carry, class, mean) }
+                };
+                let either = vreinterpretq_u16_s16(vorrq_s16(side[0], side[1]));
+                let dirty = vtstq_u16(either, either);
+                let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
+                if vmaxvq_u16(demand) != 0 {
+                    let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
+                    recover(r, class, side, mass, demand, row, ctx, wide);
+                }
+            }
+        }
+    } else {
+        for class in 0..4 {
+            linear_class::<false>(raw_ptr, means.as_ptr(), carry, class, [0; 2]);
+        }
+        let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
+        for lane in 0..8 {
+            if ctx.words[lane].1 != 0 {
+                for class in 0..4 {
+                    repair_class(r, class, lane, row, ctx, wide);
+                }
+            }
+        }
+    }
+}

@@ -488,7 +488,7 @@ pub(super) fn dot_lifted4_pre(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
         let mut ep = eq.pairs.as_ptr() as *const u64;
         let mut ps: [*const u64; 4] = b.map(|c| c.as_ptr() as *const u64);
         for _ in 0..pairs {
-            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| vld1q_u64(ep.add(2 * k)));
+            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| whole(vld1q_u64(ep.add(2 * k))));
             ep = ep.add(10);
             for c in 0..4 {
                 let bb = vld2q_u64(ps[c]);

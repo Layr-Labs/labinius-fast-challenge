@@ -1375,7 +1375,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], false);
     }
 }
 
@@ -1384,7 +1384,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse,
+    inv: &super::LazyInverse, first: bool,
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1393,7 +1393,7 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h]);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], first);
         }
     } else {
         chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
@@ -1408,6 +1408,16 @@ unsafe fn flush16(dev: &mut [int32x4_t], dev16: &mut [int16x8_t]) {
         *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
         *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
         *v = vdupq_n_s16(0);
+    }
+}
+
+/// `dev += dev16` lane by lane without zeroing `dev16` (the next `c % FLUSH == 0` chunk overwrites it).
+#[inline(never)]
+unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
+    debug_assert_eq!(dev.len(), 2 * dev16.len());
+    for (s, v) in dev16.iter().enumerate() {
+        *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
+        *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
     }
 }
 
@@ -1732,8 +1742,11 @@ unsafe fn sums_k<const V: u8>(
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
-    for sums in &mut dev16[..k] {
-        sums.fill(vdupq_n_s16(0));
+    let skip_dev16 = a.phase.is_some();
+    if !skip_dev16 {
+        for sums in &mut dev16[..k] {
+            sums.fill(vdupq_n_s16(0));
+        }
     }
     let all_s64 = words[..k].iter().all(|w| w.iter().all(|&(_, s)| s == 64));
     let mut ptr_table = [[core::ptr::null::<u8>(); LANES]; K];
@@ -1787,6 +1800,7 @@ unsafe fn sums_k<const V: u8>(
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
+            let first = skip_dev16 && (c % FLUSH == 0);
             for d in (0..DIGITS).step_by(2) {
                 chunk_row2(
                     [&narrowed[d], &narrowed[d + 1]],
@@ -1796,10 +1810,15 @@ unsafe fn sums_k<const V: u8>(
                     [&mut *sc, &mut xs[0]],
                     &ctx,
                     inv,
+                    first,
                 );
             }
             if do_flush {
-                flush16(&mut devs[t], &mut dev16[t]);
+                if skip_dev16 {
+                    flush16_nozero(&mut devs[t], &dev16[t]);
+                } else {
+                    flush16(&mut devs[t], &mut dev16[t]);
+                }
             }
         }
         if hook && (c + 1) % 4 == 0 {
@@ -1971,7 +1990,10 @@ pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: 
             let k = K.min(batches - b0);
             for t in 0..k {
                 words[t] = batch_words(b0 + t);
-                devs[t].fill(vdupq_n_s32(0));
+                // The worker slab is allocated with `alloc_zeroed`, so `devs` is zero on `b0 == 0`.
+                if b0 != 0 {
+                    devs[t].fill(vdupq_n_s32(0));
+                }
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
             sums_k::<V>(

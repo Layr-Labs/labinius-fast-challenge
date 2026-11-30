@@ -1360,13 +1360,26 @@ pub mod neon {
     /// Prefetch one 2 KiB column slice into L2 (streaming) before bit-slicing it.
     #[inline(always)]
     unsafe fn pf_slice_l2strm(p: *const u8) {
-        for off in (0..2048).step_by(64) {
-            core::arch::asm!(
-                "prfm pldl2strm, [{p}]",
-                p = in(reg) p.wrapping_add(off),
-                options(nostack, preserves_flags, readonly)
-            );
-        }
+        core::arch::asm!(
+            "prfm pldl2strm, [{p}, #0]",    "prfm pldl2strm, [{p}, #64]",
+            "prfm pldl2strm, [{p}, #128]",  "prfm pldl2strm, [{p}, #192]",
+            "prfm pldl2strm, [{p}, #256]",  "prfm pldl2strm, [{p}, #320]",
+            "prfm pldl2strm, [{p}, #384]",  "prfm pldl2strm, [{p}, #448]",
+            "prfm pldl2strm, [{p}, #512]",  "prfm pldl2strm, [{p}, #576]",
+            "prfm pldl2strm, [{p}, #640]",  "prfm pldl2strm, [{p}, #704]",
+            "prfm pldl2strm, [{p}, #768]",  "prfm pldl2strm, [{p}, #832]",
+            "prfm pldl2strm, [{p}, #896]",  "prfm pldl2strm, [{p}, #960]",
+            "prfm pldl2strm, [{p}, #1024]", "prfm pldl2strm, [{p}, #1088]",
+            "prfm pldl2strm, [{p}, #1152]", "prfm pldl2strm, [{p}, #1216]",
+            "prfm pldl2strm, [{p}, #1280]", "prfm pldl2strm, [{p}, #1344]",
+            "prfm pldl2strm, [{p}, #1408]", "prfm pldl2strm, [{p}, #1472]",
+            "prfm pldl2strm, [{p}, #1536]", "prfm pldl2strm, [{p}, #1600]",
+            "prfm pldl2strm, [{p}, #1664]", "prfm pldl2strm, [{p}, #1728]",
+            "prfm pldl2strm, [{p}, #1792]", "prfm pldl2strm, [{p}, #1856]",
+            "prfm pldl2strm, [{p}, #1920]", "prfm pldl2strm, [{p}, #1984]",
+            p = in(reg) p,
+            options(nostack, preserves_flags, readonly)
+        );
     }
 
     /// Like [`slice`], interleaving streaming L2 prefetches of the next column slice (`pf`)
@@ -1629,8 +1642,9 @@ pub mod neon {
                 let b0 = vld1q_u8(be.add(o1));
                 let b1 = vld1q_u8(bo.add(o1));
                 // Alternate leaf pairs go to a second bit-0 counter, halving that chain.
+                // Half of Level 0 uses EOR3 (`fa3`) to match Neoverse-V2's V0-V3 balance (46 EOR3/pass).
                 if ($off / 2) % 2 == 0 {
-                    (fa(&mut s0[0], a0, b0), fa(&mut s1[0], a1, b1))
+                    (fa3(&mut s0[0], a0, b0), fa3(&mut s1[0], a1, b1))
                 } else {
                     (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1))
                 }

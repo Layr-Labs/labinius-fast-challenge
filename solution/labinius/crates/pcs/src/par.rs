@@ -51,8 +51,32 @@ mod tests {
 /// The process's pool, `threads()` wide, made on first use. Never dropped: its workers park
 /// between dispatches and go away with the process.
 pub fn pool() -> &'static Pool {
-    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
     POOL.get_or_init(|| Pool::new(threads()))
+}
+
+static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+
+/// [`pool`]`().idle(chunks, f)`, with the job in place before the pool's workers are spawned
+/// when this call is what makes the pool: each worker then takes its first chunk the moment it
+/// starts, while the caller is still spawning the others. (`idle` on a new pool can only hand
+/// its job out once every worker exists: spawning seven takes ~0.3 ms, which the first of them
+/// spent spinning.) Chunks must not need anything the caller sets up after this returns.
+pub fn pool_with_idle<F: Fn(usize) + Send + Sync + 'static>(chunks: usize, f: F) -> &'static IdleJob {
+    let job: &'static IdleJob = Box::leak(Box::new(IdleJob {
+        f: Box::new(f),
+        chunks,
+        next: AtomicUsize::new(0),
+        done: AtomicUsize::new(0),
+    }));
+    let mut fresh = false;
+    let pool = POOL.get_or_init(|| {
+        fresh = true;
+        Pool::build(threads(), job as *const IdleJob as *mut IdleJob)
+    });
+    if !fresh {
+        pool.install(job);
+    }
+    job
 }
 //
 // `std::thread::scope` spawns a thread per task: a `clone`, a 2 MB stack mapping and its first
@@ -183,6 +207,20 @@ impl IdleJob {
     pub fn stop(&self) {
         self.next.fetch_max(self.chunks, Ordering::SeqCst);
     }
+
+    /// Run the chunks no worker has taken yet on the calling thread, until none is left. For a
+    /// task of a dispatch (which is over only when its tasks are, so the chunks run here are
+    /// over with it): work that must be done before the next dispatch, whoever gets to it.
+    pub fn help(&self) {
+        loop {
+            let i = self.next.fetch_add(1, Ordering::SeqCst);
+            if i >= self.chunks {
+                break;
+            }
+            (self.f)(i);
+            self.done.fetch_add(1, Ordering::Release);
+        }
+    }
 }
 
 /// A fixed set of worker threads that run the tasks of one dispatch at a time.
@@ -196,6 +234,11 @@ pub struct Pool {
 impl Pool {
     /// A pool of `width` runners: `width - 1` threads plus whoever calls [`run`](Self::run).
     pub fn new(width: usize) -> Pool {
+        Pool::build(width, core::ptr::null_mut())
+    }
+
+    /// [`new`](Self::new) with `idle` (or null) as the idle job the workers start with.
+    fn build(width: usize, idle: *mut IdleJob) -> Pool {
         let width = width.max(1);
         // One per pool, alive as long as any of its workers: the process's pool is never
         // dropped, and a test pool's few hundred bytes are not worth reclaiming.
@@ -207,7 +250,7 @@ impl Pool {
             waiting: AtomicBool::new(false),
             busy: AtomicBool::new(false),
             shutdown: AtomicBool::new(false),
-            idle: AtomicPtr::new(core::ptr::null_mut()),
+            idle: AtomicPtr::new(idle),
             idle_running: AtomicUsize::new(0),
             lock: Mutex::new(()),
             wake: Condvar::new(),
@@ -334,6 +377,12 @@ impl Pool {
             next: AtomicUsize::new(0),
             done: AtomicUsize::new(0),
         }));
+        self.install(job);
+        job
+    }
+
+    /// Make `job` the idle job, stopping the one it replaces.
+    fn install(&self, job: &'static IdleJob) {
         if let Some(old) = unsafe { self.shared.idle.swap(job as *const IdleJob as *mut IdleJob, Ordering::SeqCst).as_ref() } {
             old.stop();
         }
@@ -341,7 +390,6 @@ impl Pool {
             let _g = self.shared.lock.lock().unwrap();
             self.shared.wake.notify_all();
         }
-        job
     }
 
     /// Stop `job` (see [`IdleJob::stop`]) and wait for its chunks that are running, so that none

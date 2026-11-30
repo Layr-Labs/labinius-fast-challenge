@@ -1595,7 +1595,7 @@ mod bitsliced {
 
     /// The schedule's entries written pair by pair instead of term by term. Every term's run (and
     /// its wrap) is a range `[qa, qb)` of slot pairs with entry `c + 16 q` (mod 2^16) at pair `q`:
-    /// per pair and sign, the runs meeting it are selected by two compares, packed by a compress
+    /// each run toggles its lane at its two boundaries. The live lanes are packed by a compress
     /// and stored as a whole vector at the range's next free entry. A store's tail past the
     /// range lands where a later range (written later, in address order) or the slack goes, and
     /// the odd range's padding entry is written last. Each range holds exactly the entries the
@@ -1610,17 +1610,22 @@ mod bitsliced {
         terms: *mut u16,
     ) {
         let n: usize = cs.iter().map(|c| c.weight).sum();
-        let cap = (2 * n).next_multiple_of(32) + 32;
-        // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
-        let mut qa = [vec![0u16; cap], vec![0u16; cap]];
-        let mut qb = [vec![0u16; cap], vec![0u16; cap]];
-        let mut cc = [vec![0u16; cap], vec![0u16; cap]];
+        // A wrap emits the opposite sign, so each input term supplies at most one
+        // descriptor per sign. Each mask represents 32 descriptors in insertion order.
+        let batches = n.div_ceil(32);
+        let pitch = 2 * batches;
+        let mut changes = vec![0u32; (PAIRS + 1) * pitch];
+        let mut live = vec![0u32; pitch];
+        let mut bases = [vec![0u16; 32 * batches], vec![0u16; 32 * batches]];
         let mut len = [0usize; 2];
         let mut push = |sign: bool, a: usize, b: usize, c: u16| {
             let s = sign as usize;
-            qa[s][len[s]] = a as u16;
-            qb[s][len[s]] = b as u16;
-            cc[s][len[s]] = c;
+            let lane = len[s];
+            let batch = s * batches + lane / 32;
+            let bit = 1u32 << (lane % 32);
+            changes[a * pitch + batch] ^= bit;
+            changes[b * pitch + batch] ^= bit;
+            bases[s][lane] = c;
             len[s] += 1;
         };
         for (j, c) in cs.iter().enumerate() {
@@ -1644,20 +1649,20 @@ mod bitsliced {
         }
         let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
         for q in 0..PAIRS {
-            let qv = _mm512_set1_epi16(q as i16);
             let add = _mm512_set1_epi16((16 * q) as i16);
             for s in 0..2 {
                 let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
                 let mut dst = terms.add(start);
-                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
-                for k in 0..vecs[s] {
-                    let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
-                    let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
-                    let hit = _mm512_mask_cmplt_epu16_mask(_mm512_cmple_epu16_mask(a, qv), qv, b);
+                let base = s * batches;
+                let active = &mut live[base..base + vecs[s]];
+                let at = q * pitch + base;
+                for (k, (mask, &change)) in active.iter_mut().zip(&changes[at..at + vecs[s]]).enumerate() {
+                    *mask ^= change;
+                    let hit = *mask;
                     if hit == 0 {
                         continue;
                     }
-                    let v = _mm512_add_epi16(_mm512_loadu_si512(pc.add(32 * k) as *const __m512i), add);
+                    let v = _mm512_add_epi16(_mm512_loadu_si512(bases[s].as_ptr().add(32 * k).cast()), add);
                     _mm512_storeu_si512(dst as *mut __m512i, _mm512_maskz_compress_epi16(hit, v));
                     dst = dst.add(hit.count_ones() as usize);
                 }
@@ -3177,6 +3182,56 @@ mod bitsliced {
         fn challenges(n: usize) -> Vec<ShortChallenge> {
             let mut t = Transcript::new(b"labinius/test/bitfold");
             (0..n).map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0).collect()
+        }
+
+        #[test]
+        fn schedule_events_match_scalar_plane_offsets() {
+            let check = |cs: &[ShortChallenge]| {
+                let (group, bias) = plan_group::<COL_GROUP>(0, cs);
+                let mut expected: Vec<[Vec<u16>; 2]> = (0..PAIRS).map(|_| Default::default()).collect();
+                for (j, c) in cs.iter().enumerate() {
+                    let (moved, removed) = lag81_pairs(c);
+                    for t in 0..c.weight {
+                        if removed & (1 << t) != 0 { continue; }
+                        let shifted = moved & (1 << t) != 0;
+                        let m = c.positions[t] as usize + 162 * usize::from(shifted);
+                        let sign = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ shifted;
+                        let mut previous = None;
+                        for bit in 0..128 {
+                            let degree = m + bit;
+                            let slot = degree % SLOTS;
+                            let pair = slot / 2;
+                            if previous != Some(pair) {
+                                let plane = GUARD + j * STRIDE + bit - slot % 2;
+                                expected[pair][usize::from(sign ^ (degree >= SLOTS))].push((8 * plane) as u16);
+                            }
+                            previous = Some(pair);
+                        }
+                    }
+                }
+                for (q, signs) in expected.iter_mut().enumerate() {
+                    for entries in &mut *signs {
+                        if entries.len() % 2 != 0 { entries.push(0); }
+                    }
+                    assert_eq!(group.terms[group.offsets[q]..group.mid[q]], signs[0], "positive pair {q}");
+                    assert_eq!(group.terms[group.mid[q]..group.offsets[q + 1]], signs[1], "negative pair {q}");
+                    assert_eq!(bias[q], signs[1].len() as i32);
+                }
+            };
+            check(&[]);
+            check(&[ShortChallenge::zero()]);
+            let cs: Vec<_> = (0..COL_GROUP).map(|j| {
+                let mut c = ShortChallenge::zero();
+                c.weight = [1, 2, 28, 31, 32][j % 5];
+                for t in 0..c.weight {
+                    c.positions[t] = ((37 * t + 9 * j) % 162) as u8;
+                }
+                if c.weight == 2 { c.positions[..2].copy_from_slice(&[80, 161]); }
+                c.positions[..c.weight].sort_unstable();
+                c.signs = 0x5a51_18f6u32.rotate_left(j as u32) & (u32::MAX >> (32 - c.weight));
+                c
+            }).collect();
+            for size in [1, 3, 17, COL_GROUP] { check(&cs[..size]); }
         }
 
         #[test]

@@ -308,20 +308,27 @@ impl Output {
     /// (alone a 2 MiB chunk takes 0.24 ms; seven at once take 0.9 ms each, the file system
     /// serialises them), and the next thread builds the challenge tables after its first pair.
     /// Each thread gives up at most 0.3 ms. Chunks no thread took are faulted before the encode.
+    fn diag_no_pop() -> bool {
+        static OP_MODE: OnceLock<u8> = OnceLock::new();
+        *OP_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_OP").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == 1
+    }
     pub fn between(&self) -> Box<dyn Fn(usize, usize) + Send + Sync> {
         let state = self.state.clone();
+        let no_pop = Self::diag_no_pop();
         Box::new(move |w, pairs| {
             let chunks = state.claimed.len();
             // the last chunk first: the encode faults its own pages from the start of the mapping,
             // so the tail of the file is the part still cold when the commit ends
             let chunk = chunks - 1 - w.min(chunks - 1);
-            if w < chunks && pairs == w + 1 { state.populate_once(chunk); }
+            if !no_pop && w < chunks && pairs == w + 1 { state.populate_once(chunk); }
             if w == chunks && pairs == 1 { labinius::challenge::warm(); }
         })
     }
     pub fn folded_i32_ptr(&self) -> Option<*mut i32> {
         self.quiesce();
-        for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
+        if !Self::diag_no_pop() {
+            for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
+        }
         let map = self.state.mapped()?;
         let ptr = (map.addr + self.state.layout.folded_at()) as *mut i32;
         ((ptr as usize) % 4 == 0).then_some(ptr)
@@ -329,7 +336,9 @@ impl Output {
     #[cfg(target_os = "linux")]
     pub fn write_and_zap(&self, p: &ProofParts, zap_ranges: &[(usize, usize)]) -> bool {
         self.quiesce();
-        for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
+        if !Self::diag_no_pop() {
+            for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
+        }
         let layout = Layout::parts(p);
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {

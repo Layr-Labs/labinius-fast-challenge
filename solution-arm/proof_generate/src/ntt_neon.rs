@@ -879,7 +879,7 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline, pass_tail_guarded_diagonal_loop6_ov40_nomrs_al6_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
@@ -1736,9 +1736,16 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
     let xs = [x0.as_mut_ptr(), x1.as_mut_ptr()];
     let (ldc, lkc) = (inv.l654_diag_c.as_ptr(), inv.l654_kc.as_ptr());
     let ldf = &inv.l654_diag_fixed as *const [i16; 8];
+    static AL_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let al = *AL_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_AL").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     core::arch::asm!("msr fpsr, xzr", options(nostack));
-    inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
-    inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    if al == 1 {
+        inv_asm::inv_l654_diag_nofpsr_al6(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+        inv_asm::inv_l654_diag_nofpsr_al6(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    } else {
+        inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+        inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    }
     let status: u64;
     core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
     if status & (1 << 27) != 0 {

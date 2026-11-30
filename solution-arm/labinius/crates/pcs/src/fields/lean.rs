@@ -5,6 +5,8 @@ use crate::par;
 
 const PACK: usize = 128;
 const PREFIX: usize = 8;
+pub static DIAG_SW_P_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
 const DENSE_HALF: usize = 2048;
@@ -160,6 +162,7 @@ impl Prepared {
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
         // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
         // sums are added up per block afterwards, on the workers.
+        let t_swp = std::time::Instant::now();
         let step = 8 * neon::PASS;
         let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
             let mut at = start;
@@ -171,6 +174,7 @@ impl Prepared {
         });
         let parts = &parts;
         let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
+        DIAG_SW_P_NS.store(t_swp.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
         Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
@@ -588,6 +592,7 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let t_swm = std::time::Instant::now();
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len;
@@ -611,6 +616,7 @@ impl<'a> Switch<'a> {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        DIAG_SW_M_NS.store(t_swm.elapsed().as_nanos() as u64, core::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn final_eval(&self) -> F162 {

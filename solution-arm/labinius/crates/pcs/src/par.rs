@@ -183,16 +183,13 @@ use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 /// Spin durations inherited from the x86 pool. Tune on Graviton4, not the GB10 host.
-/// How long an idle worker spins for the next dispatch before it parks. Longer than
-/// [`MAIN_SPIN`]: serial stretches between dispatches (transcript hashing, eq-table halves,
-/// sumcheck round tails) run 1-3 ms, and a worker parked across one costs the next dispatch a
-/// condvar wake and an idle-state exit.
-const WORKER_SPIN: Duration = Duration::from_millis(3);
+/// How long an idle worker spins for the next dispatch before it parks.
+const WORKER_SPIN: Duration = Duration::from_millis(1);
 /// How long the dispatching thread spins for the last tasks of its dispatch before it parks.
 const MAIN_SPIN: Duration = Duration::from_millis(1);
 /// Spins between two clock reads; every 16th read also yields the CPU, so that a spinning
 /// thread holds it from another runnable thread for tens of microseconds, not a time slice.
-const SPIN_CHECK: u32 = 24;
+const SPIN_CHECK: u32 = 25;
 const SPIN_YIELD: u32 = 16 * SPIN_CHECK;
 
 /// The claim word: `[epoch: 24][tasks: 20][next: 20]`. A dispatch publishes `(epoch, tasks, 0)`;

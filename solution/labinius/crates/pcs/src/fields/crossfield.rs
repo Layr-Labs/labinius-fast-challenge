@@ -1,4 +1,5 @@
 use super::bitmat::{transpose_tile, untranspose_planes, GF_IDENT};
+use super::inversion::b128_inv;
 use super::scalar::{B128, F162};
 use crate::simd::transpose_f162::transpose8x8_q;
 use std::arch::x86_64::*;
@@ -1799,31 +1800,6 @@ mod partial_product_tests {
 // threads (XOR), so the transcript and the proof are unchanged.
 
 use super::sumcheck::Poly;
-
-/// `x^-1` in `B128` (`x^(2^128 - 2)`); `x` must be nonzero.
-fn b128_inv(x: B128) -> B128 {
-    #[inline(always)]
-    fn sqn(mut a: B128, n: usize) -> B128 {
-        for _ in 0..n {
-            a = a * a;
-        }
-        a
-    }
-    let t1 = x;
-    let t2 = sqn(t1, 1) * t1;
-    let t3 = sqn(t2, 1) * t1;
-    let t6 = sqn(t3, 3) * t3;
-    let t7 = sqn(t6, 1) * t1;
-    let t14 = sqn(t7, 7) * t7;
-    let t15 = sqn(t14, 1) * t1;
-    let t30 = sqn(t15, 15) * t15;
-    let t31 = sqn(t30, 1) * t1;
-    let t62 = sqn(t31, 31) * t31;
-    let t63 = sqn(t62, 1) * t1;
-    let t126 = sqn(t63, 63) * t63;
-    let t127 = sqn(t126, 1) * t1;
-    t127 * t127
-}
 
 /// `L(x) = sum_k bit_k(x) images[k]`.
 fn apply_images(images: &[F162], x: B128) -> F162 {

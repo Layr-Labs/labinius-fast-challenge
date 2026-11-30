@@ -84,7 +84,7 @@ const PADDED: usize = BLOCK + ROW + BLOCK;
 /// Output blocks per column, covering the raw product.
 const BLOCKS: usize = RAW.div_ceil(BLOCK);
 /// How many blocks ahead [`add_block`] prefetches each group's table window; 0 disables it.
-const PREFETCH_BLOCKS: usize = 4;
+const PREFETCH_BLOCKS: usize = 2;
 
 #[cfg(test)]
 #[derive(Serialize)]
@@ -940,22 +940,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
-    let mut folded_opt = None;
-    #[cfg(target_arch = "aarch64")]
-    if challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
-        if let Some(out_i32) = output.folded_i32_ptr() {
-            use labinius::fold_bits as fb;
-            let cs: Vec<fb::Challenge> = challenges.iter().map(|c| fb::Challenge { positions: c.positions, signs: c.signs, weight: c.weight }).collect();
-            let words = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u128, values.len()) };
-            unsafe { fb::neon::fold_into_i32(words, COLUMN_LEN, &cs, threads(), out_i32); }
-        } else {
-            folded_opt = Some(FoldedWitness::of(fold(values, &challenges)));
-        }
-    } else {
-        folded_opt = Some(FoldedWitness::of(fold(values, &challenges)));
-    }
-    #[cfg(not(target_arch = "aarch64"))]
-    { folded_opt = Some(FoldedWitness::of(fold(values, &challenges))); }
+    let folded = FoldedWitness::of(fold(values, &challenges));
     timer.lap("fold");
     ProofParts {
         modulus,
@@ -964,7 +949,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
         rounds,
         opened: opened.0,
         row: wire::pack_row_evaluation(&row),
-        folded: folded_opt,
+        folded,
     }
 }
 
@@ -1006,35 +991,6 @@ fn main() {
     labinius::par::pool();
     timer.lap("read");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
-    #[cfg(target_os = "linux")]
-    {
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(20);
-        ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
-        if let Some((ka, kl)) = ntt::neon::sms::key_mapping() {
-            ranges.push((ka, kl));
-        }
-        for r in hugealloc::free_regions() {
-            ranges.push(r);
-        }
-        if !output.write_and_zap(&proof, &ranges) {
-            if proof.commitment.len() >= 65536 {
-                ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
-            }
-            let parts = labinius::par::threads();
-            labinius::par::pool().run(parts, |part| {
-                for &(addr, bytes) in &ranges {
-                    let (lo, hi) = (addr & !4095, (addr + bytes + 4095) & !4095);
-                    let pages = (hi - lo) / 4096;
-                    let a = lo + 4096 * (pages * part / parts);
-                    let b = lo + 4096 * (pages * (part + 1) / parts);
-                    if b > a {
-                        unsafe { table_sys::madvise(a as *mut u8, b - a, 4) };
-                    }
-                }
-            });
-        }
-    }
-    #[cfg(not(target_os = "linux"))]
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
@@ -1373,3 +1329,5 @@ mod tests {
     }
 }
 // draw variant 2 (comment only)
+
+// redraw 1: identical code to the notd_pb2 change, distinct archive

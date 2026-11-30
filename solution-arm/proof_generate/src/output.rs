@@ -12,7 +12,7 @@ pub(super) struct ProofParts {
     pub rounds: Vec<[[u64; 3]; 2]>,
     pub opened: [u64; 3],
     pub row: Vec<u8>,
-    pub folded: Option<FoldedWitness>,
+    pub folded: FoldedWitness,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,7 +41,7 @@ impl Layout {
             partials: p.partials.len(),
             rounds: p.rounds.len(),
             row: p.row.len(),
-            folded: match &p.folded { Some(f) => 4 * rq::N * f.elements().len(), None => 4 * rq::N * RING_ELEMENTS },
+            folded: 4 * rq::N * p.folded.elements().len(),
         }
     }
     fn middle_at(self) -> usize { Self::HEAD + self.commitment }
@@ -77,96 +77,26 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
     put(&mut at, &(layout.folded as u64).to_le_bytes());
     assert_eq!(at, layout.folded_at());
 
+    let elements = p.folded.elements();
+    assert!(elements.iter().all(|e| e.representation == Representation::Coefficients));
     let addr = out as usize;
-    let elements: &[_] = match &p.folded {
-        Some(f) => {
-            let el = f.elements();
-            assert!(el.iter().all(|e| e.representation == Representation::Coefficients));
-            el
-        }
-        None => &[],
-    };
     let ctasks = if p.commitment.is_empty() { 0 } else { 4 };
     let ftasks = if elements.is_empty() { 0 } else { 4 * par::threads() };
-    if ctasks + ftasks > 0 {
-        par::pool().run(ctasks + ftasks, |i| {
-            let out = addr as *mut u8;
-            if i < ctasks {
-                let (s, e) = par::block(p.commitment.len(), ctasks, i, 4096);
-                core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
-            } else {
-                let (s, e) = par::block(elements.len(), ftasks, i - ctasks, 1);
-                let mut dst = out.add(layout.folded_at() + 4 * rq::N * s);
-                let mut wide = [0i32; rq::N];
-                for element in &elements[s..e] {
-                    for (w, &c) in wide.iter_mut().zip(&element.v) { *w = (c as i32).to_le(); }
-                    core::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst, 4 * rq::N);
-                    dst = dst.add(4 * rq::N);
-                }
-            }
-        });
-    }
-}
-
-#[cfg(target_os = "linux")]
-unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_ranges: &[(usize, usize)]) {
-    assert_eq!(layout, Layout::parts(p));
-    assert!(layout.len() as u64 <= LIMIT, "proof exceeds the size limit");
-    let put = |at: &mut usize, bytes: &[u8]| {
-        core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(*at), bytes.len());
-        *at += bytes.len();
-    };
-    let mut at = 0;
-    put(&mut at, &1u32.to_le_bytes());
-    put(&mut at, &p.modulus.to_le_bytes());
-    put(&mut at, &(p.commitment.len() as u64).to_le_bytes());
-    let mut at = layout.middle_at();
-    put(&mut at, &(p.partials.len() as u64).to_le_bytes());
-    for x in &p.partials { put(&mut at, &x.to_le_bytes()); }
-    put(&mut at, &(p.rounds.len() as u64).to_le_bytes());
-    for x in p.rounds.iter().flatten().flatten() { put(&mut at, &x.to_le_bytes()); }
-    for x in &p.opened { put(&mut at, &x.to_le_bytes()); }
-    put(&mut at, &(p.row.len() as u64).to_le_bytes());
-    put(&mut at, &p.row);
-    put(&mut at, &(layout.folded as u64).to_le_bytes());
-    let addr = out as usize;
-    let elements: &[_] = match &p.folded { Some(f) => f.elements(), None => &[] };
-    let parts = par::threads();
-    let comm_base = p.commitment.as_ptr() as usize;
-    let comm_len = p.commitment.len();
-    let fold_base = if elements.is_empty() { 0 } else { elements.as_ptr() as usize };
-    let fold_bytes = elements.len() * core::mem::size_of::<super::RingElement648>();
-    par::pool().run(parts, |part| {
+    par::pool().run(ctasks + ftasks, |i| {
         let out = addr as *mut u8;
-        if comm_len > 0 {
-            let (s, e) = par::block(comm_len, parts, part, 4096);
+        if i < ctasks {
+            let (s, e) = par::block(p.commitment.len(), ctasks, i, 4096);
             core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
-            let lo = (comm_base + s + 4095) & !4095;
-            let hi = (comm_base + e) & !4095;
-            if hi > lo { sys::madvise(lo as *mut u8, hi - lo, 4); }
-        }
-        if !elements.is_empty() {
-            let (s, e) = par::block(elements.len(), parts, part, 1);
+        } else {
+            let (s, e) = par::block(elements.len(), ftasks, i - ctasks, 1);
             let mut dst = out.add(layout.folded_at() + 4 * rq::N * s);
+            // The widening loop vectorizes on NEON; the temporary gives it aligned i32 stores.
             let mut wide = [0i32; rq::N];
             for element in &elements[s..e] {
                 for (w, &c) in wide.iter_mut().zip(&element.v) { *w = (c as i32).to_le(); }
                 core::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst, 4 * rq::N);
                 dst = dst.add(4 * rq::N);
             }
-            let bs = s * core::mem::size_of::<super::RingElement648>();
-            let be = e * core::mem::size_of::<super::RingElement648>();
-            let lo = (fold_base + bs + 4095) & !4095;
-            let hi = (fold_base + be.min(fold_bytes)) & !4095;
-            if hi > lo { sys::madvise(lo as *mut u8, hi - lo, 4); }
-        }
-        for &(raddr, rbytes) in zap_ranges {
-            let lo = raddr & !4095;
-            let hi = (raddr + rbytes + 4095) & !4095;
-            let pages = (hi - lo) / 4096;
-            let a = lo + 4096 * (pages * part / parts);
-            let b = lo + 4096 * (pages * (part + 1) / parts);
-            if b > a { sys::madvise(a as *mut u8, b - a, 4); }
         }
     });
 }
@@ -319,27 +249,6 @@ impl Output {
             if w == chunks && pairs == 1 { labinius::challenge::warm(); }
         })
     }
-    pub fn folded_i32_ptr(&self) -> Option<*mut i32> {
-        self.quiesce();
-        for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
-        let map = self.state.mapped()?;
-        let ptr = (map.addr + self.state.layout.folded_at()) as *mut i32;
-        ((ptr as usize) % 4 == 0).then_some(ptr)
-    }
-    #[cfg(target_os = "linux")]
-    pub fn write_and_zap(&self, p: &ProofParts, zap_ranges: &[(usize, usize)]) -> bool {
-        self.quiesce();
-        for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
-        let layout = Layout::parts(p);
-        if layout == self.state.layout {
-            if let Some(map) = self.state.mapped() {
-                unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges); }
-                return true;
-            }
-        }
-        self.write(p);
-        false
-    }
     pub fn write(&self, p: &ProofParts) {
         self.quiesce();
         for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
@@ -436,12 +345,12 @@ mod tests {
             rounds: (0..n + 1).map(|_| [[next(), next(), next()], [next(), next(), next()]]).collect(),
             opened: [next(), next(), next()],
             row: (0..n * 13 + 1).map(|_| next() as u8).collect(),
-            folded: Some(FoldedWitness::of(elements)),
+            folded: FoldedWitness::of(elements),
         };
         let reference = Proof {
             version: 1, modulus: p.modulus, commitment: p.commitment.clone(),
             partials: p.partials.clone(), rounds: p.rounds.clone(), opened: p.opened,
-            row: p.row.clone(), folded: pack_folded(p.folded.as_ref().unwrap()),
+            row: p.row.clone(), folded: pack_folded(&p.folded),
         };
         let bytes = codec().serialize(&reference).unwrap();
         (p, bytes)

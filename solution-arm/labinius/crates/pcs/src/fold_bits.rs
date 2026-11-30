@@ -1104,16 +1104,6 @@ pub mod neon {
     const _: () = assert!(PAIRS == 2 * QUADS);
     /// 44 columns/group -> 24 groups for 1024 columns (down from 34!), 46.8 KiB plane arena.
     pub const GROUP: usize = 44;
-    #[cfg(target_os = "linux")]
-    core::arch::global_asm!(include_str!("fold_pass_h5.S"));
-    #[cfg(target_os = "linux")]
-    extern "C" {
-        fn labinius_fold_pass_h5_half(
-            base: *const u8, pos: *const u16, neg: *const u16,
-            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
-            lo: *mut V, hi: *mut V, pairs: usize,
-        );
-    }
     /// Four leading zero planes before column 0 (planes 1..=3 are column 0's 3 leading guards).
     const GUARD: usize = 4;
     /// Planes per column: 128 bit planes + 3 trailing zero guards (= next column's 3 leading guards).
@@ -1147,7 +1137,6 @@ pub mod neon {
         /// Per quad: positive `[lo, hi)`, negative `[lo, hi)`.
         win: Vec<[u16; 4]>,
         tail: Vec<[[u16; SUB]; 2]>,
-        fasm_ok: bool,
     }
 
     pub fn groups(columns: usize) -> usize {
@@ -1270,8 +1259,7 @@ pub mod neon {
                 let [p0, p1, n0, n1] = win[q];
                 [p1 - p0 - guard(0), n1 - n0 - guard(1), guard(1)]
             }).collect();
-            let fasm_ok = win.iter().all(|w| (w[1] - w[0]) as usize / SUB < 56 && (w[3] - w[2]) as usize / SUB < 48);
-            Group { first, columns: cs.len(), leaves, list, win, tail, fasm_ok }
+            Group { first, columns: cs.len(), leaves, list, win, tail }
         }
     }
 
@@ -2227,31 +2215,19 @@ pub mod neon {
                 core::ptr::copy_nonoverlapping(planes.add(MIRROR_FROM), halo, mirrored);
             }
             let base = halo.cast::<u8>();
-            #[cfg(target_os = "linux")]
-            let use_fasm = HIGH == 5 && g.fasm_ok;
-            #[cfg(not(target_os = "linux"))]
-            let use_fasm = false;
-            if use_fasm {
-                #[cfg(target_os = "linux")]
-                labinius_fold_pass_h5_half(
-                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
-                    g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
+            for q in 0..QUADS {
+                let w = *g.win.get_unchecked(q);
+                let be = base.wrapping_add(32 * q);
+                pass::<HIGH>(
+                    be,
+                    g.list[0].as_ptr().add(w[0] as usize),
+                    (w[1] - w[0]) as usize / SUB,
+                    g.list[1].as_ptr().add(w[2] as usize),
+                    (w[3] - w[2]) as usize / SUB,
+                    g.tail.get_unchecked(q),
+                    lo.add(2 * LO * q),
+                    hi.add(2 * HIGH * q),
                 );
-            } else {
-                for q in 0..QUADS {
-                    let w = *g.win.get_unchecked(q);
-                    let be = base.wrapping_add(32 * q);
-                    pass::<HIGH>(
-                        be,
-                        g.list[0].as_ptr().add(w[0] as usize),
-                        (w[1] - w[0]) as usize / SUB,
-                        g.list[1].as_ptr().add(w[2] as usize),
-                        (w[3] - w[2]) as usize / SUB,
-                        g.tail.get_unchecked(q),
-                        lo.add(2 * LO * q),
-                        hi.add(2 * HIGH * q),
-                    );
-                }
             }
             if HIGH != HI && checkpoints[check_at].group == gi + 1 {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
@@ -2311,207 +2287,6 @@ pub mod neon {
         true
     }
 
-    #[inline(always)]
-    unsafe fn write_bounded2_i32<const HIGH: usize>(
-        p: [V; 16], lower0: i32, adj0: i32, lower1: i32, adj1: i32,
-        s0: usize, has_second: bool, out_i32: *mut i32,
-    ) {
-        let values = unslice(p);
-        let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
-        let base0 = vdupq_n_u16(lower0 as u16);
-        let a0 = vdupq_n_u16((lower0 + adj0) as u16);
-        for r in 0..8 {
-            let raw = values[r];
-            let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base0), mask) };
-            let value = vreinterpretq_s16_u16(vaddq_u16(offset, a0));
-            let pa = out_i32.add((2 * r) * N + 4 * s0);
-            let pb = out_i32.add((2 * r + 1) * N + 4 * s0);
-            vst1q_s32(pa, vmovl_s16(vget_low_s16(value)));
-            vst1q_s32(pb, vmovl_high_s16(value));
-        }
-        if has_second {
-            let s1 = s0 + 1;
-            let base1 = vdupq_n_u16(lower1 as u16);
-            let a1 = vdupq_n_u16((lower1 + adj1) as u16);
-            for r in 0..8 {
-                let raw = values[8 + r];
-                let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base1), mask) };
-                let value = vreinterpretq_s16_u16(vaddq_u16(offset, a1));
-                let pa = out_i32.add((2 * r) * N + 4 * s1);
-                let pb = out_i32.add((2 * r + 1) * N + 4 * s1);
-                vst1q_s32(pa, vmovl_s16(vget_low_s16(value)));
-                vst1q_s32(pb, vmovl_high_s16(value));
-            }
-        }
-    }
-
-    #[inline(never)]
-    unsafe fn fold_finish_two_i32<const HIGH: usize>(
-        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
-        lower: &[u16; SLOTS], out_i32: *mut i32,
-    ) {
-        for p in 0..41 {
-            let s0 = 2 * p;
-            let has_second = s0 + 1 < 81;
-            let s1 = if has_second { s0 + 1 } else { s0 };
-            let (diff, sum) = fold_counter_pair2::<HIGH>(lo, hi, p);
-            let (dlo0, slo0, dlo1, slo1) = if HIGH == HI {
-                (0, 0, 0, 0)
-            } else {
-                let [a0, b0, c0] = [s0, s0 + 81, s0 + 162].map(|slot| i32::from(lower[slot]) << LO);
-                let [a1, b1, c1] = [s1, s1 + 81, s1 + 162].map(|slot| i32::from(lower[slot]) << LO);
-                (a0 - c0 - 1024, b0 + c0, a1 - c1 - 1024, b1 + c1)
-            };
-            let c0 = bias[s0 + 162];
-            let c1 = bias[s1 + 162];
-            write_bounded2_i32::<HIGH>(diff, dlo0, c0 - bias[s0], dlo1, c1 - bias[s1], s0, has_second, out_i32);
-            write_bounded2_i32::<HIGH>(sum, slo0, -c0 - bias[s0 + 81], slo1, -c1 - bias[s1 + 81], s0 + 81, has_second, out_i32);
-        }
-    }
-
-    #[inline(never)]
-    unsafe fn fold_block_static_i32<const HIGH: usize, const WIDTH: i32>(
-        words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
-        checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
-    ) -> bool {
-        let z = vdupq_n_u8(0);
-        ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
-        ws.hi[..PAIRS * HIGH].fill(z);
-        let halo = ws.planes.as_mut_ptr();
-        let planes = halo.add(BIAS_PLANES);
-        let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
-        let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
-        let mut failed = z;
-        let mut check_at = 0;
-        for (gi, g) in groups.iter().enumerate() {
-            if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
-                for jl in 0..g.columns {
-                    let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
-                    } else {
-                        slice(src(g.first + jl, block), dst, tmp);
-                    }
-                }
-            }
-            let padding = planes.add(pad_zero(g.columns));
-            for k in 0..4 { padding.add(k).write(0u64); }
-            for k in 4..8 { padding.add(k).write(u64::MAX); }
-            let base = halo.cast::<u8>();
-            #[cfg(target_os = "linux")]
-            let use_fasm = HIGH == 5 && g.fasm_ok;
-            #[cfg(not(target_os = "linux"))]
-            let use_fasm = false;
-            if use_fasm {
-                #[cfg(target_os = "linux")]
-                labinius_fold_pass_h5_half(
-                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
-                    g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
-                );
-            } else {
-                for q in 0..QUADS {
-                    let w = *g.win.get_unchecked(q);
-                    let be = base.wrapping_add(32 * q);
-                    pass::<HIGH>(
-                        be,
-                        g.list[0].as_ptr().add(w[0] as usize), (w[1] - w[0]) as usize / SUB,
-                        g.list[1].as_ptr().add(w[2] as usize), (w[3] - w[2]) as usize / SUB,
-                        g.tail.get_unchecked(q), lo.add(2 * LO * q), hi.add(2 * HIGH * q),
-                    );
-                }
-            }
-            if HIGH != HI && checkpoints[check_at].group == gi + 1 {
-                failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
-                check_at += 1;
-            }
-        }
-        if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
-        if bounded {
-            let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
-            fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
-            return true;
-        }
-        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 8]);
-        for i in 0..PAIRS {
-            let l = lo.add(LO * i);
-            let h = hi.add(HIGH * i);
-            let p: [V; 16] = core::array::from_fn(|b| if b < LO { *l.add(b) } else if b < LO + HIGH { *h.add(b - LO) } else { z });
-            let values = unslice(p);
-            for half in 0..2 {
-                let s = 2 * i + half;
-                if s >= SLOTS { break; }
-                let dst = &mut ws.counts[s];
-                dst.copy_from_slice(&values[8 * half..8 * half + 8]);
-                if HIGH != HI {
-                    let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
-                    let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
-                    for x in dst { *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask)); }
-                }
-            }
-        }
-        let mut overflow = vdupq_n_s16(0);
-        for s in 0..Q162 {
-            let below = s < 81;
-            let t = if below { s + 162 } else { s + 81 };
-            let bs = vdupq_n_s16(bias[s] as i16);
-            let bt = vdupq_n_s16(bias[t] as i16);
-            let (cs, ct) = (&ws.counts[s], &ws.counts[t]);
-            for r in 0..8 {
-                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
-                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
-                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
-                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
-                let d0 = out_i32.add((2 * r) * N + 4 * s);
-                let d1 = out_i32.add((2 * r + 1) * N + 4 * s);
-                vst1q_s32(d0, vmovl_s16(vget_low_s16(v)));
-                vst1q_s32(d1, vmovl_high_s16(v));
-            }
-        }
-        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "a fold coefficient does not fit the wire codec");
-        true
-    }
-
-    pub unsafe fn fold_into_i32(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize, out_i32: *mut i32) {
-        use std::sync::OnceLock;
-        assert!(column_words % LANES == 0 && words.len() == challenges.len() * column_words && fits(challenges));
-        assert!((out_i32 as usize) % 4 == 0);
-        let blocks = column_words / LANES;
-        let ngroups = groups(challenges.len());
-        let built: Vec<OnceLock<Group>> = (0..ngroups).map(|_| OnceLock::new()).collect();
-        let workers = threads.clamp(1, blocks.max(1));
-        let pool = crate::par::pool();
-        pool.run(ngroups, |g| { let _ = built[g].set(Group::of(challenges, g)); });
-        let groups: Vec<&Group> = built.iter().map(|g| g.get().unwrap()).collect();
-        let (bias, bounded) = schedule_bounds(&groups);
-        let plan = if threads == 8 && column_words == 16384 && challenges.len() == 1024 {
-            plan_greedy::<5, 16>(&groups).or_else(|| plan::<5, 16, 3>(&groups))
-        } else { None };
-        let checkpoints = plan.as_deref();
-        let out_addr = out_i32 as usize;
-        let words_addr = words.as_ptr() as usize;
-        let (groups, bias) = (&groups, &bias);
-        pool.run(workers, |w| {
-            let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
-            let start = w * blocks / workers;
-            let end = (w + 1) * blocks / workers;
-            for b in start..end {
-                let wp = words_addr as *const u128;
-                let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
-                if let Some(cps) = checkpoints {
-                    let ok = fold_block_static_i32::<5, 16>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp);
-                    if !ok {
-                        let ok2 = fold_block_static_i32::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
-                        debug_assert!(ok2);
-                    }
-                } else {
-                    let ok = fold_block_static_i32::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
-                    debug_assert!(ok);
-                }
-            }
-        });
-    }
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");

@@ -1,4 +1,4 @@
-use super::{super::*, BAND_EXPS, FORWARD_BIAS, LUT, QUARTER_SCALE};
+use super::{super::*, BAND2_TWIST, BAND_EXPS, FORWARD_BIAS, LUT, QUARTER_SCALE};
 
 const P: i32 = 9721;
 const OFFSETS: [usize; 6] = [0, 81, 27, 108, 54, 135];
@@ -99,7 +99,7 @@ fn weighted_lut_signed_intervals() {
     for (n, bands) in LUT.iter().enumerate() {
         let qscale = QUARTER_SCALE[n];
         for (band, table) in bands.iter().enumerate() {
-            let bscale = (qscale as i64 * plan.root(BAND_EXPS[n] * band) as i64 % P as i64) as i32;
+            let bscale = (qscale as i64 * plan.root(BAND_EXPS[n] * band + if band == 2 { BAND2_TWIST } else { 0 }) as i64 % P as i64) as i32;
             for t in 0..6 {
                 for pat in 0..if t == 0 { 16 } else { 8 } {
                     assert_eq!(
@@ -185,28 +185,13 @@ fn weighted_lut_signed_intervals() {
     }
     assert!(seen.into_iter().all(|found| found));
 
-    // Machine-checked proof that level 4 on all 16 regular nodes (mode == 0) never
-    // overflows i16 even without reducing band-0 inputs (`guard4 = false`).
+    // Exact band-scaled fallback tail (`pass_tail_band_exact`): every first input reduced,
+    // general `kc_band[n][4..]` on all 24 nodes (handles `BAND2_TWIST = 432`).
     for n in 0..24 {
-        if n % 6 != 0 && n % 6 != 4 {
-            for j in 0..9 {
-                let at = 27 * n + j;
-                let _ = radix3(x[at], x[at + 9], x[at + 18], &kern.kc_band[n][4..], kern);
-            }
-        }
-    }
-
-    // Exact band-scaled fallback tail (`pass_tail_band_exact`): every first input reduced.
-    for n in 0..24 {
-        let mode = if n % 6 == 0 { 1 } else if n % 6 == 4 { 2 } else { 0 };
         for j in 0..9 {
             let at = 27 * n + j;
             let a = red13(x[at]);
-            let ys = if mode == 0 {
-                radix3(a, x[at + 9], x[at + 18], &kern.kc_band[n][4..], kern)
-            } else {
-                radix3_unit(a, x[at + 9], x[at + 18], mode, kern)
-            };
+            let ys = radix3(a, x[at + 9], x[at + 18], &kern.kc_band[n][4..], kern);
             for (i, bounds) in ys.into_iter().enumerate() {
                 x[at + 9 * i] = bounds;
             }

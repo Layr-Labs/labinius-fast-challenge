@@ -126,10 +126,10 @@ impl Kernel {
             kc[n][4..].copy_from_slice(&cc[n][..4]);
             kc_band[n][..4].copy_from_slice(&k[..4]);
             let eff = (plan.exps[3][n] as usize / 3 + 1944 - weighted::BAND_EXPS[n / 6]) % 1944;
-            let (t1, t2) = (tw(eff), tw(2 * eff));
+            let (t1, t2) = (tw(eff), tw((2 * eff + 1944 - weighted::BAND2_TWIST) % 1944));
             kc_band[n][4..8].copy_from_slice(&[t1[0], t1[1], t2[0], t2[1]]);
             kc_diagonal[n] = kc_band[n];
-            if p == 9721 && (n % 6 == 0 || n % 6 == 4) {
+            if p == 9721 {
                 kc_diagonal[n][1] = -6487;
                 kc_diagonal[n][4..6].copy_from_slice(&tw(1512));
                 kc_diagonal[n][6..8].copy_from_slice(&tw(216));
@@ -879,7 +879,7 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_loop6_ov40_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]

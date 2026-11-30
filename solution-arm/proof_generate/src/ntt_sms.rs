@@ -175,9 +175,6 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
 fn map_image(_: &'static [u8]) -> Option<usize> { None }
 
 /// [`map_key`]'s mapping of `image`, if there is one.
-pub fn key_mapping() -> Option<(usize, usize)> {
-    KEY.get().map(|&(_, at, len)| (at, len))
-}
 fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
     // SAFETY: the mapping holds `len` bytes of the read-only executable and is never unmapped.
     KEY.get().filter(|(src, _, len)| *src == image.as_ptr() as usize && *len == image.len())
@@ -232,8 +229,14 @@ impl SmsMatrix {
             // Only the transformed key rows need the reciprocal diagonal.
             // For `seq_keys` (production SVE2), leave digit rows ungauged so `inv_l654_diag_nofpsr`
             // cancels `forward_diagonal`'s `diag(KEY_RECIPROCAL)^-1` algebraically for free.
-            if gauge && (!seq_keys || row_slot % ROWS == 0) {
-                word *= super::forward_diagonal::KEY_RECIPROCAL[slot % 9];
+            if gauge {
+                let node_k = (slot / 27) % 6;
+                if node_k == 2 || node_k == 3 {
+                    word *= super::forward_diagonal::NODE_SCALE_RECIPROCAL;
+                }
+                if !seq_keys || row_slot % ROWS == 0 {
+                    word *= super::forward_diagonal::KEY_RECIPROCAL[slot % 9];
+                }
             }
             if word == i64::from(v) { v } else { centered(word, P1) }
         }).collect();
@@ -1825,7 +1828,7 @@ unsafe fn forward_batch_diagonal_full(
         indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
         let x = &mut xs[i];
         lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }
     }
@@ -1864,7 +1867,7 @@ unsafe fn forward_batch_diagonal(
         indices_asm_inline(&at, nib);
         let x = &mut xs[i];
         lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }
     }

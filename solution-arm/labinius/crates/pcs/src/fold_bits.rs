@@ -1113,6 +1113,25 @@ pub mod neon {
             win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
             lo: *mut V, hi: *mut V, pairs: usize,
         );
+        fn labinius_fold_pass_h5_r35_pipe(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize,
+        );
+        fn labinius_fold_pass_h5_r36_ldp(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize,
+        );
+    }
+    pub static DIAG_FL_SLICE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_PASS_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_FINISH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[inline(always)]
+    unsafe fn diag_fl_cntvct() -> u64 {
+        let t: u64;
+        core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nostack, nomem, preserves_flags));
+        t
     }
     /// Four leading zero planes before column 0 (planes 1..=3 are column 0's 3 leading guards).
     const GUARD: usize = 4;
@@ -1493,10 +1512,80 @@ pub mod neon {
     }
 
     #[inline(always)]
+    unsafe fn bits8x8_eor3(x: uint64x2_t) -> uint64x2_t {
+        #[cfg(target_feature = "sha3")]
+        {
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
+            let x = veor3q_u64(x, t, vshlq_n_u64::<7>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
+            let x = veor3q_u64(x, t, vshlq_n_u64::<14>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), vdupq_n_u64(0x0000_0000_F0F0_F0F0));
+            veor3q_u64(x, t, vshlq_n_u64::<28>(t))
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        { bits8x8(x) }
+    }
+
+    #[inline(always)]
+    unsafe fn slice_contig_pure<const PF: bool>(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        for i in 0..8 {
+            if PF {
+                let pp = pf.wrapping_add(128 * i);
+                core::arch::asm!(
+                    "prfm pldl2strm, [{p}]",
+                    "prfm pldl2strm, [{p}, #64]",
+                    p = in(reg) pp,
+                    options(nostack, preserves_flags, readonly)
+                );
+            }
+            let r: [V; 8] = core::array::from_fn(|g| vld1q_u8(src.add(128 * g + 16 * i)));
+            let c = t8(r);
+            for k in 0..8 {
+                *tmp.add(8 * k + i) = c[k];
+            }
+        }
+        for k in 0..8 {
+            let mut a: [V; 8] = core::array::from_fn(|i| *tmp.add(8 * k + i));
+            for i in 0..4 {
+                let (x, y) = (a[i], a[i + 4]);
+                a[i] = vsliq_n_u8::<4>(x, y);
+                a[i + 4] = vsriq_n_u8::<4>(y, x);
+            }
+            for i in [0, 1, 4, 5] {
+                let (x, y) = (a[i], a[i + 2]);
+                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
+                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
+            }
+            for i in [0, 2, 4, 6] {
+                let (x, y) = (a[i], a[i + 1]);
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
+                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
+            }
+            for p in 0..4 {
+                let u0 = vreinterpretq_u64_u8(a[2 * p]);
+                let u1 = vreinterpretq_u64_u8(a[2 * p + 1]);
+                vst1q_u64(dst.add(8 * k + 2 * p), vtrn1q_u64(u0, u1));
+                vst1q_u64(dst.add(8 * (k + 8) + 2 * p), vtrn2q_u64(u0, u1));
+            }
+        }
+    }
+
+    #[inline(always)]
     pub unsafe fn unslice(p: [V; 16]) -> [uint16x8_t; 16] {
         let r = t16(p);
         core::array::from_fn(|k| {
             let x = vreinterpretq_u8_u64(bits8x8(vreinterpretq_u64_u8(r[k])));
+            vreinterpretq_u16_u8(vzip1q_u8(x, vextq_u8::<8>(x, x)))
+        })
+    }
+
+    #[inline(always)]
+    unsafe fn unslice_eor3(p: [V; 16]) -> [uint16x8_t; 16] {
+        let r = t16(p);
+        core::array::from_fn(|k| {
+            let x = vreinterpretq_u8_u64(bits8x8_eor3(vreinterpretq_u64_u8(r[k])));
             vreinterpretq_u16_u8(vzip1q_u8(x, vextq_u8::<8>(x, x)))
         })
     }
@@ -2464,10 +2553,71 @@ pub mod neon {
         }
     }
 
+    #[inline(always)]
+    unsafe fn write_bounded2_i32_eor3<const HIGH: usize>(
+        p: [V; 16], lower0: i32, adj0: i32, lower1: i32, adj1: i32,
+        s0: usize, has_second: bool, out_i32: *mut i32,
+    ) {
+        let values = unslice_eor3(p);
+        let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+        let base0 = vdupq_n_u16(lower0 as u16);
+        let a0 = vdupq_n_u16((lower0 + adj0) as u16);
+        for r in 0..8 {
+            let raw = values[r];
+            let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base0), mask) };
+            let value = vreinterpretq_s16_u16(vaddq_u16(offset, a0));
+            let pa = out_i32.add((2 * r) * N + 4 * s0);
+            let pb = out_i32.add((2 * r + 1) * N + 4 * s0);
+            vst1q_s32(pa, vmovl_s16(vget_low_s16(value)));
+            vst1q_s32(pb, vmovl_high_s16(value));
+        }
+        if has_second {
+            let s1 = s0 + 1;
+            let base1 = vdupq_n_u16(lower1 as u16);
+            let a1 = vdupq_n_u16((lower1 + adj1) as u16);
+            for r in 0..8 {
+                let raw = values[8 + r];
+                let offset = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, base1), mask) };
+                let value = vreinterpretq_s16_u16(vaddq_u16(offset, a1));
+                let pa = out_i32.add((2 * r) * N + 4 * s1);
+                let pb = out_i32.add((2 * r + 1) * N + 4 * s1);
+                vst1q_s32(pa, vmovl_s16(vget_low_s16(value)));
+                vst1q_s32(pb, vmovl_high_s16(value));
+            }
+        }
+    }
+
     #[inline(never)]
-    unsafe fn fold_block_static_i32<const HIGH: usize, const WIDTH: i32>(
+    unsafe fn fold_finish_two_i32_eor3<const HIGH: usize>(
+        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
+        lower: &[u16; SLOTS], out_i32: *mut i32,
+    ) {
+        for p in 0..41 {
+            let s0 = 2 * p;
+            let has_second = s0 + 1 < 81;
+            let s1 = if has_second { s0 + 1 } else { s0 };
+            let (diff, sum) = fold_counter_pair2::<HIGH>(lo, hi, p);
+            let (dlo0, slo0, dlo1, slo1) = if HIGH == HI {
+                (0, 0, 0, 0)
+            } else {
+                let [a0, b0, c0] = [s0, s0 + 81, s0 + 162].map(|slot| i32::from(lower[slot]) << LO);
+                let [a1, b1, c1] = [s1, s1 + 81, s1 + 162].map(|slot| i32::from(lower[slot]) << LO);
+                (a0 - c0 - 1024, b0 + c0, a1 - c1 - 1024, b1 + c1)
+            };
+            let c0 = bias[s0 + 162];
+            let c1 = bias[s1 + 162];
+            write_bounded2_i32_eor3::<HIGH>(diff, dlo0, c0 - bias[s0], dlo1, c1 - bias[s1], s0, has_second, out_i32);
+            write_bounded2_i32_eor3::<HIGH>(sum, slo0, -c0 - bias[s0 + 81], slo1, -c1 - bias[s1 + 81], s0 + 81, has_second, out_i32);
+        }
+    }
+
+    // PASS_MODE: 0=half (3e72fe7), 1=r35_pipe, 2=r36_ldp
+    // SLICE_CONTIG: false=orig, true=slice_contig_pure
+    // EOR3_FIN: false=orig, true=bits8x8_eor3
+    #[inline(never)]
+    unsafe fn fold_block_static_i32_m<const HIGH: usize, const WIDTH: i32, const PASS_MODE: u8, const SLICE_CONTIG: bool, const EOR3_FIN: bool>(
         words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
-        checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
+        checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32, time_w0: bool,
     ) -> bool {
         let z = vdupq_n_u8(0);
         ws.lo.fill(z);
@@ -2480,11 +2630,18 @@ pub mod neon {
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
+            let t_sl = if time_w0 { diag_fl_cntvct() } else { 0 };
             if g.columns > 0 {
                 pf_slice_l2strm(src(g.first, block));
                 for jl in 0..g.columns {
                     let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
+                    if SLICE_CONTIG {
+                        if jl + 1 < g.columns {
+                            slice_contig_pure::<true>(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        } else {
+                            slice_contig_pure::<false>(src(g.first + jl, block), core::ptr::null(), dst, tmp);
+                        }
+                    } else if jl + 1 < g.columns {
                         slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
                     } else {
                         slice(src(g.first + jl, block), dst, tmp);
@@ -2494,6 +2651,7 @@ pub mod neon {
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
             for k in 4..8 { padding.add(k).write(u64::MAX); }
+            let t_pa = if time_w0 { let t = diag_fl_cntvct(); DIAG_FL_SLICE_TICKS.fetch_add(t - t_sl, core::sync::atomic::Ordering::Relaxed); t } else { 0 };
             let base = halo.cast::<u8>();
             #[cfg(target_os = "linux")]
             let use_fasm = HIGH == 5 && g.fasm_ok;
@@ -2501,13 +2659,17 @@ pub mod neon {
             let use_fasm = false;
             if use_fasm {
                 #[cfg(target_os = "linux")]
-                labinius_fold_pass_h5_half(
-                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
-                    g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
-                );
+                if PASS_MODE == 2 {
+                    labinius_fold_pass_h5_r36_ldp(base, g.list[0].as_ptr(), g.list[1].as_ptr(), g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS);
+                } else if PASS_MODE == 1 {
+                    labinius_fold_pass_h5_r35_pipe(base, g.list[0].as_ptr(), g.list[1].as_ptr(), g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS);
+                } else {
+                    labinius_fold_pass_h5_half(base, g.list[0].as_ptr(), g.list[1].as_ptr(), g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS);
+                }
             } else {
                 pass_group_fallback::<HIGH>(base, g, lo, hi);
             }
+            if time_w0 { DIAG_FL_PASS_TICKS.fetch_add(diag_fl_cntvct() - t_pa, core::sync::atomic::Ordering::Relaxed); }
             if HIGH != HI && checkpoints[check_at].group == gi + 1 {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
                 check_at += 1;
@@ -2516,7 +2678,13 @@ pub mod neon {
         if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
         if bounded {
             let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
-            fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
+            let t_fi = if time_w0 { diag_fl_cntvct() } else { 0 };
+            if EOR3_FIN {
+                fold_finish_two_i32_eor3::<HIGH>(lo, hi, bias, lower, out_i32);
+            } else {
+                fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
+            }
+            if time_w0 { DIAG_FL_FINISH_TICKS.fetch_add(diag_fl_cntvct() - t_fi, core::sync::atomic::Ordering::Relaxed); }
             return true;
         }
         finish_unbounded_i32::<HIGH>(lo, hi, bias, checkpoints, ws, out_i32);
@@ -2542,25 +2710,97 @@ pub mod neon {
         let out_addr = out_i32 as usize;
         let words_addr = words.as_ptr() as usize;
         let (groups, bias) = (&groups, &bias);
-        pool.run(workers, |w| {
-            let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
-            let start = w * blocks / workers;
-            let end = (w + 1) * blocks / workers;
-            for b in start..end {
-                let wp = words_addr as *const u128;
-                let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
+        let fl_mode: u8 = std::env::var("LABINIUS_DIAG_FL").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        DIAG_FL_SLICE_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        DIAG_FL_PASS_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        DIAG_FL_FINISH_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+
+        macro_rules! run_blk {
+            ($pm:expr, $sc:expr, $ef:expr, $wp:expr, $b:expr, $ws:expr, $outp:expr, $tw0:expr) => {{
                 if let Some(cps) = checkpoints {
-                    let ok = fold_block_static_i32::<5, 16>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp);
+                    let ok = fold_block_static_i32_m::<5, 16, $pm, $sc, $ef>($wp, column_words, groups, bias, cps, bounded, $b, $ws, $outp, $tw0);
                     if !ok {
-                        let ok2 = fold_block_static_i32::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                        let ok2 = fold_block_static_i32_m::<HI, 1, $pm, $sc, $ef>($wp, column_words, groups, bias, &[], bounded, $b, $ws, $outp, $tw0);
                         debug_assert!(ok2);
                     }
                 } else {
-                    let ok = fold_block_static_i32::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                    let ok = fold_block_static_i32_m::<HI, 1, $pm, $sc, $ef>($wp, column_words, groups, bias, &[], bounded, $b, $ws, $outp, $tw0);
                     debug_assert!(ok);
                 }
+            }};
+        }
+
+        match fl_mode {
+            0 => {
+                // R0: exact 3e72fe7 static split
+                pool.run(workers, |w| {
+                    let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
+                    let wp = words_addr as *const u128;
+                    let start = w * blocks / workers;
+                    let end = (w + 1) * blocks / workers;
+                    for b in start..end {
+                        let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
+                        run_blk!(0, false, false, wp, b, &mut ws, outp, w == 0);
+                    }
+                });
             }
-        });
+            1 => {
+                // R1: exact promo-r35 (next_blk.fetch_add(1), r35_pipe, orig slice, eor3 fin)
+                let next_blk = core::sync::atomic::AtomicUsize::new(0);
+                let next_blk_ref = &next_blk;
+                pool.run(workers, |w| {
+                    let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
+                    let wp = words_addr as *const u128;
+                    loop {
+                        let b = next_blk_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if b >= blocks { break; }
+                        let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
+                        run_blk!(1, false, true, wp, b, &mut ws, outp, w == 0);
+                    }
+                });
+            }
+            2 => {
+                // R2: promo with STATIC start..end (isolates next_blk vs static on 3e72fe7!)
+                pool.run(workers, |w| {
+                    let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
+                    let wp = words_addr as *const u128;
+                    let start = w * blocks / workers;
+                    let end = (w + 1) * blocks / workers;
+                    for b in start..end {
+                        let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
+                        run_blk!(1, false, true, wp, b, &mut ws, outp, w == 0);
+                    }
+                });
+            }
+            3 => {
+                // R3: static STRIDED lockstep (b = w, w+workers, w+2*workers, ..., zero atomic!)
+                pool.run(workers, |w| {
+                    let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
+                    let wp = words_addr as *const u128;
+                    let mut b = w;
+                    while b < blocks {
+                        let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
+                        run_blk!(1, false, true, wp, b, &mut ws, outp, w == 0);
+                        b += workers;
+                    }
+                });
+            }
+            _ => {
+                // R4 / R7: next_blk.fetch_add(1) + fold_pass_h5_r36_ldp + slice_contig_pure + eor3 fin
+                let next_blk = core::sync::atomic::AtomicUsize::new(0);
+                let next_blk_ref = &next_blk;
+                pool.run(workers, |w| {
+                    let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
+                    let wp = words_addr as *const u128;
+                    loop {
+                        let b = next_blk_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                        if b >= blocks { break; }
+                        let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
+                        run_blk!(2, true, true, wp, b, &mut ws, outp, w == 0);
+                    }
+                });
+            }
+        }
     }
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
         use std::sync::OnceLock;

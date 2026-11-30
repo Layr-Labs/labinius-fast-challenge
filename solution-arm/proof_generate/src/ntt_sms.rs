@@ -1409,6 +1409,11 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 /// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
 /// [`PF_T`] ahead; 1 transform (~4,000 cyc) keeps `wt` hot in 64 KiB L1D without `xs` writeback eviction.
 const PF_L1: usize = 1;
+/// Whether the forward batches issue those L1 requests at all. Off: the official Graviton4 runs
+/// quoted at [`prefetch_words_l1`] put the commit lap at 234-235 ms with them and 233-234 ms
+/// without, and the words already arrive in L2 [`PF_T`] transforms ahead; the L1D's own prefetcher
+/// covers the last level. Eight fewer `prfm` per transform in the commit's hottest loops.
+const PF_L1_ON: bool = false;
 
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
@@ -1857,11 +1862,11 @@ unsafe fn forward_batch_diagonal_full(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
-    if count > 0 {
+    if PF_L1_ON && count > 0 {
         prefetch_words_l1_s64(wt, e, 0);
     }
     for i in 0..count {
-        if i + PF_L1 < count {
+        if PF_L1_ON && i + PF_L1 < count {
             prefetch_words_l1_s64(wt, e, i + PF_L1);
         }
         let ahead = i + PF_T;
@@ -1918,11 +1923,11 @@ unsafe fn forward_batch_diagonal(
     kern: &Kernel,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
-    if count > 0 {
+    if PF_L1_ON && count > 0 {
         prefetch_words_l1(wt, e, 0);
     }
     for i in 0..count {
-        if i + PF_L1 < count {
+        if PF_L1_ON && i + PF_L1 < count {
             prefetch_words_l1(wt, e, i + PF_L1);
         }
         let ahead = i + PF_T;
@@ -1993,7 +1998,7 @@ unsafe fn sums_k<const V: u8>(
                 }
             } else {
                 for i in 0..count {
-                    if i + PF_L1 < count {
+                    if PF_L1_ON && i + PF_L1 < count {
                         prefetch_words_l1(wt, e, i + PF_L1);
                     }
                     let ahead = i + PF_T;

@@ -461,7 +461,7 @@ impl<'a> Switch<'a> {
     fn materialize(&mut self) {
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
-        let reserve = len.max(PLANE_RESERVE / core::mem::size_of::<u64>());
+        let reserve = len;
         self.planes = core::array::from_fn(|_| {
             let mut v = Vec::<u64>::with_capacity(reserve);
             unsafe { v.set_len(n) };

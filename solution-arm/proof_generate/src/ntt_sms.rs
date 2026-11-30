@@ -175,6 +175,9 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
 fn map_image(_: &'static [u8]) -> Option<usize> { None }
 
 /// [`map_key`]'s mapping of `image`, if there is one.
+pub fn key_mapping() -> Option<(usize, usize)> {
+    KEY.get().map(|&(_, at, len)| (at, len))
+}
 fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
     // SAFETY: the mapping holds `len` bytes of the read-only executable and is never unmapped.
     KEY.get().filter(|(src, _, len)| *src == image.as_ptr() as usize && *len == image.len())
@@ -1828,7 +1831,7 @@ unsafe fn forward_batch_diagonal_full(
         indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
         let x = &mut xs[i];
         lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+        if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }
     }
@@ -1867,7 +1870,7 @@ unsafe fn forward_batch_diagonal(
         indices_asm_inline(&at, nib);
         let x = &mut xs[i];
         lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
+        if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }
     }

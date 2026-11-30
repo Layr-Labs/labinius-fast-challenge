@@ -285,27 +285,19 @@ impl Transcript {
         self.reader(label).fill(out);
     }
 
-    pub fn absorb_f162(&mut self, xs: &[F162]) {
-        self.absorb_u64(xs.len() as u64);
-        self.update_f162_limbs(xs);
-    }
-
-    /// Row evaluations frame the same limbs with a byte count.
-    pub(crate) fn absorb_f162_bytes(&mut self, xs: &[F162]) {
-        self.absorb_u64(xs.len() as u64 * 24);
-        self.update_f162_limbs(xs);
-    }
-
-    fn update_f162_limbs(&mut self, xs: &[F162]) {
+    pub fn absorb_f162_bytes(&mut self, xs: &[F162]) {
+        self.state.update(&((xs.len() as u64 * 24).to_le_bytes()));
         #[cfg(target_endian = "little")]
         {
             const { assert!(core::mem::size_of::<F162>() == 24) };
-            let bytes = unsafe {
-                core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs))
-            };
+            let bytes = unsafe { core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs)) };
             self.state.update(bytes);
         }
         #[cfg(target_endian = "big")]
+        for x in xs { for limb in x.0 { self.state.update(&limb.to_le_bytes()); } }
+    }
+    pub fn absorb_f162(&mut self, xs: &[F162]) {
+        self.state.update(&(xs.len() as u64).to_le_bytes());
         for x in xs {
             for limb in x.0 {
                 self.state.update(&limb.to_le_bytes());
@@ -775,16 +767,16 @@ pub fn sample_short_challenges(
     let base = t.counter;
     let state = &t.state;
     let bound_sq = bound * bound + 1e-12;
-    let threads = crate::par::workers(n, 32);
     let mut out = vec![ShortChallenge::zero(); n];
     if n > 0 {
-        // Dynamic short runs (4 samples/run for 1024 on 8 threads) eliminate geometric stragglers.
-        let runs = (threads * 32).min(n);
+        let threads = crate::par::workers(n, 32);
+        let tasks = (threads * 32).min(n);
         let out_addr = out.as_mut_ptr() as usize;
-        crate::par::pool().run(runs, |w| {
-            let s = n * w / runs;
-            let e = n * (w + 1) / runs;
+        crate::par::pool().run(tasks, |w| {
+            let s = w * n / tasks;
+            let e = (w + 1) * n / tasks;
             let mut perm = [0u8; N162];
+            let ptr = out_addr as *mut ShortChallenge;
             for i in s..e {
                 let mut x = Xof::new(derive(state, base + i as u64, LABEL));
                 let c = loop {
@@ -793,7 +785,7 @@ pub fn sample_short_challenges(
                         break c;
                     }
                 };
-                unsafe { (out_addr as *mut ShortChallenge).add(i).write(c) };
+                unsafe { ptr.add(i).write(c); }
             }
         });
     }

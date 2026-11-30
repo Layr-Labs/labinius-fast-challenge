@@ -62,9 +62,9 @@ macro_rules! level4_mem {
 macro_rules! bar_a0 {
     ($a0:literal) => {
         concat!(
-            "vpmulhrsw zmm30, zmm", $a0, ", [{c}+192]\n",
-            "vpmullw zmm30, zmm30, zmm27\n",
-            "vpsubw zmm", $a0, ", zmm", $a0, ", zmm30\n",
+            "vpsrlw zmm30, zmm", $a0, ", 11\n",
+            "vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
+            "vpaddw zmm", $a0, ", zmm", $a0, ", zmm30\n",
         )
     };
 }

@@ -288,9 +288,28 @@ unsafe fn tail27_scaled_leaf(
     );
 }
 
-// Public diagonal preconditioning of the first remaining radix3 layer.
-#[repr(C,align(64))]struct SmsBandT4([[i16;32];96]);
-static SMS_BAND_T4:SmsBandT4=SmsBandT4([[-2511i16;32],[-7i16;32],[-2511i16;32],[-7i16;32],[-437i16;32],[-30877i16;32],[1066i16;32],[10234i16;32],[1066i16;32],[10234i16;32],[-4502i16;32],[-3014i16;32],[919i16;32],[-26097i16;32],[-437i16;32],[-30877i16;32],[-173i16;32],[12971i16;32],[2338i16;32],[12978i16;32],[4782i16;32],[31646i16;32],[-919i16;32],[26097i16;32],[-2511i16;32],[-7i16;32],[-2511i16;32],[-7i16;32],[-437i16;32],[-30877i16;32],[1066i16;32],[10234i16;32],[1066i16;32],[10234i16;32],[-4502i16;32],[-3014i16;32],[919i16;32],[-26097i16;32],[-437i16;32],[-30877i16;32],[-173i16;32],[12971i16;32],[2338i16;32],[12978i16;32],[4782i16;32],[31646i16;32],[-919i16;32],[26097i16;32],[-2511i16;32],[-7i16;32],[-2511i16;32],[-7i16;32],[-437i16;32],[-30877i16;32],[1066i16;32],[10234i16;32],[1066i16;32],[10234i16;32],[-4502i16;32],[-3014i16;32],[919i16;32],[-26097i16;32],[-437i16;32],[-30877i16;32],[-173i16;32],[12971i16;32],[2338i16;32],[12978i16;32],[4782i16;32],[31646i16;32],[-919i16;32],[26097i16;32],[-2511i16;32],[-7i16;32],[-2511i16;32],[-7i16;32],[-437i16;32],[-30877i16;32],[1066i16;32],[10234i16;32],[1066i16;32],[10234i16;32],[-4502i16;32],[-3014i16;32],[919i16;32],[-26097i16;32],[-437i16;32],[-30877i16;32],[-173i16;32],[12971i16;32],[2338i16;32],[12978i16;32],[4782i16;32],[31646i16;32],[-919i16;32],[26097i16;32]]);
+// Public diagonal preconditioning makes the four level-4 factors depend only
+// on the band within a quarter. Level 5 and level 6 still use the full block index.
+#[repr(C, align(64))]
+struct SmsBandT4([[[i16; 32]; 4]; 6]);
+
+static SMS_BAND_T4: SmsBandT4 = SmsBandT4([
+    [[-2511; 32], [-7; 32], [-2511; 32], [-7; 32]],
+    [[-437; 32], [-30877; 32], [1066; 32], [10234; 32]],
+    [[1066; 32], [10234; 32], [-4502; 32], [-3014; 32]],
+    [[919; 32], [-26097; 32], [-437; 32], [-30877; 32]],
+    [[-173; 32], [12971; 32], [2338; 32], [12978; 32]],
+    [[4782; 32], [31646; 32], [-919; 32], [26097; 32]],
+]);
+
+impl SmsBandT4 {
+    /// Base of the four aligned vector operands for band 0..6.
+    #[inline(always)]
+    fn band_ptr(&self, band: usize) -> *const u32 {
+        self.0.as_ptr().wrapping_add(band).cast()
+    }
+}
+
 #[repr(C,align(64))]struct SmsBandLut([[[u8;64];48];3]);
 const fn sms_band_lut()->SmsBandLut{let original=build_tables::<9721>();let scales:[[i32;3];4]=[[9626, 7203, 7344], [4010, 1866, 175], [1282, 7826, 1186], [5655, 6885, 3406]];let mut output=[[[0u8;64];48];3];let mut b=0;while b<3{let mut table=0;while table<48{let mut n=0;while n<16{let old=(original.lut[table][n]as u16|((original.lut[table][16+n]as u16)<<8))as i16 as i32;let mut v=old*scales[table/12][b]%9721;if v<0{v+=9721;}if v>4860{v-=9721;}output[b][table][n]=v as u16 as u8;output[b][table][16+n]=((v as u16)>>8)as u8;n+=1;}table+=1;}b+=1;}SmsBandLut(output)}
 static SMS_BAND_LUT:SmsBandLut=sms_band_lut();
@@ -1076,7 +1095,7 @@ mod held_run_tests {
                 let mut expected = Box::new(Blocks(input.0));
                 let mut got = Box::new(Blocks(input.0));
                 unsafe {
-                    let t4 = SMS_BAND_T4.0.as_ptr().add(4 * kk).cast::<u32>();
+                    let t4 = SMS_BAND_T4.band_ptr(j);
                     let t5 = SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>();
                     let t6 = SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>();
                     for b in 1..=n {

@@ -276,7 +276,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         for j in 0..tail_blocks {
             let kk = 6 * k + j;
             let (t4, t5, t6) = (
-                SMS_BAND_T4.0.as_ptr().add(4 * kk).cast::<u32>(),
+                SMS_BAND_T4.band_ptr(j),
                 SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
                 SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
             );
@@ -713,7 +713,7 @@ mod r3pair_tail_interval_proof {
                 for j in 0..6 {
                     let kk = 6 * k + j;
                     let mut ptrs: HashMap<&str, *const u8> = HashMap::new();
-                    ptrs.insert("t4", SMS_BAND_T4.0.as_ptr().wrapping_add(4 * kk).cast());
+                    ptrs.insert("t4", SMS_BAND_T4.band_ptr(j).cast());
                     ptrs.insert("t5", SMS_TWIDDLES.t5.as_ptr().wrapping_add(12 * kk).cast());
                     ptrs.insert("t6", SMS_TWIDDLES.t6.as_ptr().wrapping_add(36 * kk).cast());
                     ptrs.insert("c", t.cv.as_ptr().cast());

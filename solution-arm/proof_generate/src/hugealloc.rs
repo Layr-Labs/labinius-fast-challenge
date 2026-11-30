@@ -141,6 +141,17 @@ mod imp {
         aligned as *mut u8
     }
 
+    pub fn free_regions() -> Vec<(usize, usize)> {
+        let mut out = Vec::with_capacity(CAP);
+        unsafe {
+            lock();
+            for i in 0..COUNT {
+                out.push((FREE[i].0 as usize, FREE[i].1));
+            }
+            unlock();
+        }
+        out
+    }
     pub unsafe fn unmap(ptr: *mut u8, size: usize) {
         put_cached(ptr, span(size));
     }
@@ -207,3 +218,8 @@ unsafe impl GlobalAlloc for Allocator {
         System.realloc(ptr, layout, new_size)
     }
 }
+
+#[cfg(target_os = "linux")]
+pub fn free_regions() -> Vec<(usize, usize)> { imp::free_regions() }
+#[cfg(not(target_os = "linux"))]
+pub fn free_regions() -> Vec<(usize, usize)> { Vec::new() }

@@ -285,6 +285,17 @@ impl Transcript {
         self.reader(label).fill(out);
     }
 
+    pub fn absorb_f162_bytes(&mut self, xs: &[F162]) {
+        self.state.update(&((xs.len() as u64 * 24).to_le_bytes()));
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(core::mem::size_of::<F162>() == 24) };
+            let bytes = unsafe { core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs)) };
+            self.state.update(bytes);
+        }
+        #[cfg(target_endian = "big")]
+        for x in xs { for limb in x.0 { self.state.update(&limb.to_le_bytes()); } }
+    }
     pub fn absorb_f162(&mut self, xs: &[F162]) {
         self.state.update(&(xs.len() as u64).to_le_bytes());
         for x in xs {
@@ -343,36 +354,34 @@ fn derive(state: &Stream, counter: u64, label: &[u8]) -> blake3::OutputReader {
 /// A buffered view of one XOF derivation.
 struct Xof {
     reader: blake3::OutputReader,
-    buf: [u8; 256],
+    buf: [[u8; 2]; 128],
     pos: usize,
+    first: bool,
 }
 
 impl Xof {
     fn new(reader: blake3::OutputReader) -> Self {
         Xof {
             reader,
-            buf: [0u8; 256],
-            pos: 256,
+            buf: [[0u8; 2]; 128],
+            pos: 128,
+            first: true,
         }
-    }
-    #[inline]
-    fn byte(&mut self) -> u8 {
-        if self.pos == self.buf.len() {
-            self.reader.fill(&mut self.buf);
-            self.pos = 0;
-        }
-        let b = self.buf[self.pos];
-        self.pos += 1;
-        b
     }
     #[inline]
     fn u16(&mut self) -> u16 {
-        if self.pos + 2 <= self.buf.len() {
-            let x = u16::from_le_bytes([self.buf[self.pos], self.buf[self.pos + 1]]);
-            self.pos += 2;
-            return x;
+        if self.pos == self.buf.len() {
+            self.pos = if self.first {
+                self.first = false;
+                self.buf.len() - blake3::BLOCK_LEN / 2
+            } else {
+                0
+            };
+            self.reader.fill(self.buf[self.pos..].as_flattened_mut());
         }
-        u16::from_le_bytes([self.byte(), self.byte()])
+        let x = u16::from_le_bytes(self.buf[self.pos]);
+        self.pos += 1;
+        x
     }
     #[inline]
     fn below(&mut self, n: u16) -> u16 {
@@ -758,24 +767,28 @@ pub fn sample_short_challenges(
     let base = t.counter;
     let state = &t.state;
     let bound_sq = bound * bound + 1e-12;
-    let parts = crate::par::workers(n, 32);
-    let out: Vec<ShortChallenge> = crate::par::map_blocks(n, parts, 1, |_, s, e| {
-        let mut perm = [0u8; N162];
-        (s..e)
-            .map(|i| {
+    let mut out = vec![ShortChallenge::zero(); n];
+    if n > 0 {
+        let threads = crate::par::workers(n, 32);
+        let tasks = (threads * 32).min(n);
+        let out_addr = out.as_mut_ptr() as usize;
+        crate::par::pool().run(tasks, |w| {
+            let s = w * n / tasks;
+            let e = (w + 1) * n / tasks;
+            let mut perm = [0u8; N162];
+            let ptr = out_addr as *mut ShortChallenge;
+            for i in s..e {
                 let mut x = Xof::new(derive(state, base + i as u64, LABEL));
-                loop {
+                let c = loop {
                     let c = attempt(&mut x, weight, &mut perm).signed();
                     if within(&c, bound_sq) {
-                        return c;
+                        break c;
                     }
-                }
-            })
-            .collect::<Vec<_>>()
-    })
-    .into_iter()
-    .flatten()
-    .collect();
+                };
+                unsafe { ptr.add(i).write(c); }
+            }
+        });
+    }
     t.counter += n as u64;
     out
 }

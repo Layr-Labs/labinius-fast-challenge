@@ -1742,12 +1742,16 @@ impl Output {
         // transcript's window, the one chunk ends during the partials' dynamic rows, which
         // absorb a runner's absence (~0.3 ms). Then the switch's pages and the key image's
         // release.
+        // Only populate `first` (the switch's 6 MiB planes) before `partials`; the 10.6 MiB
+        // proof-file tail is populated during `row_evaluate_words` (inside `pre_fold`) so all 8
+        // workers stay dedicated to compute-bound `partials`.
         let rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(nr));
         let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
                 let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
-                for k in first_k..=chunks {
+                let split_k = (first_k + 2).min(chunks + 1);
+                for k in first_k..split_k {
                     worker_state.chunk(k);
                 }
                 return;
@@ -2095,10 +2099,11 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
             let (addr, _) = p.region();
             (0..bound).step_by(POPULATE_CHUNK).map(move |o| (addr + o, POPULATE_CHUNK.min(bound - o)))
         });
-        let at = image.as_ptr() as usize;
-        let (lo, hi) = ((at + 4095) & !4095, (at + image.len()) & !4095);
-        let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
-        output.populate(first.collect(), release.collect(), workers);
+        // Defer releasing the 37 MiB embedded key image (`MADV_DONTNEED`) to `DEFERRED_RELEASE`
+        // inside `encode_into` rather than firing 19 mid-run 8-CPU TLB shootdowns during
+        // `partials`, `switch`, and `row_evaluate_words`.
+        let _ = image;
+        output.populate(first.collect(), Vec::new(), workers);
     }
     let mut t = transcript(seed, modulus, commitment.bytes());
     let (lo, hi) = point(&mut t);
@@ -2144,9 +2149,18 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     };
     let switch_time = clock.elapsed();
+    let tail_state = output.map(|o| o.state.clone());
     let pre_fold = labinius::par::pool().idle(1, move |_| {
         labinius::challenge::warm();
         labinius::fold::prewarm(COLUMNS, workers);
+        if let Some(st) = &tail_state {
+            let chunks = st.layout.len().div_ceil(POPULATE_CHUNK);
+            let first_k = (st.layout.commitment_at() + st.layout.commitment_bytes) / POPULATE_CHUNK + 1;
+            let split_k = (first_k + 2).min(chunks + 1);
+            for k in split_k..=chunks {
+                st.chunk(k);
+            }
+        }
     });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));

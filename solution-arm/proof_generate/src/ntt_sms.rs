@@ -175,6 +175,9 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
 fn map_image(_: &'static [u8]) -> Option<usize> { None }
 
 /// [`map_key`]'s mapping of `image`, if there is one.
+pub fn key_mapping() -> Option<(usize, usize)> {
+    KEY.get().map(|&(_, at, len)| (at, len))
+}
 fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
     // SAFETY: the mapping holds `len` bytes of the read-only executable and is never unmapped.
     KEY.get().filter(|(src, _, len)| *src == image.as_ptr() as usize && *len == image.len())
@@ -229,8 +232,14 @@ impl SmsMatrix {
             // Only the transformed key rows need the reciprocal diagonal.
             // For `seq_keys` (production SVE2), leave digit rows ungauged so `inv_l654_diag_nofpsr`
             // cancels `forward_diagonal`'s `diag(KEY_RECIPROCAL)^-1` algebraically for free.
-            if gauge && (!seq_keys || row_slot % ROWS == 0) {
-                word *= super::forward_diagonal::KEY_RECIPROCAL[slot % 9];
+            if gauge {
+                let node_k = (slot / 27) % 6;
+                if node_k == 2 || node_k == 3 {
+                    word *= super::forward_diagonal::NODE_SCALE_RECIPROCAL;
+                }
+                if !seq_keys || row_slot % ROWS == 0 {
+                    word *= super::forward_diagonal::KEY_RECIPROCAL[slot % 9];
+                }
             }
             if word == i64::from(v) { v } else { centered(word, P1) }
         }).collect();
@@ -1352,7 +1361,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 13;
+const PF_T: usize = 12;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table

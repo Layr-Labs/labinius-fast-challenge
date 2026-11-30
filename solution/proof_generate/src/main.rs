@@ -585,13 +585,17 @@ fn trace(seed: &[u8; 32]) -> Vec<B128> {
         .collect()
 }
 fn transcript(seed: &[u8; 32], modulus: u128, commitment: &[u8]) -> Transcript {
+    let mut t = transcript_head(seed, modulus);
+    t.absorb_bytes_parallel(commitment, threads());
+    t
+}
+
+fn transcript_head(seed: &[u8; 32], modulus: u128) -> Transcript {
     let mut t = Transcript::new(b"labinius-fast/v1");
     t.absorb_bytes(seed);
     t.absorb_u64(LOG_VARS as u64);
     t.absorb_u64(COLUMN_LOG as u64);
     t.absorb_bytes(&modulus.to_le_bytes());
-    // The 3.3 MB commitment hashed as blake3's subtrees on every core: the same transcript.
-    t.absorb_bytes_parallel(commitment, threads());
     t
 }
 fn point(t: &mut Transcript) -> (Vec<B128>, Vec<B128>) {
@@ -1167,7 +1171,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
-fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8]) {
+fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8], done: &[std::sync::atomic::AtomicBool]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
     let width = rq::coefficient_bytes(sms::MODULUS);
@@ -1188,6 +1192,9 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
             let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if blk >= blocks {
                 break;
+            }
+            if done.get(blk).is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
+                continue;
             }
             let c0 = blk * 32;
             let cols = (columns - c0).min(32);
@@ -1251,6 +1258,89 @@ unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn lift_sms_column(_: &[i16], _: &[u32; N], _: &mut [u8]) {
     unreachable!("no wide lift off x86-64")
+}
+
+unsafe fn lift_sms_block_wide(rows: *const [u32; N], columns: usize, blk: usize, out: *mut u8, residues: &mut [i16; 32 * N]) {
+    use labinius::simd::commit::sms;
+    let rows = std::slice::from_raw_parts(rows, 2 * columns);
+    let c0 = blk * 32;
+    let cols = (columns - c0).min(32);
+    let refs: [&[u32; N]; 32] = core::array::from_fn(|c| &rows[2 * (c0 + c.min(cols - 1))]);
+    labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
+    let dst = std::slice::from_raw_parts_mut(out.add(c0 * N * 5), cols * N * 5);
+    for c in 0..cols {
+        lift_sms_column(&residues[c * N..(c + 1) * N], &rows[2 * (c0 + c) + 1], &mut dst[5 * c * N..5 * (c + 1) * N]);
+    }
+}
+
+struct SmsTailLift<'a> {
+    output: &'a Output,
+    done: Vec<std::sync::atomic::AtomicBool>,
+    written: Vec<std::sync::atomic::AtomicBool>,
+    head: Transcript,
+    pieces: Vec<core::ops::Range<usize>>,
+    claimed: Vec<std::sync::atomic::AtomicBool>,
+    cvs: Vec<std::sync::OnceLock<[u8; 32]>>,
+}
+
+impl SmsTailLift<'_> {
+    fn new(output: &Output, head: Transcript) -> SmsTailLift<'_> {
+        let blocks = COLUMNS.div_ceil(32);
+        let pieces = head.parallel_pieces(COLUMNS * N * 5, threads());
+        SmsTailLift {
+            output,
+            done: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            written: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            claimed: (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            cvs: (0..pieces.len()).map(|_| std::sync::OnceLock::new()).collect(),
+            head,
+            pieces,
+        }
+    }
+
+    fn hash_step(&self, base: usize) -> bool {
+        use std::sync::atomic::Ordering;
+        let block_bytes = 32 * N * 5;
+        for (i, r) in self.pieces.iter().enumerate() {
+            if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
+                continue;
+            }
+            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
+            if !(b0..=b1).all(|b| self.written[b].load(Ordering::Acquire)) || self.claimed[i].swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
+            let _ = self.cvs[i].set(self.head.parallel_piece_cv(COLUMNS * N * 5, threads(), i, piece));
+            return true;
+        }
+        false
+    }
+
+    fn step(&self, rows: usize, complete: &[std::sync::atomic::AtomicBool]) -> bool {
+        use std::sync::atomic::Ordering;
+        let state = &self.output.state;
+        if state.layout.commitment_bytes != COLUMNS * N * 5 || !lift_hybrid_wide_available() {
+            return false;
+        }
+        if !state.populated.load(Ordering::Acquire) {
+            return false;
+        }
+        let Some(Some(mapped)) = state.map.get() else { return false };
+        for (b, d) in self.done.iter().enumerate() {
+            let (g0, g1) = (2 * b, 2 * b + 1);
+            if d.load(Ordering::Relaxed) || !complete.get(g0).is_some_and(|c| c.load(Ordering::Acquire)) || !complete.get(g1).map_or(true, |c| c.load(Ordering::Acquire)) {
+                continue;
+            }
+            if d.swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let mut residues = [0i16; 32 * N];
+            unsafe { lift_sms_block_wide(rows as *const [u32; N], COLUMNS, b, (mapped.addr + state.layout.commitment_at()) as *mut u8, &mut residues) };
+            self.written[b].store(true, Ordering::Release);
+            return true;
+        }
+        self.hash_step(mapped.addr + state.layout.commitment_at())
+    }
 }
 
 /// Prefix blocks of the partials pass: their sets supply the switch's first `log2` messages,
@@ -1562,7 +1652,8 @@ unsafe fn encode_into(parts: &ProofParts, layout: &ProofLayout, out: *mut u8) {
 /// instead of 3400 dirty PTEs (~0.6 ms).
 struct Output {
     state: std::sync::Arc<OutputState>,
-    job: &'static labinius::par::IdleJob,
+    helper: std::sync::Mutex<Option<std::thread::JoinHandle<()>>>,
+    job: std::sync::OnceLock<&'static labinius::par::IdleJob>,
     populate: std::sync::OnceLock<&'static labinius::par::IdleJob>,
 }
 
@@ -1570,6 +1661,7 @@ struct OutputState {
     path: String,
     layout: ProofLayout,
     map: std::sync::OnceLock<Option<Mapped>>,
+    populated: std::sync::atomic::AtomicBool,
     /// Faulting the pages in failed (a kernel without `MADV_POPULATE_WRITE`): the encoding
     /// faults them itself.
     populate_failed: std::sync::atomic::AtomicBool,
@@ -1685,37 +1777,51 @@ impl Output {
             path: path.to_owned(),
             layout,
             map: std::sync::OnceLock::new(),
+            populated: std::sync::atomic::AtomicBool::new(false),
             populate_failed: std::sync::atomic::AtomicBool::new(false),
         });
-        // Idle work for the workers while the key is set up: create and map the file, build
-        // the challenge sampler's tables (needed ~290 ms in, by the folding challenges), read
-        // the CPU topology the commitment's placement asks for, and fault in the file's pages
-        // up to the commitment's end, which the commitment's lift writes in place (it used to
-        // fill a separate buffer of its own that the encoding then copied into the file).
+        // Create, map, and fault the commitment pages on a dedicated helper thread outside the
+        // worker pool so that serialized `MADV_POPULATE_WRITE` overlaps `huge::reserve()` and
+        // never blocks a pool worker from entering `commit_paired` on time.
         let worker_state = state.clone();
+        let helper = std::thread::spawn(move || {
+            worker_state.chunk(0);
+            worker_state.populate_commitment();
+            worker_state.populated.store(true, std::sync::atomic::Ordering::Release);
+        });
+        Output {
+            state,
+            helper: std::sync::Mutex::new(Some(helper)),
+            job: std::sync::OnceLock::new(),
+            populate: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn warm_pool(&self) {
         let warm_workers = threads().saturating_sub(1);
-        let job = labinius::par::pool().idle(2 + warm_workers, move |i| match i {
-            0 => {
-                worker_state.chunk(0);
-                worker_state.populate_commitment();
-            }
-            1 => labinius::par::warm_topology(),
+        let job = labinius::par::pool().idle(1 + warm_workers, move |i| match i {
+            0 => labinius::par::warm_topology(),
             _ => {
                 #[cfg(target_os = "linux")]
                 huge::warm_carve();
             }
         });
-        Output {
-            state,
-            job,
-            populate: std::sync::OnceLock::new(),
+        let _ = self.job.set(job);
+    }
+
+    fn wait_ready(&self) {
+        if let Some(h) = self.helper.lock().unwrap().take() {
+            let _ = h.join();
+        }
+        if let Some(job) = self.job.get() {
+            labinius::par::pool().quiesce(job);
         }
     }
 
-    /// The commitment region of the mapped proof file, once the setup's idle work is over
-    /// (stopped if it is not), when it has the expected length.
+    /// The commitment region of the mapped proof file, once the setup's helper is over,
+    /// when it has the expected length.
     fn commitment_into(&self, bytes: usize) -> Option<CommitmentData> {
-        labinius::par::pool().quiesce(self.job);
+        self.wait_ready();
         if bytes != self.state.layout.commitment_bytes {
             return None;
         }
@@ -1780,7 +1886,7 @@ impl Output {
         if layout.folded_bytes != FOLDED_BYTES * N * RING_ELEMENTS {
             return None;
         }
-        labinius::par::pool().quiesce(self.job);
+        self.wait_ready();
         if let Some(job) = self.populate.get() { labinius::par::pool().quiesce(job); }
         let mapped = self.state.mapped()?;
         let addr = mapped.addr.checked_add(layout.folded_at())?;
@@ -1797,7 +1903,7 @@ impl Output {
     /// Write the proof: encoded into the mapping when it has the expected layout, else through
     /// the codec into a freshly truncated file.
     fn write(self, parts: ProofParts) {
-        labinius::par::pool().quiesce(self.job);
+        self.wait_ready();
         if let Some(job) = self.populate.get() {
             labinius::par::pool().quiesce(job);
         }
@@ -1889,6 +1995,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     // per fault. The key image is small and is left to the commit for the same reason.
     // Map the public parity image before workers query it concurrently. Its cost is
     // part of the prover invocation, including kernels that use the read fallback.
+    let mut sms_rows_prealloc: Option<Vec<[u32; N]>> = None;
     if sms_keys.is_some() {
         // Include the aligned object padding so both 2 MiB ranges can be promoted.
         #[cfg(target_os = "linux")]
@@ -1899,7 +2006,39 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sys::MADV_HUGEPAGE,
             );
         }
-        populate_part(SMS_PARITY.0.as_ptr() as usize, SMS_PARITY_LEN);
+        let mut rbuf: Vec<[u32; N]> = Vec::with_capacity(COLUMNS * 2);
+        let rbuf_dst = rbuf.as_mut_ptr() as usize;
+        let rbuf_pages = (COLUMNS * 2 * core::mem::size_of::<[u32; N]>()).div_ceil(2 << 20);
+        let pairs_addr = SMS_PAIRS.0.as_ptr() as usize;
+        let pairs_len = SMS_PAIRS.0.len();
+        let par_addr = SMS_PARITY.0.as_ptr() as usize;
+        let par_len = SMS_PARITY_LEN;
+        const CHUNK2M: usize = 1 << 21;
+        let pairs_chunks = pairs_len.div_ceil(CHUNK2M);
+        let par_chunks = par_len.div_ceil(CHUNK2M);
+        let total_jobs = pairs_chunks + par_chunks + rbuf_pages;
+        let next_job = std::sync::atomic::AtomicUsize::new(0);
+        let nth = workers.max(1);
+        labinius::par::pool().run(nth, |_| {
+            #[cfg(target_os = "linux")]
+            huge::warm_carve();
+            loop {
+                let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if j >= total_jobs {
+                    break;
+                }
+                if j < rbuf_pages {
+                    unsafe { core::ptr::write_volatile((rbuf_dst + (j << 21)) as *mut u8, 0) };
+                } else if j < rbuf_pages + par_chunks {
+                    let off = (j - rbuf_pages) * CHUNK2M;
+                    populate_part(par_addr + off, (par_len - off).min(CHUNK2M));
+                } else {
+                    let off = (j - rbuf_pages - par_chunks) * CHUNK2M;
+                    populate_part(pairs_addr + off, (pairs_len - off).min(CHUNK2M));
+                }
+            }
+        });
+        sms_rows_prealloc = Some(rbuf);
     }
     let matrix_time = clock.elapsed();
     // The hybrid modulus commits against the embedded arranged keys when the build host made
@@ -1922,6 +2061,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let columns: Vec<&[B128]> = values.chunks_exact(COLUMN_LEN).collect();
     assert_eq!(columns.len(), COLUMNS, "the table is COLUMNS columns");
     let sms_built;
+    let tail_lift = output.filter(|_| modulus == modulus_choice::SMS_MODULUS).map(|o| SmsTailLift::new(o, transcript_head(seed, modulus)));
     let rows = if modulus == modulus_choice::SMS_MODULUS {
         let keys = match sms_keys {
             Some(k) => k,
@@ -1930,7 +2070,12 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sms_built.keys()
             }
         };
-        labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers)
+        match (&tail_lift, sms_rows_prealloc.take()) {
+            (Some(t), Some(buf)) => labinius::simd::commit::sms::commit_columns_rows_prealloc(&keys, &columns, workers, Some(&|rows: usize, complete: &[std::sync::atomic::AtomicBool]| t.step(rows, complete)), buf),
+            (Some(t), None) => labinius::simd::commit::sms::commit_columns_rows_with_tail(&keys, &columns, workers, Some(&|rows: usize, complete: &[std::sync::atomic::AtomicBool]| t.step(rows, complete))),
+            (None, Some(buf)) => labinius::simd::commit::sms::commit_columns_rows_prealloc(&keys, &columns, workers, None, buf),
+            (None, None) => labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers),
+        }
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2072,9 +2217,13 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         // Nothing else refers to the commitment region until this exclusive borrow ends: the
         // output's idle jobs are quiesced or not yet started, and the fold and the encoding
         // run after it.
+        let lifted: &[std::sync::atomic::AtomicBool] = match (&tail_lift, &commitment) {
+            (Some(t), CommitmentData::Mapped(_)) => &t.done,
+            _ => &[],
+        };
         let out = unsafe { commitment.bytes_mut() };
         if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out)
+            commitment_into_sms(&rows, COLUMNS, workers, out, lifted)
         } else {
             commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
         }
@@ -2082,6 +2231,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let recombine_time = clock.elapsed();
     // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
     // keep normal drop in unit tests where output is None.
+    let rows_region = (rows.as_ptr() as usize, rows.len() * core::mem::size_of::<[u32; N]>());
     if output.is_some() {
         std::mem::forget(rows);
     } else {
@@ -2097,10 +2247,24 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         });
         let at = image.as_ptr() as usize;
         let (lo, hi) = ((at + 4095) & !4095, (at + image.len()) & !4095);
-        let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
-        output.populate(first.collect(), release.collect(), workers);
+        let mut release: Vec<(usize, usize)> = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o))).collect();
+        if rows_region.0 != 0 && rows_region.1 > 0 {
+            let rlo = rows_region.0 & !4095;
+            let rhi = (rows_region.0 + rows_region.1 + 4095) & !4095;
+            for o in (rlo..rhi).step_by(POPULATE_CHUNK) {
+                release.push((o, POPULATE_CHUNK.min(rhi - o)));
+            }
+        }
+        output.populate(first.collect(), release, workers);
     }
-    let mut t = transcript(seed, modulus, commitment.bytes());
+    let mut t = match (&tail_lift, &commitment) {
+        (Some(tl), CommitmentData::Mapped(_)) => {
+            let mut t = tl.head.clone();
+            t.absorb_bytes_parallel_with(commitment.bytes(), threads(), &|i| tl.cvs.get(i).and_then(|c| c.get().copied()));
+            t
+        }
+        _ => transcript(seed, modulus, commitment.bytes()),
+    };
     let (lo, hi) = point(&mut t);
     // A coordinate equal to one (probability 2^-128 per coordinate) has no half ratio: the
     // baseline's prover over its own full workspace takes over for the whole switch.
@@ -2262,12 +2426,6 @@ fn yield_to_everything_else() {
 
 fn main() {
     let main_ns = monotonic_ns();
-    #[cfg(target_os = "linux")]
-    huge::reserve();
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        yield_to_everything_else();
-    }
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -2275,15 +2433,22 @@ fn main() {
     );
     assert_eq!(args[1], "--prove", "unknown command");
     assert_eq!(args[3], "--table", "witness table path is required");
-    let seed = seed();
     let modulus = if args.len() == 7 {
         assert_eq!(args[5], "--modulus", "unknown prover option");
         modulus_choice::parse(&args[6]).expect("invalid commitment modulus")
     } else {
         MODULUS
     };
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        yield_to_everything_else();
+    }
     let output_clock = std::time::Instant::now();
     let output = Output::start(&args[2], modulus);
+    #[cfg(target_os = "linux")]
+    huge::reserve();
+    output.warm_pool();
+    let seed = seed();
     let proof = prove(&seed, modulus, &args[4], Some(&output));
     let prove_return = output_clock.elapsed();
     output.write(proof);
@@ -2583,7 +2748,7 @@ mod tests {
         let addr = unsafe { sys::mmap(core::ptr::null_mut(),layout.len(),sys::PROT_READ|sys::PROT_WRITE,sys::MAP_PRIVATE|sys::MAP_ANONYMOUS,-1,0) };
         assert!(addr as isize != -1 && !addr.is_null());
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(),(addr as *mut u8).add(layout.folded_at()),bytes.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populated:std::sync::atomic::AtomicBool::new(true),populate_failed:std::sync::atomic::AtomicBool::new(false) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         parts.folded=FoldedData::Encoded(state.clone());
         let mut copied=vec![0xA5u8;layout.len()];
@@ -2617,7 +2782,7 @@ mod tests {
         assert!(addr as isize != -1 && !addr.is_null());
         // Poison the whole mapping, then lift the commitment's bytes into its region only.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0xA5, layout.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populated:std::sync::atomic::AtomicBool::new(true),populate_failed:std::sync::atomic::AtomicBool::new(false) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         let mut mapped = CommitmentData::Mapped(state.clone());
         unsafe { mapped.bytes_mut().copy_from_slice(&commitment); }

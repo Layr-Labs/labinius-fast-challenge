@@ -1693,6 +1693,7 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair(
     core::arch::asm!("msr fpsr, xzr", options(nostack));
     inv_asm::inv_l654_nofpsr(narrowed[0].as_ptr(), xs[0], lc, lkc);
     inv_asm::inv_l654_nofpsr(narrowed[1].as_ptr(), xs[1], lc, lkc);
+    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
     let status: u64;
     core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
     if status & (1 << 27) != 0 {
@@ -1701,8 +1702,8 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair(
                 inv_asm::inv_l654_exact(narrowed[h].as_ptr(), xs[h], lc, lkc);
             }
         }
+        inv_asm::inv_l3210_odd_pair(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
     }
-    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
 }
 
 /// Un-gauge one `narrowed` row (multiply by `KEY_RECIPROCAL[s % 9]`) for rare cold replay.
@@ -1739,6 +1740,7 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
     core::arch::asm!("msr fpsr, xzr", options(nostack));
     inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
     inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
     let status: u64;
     core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
     if status & (1 << 27) != 0 {
@@ -1748,8 +1750,8 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
             ungauge_narrowed_row(narrowed[h], &mut tmp);
             inv_asm::inv_l654_exact(tmp.as_ptr(), xs[h], lc, lkc);
         }
+        inv_asm::inv_l3210_odd_pair(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
     }
-    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
 }
 
 /// The last inverse outputs reach the callback as four degree-324 pairs.

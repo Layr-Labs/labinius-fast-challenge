@@ -1114,6 +1114,15 @@ pub mod neon {
             lo: *mut V, hi: *mut V, pairs: usize,
         );
     }
+    pub static DIAG_FL_SLICE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_PASS_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_FINISH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    #[inline(always)]
+    unsafe fn diag_fl_cntvct() -> u64 {
+        let t: u64;
+        core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nostack, nomem, preserves_flags));
+        t
+    }
     /// Four leading zero planes before column 0 (planes 1..=3 are column 0's 3 leading guards).
     const GUARD: usize = 4;
     /// Planes per column: 128 bit planes + 3 trailing zero guards (= next column's 3 leading guards).
@@ -1484,12 +1493,24 @@ pub mod neon {
 
     #[inline(always)]
     unsafe fn bits8x8(x: uint64x2_t) -> uint64x2_t {
-        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
-        let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<7>(t));
-        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
-        let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<14>(t));
-        let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), vdupq_n_u64(0x0000_0000_F0F0_F0F0));
-        eor_plain(veorq_u64(x, t), vshlq_n_u64::<28>(t))
+        #[cfg(target_feature = "sha3")]
+        {
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
+            let x = veor3q_u64(x, t, vshlq_n_u64::<7>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
+            let x = veor3q_u64(x, t, vshlq_n_u64::<14>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), vdupq_n_u64(0x0000_0000_F0F0_F0F0));
+            veor3q_u64(x, t, vshlq_n_u64::<28>(t))
+        }
+        #[cfg(not(target_feature = "sha3"))]
+        {
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
+            let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<7>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
+            let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<14>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), vdupq_n_u64(0x0000_0000_F0F0_F0F0));
+            eor_plain(veorq_u64(x, t), vshlq_n_u64::<28>(t))
+        }
     }
 
     #[inline(always)]
@@ -2465,9 +2486,10 @@ pub mod neon {
     }
 
     #[inline(never)]
-    unsafe fn fold_block_static_i32<const HIGH: usize, const WIDTH: i32>(
+    unsafe fn fold_block_static_i32<const HIGH: usize, const WIDTH: i32, const PF_AHEAD: usize>(
         words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
         checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
+        t_acc: &mut [u64; 3],
     ) -> bool {
         let z = vdupq_n_u8(0);
         ws.lo.fill(z);
@@ -2480,17 +2502,23 @@ pub mod neon {
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
+            let t0 = diag_fl_cntvct();
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
+                let init_pf = PF_AHEAD.min(g.columns);
+                for k in 0..init_pf {
+                    pf_slice_l2strm(src(g.first + k, block));
+                }
                 for jl in 0..g.columns {
                     let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                    if jl + PF_AHEAD < g.columns {
+                        slice_pf(src(g.first + jl, block), src(g.first + jl + PF_AHEAD, block), dst, tmp);
                     } else {
                         slice(src(g.first + jl, block), dst, tmp);
                     }
                 }
             }
+            let t1 = diag_fl_cntvct();
+            t_acc[0] += t1 - t0;
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
             for k in 4..8 { padding.add(k).write(u64::MAX); }
@@ -2512,14 +2540,19 @@ pub mod neon {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
                 check_at += 1;
             }
+            let t2 = diag_fl_cntvct();
+            t_acc[1] += t2 - t1;
         }
         if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
+        let t3 = diag_fl_cntvct();
         if bounded {
             let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
             fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
+            t_acc[2] += diag_fl_cntvct() - t3;
             return true;
         }
         finish_unbounded_i32::<HIGH>(lo, hi, bias, checkpoints, ws, out_i32);
+        t_acc[2] += diag_fl_cntvct() - t3;
         true
     }
 
@@ -2542,24 +2575,39 @@ pub mod neon {
         let out_addr = out_i32 as usize;
         let words_addr = words.as_ptr() as usize;
         let (groups, bias) = (&groups, &bias);
-        pool.run(workers, |w| {
+        DIAG_FL_SLICE_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        DIAG_FL_PASS_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        DIAG_FL_FINISH_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+        static FL_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let fl_mode = *FL_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_FL").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+        let next_blk = core::sync::atomic::AtomicUsize::new(0);
+        let next_blk_ref = &next_blk;
+        pool.run(workers, |_| {
             let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
-            let start = w * blocks / workers;
-            let end = (w + 1) * blocks / workers;
-            for b in start..end {
-                let wp = words_addr as *const u128;
+            let wp = words_addr as *const u128;
+            let mut t_acc = [0u64; 3];
+            loop {
+                let b = next_blk_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if b >= blocks { break; }
                 let outp = (out_addr as *mut i32).add(b * BLOCK_ELEMENTS * N);
                 if let Some(cps) = checkpoints {
-                    let ok = fold_block_static_i32::<5, 16>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp);
+                    let ok = if fl_mode == 1 {
+                        fold_block_static_i32::<5, 16, 3>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp, &mut t_acc)
+                    } else {
+                        fold_block_static_i32::<5, 16, 1>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp, &mut t_acc)
+                    };
                     if !ok {
-                        let ok2 = fold_block_static_i32::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                        let ok2 = fold_block_static_i32::<HI, 1, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp, &mut t_acc);
                         debug_assert!(ok2);
                     }
                 } else {
-                    let ok = fold_block_static_i32::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                    let ok = fold_block_static_i32::<HI, 1, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp, &mut t_acc);
                     debug_assert!(ok);
                 }
             }
+            DIAG_FL_SLICE_TICKS.fetch_add(t_acc[0], core::sync::atomic::Ordering::Relaxed);
+            DIAG_FL_PASS_TICKS.fetch_add(t_acc[1], core::sync::atomic::Ordering::Relaxed);
+            DIAG_FL_FINISH_TICKS.fetch_add(t_acc[2], core::sync::atomic::Ordering::Relaxed);
         });
     }
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
@@ -2587,13 +2635,15 @@ pub mod neon {
         let out_addr = out.as_mut_ptr() as usize;
         let words_addr = words.as_ptr() as usize;
         let (groups, bias) = (&groups, &bias);
-        pool.run(workers, |w| {
+        let next_blk = core::sync::atomic::AtomicUsize::new(0);
+        let next_blk_ref = &next_blk;
+        pool.run(workers, |_| {
             let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
-            let start = w * blocks / workers;
-            let end = (w + 1) * blocks / workers;
-            for b in start..end {
+            let wp = words_addr as *const u128;
+            loop {
+                let b = next_blk_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if b >= blocks { break; }
                 unsafe {
-                    let wp = words_addr as *const u128;
                     let outp = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
                     if let Some(cps) = checkpoints {
                         let ok = fold_block_static::<5, 16>(wp, column_words, groups, bias,

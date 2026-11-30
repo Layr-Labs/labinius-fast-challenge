@@ -1111,28 +1111,29 @@ unsafe fn mat_step2_ldp_all12(a: &mut [uint64x2_t; 4], w: &[uint64x2_t; 3], x: u
 }
 
 #[target_feature(enable = "aes,sha3")]
-pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+unsafe fn materialize_prefix_impl<const MG: usize, const PAIRS: usize>(
+    words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3],
+) {
     let stride = words.len() / weights.len();
     let row_u64 = 2 * stride;
     let [o0, o1, o2] = out;
     let len = o0.len();
     assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
     let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
-    const PAIRS: usize = 74;
     let z = vdupq_n_u64(0);
     let mut scratch = vec![[[z; 4]; 2]; PAIRS];
     for first in (0..len).step_by(2 * PAIRS) {
         let pairs = ((len - first) / 2).min(PAIRS);
-        for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
+        for (group, ws) in wk.chunks(MG).enumerate() {
             for g in 0..ws.len() {
-                let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
+                let row = words.as_ptr().add((MG * group + g) * stride + start + first) as *const u8;
                 prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
             }
             let mut i = 0;
             while i + 2 <= pairs {
                 let mut a = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
                 let mut b = if group == 0 { [[z; 4]; 2] } else { scratch[i + 1] };
-                let mut row = words.as_ptr().add(MAT_GROUP * group * stride + start + first + 2 * i) as *const u64;
+                let mut row = words.as_ptr().add(MG * group * stride + start + first + 2 * i) as *const u64;
                 let do_pf = i + 2 * MAT_AHEAD + 2 <= pairs;
                 macro_rules! two_rows_ldp {
                     ($g:expr) => {{
@@ -1159,8 +1160,8 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                         row = next.add(row_u64);
                     }};
                 }
-                if ws.len() == MAT_GROUP {
-                    for g in (0..MAT_GROUP).step_by(2) { two_rows_ldp!(g); }
+                if ws.len() == MG {
+                    for g in (0..MG).step_by(2) { two_rows_ldp!(g); }
                 } else {
                     let even = ws.len() & !1;
                     for g in (0..even).step_by(2) { two_rows_ldp!(g); }
@@ -1176,7 +1177,7 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
             if i < pairs {
                 let mut acc = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
                 for (g, w) in ws.iter().enumerate() {
-                    let q = MAT_GROUP * group + g;
+                    let q = MG * group + g;
                     mat_step1(&mut acc, w, vld2q_u64(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
                 }
                 scratch[i] = acc;
@@ -1191,6 +1192,16 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
                 *dst.get_unchecked_mut(j + 1) = b.0[k];
             }
         }
+    }
+}
+
+pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    static MT_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let mode = *MT_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_MT").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    match mode {
+        1 => materialize_prefix_impl::<8, 128>(words, weights, start, out),
+        2 => materialize_prefix_impl::<4, 128>(words, weights, start, out),
+        _ => materialize_prefix_impl::<MAT_GROUP, 74>(words, weights, start, out),
     }
 }
 

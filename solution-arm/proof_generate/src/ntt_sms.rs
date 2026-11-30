@@ -189,6 +189,29 @@ fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
 /// piece at a time ([`commit`] keeps every core busy from its first microsecond to its last, so
 /// there is no idle core to do that on).
 pub static BETWEEN: std::sync::OnceLock<Box<dyn Fn(usize, usize) + Send + Sync>> = std::sync::OnceLock::new();
+pub static DIAG_AVG_FWD_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_SINK_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_INV_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_ZERO_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_FLUSH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_END_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_MAX_W_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_MIN_W_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+pub static DIAG_COMMIT_WORKERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+pub static DIAG_FWD_REPLAYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+unsafe fn diag_cntvct() -> u64 {
+    let t: u64;
+    core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nostack, nomem, preserves_flags));
+    t
+}
+
+pub fn diag_cntfrq() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) f, options(nostack, nomem, preserves_flags)); }
+    f
+}
 
 impl SmsMatrix {
     /// The matrix from build-time images of [`matrix`]`(elements)`: `data`, `mean_residues`
@@ -973,6 +996,7 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "subs {n}, {groups}, #4",
         "b.mi 5f",
         "3:",
+        // Group 0: key-major h[1] sdot reorder launches L2 key loads 6+ cycles earlier via [kp, #80..#144]
         "ldr q30, [{zp}]",
         "ldr q31, [{zp}, #{xs1}]",
         "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
@@ -992,21 +1016,21 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "ldr q29, [{zp}, #{xs1}]",
         "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
         "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "sdot z10.d, z6.h, z0.h[1]",  "sdot z11.d, z7.h, z0.h[1]",
+        "sdot z14.d, z6.h, z1.h[1]",  "sdot z15.d, z7.h, z1.h[1]",
+        "ldp q0, q1, [{kp}, #80]",
         "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
         "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
+        "sdot z18.d, z6.h, z2.h[1]",  "sdot z19.d, z7.h, z2.h[1]",
+        "sdot z22.d, z6.h, z3.h[1]",  "sdot z23.d, z7.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #112]",
         "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
         "ldr q30, [{zp}, #{xs2}]",
         "ldr q31, [{zp}, #{xs3}]",
         "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
-        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
-        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
-        "ldp q0, q1, [{kp}]",
-        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
-        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
-        "ldp q2, q3, [{kp}, #32]",
-        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
-        "ldr q4, [{kp}, #64]",
+        "sdot z26.d, z6.h, z4.h[1]",  "sdot z27.d, z7.h, z4.h[1]",
+        "ldr q4, [{kp}, #144]",
+        // Group 1: key-major h[1] via [kp, #160..#224]
         "ldr q6, [{zp}]",
         "ldr q7, [{zp}, #{xs1}]",
         "sdot z8.d, z28.h, z0.h[0]",  "sdot z9.d, z29.h, z0.h[0]",
@@ -1024,23 +1048,23 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sdot z26.d, z30.h, z4.h[0]", "sdot z27.d, z31.h, z4.h[0]",
         "ldr q30, [{zp}]",
         "ldr q31, [{zp}, #{xs1}]",
-        "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
-        "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
-        "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
-        "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
-        "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
+        "sdot z8.d, z6.h, z0.h[1]",   "sdot z9.d, z7.h, z0.h[1]",
+        "sdot z12.d, z6.h, z1.h[1]",  "sdot z13.d, z7.h, z1.h[1]",
+        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
+        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
+        "ldp q0, q1, [{kp}, #160]",
+        "sdot z16.d, z6.h, z2.h[1]",  "sdot z17.d, z7.h, z2.h[1]",
+        "sdot z20.d, z6.h, z3.h[1]",  "sdot z21.d, z7.h, z3.h[1]",
+        "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
+        "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #192]",
+        "sdot z24.d, z6.h, z4.h[1]",  "sdot z25.d, z7.h, z4.h[1]",
         "ldr q6, [{zp}, #{xs2}]",
         "ldr q7, [{zp}, #{xs3}]",
         "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
-        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
-        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
-        "ldp q0, q1, [{kp}]",
-        "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
-        "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
-        "ldp q2, q3, [{kp}, #32]",
         "sdot z26.d, z28.h, z4.h[1]", "sdot z27.d, z29.h, z4.h[1]",
-        "ldr q4, [{kp}, #64]",
+        "ldr q4, [{kp}, #224]",
+        // Group 2: single kp+=240 + key-major h[1] via [kp, #0..#64]
         "ldr q28, [{zp}]",
         "ldr q29, [{zp}, #{xs1}]",
         "sdot z8.d, z30.h, z0.h[0]",  "sdot z9.d, z31.h, z0.h[0]",
@@ -1051,6 +1075,7 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "ldr q30, [{zp}, #{xs2}]",
         "ldr q31, [{zp}, #{xs3}]",
         "add {zp}, {zp}, {xs4}",
+        "add {kp}, {kp}, #240",
         "sdot z10.d, z6.h, z0.h[0]", "sdot z11.d, z7.h, z0.h[0]",
         "sdot z14.d, z6.h, z1.h[0]", "sdot z15.d, z7.h, z1.h[0]",
         "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
@@ -1060,19 +1085,18 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "ldr q7, [{zp}, #{xs1}]",
         "sdot z8.d, z28.h, z0.h[1]",  "sdot z9.d, z29.h, z0.h[1]",
         "sdot z12.d, z28.h, z1.h[1]", "sdot z13.d, z29.h, z1.h[1]",
+        "sdot z10.d, z30.h, z0.h[1]", "sdot z11.d, z31.h, z0.h[1]",
+        "sdot z14.d, z30.h, z1.h[1]", "sdot z15.d, z31.h, z1.h[1]",
+        "ldp q0, q1, [{kp}]",
         "sdot z16.d, z28.h, z2.h[1]", "sdot z17.d, z29.h, z2.h[1]",
         "sdot z20.d, z28.h, z3.h[1]", "sdot z21.d, z29.h, z3.h[1]",
+        "sdot z18.d, z30.h, z2.h[1]", "sdot z19.d, z31.h, z2.h[1]",
+        "sdot z22.d, z30.h, z3.h[1]", "sdot z23.d, z31.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #32]",
         "sdot z24.d, z28.h, z4.h[1]", "sdot z25.d, z29.h, z4.h[1]",
         "ldr q28, [{zp}, #{xs2}]",
         "ldr q29, [{zp}, #{xs3}]",
         "add {zp}, {zp}, {xs4}",
-        "add {kp}, {kp}, #80",
-        "sdot z10.d, z30.h, z0.h[1]", "sdot z11.d, z31.h, z0.h[1]",
-        "sdot z14.d, z30.h, z1.h[1]", "sdot z15.d, z31.h, z1.h[1]",
-        "ldp q0, q1, [{kp}]",
-        "sdot z18.d, z30.h, z2.h[1]", "sdot z19.d, z31.h, z2.h[1]",
-        "sdot z22.d, z30.h, z3.h[1]", "sdot z23.d, z31.h, z3.h[1]",
-        "ldp q2, q3, [{kp}, #32]",
         "sdot z26.d, z30.h, z4.h[1]", "sdot z27.d, z31.h, z4.h[1]",
         "ldr q4, [{kp}, #64]",
         "subs {n}, {n}, #3",
@@ -1265,13 +1289,418 @@ unsafe fn replay_terminal_seq(
 }
 
 #[cfg(target_feature = "sve")]
+#[inline(never)]
+unsafe fn sink_sve_seq_peel_v2<const REPLAY: bool>(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    compact: *mut int16x8_t,
+) -> bool {
+    const XS: usize = N * 16;
+    const _: () = assert!(ROWS == 5 && LOCK == 8);
+    debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
+    if REPLAY {
+        core::arch::asm!(
+            "2:",
+            "movi v12.16b, #0", "movi v13.16b, #0",
+            "movi v14.16b, #0", "movi v15.16b, #0",
+            "movi v16.16b, #0", "movi v17.16b, #0",
+            "movi v18.16b, #0", "movi v19.16b, #0",
+            "movi v20.16b, #0", "movi v21.16b, #0",
+            "movi v22.16b, #0", "movi v23.16b, #0",
+            "movi v24.16b, #0", "movi v25.16b, #0",
+            "movi v26.16b, #0", "movi v27.16b, #0",
+            "mov {zp}, {z}",
+            "mov {n}, {groups}",
+            "3:",
+            "ldp q0, q1, [{kp}]",
+            "ldp q2, q3, [{kp}, #32]",
+            "ldr q4, [{kp}, #64]",
+            "ldr q6, [{zp}]",
+            "ldr q7, [{zp}, #{xs1}]",
+            "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+            "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+            "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+            "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+            "ldr q6, [{zp}, #{xs2}]",
+            "ldr q7, [{zp}, #{xs3}]",
+            "add {zp}, {zp}, {xs4}",
+            "sdot z14.d, z6.h, z1.h[0]", "sdot z15.d, z7.h, z1.h[0]",
+            "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
+            "sdot z22.d, z6.h, z3.h[0]", "sdot z23.d, z7.h, z3.h[0]",
+            "sdot z26.d, z6.h, z4.h[0]", "sdot z27.d, z7.h, z4.h[0]",
+            "ldr q6, [{zp}]",
+            "ldr q7, [{zp}, #{xs1}]",
+            "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
+            "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
+            "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
+            "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
+            "ldr q6, [{zp}, #{xs2}]",
+            "ldr q7, [{zp}, #{xs3}]",
+            "add {zp}, {zp}, {xs4}",
+            "add {kp}, {kp}, #80",
+            "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
+            "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
+            "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
+            "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
+            "subs {n}, {n}, #1",
+            "b.ne 3b",
+            "ldr q0, [{coefficients}]",
+            narrow_terminal_row!(12, 13, 14, 15, "0"),
+            narrow_terminal_row!(16, 17, 18, 19, "{row1}"),
+            narrow_terminal_row!(20, 21, 22, 23, "{row2}"),
+            narrow_terminal_row!(24, 25, 26, 27, "{row3}"),
+            "add {compact}, {compact}, #16",
+            "add {z}, {z}, #16",
+            "subs {slots}, {slots}, #1",
+            "b.ne 2b",
+            z = inout(reg) xs.as_ptr() => _,
+            kp = inout(reg) keys => _,
+            slots = inout(reg) N => _,
+            groups = in(reg) groups,
+            xs4 = in(reg) 4 * XS,
+            xs1 = const XS,
+            xs2 = const 2 * XS,
+            xs3 = const 3 * XS,
+            zp = out(reg) _,
+            n = out(reg) _,
+            coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
+            compact = inout(reg) compact => _,
+            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+            out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+            out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+            out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+            out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+            out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+            out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+            options(nostack),
+        );
+        return false;
+    }
+
+    let status: u64;
+    core::arch::asm!(
+        "mrs {saved}, fpsr",
+        "msr fpsr, xzr",
+        "ldr q5, [{coefficients}]",
+        "ldp q0, q1, [{kp}]",
+        "ldp q2, q3, [{kp}, #32]",
+        "ldr q4, [{kp}, #64]",
+        "ldp q8, q9, [{a}, #0]",
+        "ldp q10, q11, [{a}, #32]",
+        "mov {zp}, {z}",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "movi v12.16b, #0", "movi v13.16b, #0",
+        "movi v14.16b, #0", "movi v15.16b, #0",
+        "movi v16.16b, #0", "movi v17.16b, #0",
+        "movi v18.16b, #0", "movi v19.16b, #0",
+        "movi v20.16b, #0", "movi v21.16b, #0",
+        "movi v22.16b, #0", "movi v23.16b, #0",
+        "movi v24.16b, #0", "movi v25.16b, #0",
+        "movi v26.16b, #0", "movi v27.16b, #0",
+        "2:",
+        "subs {n}, {groups}, #4",
+        "b.mi 5f",
+        "3:",
+        // Group 0: Cyc-11 ultra-early ldp q0,q1 (9 cyc cover) + Cyc-17 ldp q2,q3
+        "ldr q30, [{zp}]",
+        "ldr q31, [{zp}, #{xs1}]",
+        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
+        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}, #{xs2}]",
+        "ldr q7, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
+        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
+        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
+        "ldp q0, q1, [{kp}, #80]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}]",
+        "ldr q29, [{zp}, #{xs1}]",
+        "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
+        "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
+        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
+        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #112]",
+        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
+        "ldr q30, [{zp}, #{xs2}]",
+        "ldr q31, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
+        "ldr q4, [{kp}, #144]",
+        // Group 1: Cyc-11 ultra-early ldp q0,q1 + Cyc-17 ldp q2,q3
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "sdot z8.d, z28.h, z0.h[0]",  "sdot z9.d, z29.h, z0.h[0]",
+        "sdot z12.d, z28.h, z1.h[0]", "sdot z13.d, z29.h, z1.h[0]",
+        "sdot z16.d, z28.h, z2.h[0]", "sdot z17.d, z29.h, z2.h[0]",
+        "sdot z20.d, z28.h, z3.h[0]", "sdot z21.d, z29.h, z3.h[0]",
+        "sdot z24.d, z28.h, z4.h[0]", "sdot z25.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z10.d, z30.h, z0.h[0]", "sdot z11.d, z31.h, z0.h[0]",
+        "sdot z14.d, z30.h, z1.h[0]", "sdot z15.d, z31.h, z1.h[0]",
+        "sdot z8.d, z6.h, z0.h[1]",  "sdot z9.d, z7.h, z0.h[1]",
+        "sdot z12.d, z6.h, z1.h[1]", "sdot z13.d, z7.h, z1.h[1]",
+        "sdot z10.d, z28.h, z0.h[1]", "sdot z11.d, z29.h, z0.h[1]",
+        "sdot z14.d, z28.h, z1.h[1]", "sdot z15.d, z29.h, z1.h[1]",
+        "ldp q0, q1, [{kp}, #160]",
+        "sdot z18.d, z30.h, z2.h[0]", "sdot z19.d, z31.h, z2.h[0]",
+        "sdot z22.d, z30.h, z3.h[0]", "sdot z23.d, z31.h, z3.h[0]",
+        "sdot z26.d, z30.h, z4.h[0]", "sdot z27.d, z31.h, z4.h[0]",
+        "ldr q30, [{zp}]",
+        "ldr q31, [{zp}, #{xs1}]",
+        "sdot z16.d, z6.h, z2.h[1]", "sdot z17.d, z7.h, z2.h[1]",
+        "sdot z20.d, z6.h, z3.h[1]", "sdot z21.d, z7.h, z3.h[1]",
+        "sdot z18.d, z28.h, z2.h[1]", "sdot z19.d, z29.h, z2.h[1]",
+        "sdot z22.d, z28.h, z3.h[1]", "sdot z23.d, z29.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #192]",
+        "sdot z24.d, z6.h, z4.h[1]", "sdot z25.d, z7.h, z4.h[1]",
+        "ldr q6, [{zp}, #{xs2}]",
+        "ldr q7, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z26.d, z28.h, z4.h[1]", "sdot z27.d, z29.h, z4.h[1]",
+        "ldr q4, [{kp}, #224]",
+        // Group 2: single kp+=240 + Cyc-11 ultra-early ldp q0,q1 + Cyc-17 ldp q2,q3
+        "ldr q28, [{zp}]",
+        "ldr q29, [{zp}, #{xs1}]",
+        "sdot z8.d, z30.h, z0.h[0]",  "sdot z9.d, z31.h, z0.h[0]",
+        "sdot z12.d, z30.h, z1.h[0]", "sdot z13.d, z31.h, z1.h[0]",
+        "sdot z16.d, z30.h, z2.h[0]", "sdot z17.d, z31.h, z2.h[0]",
+        "sdot z20.d, z30.h, z3.h[0]", "sdot z21.d, z31.h, z3.h[0]",
+        "sdot z24.d, z30.h, z4.h[0]", "sdot z25.d, z31.h, z4.h[0]",
+        "ldr q30, [{zp}, #{xs2}]",
+        "ldr q31, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "add {kp}, {kp}, #240",
+        "sdot z10.d, z6.h, z0.h[0]", "sdot z11.d, z7.h, z0.h[0]",
+        "sdot z14.d, z6.h, z1.h[0]", "sdot z15.d, z7.h, z1.h[0]",
+        "sdot z8.d, z28.h, z0.h[1]",  "sdot z9.d, z29.h, z0.h[1]",
+        "sdot z12.d, z28.h, z1.h[1]", "sdot z13.d, z29.h, z1.h[1]",
+        "sdot z10.d, z30.h, z0.h[1]", "sdot z11.d, z31.h, z0.h[1]",
+        "sdot z14.d, z30.h, z1.h[1]", "sdot z15.d, z31.h, z1.h[1]",
+        "ldp q0, q1, [{kp}]",
+        "sdot z18.d, z6.h, z2.h[0]", "sdot z19.d, z7.h, z2.h[0]",
+        "sdot z22.d, z6.h, z3.h[0]", "sdot z23.d, z7.h, z3.h[0]",
+        "sdot z26.d, z6.h, z4.h[0]", "sdot z27.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}]",
+        "ldr q7, [{zp}, #{xs1}]",
+        "sdot z16.d, z28.h, z2.h[1]", "sdot z17.d, z29.h, z2.h[1]",
+        "sdot z20.d, z28.h, z3.h[1]", "sdot z21.d, z29.h, z3.h[1]",
+        "sdot z18.d, z30.h, z2.h[1]", "sdot z19.d, z31.h, z2.h[1]",
+        "sdot z22.d, z30.h, z3.h[1]", "sdot z23.d, z31.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #32]",
+        "sdot z24.d, z28.h, z4.h[1]", "sdot z25.d, z29.h, z4.h[1]",
+        "ldr q28, [{zp}, #{xs2}]",
+        "ldr q29, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z26.d, z30.h, z4.h[1]", "sdot z27.d, z31.h, z4.h[1]",
+        "ldr q4, [{kp}, #64]",
+        "subs {n}, {n}, #3",
+        "b.pl 3b",
+        "cmn {n}, #3",
+        "b.ne 5f",
+        // Peeled final group: A=(q6,q7) and B=(q28,q29) are loaded, zp points at xs[4].
+        // Narrow in-place into even registers v12,v14,...,v26 (quotients in odd v13,v15,...,v27)
+        // so ALL 11 slot s+1 preloads (q6,q7,q28,q29, q0..q4, q8..q11) launch immediately at the
+        // start of the Barrett epilogue with zero csel guards (slot N-1 peeled to 6:).
+        "4:",
+        "ldr q30, [{zp}]",
+        "ldr q31, [{zp}, #{xs1}]",
+        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
+        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}, #{xs2}]",
+        "ldr q7, [{zp}, #{xs3}]",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "add {kp}, {kp}, #80",
+        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
+        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
+        "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
+        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
+        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
+        "sqxtn v12.2s, v12.2d",      "sqxtn2 v12.4s, v13.2d",
+        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
+        "sqxtn v16.2s, v16.2d",      "sqxtn2 v16.4s, v17.2d",
+        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
+        "sqxtn v20.2s, v20.2d",      "sqxtn2 v20.4s, v21.2d",
+        "sqxtn v14.2s, v14.2d",      "sqxtn2 v14.4s, v15.2d",
+        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
+        "sqxtn v24.2s, v24.2d",      "sqxtn2 v24.4s, v25.2d",
+        "sqxtn v18.2s, v18.2d",      "sqxtn2 v18.4s, v19.2d",
+        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
+        "sqxtn v22.2s, v22.2d",      "sqxtn2 v22.4s, v23.2d",
+        "stp q8, q9, [{a}, #0]",
+        "stp q10, q11, [{a}, #32]",
+        "sqxtn v26.2s, v26.2d",      "sqxtn2 v26.4s, v27.2d",
+        "subs {slots}, {slots}, #1",
+        "b.eq 6f",
+        "add {z}, {z}, #16",
+        "add {a}, {a}, #64",
+        "ldp q0, q1, [{kp}]",
+        "ldp q8, q9, [{a}, #0]",
+        "ldr q6, [{z}]",
+        "ldr q7, [{z}, #{xs1}]",
+        "ldp q2, q3, [{kp}, #32]",
+        "ldp q10, q11, [{a}, #32]",
+        "ldr q28, [{z}, #{xs2}]",
+        "ldr q29, [{z}, #{xs3}]",
+        "ldr q4, [{kp}, #64]",
+        "add {zp}, {z}, {xs4}",
+        "sqrdmulh v13.4s, v12.4s, v5.s[1]", "sqrdmulh v15.4s, v14.4s, v5.s[1]",
+        "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
+        "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
+        "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
+        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
+        "movi v13.16b, #0",                 "movi v15.16b, #0",
+        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
+        "movi v17.16b, #0",                 "movi v19.16b, #0",
+        "uzp1 v30.8h, v12.8h, v14.8h",
+        "str q30, [{compact}, #0]",
+        "movi v12.16b, #0",                 "movi v14.16b, #0",
+        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
+        "movi v21.16b, #0",                 "movi v23.16b, #0",
+        "uzp1 v31.8h, v16.8h, v18.8h",
+        "str q31, [{compact}, #{row1}]",
+        "movi v16.16b, #0",                 "movi v18.16b, #0",
+        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
+        "movi v25.16b, #0",                 "movi v27.16b, #0",
+        "uzp1 v30.8h, v20.8h, v22.8h",
+        "str q30, [{compact}, #{row2}]",
+        "movi v20.16b, #0",                 "movi v22.16b, #0",
+        "uzp1 v31.8h, v24.8h, v26.8h",
+        "str q31, [{compact}, #{row3}]",
+        "movi v24.16b, #0",                 "movi v26.16b, #0",
+        "add {compact}, {compact}, #16",
+        "b 2b",
+        // Out-of-line 1-group remainder loop for groups % 3 != 1 (chunk 39 has groups=5).
+        "5:",
+        "adds {n}, {n}, #3",
+        "b.eq 4b",
+        "7:",
+        "ldr q30, [{zp}]",
+        "ldr q31, [{zp}, #{xs1}]",
+        "sdot z8.d, z6.h, z0.h[0]",  "sdot z9.d, z7.h, z0.h[0]",
+        "sdot z12.d, z6.h, z1.h[0]", "sdot z13.d, z7.h, z1.h[0]",
+        "sdot z16.d, z6.h, z2.h[0]", "sdot z17.d, z7.h, z2.h[0]",
+        "sdot z20.d, z6.h, z3.h[0]", "sdot z21.d, z7.h, z3.h[0]",
+        "sdot z24.d, z6.h, z4.h[0]", "sdot z25.d, z7.h, z4.h[0]",
+        "ldr q6, [{zp}, #{xs2}]",
+        "ldr q7, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "sdot z10.d, z28.h, z0.h[0]", "sdot z11.d, z29.h, z0.h[0]",
+        "sdot z14.d, z28.h, z1.h[0]", "sdot z15.d, z29.h, z1.h[0]",
+        "sdot z18.d, z28.h, z2.h[0]", "sdot z19.d, z29.h, z2.h[0]",
+        "sdot z22.d, z28.h, z3.h[0]", "sdot z23.d, z29.h, z3.h[0]",
+        "sdot z26.d, z28.h, z4.h[0]", "sdot z27.d, z29.h, z4.h[0]",
+        "ldr q28, [{zp}]",
+        "ldr q29, [{zp}, #{xs1}]",
+        "sdot z8.d, z30.h, z0.h[1]",  "sdot z9.d, z31.h, z0.h[1]",
+        "sdot z12.d, z30.h, z1.h[1]", "sdot z13.d, z31.h, z1.h[1]",
+        "sdot z16.d, z30.h, z2.h[1]", "sdot z17.d, z31.h, z2.h[1]",
+        "sdot z20.d, z30.h, z3.h[1]", "sdot z21.d, z31.h, z3.h[1]",
+        "sdot z24.d, z30.h, z4.h[1]", "sdot z25.d, z31.h, z4.h[1]",
+        "ldr q30, [{zp}, #{xs2}]",
+        "ldr q31, [{zp}, #{xs3}]",
+        "add {zp}, {zp}, {xs4}",
+        "add {kp}, {kp}, #80",
+        "sdot z10.d, z6.h, z0.h[1]", "sdot z11.d, z7.h, z0.h[1]",
+        "sdot z14.d, z6.h, z1.h[1]", "sdot z15.d, z7.h, z1.h[1]",
+        "ldp q0, q1, [{kp}]",
+        "sdot z18.d, z6.h, z2.h[1]", "sdot z19.d, z7.h, z2.h[1]",
+        "sdot z22.d, z6.h, z3.h[1]", "sdot z23.d, z7.h, z3.h[1]",
+        "ldp q2, q3, [{kp}, #32]",
+        "sdot z26.d, z6.h, z4.h[1]", "sdot z27.d, z7.h, z4.h[1]",
+        "ldr q4, [{kp}, #64]",
+        "mov v6.16b, v28.16b",
+        "mov v7.16b, v29.16b",
+        "mov v28.16b, v30.16b",
+        "mov v29.16b, v31.16b",
+        "subs {n}, {n}, #1",
+        "b.ne 7b",
+        "b 4b",
+        // Peeled final-slot (s = N - 1) epilogue: zero OOB preloads.
+        "6:",
+        "sqrdmulh v13.4s, v12.4s, v5.s[1]", "sqrdmulh v15.4s, v14.4s, v5.s[1]",
+        "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
+        "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
+        "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
+        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
+        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
+        "uzp1 v30.8h, v12.8h, v14.8h",
+        "str q30, [{compact}, #0]",
+        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
+        "uzp1 v31.8h, v16.8h, v18.8h",
+        "str q31, [{compact}, #{row1}]",
+        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
+        "uzp1 v30.8h, v20.8h, v22.8h",
+        "str q30, [{compact}, #{row2}]",
+        "uzp1 v31.8h, v24.8h, v26.8h",
+        "str q31, [{compact}, #{row3}]",
+        "mrs {status}, fpsr",
+        "msr fpsr, {saved}",
+        a = inout(reg) acc.as_mut_ptr() => _,
+        z = inout(reg) xs.as_ptr() => _,
+        kp = inout(reg) keys => _,
+        slots = inout(reg) N => _,
+        groups = in(reg) groups,
+        xs4 = in(reg) 4 * XS,
+        xs1 = const XS,
+        xs2 = const 2 * XS,
+        xs3 = const 3 * XS,
+        zp = out(reg) _,
+        n = out(reg) _,
+        saved = out(reg) _,
+        status = lateout(reg) status,
+        coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
+        compact = inout(reg) compact => _,
+        row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+        out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+        out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+        out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+        out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        options(nostack),
+    );
+    status & (1 << 27) != 0
+}
+
+#[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink_terminal_compact_seq(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
+    static SK_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let sk = *SK_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_SK").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve_seq_peel::<false>(xs, keys, base_acc, groups, compact) {
+    let ov = if sk == 1 {
+        sink_sve_seq_peel_v2::<false>(xs, keys, base_acc, groups, compact)
+    } else {
+        sink_sve_seq_peel::<false>(xs, keys, base_acc, groups, compact)
+    };
+    if ov {
         replay_terminal_seq(xs, keys, base_acc, groups, compact);
     }
 }
@@ -1554,21 +1983,25 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse, first: bool,
+    inv: &super::LazyInverse, first: bool, t_inv: &mut u64, t_zero: &mut u64,
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
+        let t0 = diag_cntvct();
         if ctx.a.seq_keys {
             super::inverse_lazy_digit_phase_pair_diag(narrowed, [&mut *y0, &mut *y1], inv);
         } else {
             super::inverse_lazy_digit_phase_pair(narrowed, [&mut *y0, &mut *y1], inv);
         }
+        let t1 = diag_cntvct();
+        *t_inv += t1 - t0;
         for (h, raw) in [y0, y1].into_iter().enumerate() {
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
             zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], first);
         }
+        *t_zero += diag_cntvct() - t1;
     } else {
         chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
     }
@@ -1599,6 +2032,32 @@ unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
         core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ahead.wrapping_add(32 * s), options(nostack, preserves_flags, readonly));
         *dev.get_unchecked_mut(2 * s) = vaddw_s16(*dev.get_unchecked(2 * s), vget_low_s16(*v));
         *dev.get_unchecked_mut(2 * s + 1) = vaddw_high_s16(*dev.get_unchecked(2 * s + 1), *v);
+    }
+}
+
+/// 2x unrolled 64B cache-line flush16_nozero: 1 prfm pstl1keep per 64B line instead of 2.
+#[inline(never)]
+unsafe fn flush16_nozero_u2(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
+    debug_assert_eq!(dev.len(), 2 * dev16.len());
+    debug_assert_eq!(dev16.len() % 2, 0);
+    let dp = dev.as_mut_ptr();
+    let sp = dev16.as_ptr();
+    let n = dev16.len();
+    let ahead = dev.as_ptr().wrapping_add(FLUSH_AHEAD) as *const u8;
+    for s in 0..FLUSH_AHEAD.min(dev.len()) / 4 {
+        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) (dev.as_ptr() as *const u8).wrapping_add(64 * s), options(nostack, preserves_flags, readonly));
+    }
+    let mut s = 0usize;
+    while s < n {
+        core::arch::asm!("prfm pstl1keep, [{p}]", p = in(reg) ahead.wrapping_add(32 * s), options(nostack, preserves_flags, readonly));
+        let v0 = *sp.add(s);
+        let v1 = *sp.add(s + 1);
+        let d0 = dp.add(2 * s);
+        *d0 = vaddw_s16(*d0, vget_low_s16(v0));
+        *d0.add(1) = vaddw_high_s16(*d0.add(1), v0);
+        *d0.add(2) = vaddw_s16(*d0.add(2), vget_low_s16(v1));
+        *d0.add(3) = vaddw_high_s16(*d0.add(3), v1);
+        s += 2;
     }
 }
 
@@ -1739,6 +2198,18 @@ unsafe fn lut_pass_packed_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; 
     super::weighted::pass_lut_weighted_packed_inline(nib, x);
 }
 
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn lut_pass_packed_v2_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], _kern: &Kernel) {
+    super::weighted::pass_lut_weighted_packed_v2_inline(nib, x);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn lut_pass_packed_v2_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
+    lut_pass(nib, x, kern);
+}
+
 #[cfg(not(target_feature = "sve"))]
 #[inline(always)]
 unsafe fn lut_pass_packed_inline(nib: &[uint8x16_t; N / 4], x: &mut [int16x8_t; N], kern: &Kernel) {
@@ -1792,6 +2263,7 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 #[cold]
 #[inline(never)]
 unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
+    DIAG_FWD_REPLAYS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     pass_tail_band_exact_diagonal(sc, x, kern);
     core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
@@ -1845,7 +2317,7 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
 /// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn forward_batch_diagonal_full(
+unsafe fn forward_batch_diagonal_full<const LU: u8>(
     wt: &[*const u8; LANES],
     next_wt: &[*const u8; LANES],
     e: usize,
@@ -1886,7 +2358,11 @@ unsafe fn forward_batch_diagonal_full(
             replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
         }
         let x = xs.get_unchecked_mut(i);
-        lut_pass_packed_inline(nib, sc, kern);
+        if LU == 1 {
+            lut_pass_packed_v2_inline(nib, sc, kern);
+        } else {
+            lut_pass_packed_inline(nib, sc, kern);
+        }
         pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
     }
     if count > 0 {
@@ -1904,8 +2380,8 @@ unsafe fn forward_batch_diagonal_full(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn forward_batch_diagonal(
-    words: &[[(*const u8, usize); LANES]; K],
+unsafe fn forward_batch_diagonal<const KK: usize>(
+    words: &[[(*const u8, usize); LANES]; KK],
     wt: &[(*const u8, usize); LANES],
     elements: usize,
     e: usize,
@@ -1943,19 +2419,22 @@ unsafe fn forward_batch_diagonal(
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sums_k<const V: u8>(
-    words: &[[(*const u8, usize); LANES]; K],
+unsafe fn sums_k<const V: u8, const KK: usize>(
+    words: &[[(*const u8, usize); LANES]; KK],
     k: usize,
     a: &SmsMatrix,
     worker: usize,
     hook: bool,
+    lu_mode: u8,
+    fn_mode: u8,
     nib: &mut [uint8x16_t; N / 4],
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
-    base_accs: &mut [[int64x2_t; 4 * N]; K],
+    base_accs: &mut [[int64x2_t; 4 * N]; KK],
     narrowed: &mut NarrowedDigits,
-    devs: &mut [[int32x4_t; DIGITS * 2 * N]; K],
-    dev16: &mut [[int16x8_t; DIGITS * N]; K],
+    devs: &mut [[int32x4_t; DIGITS * 2 * N]; KK],
+    dev16: &mut [[int16x8_t; DIGITS * N]; KK],
+    t_acc: &mut [u64; 6],
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
@@ -1966,7 +2445,7 @@ unsafe fn sums_k<const V: u8>(
         }
     }
     let all_s64 = words[..k].iter().all(|w| w.iter().all(|&(_, s)| s == 64));
-    let mut ptr_table = [[core::ptr::null::<u8>(); LANES]; K];
+    let mut ptr_table = [[core::ptr::null::<u8>(); LANES]; KK];
     if all_s64 {
         for t in 0..k {
             ptr_table[t] = core::array::from_fn(|c| words[t][c].0);
@@ -1985,11 +2464,16 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
+            let t0 = diag_cntvct();
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    if lu_mode == 1 {
+                        forward_batch_diagonal_full::<1>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    } else {
+                        forward_batch_diagonal_full::<0>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    }
                 } else {
-                    forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                    forward_batch_diagonal::<KK>(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }
             } else {
                 for i in 0..count {
@@ -2009,15 +2493,21 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
+            let t1 = diag_cntvct();
+            t_acc[0] += t1 - t0;
             if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             }
+            let t2 = diag_cntvct();
+            t_acc[1] += t2 - t1;
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
             let first = skip_dev16 && (c % FLUSH == 0);
+            let mut ti = 0u64;
+            let mut tz = 0u64;
             for d in (0..DIGITS).step_by(2) {
                 chunk_row2(
                     [&narrowed[d], &narrowed[d + 1]],
@@ -2028,14 +2518,24 @@ unsafe fn sums_k<const V: u8>(
                     &ctx,
                     inv,
                     first,
+                    &mut ti,
+                    &mut tz,
                 );
             }
+            t_acc[2] += ti;
+            t_acc[3] += tz;
             if do_flush {
+                let t3 = diag_cntvct();
                 if skip_dev16 {
-                    flush16_nozero(&mut devs[t], &dev16[t]);
+                    if fn_mode == 1 {
+                        flush16_nozero_u2(&mut devs[t], &dev16[t]);
+                    } else {
+                        flush16_nozero(&mut devs[t], &dev16[t]);
+                    }
                 } else {
                     flush16(&mut devs[t], &mut dev16[t]);
                 }
+                t_acc[4] += diag_cntvct() - t3;
             }
         }
         if hook && (c + 1) % 4 == 0 {
@@ -2129,23 +2629,24 @@ unsafe fn crt8_neon(y_vec: int16x8_t, t: [int64x2_t; 4], pv: int16x8_t) -> [u64;
 }
 
 #[repr(C, align(64))]
-struct Scratch {
+struct ScratchK<const KK: usize> {
     xs: [[int16x8_t; N]; SWEEP],
     /// The transform scratch: L1-resident, reused for every transform and chunk-end inverse.
     sc: [int16x8_t; N],
-    /// Compact 64-byte-stride base accumulators for up to `K = 16` concurrent batches.
-    base_accs: [[int64x2_t; 4 * N]; K],
-    devs: [[int32x4_t; DIGITS * 2 * N]; K],
-    dev16: [[int16x8_t; DIGITS * N]; K],
+    /// Compact 64-byte-stride base accumulators for up to `KK` concurrent batches.
+    base_accs: [[int64x2_t; 4 * N]; KK],
+    devs: [[int32x4_t; DIGITS * 2 * N]; KK],
+    dev16: [[int16x8_t; DIGITS * N]; KK],
     narrowed: NarrowedDigits,
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
-    #[allow(dead_code)]
-    tail: [[i64; LANES]; N],
 }
+type Scratch = ScratchK<K>;
 
 const ARENA: usize = 4 << 20;
-const _: () = assert!(core::mem::size_of::<Scratch>() <= ARENA, "the scratch fits the arena");
+const _: () = assert!(core::mem::size_of::<ScratchK<16>>() <= 4 << 20, "K=16 fits 4M");
+const _: () = assert!(core::mem::size_of::<ScratchK<8>>() <= 3 << 20, "K=8 fits 3M");
+const _: () = assert!(core::mem::size_of::<ScratchK<4>>() <= 2 << 20, "K=4 fits 2M");
 
 struct Arena(*mut Scratch);
 
@@ -2217,133 +2718,291 @@ pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut
     }
 }
 
-/// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
-/// runs [`BETWEEN`] on a staggered schedule across key chunks.
-pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+#[inline(always)]
+unsafe fn store_5b(p: *mut u8, v: u64) {
+    (p as *mut u32).write_unaligned((v as u32).to_le());
+    *p.add(4) = (v >> 32) as u8;
+}
+
+#[inline(always)]
+unsafe fn finalize_batch<const FULL: bool, const U64_STORE: bool>(
+    y_ptr: *const int16x8_t,
+    dev_ptr: *const int32x4_t,
+    mu_ptr: *const u32,
+    base_ptr: *mut u8,
+    cols: usize,
+    pv: int16x8_t,
+) {
+    const W: usize = 5;
+    const COL_STRIDE: usize = N * W;
+    const HALF_OFF: usize = (N / 2) * W;
+    let n_cols = if FULL { LANES } else { cols };
+    let fast_end = if U64_STORE { N / 2 - 1 } else { N / 2 };
+    for kk in 0..fast_end {
+        let h = kk + N / 2;
+        let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
+        let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
+        for d in 0..DIGITS {
+            let (u, v) = lattice::WEIGHTS[d];
+            let (u, v) = (u as i32, v as i32);
+            let w = u + v;
+            for half in 0..2 {
+                let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
+                let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
+                let (i, j) = (2 * half, 2 * half + 1);
+                lo[i] = vmlal_n_s32(lo[i], xl, u);
+                lo[j] = vmlal_high_n_s32(lo[j], x, u);
+                lo[i] = vmlsl_n_s32(lo[i], yl, v);
+                lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
+                hi[i] = vmlal_n_s32(hi[i], xl, v);
+                hi[j] = vmlal_high_n_s32(hi[j], x, v);
+                hi[i] = vmlal_n_s32(hi[i], yl, w);
+                hi[j] = vmlal_high_n_s32(hi[j], yv, w);
+            }
+        }
+        let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
+        let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+        let off_lo = kk * W;
+        let off_hi = off_lo + HALF_OFF;
+        for c in 0..n_cols {
+            let col = base_ptr.add(c * COL_STRIDE);
+            if U64_STORE {
+                (col.add(off_lo) as *mut u64).write_unaligned(out_lo[c].to_le());
+                (col.add(off_hi) as *mut u64).write_unaligned(out_hi[c].to_le());
+            } else {
+                store_5b(col.add(off_lo), out_lo[c]);
+                store_5b(col.add(off_hi), out_hi[c]);
+            }
+        }
+    }
+    if U64_STORE {
+        let kk = N / 2 - 1;
+        let h = kk + N / 2;
+        let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
+        let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
+        for d in 0..DIGITS {
+            let (u, v) = lattice::WEIGHTS[d];
+            let (u, v) = (u as i32, v as i32);
+            let w = u + v;
+            for half in 0..2 {
+                let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
+                let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
+                let (i, j) = (2 * half, 2 * half + 1);
+                lo[i] = vmlal_n_s32(lo[i], xl, u);
+                lo[j] = vmlal_high_n_s32(lo[j], x, u);
+                lo[i] = vmlsl_n_s32(lo[i], yl, v);
+                lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
+                hi[i] = vmlal_n_s32(hi[i], xl, v);
+                hi[j] = vmlal_high_n_s32(hi[j], x, v);
+                hi[i] = vmlal_n_s32(hi[i], yl, w);
+                hi[j] = vmlal_high_n_s32(hi[j], yv, w);
+            }
+        }
+        let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
+        let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+        let off_lo = kk * W;
+        let off_hi = off_lo + HALF_OFF;
+        for c in 0..n_cols {
+            let col = base_ptr.add(c * COL_STRIDE);
+            store_5b(col.add(off_lo), out_lo[c]);
+            store_5b(col.add(off_hi), out_hi[c]);
+        }
+    }
+}
+
+fn commit_v_impl<const V: u8, const KK: usize, const ARENA_K: usize, const DYN: bool>(
+    values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool,
+) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
     assert_eq!(values.len() % len, 0);
     let columns = values.len() / len;
-    // `MODULUS < 2^40`: five wire bytes per coefficient, a constant so the stores are fixed-size.
     const W: usize = 5;
     const _: () = assert!(MODULUS < 1 << (8 * W) && MODULUS >= 1 << (8 * (W - 1)));
     assert_eq!(crate::rq::coefficient_bytes(q), W);
     let width = W;
     assert_eq!(out.len(), columns * N * width);
+    assert!(a.mu.len() >= N);
     let seed_at = a.elements.div_ceil(CHUNK) * DIGITS * N;
     let base_seed = core::array::from_fn(|s| i64::from(a.mean_residues[seed_at + s]));
+    static LU_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    static FN_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let lu_mode = *LU_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_LU").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    let fn_mode = *FN_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_FN").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+
+    DIAG_AVG_FWD_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_SINK_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_INV_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_ZERO_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_FLUSH_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_END_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_MAX_W_TICKS.store(0, core::sync::atomic::Ordering::Relaxed);
+    DIAG_MIN_W_TICKS.store(u64::MAX, core::sync::atomic::Ordering::Relaxed);
+    DIAG_FWD_REPLAYS.store(0, core::sync::atomic::Ordering::Relaxed);
+
     struct Slab { ptr: *mut u8, layout: std::alloc::Layout }
     impl Drop for Slab {
         fn drop(&mut self) { unsafe { std::alloc::dealloc(self.ptr, self.layout); } }
     }
-    let stride = ARENA.max(core::mem::size_of::<Scratch>());
-    let slab_layout = std::alloc::Layout::from_size_align(stride * workers.max(1), core::mem::align_of::<Scratch>()).expect("slab layout");
+    let stride = ARENA_K.max(core::mem::size_of::<ScratchK<KK>>());
+    let slab_layout = std::alloc::Layout::from_size_align(stride * workers.max(1), core::mem::align_of::<ScratchK<KK>>()).expect("slab layout");
     let slab_ptr = unsafe { std::alloc::alloc_zeroed(slab_layout) };
     if slab_ptr.is_null() { std::alloc::handle_alloc_error(slab_layout); }
     let slab = Slab { ptr: slab_ptr, layout: slab_layout };
     let slab_base = slab.ptr as usize;
-    for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
-        let worker = first * workers / columns;
-        pin_worker(worker);
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, .. } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
-        let p = P1 as i16;
-        let count = block.len() / (N * width);
-        let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
-            let col0 = first + LANES * b;
-            let here = (count - LANES * b).min(LANES);
-            core::array::from_fn(|c| {
-                if c < here {
-                    (values[(col0 + c) * len..].as_ptr() as *const u8, 64)
-                } else {
-                    (ZERO_WORDS.as_ptr() as *const u8, 0)
+    let mu_ptr_addr = a.mu.as_ptr() as usize;
+
+    if !DYN {
+        let workers_eff = workers.clamp(1, columns.div_ceil(LANES).max(1));
+        DIAG_COMMIT_WORKERS.store(workers_eff as u64, core::sync::atomic::Ordering::Relaxed);
+        for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
+            let t_w_start = diag_cntvct();
+            let mut t_acc = [0u64; 6];
+            let worker = first * workers / columns;
+            pin_worker(worker);
+            let ScratchK { xs, sc, base_accs, devs, dev16, narrowed, nib, y } = &mut *(slab_base.wrapping_add(worker * stride) as *mut ScratchK<KK>);
+            let pv = vdupq_n_s16(P1 as i16);
+            let mu_ptr = mu_ptr_addr as *const u32;
+            let count = block.len() / (N * width);
+            let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
+                let col0 = first + LANES * b;
+                let here = (count - LANES * b).min(LANES);
+                core::array::from_fn(|c| {
+                    if c < here {
+                        (values[(col0 + c) * len..].as_ptr() as *const u8, 64)
+                    } else {
+                        (ZERO_WORDS.as_ptr() as *const u8, 0)
+                    }
+                })
+            };
+            let batches = count.div_ceil(LANES);
+            let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
+            let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; KK];
+            for b0 in (0..batches).step_by(KK) {
+                let k = KK.min(batches - b0);
+                for t in 0..k {
+                    words[t] = batch_words(b0 + t);
+                    if b0 != 0 {
+                        devs[t].fill(vdupq_n_s32(0));
+                    }
+                    seed_base_compact(&mut base_accs[t], &base_seed);
                 }
-            })
-        };
-        let batches = count.div_ceil(LANES);
-        let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
-        let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; K];
-        for b0 in (0..batches).step_by(K) {
-            let k = K.min(batches - b0);
-            for t in 0..k {
-                words[t] = batch_words(b0 + t);
-                // The worker slab is allocated with `alloc_zeroed`, so `devs` is zero on `b0 == 0`.
-                if b0 != 0 {
-                    devs[t].fill(vdupq_n_s32(0));
+                sums_k::<V, KK>(
+                    &words, k, a, worker, hook && b0 == 0, lu_mode, fn_mode,
+                    nib, xs, sc, base_accs, narrowed, devs, dev16, &mut t_acc,
+                );
+                let t_end0 = diag_cntvct();
+                for t in 0..k {
+                    narrow_base_compact(&base_accs[t], y);
+                    super::inverse_folded::<PB>(y);
+                    let dev = &devs[t];
+                    let target = &mut *targets[b0 + t];
+                    let cols = target.len() / (N * width);
+                    match (cols == LANES, fn_mode == 1) {
+                        (true, false) => finalize_batch::<true, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv),
+                        (false, false) => finalize_batch::<false, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv),
+                        (true, true) => finalize_batch::<true, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv),
+                        (false, true) => finalize_batch::<false, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv),
+                    }
                 }
-                seed_base_compact(&mut base_accs[t], &base_seed);
+                t_acc[5] += diag_cntvct() - t_end0;
             }
-            sums_k::<V>(
-                &words, k, a, worker, hook && b0 == 0,
-                nib, xs, sc, base_accs, narrowed, devs, dev16,
-            );
-            let pv = vdupq_n_s16(p);
-            assert!(a.mu.len() >= N);
-            let mu_ptr = a.mu.as_ptr();
-            #[inline(always)]
-            unsafe fn store_5b(p: *mut u8, v: u64) {
-                (p as *mut u32).write_unaligned((v as u32).to_le());
-                *p.add(4) = (v >> 32) as u8;
-            }
-            #[inline(always)]
-            unsafe fn finalize_batch<const FULL: bool>(
-                y_ptr: *const int16x8_t,
-                dev_ptr: *const int32x4_t,
-                mu_ptr: *const u32,
-                base_ptr: *mut u8,
-                cols: usize,
-                pv: int16x8_t,
-            ) {
-                const COL_STRIDE: usize = N * W;
-                const HALF_OFF: usize = (N / 2) * W;
-                let n_cols = if FULL { LANES } else { cols };
-                for kk in 0..N / 2 {
-                    let h = kk + N / 2;
-                    let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
-                    let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
-                    for d in 0..DIGITS {
-                        let (u, v) = lattice::WEIGHTS[d];
-                        let (u, v) = (u as i32, v as i32);
-                        let w = u + v;
-                        for half in 0..2 {
-                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
-                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
-                            let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
-                            let (i, j) = (2 * half, 2 * half + 1);
-                            lo[i] = vmlal_n_s32(lo[i], xl, u);
-                            lo[j] = vmlal_high_n_s32(lo[j], x, u);
-                            lo[i] = vmlsl_n_s32(lo[i], yl, v);
-                            lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
-                            hi[i] = vmlal_n_s32(hi[i], xl, v);
-                            hi[j] = vmlal_high_n_s32(hi[j], x, v);
-                            hi[i] = vmlal_n_s32(hi[i], yl, w);
-                            hi[j] = vmlal_high_n_s32(hi[j], yv, w);
+            let t_w = diag_cntvct() - t_w_start;
+            DIAG_AVG_FWD_TICKS.fetch_add(t_acc[0], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_SINK_TICKS.fetch_add(t_acc[1], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_INV_TICKS.fetch_add(t_acc[2], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_ZERO_TICKS.fetch_add(t_acc[3], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_FLUSH_TICKS.fetch_add(t_acc[4], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_END_TICKS.fetch_add(t_acc[5], core::sync::atomic::Ordering::Relaxed);
+            DIAG_MAX_W_TICKS.fetch_max(t_w, core::sync::atomic::Ordering::Relaxed);
+            DIAG_MIN_W_TICKS.fetch_min(t_w, core::sync::atomic::Ordering::Relaxed);
+        });
+    } else {
+        let total_batches = columns.div_ceil(LANES);
+        let total_tasks = total_batches.div_ceil(KK);
+        let workers_eff = workers.clamp(1, total_tasks.max(1));
+        DIAG_COMMIT_WORKERS.store(workers_eff as u64, core::sync::atomic::Ordering::Relaxed);
+        let out_addr = out.as_mut_ptr() as usize;
+        let out_len = out.len();
+        let next_task = core::sync::atomic::AtomicUsize::new(0);
+        let next_ref = &next_task;
+        labinius::par::pool().run(workers_eff, |worker| unsafe {
+            let t_w_start = diag_cntvct();
+            let mut t_acc = [0u64; 6];
+            pin_worker(worker);
+            let ScratchK { xs, sc, base_accs, devs, dev16, narrowed, nib, y } = &mut *(slab_base.wrapping_add(worker * stride) as *mut ScratchK<KK>);
+            let pv = vdupq_n_s16(P1 as i16);
+            let mu_ptr = mu_ptr_addr as *const u32;
+            let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; KK];
+            let mut first_task = true;
+            loop {
+                let tid = next_ref.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+                if tid >= total_tasks { break; }
+                let b0 = tid * KK;
+                let k = KK.min(total_batches - b0);
+                for t in 0..k {
+                    let col0 = (b0 + t) * LANES;
+                    let here = (columns - col0).min(LANES);
+                    words[t] = core::array::from_fn(|c| {
+                        if c < here {
+                            (values[(col0 + c) * len..].as_ptr() as *const u8, 64)
+                        } else {
+                            (ZERO_WORDS.as_ptr() as *const u8, 0)
                         }
+                    });
+                    if !first_task {
+                        devs[t].fill(vdupq_n_s32(0));
                     }
-                    let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
-                    let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
-                    let off_lo = kk * W;
-                    let off_hi = off_lo + HALF_OFF;
-                    for c in 0..n_cols {
-                        let col = base_ptr.add(c * COL_STRIDE);
-                        store_5b(col.add(off_lo), out_lo[c]);
-                        store_5b(col.add(off_hi), out_hi[c]);
+                    seed_base_compact(&mut base_accs[t], &base_seed);
+                }
+                sums_k::<V, KK>(
+                    &words, k, a, worker, hook && first_task, lu_mode, fn_mode,
+                    nib, xs, sc, base_accs, narrowed, devs, dev16, &mut t_acc,
+                );
+                let t_end0 = diag_cntvct();
+                for t in 0..k {
+                    narrow_base_compact(&base_accs[t], y);
+                    super::inverse_folded::<PB>(y);
+                    let dev = &devs[t];
+                    let col0 = (b0 + t) * LANES;
+                    let cols = (columns - col0).min(LANES);
+                    let dst = (out_addr as *mut u8).add(col0 * N * width);
+                    debug_assert!(col0 * N * width + cols * N * width <= out_len);
+                    match (cols == LANES, fn_mode == 1) {
+                        (true, false) => finalize_batch::<true, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, LANES, pv),
+                        (false, false) => finalize_batch::<false, false>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, cols, pv),
+                        (true, true) => finalize_batch::<true, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, LANES, pv),
+                        (false, true) => finalize_batch::<false, true>(y.as_ptr(), dev.as_ptr(), mu_ptr, dst, cols, pv),
                     }
                 }
+                t_acc[5] += diag_cntvct() - t_end0;
+                first_task = false;
             }
-            for t in 0..k {
-                narrow_base_compact(&base_accs[t], y);
-                super::inverse_folded::<PB>(y);
-                let dev = &devs[t];
-                let target = &mut *targets[b0 + t];
-                let cols = target.len() / (N * width);
-                if cols == LANES {
-                    finalize_batch::<true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv);
-                } else {
-                    finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
-                }
-            }
-        }
-    });
+            let t_w = diag_cntvct() - t_w_start;
+            DIAG_AVG_FWD_TICKS.fetch_add(t_acc[0], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_SINK_TICKS.fetch_add(t_acc[1], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_INV_TICKS.fetch_add(t_acc[2], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_ZERO_TICKS.fetch_add(t_acc[3], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_FLUSH_TICKS.fetch_add(t_acc[4], core::sync::atomic::Ordering::Relaxed);
+            DIAG_AVG_END_TICKS.fetch_add(t_acc[5], core::sync::atomic::Ordering::Relaxed);
+            DIAG_MAX_W_TICKS.fetch_max(t_w, core::sync::atomic::Ordering::Relaxed);
+            DIAG_MIN_W_TICKS.fetch_min(t_w, core::sync::atomic::Ordering::Relaxed);
+        });
+    }
+}
+
+/// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
+/// runs [`BETWEEN`] on a staggered schedule across key chunks.
+pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
+    static KM_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    let km = *KM_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_KM").ok().and_then(|v| v.parse().ok()).unwrap_or(0));
+    match km {
+        1 => commit_v_impl::<V, 8, { 3 << 20 }, true>(values, a, workers, q, out, hook),
+        2 => commit_v_impl::<V, 4, { 2 << 20 }, true>(values, a, workers, q, out, hook),
+        _ => commit_v_impl::<V, 16, { 4 << 20 }, false>(values, a, workers, q, out, hook),
+    }
 }
 
 #[cfg(test)]

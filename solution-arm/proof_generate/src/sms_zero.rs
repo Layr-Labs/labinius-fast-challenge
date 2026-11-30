@@ -392,14 +392,21 @@ pub(super) unsafe fn linear_row(
             for pair in 0..2 {
                 let c0 = 2 * pair;
                 let c1 = c0 + 1;
-                let ((side0, mass0), (side1, mass1)) = if first {
-                    predicate_exact_pair::<{ cfg!(target_feature = "sve") }, true>(
+                static ZR_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+                let zr_pf = *ZR_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_ZR").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == 1;
+                let ((side0, mass0), (side1, mass1)) = match (first, zr_pf) {
+                    (true, false) => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, true, false>(
                         raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
-                    )
-                } else {
-                    predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false>(
+                    ),
+                    (false, false) => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, false>(
                         raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
-                    )
+                    ),
+                    (true, true) => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, true, true>(
+                        raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
+                    ),
+                    (false, true) => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, true>(
+                        raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
+                    ),
                 };
                 #[inline(always)]
                 unsafe fn check_class(
@@ -847,7 +854,7 @@ static PRED_PAIR_CONSTS: [i16; 8] = [super::PHASE_EXACT_K as i16, 1, 2, 0, 0, 0,
 /// GPR->SIMD transfers), shared `PAIR_WEIGHTS` loads, and balanced cold `mla`/`mls` for carry
 /// accumulation and pair-weight linear combinations.
 #[inline(always)]
-unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
+unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool, const PF: bool>(
     raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize,
     side0: [i16; 2], side1: [i16; 2],
 ) -> (([int16x8_t; 2], uint16x8_t), ([int16x8_t; 2], uint16x8_t)) {
@@ -865,7 +872,26 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         ".if {sve}",
         "ptrue p0.h, vl8",
         ".endif",
+        ".if {pf} && !{first}",
+        "prfm pstl1keep, [{carry_lo}, #0]",
+        "prfm pstl1keep, [{carry_lo}, #64]",
+        "prfm pstl1keep, [{carry_hi}, #0]",
+        "prfm pstl1keep, [{carry_hi}, #64]",
+        "prfm pstl1keep, [{carry_lo}, #128]",
+        "prfm pstl1keep, [{carry_lo}, #192]",
+        "prfm pstl1keep, [{carry_hi}, #128]",
+        "prfm pstl1keep, [{carry_hi}, #192]",
+        ".endif",
+        ".if {pf}",
+        ".p2align 5",
+        ".endif",
         "2:",
+        ".if {pf} && !{first}",
+        "prfm pstl1keep, [{carry_lo}, #256]",
+        "prfm pstl1keep, [{carry_lo}, #320]",
+        "prfm pstl1keep, [{carry_hi}, #256]",
+        "prfm pstl1keep, [{carry_hi}, #320]",
+        ".endif",
         "ldr q24, [{phase_lo}], #16",
         "ldr q23, [{phase_hi}], #16",
         "ldp q8, q10, [{raw_lo}]",
@@ -1031,6 +1057,18 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "mla v26.8h, v10.8h, v5.h[1]",
         "mla v29.8h, v9.8h, v5.h[1]",
         "mla v30.8h, v11.8h, v5.h[1]",
+        ".if {pf}",
+        "stp q25, q26, [{carry_lo}]",
+        "stp q29, q30, [{carry_hi}]",
+        "ldp q25, q26, [{carry_lo}, #64]",
+        "ldp q29, q30, [{carry_hi}, #64]",
+        "smlal v14.4s, v23.4h, v2.h[0]",
+        "smlal2 v15.4s, v23.8h, v2.h[0]",
+        "add v22.8h, v24.8h, v11.8h",
+        "sub v24.8h, v24.8h, v13.8h",
+        "smlal v18.4s, v21.4h, v2.h[1]",
+        "smlal2 v4.4s, v21.8h, v2.h[1]",
+        ".else",
         "smlal v14.4s, v23.4h, v2.h[0]",
         "smlal2 v15.4s, v23.8h, v2.h[0]",
         "add v22.8h, v24.8h, v11.8h",
@@ -1041,6 +1079,7 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "ldp q29, q30, [{carry_hi}, #64]",
         "smlal v18.4s, v21.4h, v2.h[1]",
         "smlal2 v4.4s, v21.8h, v2.h[1]",
+        ".endif",
         "add v25.8h, v25.8h, v19.8h",
         "add v26.8h, v26.8h, v12.8h",
         "add v29.8h, v29.8h, v20.8h",
@@ -1265,6 +1304,7 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "7:",
         sve = const { SVE as u8 },
         first = const { FIRST as u8 },
+        pf = const { PF as u8 },
         raw_lo = inout(reg) raw.add(class) => _,
         raw_hi = inout(reg) raw.add(class + MATE) => _,
         carry_lo = inout(reg) carry.add(class) => _,

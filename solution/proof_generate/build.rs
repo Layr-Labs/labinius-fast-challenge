@@ -48,6 +48,10 @@ fn main() {
     std::fs::write(dir.join("sms-means.bin"), means).expect("write exact public means");
     std::fs::write(dir.join("sms-limits.bin"), limits).expect("write repair thresholds");
     std::fs::write(dir.join("sms-parity.bin"), parity).expect("write public parity bitmap");
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    if host_can_run() {
+        native_diagnostics(&dir);
+    }
 }
 
 /// Link the prover statically on linux-gnu: no `ld.so`, no shared libc, libm and libgcc_s to map
@@ -198,10 +202,13 @@ fn native_diagnostics(dir: &std::path::Path) {
     assert!(build.status.success(), "native diagnostic build failed:\n{}\n{}", String::from_utf8_lossy(&build.stdout), log);
     let run = Command::new(target.join(host).join("release/labinius-native-diagnostics"))
         .arg(dir.join("native-diagnostics-input.bin"))
+        .arg(dir)
         .output().expect("run the separate native diagnostic");
     for line in String::from_utf8_lossy(&run.stdout).lines() {
         println!("cargo:warning={line}");
     }
+    let _ = std::fs::remove_dir_all(&target);
+    let _ = std::fs::remove_dir_all(&native);
     assert!(run.status.success(), "native diagnostic failed:\n{}", String::from_utf8_lossy(&run.stderr));
 }
 

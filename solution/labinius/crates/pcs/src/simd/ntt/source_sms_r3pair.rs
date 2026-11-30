@@ -176,13 +176,95 @@ unsafe fn pack_r12_pair(
     }
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+#[inline(always)]
 pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     const Q: u16,
     const H: usize,
     const FUSED: bool,
     const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, false, false, false, false, S, F>(idx, wbuf, sink, fill);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_prepacked<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, true, false, false, false, S, F>(idx, wbuf, sink, fill);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_prefix_only<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, true, true, false, false, S, F>(idx, wbuf, sink, fill);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_mode<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    const TAIL_MODE: u8,
+    const SKIP_SINK: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    if TAIL_MODE == 0 {
+        ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, true, false, false, SKIP_SINK, S, F>(idx, wbuf, sink, fill);
+    } else if TAIL_MODE == 1 {
+        ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, true, false, true, SKIP_SINK, S, F>(idx, wbuf, sink, fill);
+    } else if TAIL_MODE == 2 {
+        ntt_bin_batch32_r3pair_source_fused_pair::<Q, H, FUSED, SPARSE512, false, SKIP_SINK, S, F>(idx, wbuf, sink, fill);
+    } else {
+        ntt_bin_batch32_r3pair_source_fused_pair::<Q, H, FUSED, SPARSE512, true, SKIP_SINK, S, F>(idx, wbuf, sink, fill);
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn ntt_bin_batch32_r3pair_source_impl<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    const PREPACKED: bool,
+    const SKIP_TAIL: bool,
+    const PFW_ORIG: bool,
+    const SKIP_SINK: bool,
     S: SliceSink<H>,
     F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
 >(
@@ -198,7 +280,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     if !FUSED {
         for h in 0..H {
             fill(h, idx.add(h));
-            if h & 1 == 1 {
+            if !PREPACKED && h & 1 == 1 {
                 pack_r12_pair(idx.add(h - 1), idx.add(h));
             }
         }
@@ -221,7 +303,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         if FUSED && k == 0 {
             for h in 0..core::hint::black_box(H) {
                 fill(h, idx.add(h));
-                if h & 1 == 1 {
+                if !PREPACKED && h & 1 == 1 {
                     pack_r12_pair(idx.add(h - 1), idx.add(h));
                 }
             }
@@ -423,6 +505,10 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 run_rows!(false, 0u8);
             }
         }
+        if SKIP_TAIL {
+            core::hint::black_box(wbuf);
+            continue;
+        }
         let cv = t.cv.as_ptr() as *const i16;
         let tail_blocks = core::hint::black_box(6usize);
         for j in 0..tail_blocks {
@@ -436,11 +522,221 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             // one run of the block's leaf (Q == 9721 and SPARSE512 are asserted above).
             let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
             let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
-            tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
+            if PFW_ORIG {
+                tail27_sms_run_pfw_orig(bpj, H, kind, t4, t5, t6, cv);
+            } else {
+                tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
+            }
         }
-        for j in 0..6 {
-            let kk = 6 * k + j;
-            sink.rows(kk, ro(buf(j)), 0, 27);
+        if SKIP_SINK {
+            core::hint::black_box(wbuf);
+        } else {
+            for j in 0..6 {
+                let kk = 6 * k + j;
+                sink.rows(kk, ro(buf(j)), 0, 27);
+            }
+        }
+    }
+}
+
+#[repr(C, align(64))]
+struct PairScratch([[i16; 32]; 6 * 54]);
+
+/// L1D-fused pair producer: for each quarter `k` and each pair `m = 0..H/2`, computes all 3
+/// prefix bands into a fixed `20.25 KiB` L1D-resident scratch buffer (6 blocks x 2 batches x 27
+/// vectors, all 12 streams in distinct L1D sets, zero L2 RFOs/WBs) and immediately runs
+/// out-of-place `tail27` from L1D-hot scratch directly into `wbuf`.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn ntt_bin_batch32_r3pair_source_fused_pair<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    const PFW_O: bool,
+    const SKIP_SINK: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    assert!(
+        Q == 9721 && SPARSE512 && H % 2 == 0,
+        "fused pair producer requires Q=9721, SPARSE512, even H"
+    );
+    const PS: usize = 54;
+    if !FUSED {
+        for h in 0..H {
+            fill(h, idx.add(h));
+        }
+    }
+    let t = tables::<Q>();
+    let cv = t.cv.as_ptr() as *const i16;
+    let buf = |j: usize| -> [*mut i16; H] {
+        core::array::from_fn(|h| wbuf.add(32 * (r3pair_blk_vecs(H) * j + 27 * h)))
+    };
+    let ro = |w: [*mut i16; H]| -> [*const i16; H] { core::array::from_fn(|h| w[h] as *const i16) };
+    let mut scratch = core::mem::MaybeUninit::<PairScratch>::uninit();
+    let sp = scratch.as_mut_ptr().cast::<i16>();
+    let sp_a = sp;
+    let sp_b = sp.add(32 * 27);
+    let pairs = H / 2;
+
+    for k in 0..4 {
+        if FUSED && k == 0 {
+            for h in 0..core::hint::black_box(H) {
+                fill(h, idx.add(h));
+            }
+        }
+        let r0_mask = BAND0_ROW0_BARRETT[k];
+        for m in 0..core::hint::black_box(pairs) {
+            let h_a = 2 * m;
+            let h_b = h_a + 1;
+            let ip0_a = core::ptr::addr_of!((*idx.add(h_a)).r0).cast::<u8>();
+            let ip0_b = core::ptr::addr_of!((*idx.add(h_b)).r0).cast::<u8>();
+            let ip1 = core::ptr::addr_of!((*idx.add(h_a)).r12).cast::<u8>();
+            let ip2 = core::ptr::addr_of!((*idx.add(h_b)).r12).cast::<u8>();
+            let qv = bc(&t.qd);
+            let mut bv = bc(&t.bv);
+            core::arch::asm!("/* {0} */", inout(zmm_reg) bv, options(pure, nomem, nostack, preserves_flags));
+            for band in 0..core::hint::black_box(3usize) {
+                let lut = SMS_JOINT_R0_LUT.0.get_unchecked(band).get_unchecked(k).as_ptr() as *const u8;
+                let l000 = _mm512_load_si512(lut as *const __m512i);
+                let l001 = _mm512_load_si512(lut.add(64) as *const __m512i);
+                let pair_band = SMS_R3PAIR_BYTE_LUT.0.get_unchecked(band).get_unchecked(k);
+                let a1_lo = _mm512_load_si512(pair_band[0][0][0].as_ptr().cast());
+                let a1_hi = _mm512_load_si512(pair_band[0][0][1].as_ptr().cast());
+                let b1_lo = _mm512_load_si512(pair_band[0][1][0].as_ptr().cast());
+                let b1_hi = _mm512_load_si512(pair_band[0][1][1].as_ptr().cast());
+                let a2_lo = _mm512_load_si512(pair_band[1][0][0].as_ptr().cast());
+                let a2_hi = _mm512_load_si512(pair_band[1][0][1].as_ptr().cast());
+                let b2_lo = _mm512_load_si512(pair_band[1][1][0].as_ptr().cast());
+                let b2_hi = _mm512_load_si512(pair_band[1][1][1].as_ptr().cast());
+                let (nh, nbase) = if band + 1 < 3 {
+                    (h_a, 9 * (band + 1))
+                } else if m + 1 < pairs {
+                    (h_a + 2, 0)
+                } else {
+                    (0, 0)
+                };
+                let np0_a = core::ptr::addr_of!((*idx.add(nh)).r0).cast::<i8>();
+                let np0_b = core::ptr::addr_of!((*idx.add(nh + 1)).r0).cast::<i8>();
+                let np12_a = core::ptr::addr_of!((*idx.add(nh)).r12).cast::<i8>();
+                let np12_b = core::ptr::addr_of!((*idx.add(nh + 1)).r12).cast::<i8>();
+                macro_rules! run_band_rows {
+                    ($red04:expr, $r0m:expr) => {{
+                        for i in 9 * band..9 * band + 9 {
+                            let ni = nbase + (i - 9 * band);
+                            _mm_prefetch::<_MM_HINT_T0>(np0_a.add(64 * ni));
+                            _mm_prefetch::<_MM_HINT_T0>(np12_a.add(64 * ni));
+                            _mm_prefetch::<_MM_HINT_T0>(np0_b.add(64 * ni));
+                            _mm_prefetch::<_MM_HINT_T0>(np12_b.add(64 * ni));
+                            let r1 = _mm512_load_si512(ip1.add(64 * i) as *const __m512i);
+                            let r2 = _mm512_load_si512(ip2.add(64 * i) as *const __m512i);
+
+                            let lo = _mm512_permutexvar_epi8(r1, a1_lo);
+                            let hi = _mm512_permutexvar_epi8(r1, a1_hi);
+                            let a1_a = _mm512_unpacklo_epi8(lo, hi);
+                            let a1_b = _mm512_unpackhi_epi8(lo, hi);
+
+                            let lo = _mm512_permutexvar_epi8(r2, a2_lo);
+                            let hi = _mm512_permutexvar_epi8(r2, a2_hi);
+                            let a2_a = _mm512_unpacklo_epi8(lo, hi);
+                            let a2_b = _mm512_unpackhi_epi8(lo, hi);
+
+                            let t0_a = _mm512_add_epi16(a1_a, a2_a);
+                            let d0_a = _mm512_sub_epi16(a1_a, a2_a);
+                            let t0_b = _mm512_add_epi16(a1_b, a2_b);
+                            let d0_b = _mm512_sub_epi16(a1_b, a2_b);
+
+                            let lo = _mm512_permutexvar_epi8(r1, b1_lo);
+                            let hi = _mm512_permutexvar_epi8(r1, b1_hi);
+                            let b1_a = _mm512_unpacklo_epi8(lo, hi);
+                            let b1_b = _mm512_unpackhi_epi8(lo, hi);
+
+                            let lo = _mm512_permutexvar_epi8(r2, b2_lo);
+                            let hi = _mm512_permutexvar_epi8(r2, b2_hi);
+                            let b2_a = _mm512_unpacklo_epi8(lo, hi);
+                            let b2_b = _mm512_unpackhi_epi8(lo, hi);
+
+                            let t1_a = _mm512_add_epi16(b1_a, b2_a);
+                            let d1_a = _mm512_sub_epi16(b1_a, b2_a);
+                            let t1_b = _mm512_add_epi16(b1_b, b2_b);
+                            let d1_b = _mm512_sub_epi16(b1_b, b2_b);
+
+                            macro_rules! emit_half_sp {
+                                ($ip0:expr, $bp:expr, $t0:expr, $t1:expr, $d0:expr, $d1:expr) => {{
+                                    let nx = ldb($ip0, i);
+                                    let ny = _mm512_srli_epi16::<4>(nx);
+                                    let x = _mm512_permutexvar_epi8(nx, l000);
+                                    let y = _mm512_permutexvar_epi8(ny, l001);
+                                    let a0 = _mm512_add_epi16(x, y);
+                                    let b0 = _mm512_sub_epi16(x, y);
+                                    let mut u0 = _mm512_add_epi16(a0, $t0);
+                                    let u1 = _mm512_add_epi16(a0, $t1);
+                                    let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16($t0, $t1));
+                                    let mut v0 = _mm512_add_epi16(b0, $d0);
+                                    let mut v1 = _mm512_add_epi16(b0, $d1);
+                                    let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16($d0, $d1));
+                                    if $r0m != 0 && i == 0 {
+                                        v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), qv));
+                                        if $r0m & 1 != 0 {
+                                            u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), qv));
+                                            v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), qv));
+                                        }
+                                    }
+                                    if $red04 {
+                                        u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), qv));
+                                        v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), qv));
+                                    }
+                                    st($bp, i, u0);
+                                    st($bp, i + PS, u1);
+                                    st($bp, i + 2 * PS, u2);
+                                    st($bp, i + 3 * PS, v2);
+                                    st($bp, i + 4 * PS, v0);
+                                    st($bp, i + 5 * PS, v1);
+                                }};
+                            }
+                            emit_half_sp!(ip0_a, sp_a, t0_a, t1_a, d0_a, d1_a);
+                            emit_half_sp!(ip0_b, sp_b, t0_b, t1_b, d0_b, d1_b);
+                        }
+                    }};
+                }
+                if band != 0 {
+                    run_band_rows!(true, 0u8);
+                } else if r0_mask != 0 {
+                    run_band_rows!(false, r0_mask);
+                } else {
+                    run_band_rows!(false, 0u8);
+                }
+            }
+            for j in 0..core::hint::black_box(6usize) {
+                let kk = 6 * k + j;
+                let (t4, t5, t6) = (
+                    SMS_BAND_T4.band_ptr(j),
+                    SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
+                    SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
+                );
+                let src_j = sp.add(32 * PS * j);
+                let dst_j = wbuf.add(32 * (r3pair_blk_vecs(H) * j + 27 * h_a));
+                let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
+                if PFW_O {
+                    tail27_sms_oo_run_pfwo(src_j, dst_j, 2, kind, t4, t5, t6, cv);
+                } else {
+                    tail27_sms_oo_run_nopf(src_j, dst_j, 2, kind, t4, t5, t6, cv);
+                }
+            }
+        }
+        if SKIP_SINK {
+            core::hint::black_box(wbuf);
+        } else {
+            for j in 0..6 {
+                let kk = 6 * k + j;
+                sink.rows(kk, ro(buf(j)), 0, 27);
+            }
         }
     }
 }

@@ -141,8 +141,17 @@ pub(super) struct ByteTables {
 impl ByteTables {
     pub(super) fn new(batch: &[F162]) -> Self {
         assert_eq!(batch.len(), 128);
-        let mut lo = vec![0u128; 16 * 256];
-        let mut top = vec![0u64; 16 * 256];
+        // Every entry is written below (entry 0 of each byte explicitly), so no zero fill.
+        let mut lo: Vec<u128> = Vec::with_capacity(16 * 256);
+        let mut top: Vec<u64> = Vec::with_capacity(16 * 256);
+        unsafe {
+            lo.set_len(16 * 256);
+            top.set_len(16 * 256);
+        }
+        for b in 0..16 {
+            lo[256 * b] = 0;
+            top[256 * b] = 0;
+        }
         // Entry `s` is the sum of `batch[8 b + i]` over the set bits `i` of `s`: each doubling
         // step XORs one more batch element into a copy of the entries built so far.
         for b in 0..16 {
@@ -587,6 +596,98 @@ pub(super) unsafe fn scaled_pair(r0: &[*const B128], r1: &[*const B128], sv: &[[
         B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
     }
     (ghash_reduce(l0, m0, h0), ghash_reduce(l1, m1, h1))
+}
+
+/// `sum_q rows[q][bit] * scale[q]` for one row set: [`scaled_pair`]'s accumulation for a single
+/// list, two terms per `EOR3`, one GHASH reduction at the end.
+///
+/// # Safety
+/// The CPU must have PMULL and SHA3; every `r[q]` addresses at least `bit + 1` words.
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn scaled_one(r: &[*const B128], sv: &[[uint64x2_t; 2]], bit: usize) -> B128 {
+    let n = sv.len();
+    debug_assert!(r.len() == n && n >= 1);
+    let z = vdupq_n_u64(0);
+    let (mut l0, mut m0, mut h0, mut l1, mut m1, mut h1) = (z, z, z, z, z, z);
+    let ld = |p: *const B128| vld1q_u64(p.add(bit) as *const u64);
+    let mut q = 0;
+    while q + 4 <= n {
+        let ([sa, wa], [sb, wb], [sc, wc], [sd, wd]) = (sv[q], sv[q + 1], sv[q + 2], sv[q + 3]);
+        let (xa, xb, xc, xd) = (ld(r[q]), ld(r[q + 1]), ld(r[q + 2]), ld(r[q + 3]));
+        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
+        h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
+        m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
+        l1 = veor3q_u64(l1, pmul_lo(xc, sc), pmul_lo(xd, sd));
+        h1 = veor3q_u64(h1, pmul_hi(xc, sc), pmul_hi(xd, sd));
+        m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(xc, wc), pmul_hi(xc, wc)), pmul_lo(xd, wd), pmul_hi(xd, wd));
+        q += 4;
+    }
+    while q < n {
+        let [sa, wa] = sv[q];
+        let xa = ld(r[q]);
+        l0 = veorq_u64(l0, pmul_lo(xa, sa));
+        h0 = veorq_u64(h0, pmul_hi(xa, sa));
+        m0 = veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa));
+        q += 1;
+    }
+    let (l, m, h) = (veorq_u64(l0, l1), veorq_u64(m0, m1), veorq_u64(h0, h1));
+    let zero = vdupq_n_u64(0);
+    let rr = vdupq_n_u64(0x87);
+    let l = veorq_u64(l, vextq_u64::<1>(zero, m));
+    let h = veorq_u64(h, vextq_u64::<1>(m, zero));
+    let r0 = pmul_lo(h, rr);
+    let r1 = pmul_hi(h, rr);
+    let r2 = pmul_hi(r1, rr);
+    B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
+}
+
+/// Two 64 x 64 bit transposes at once, one per lane: afterwards bit `j` of lane `h` of `x[b]` is
+/// bit `b` of lane `h` of the input `x[j]` (six rounds of masked block swaps).
+#[inline(always)]
+unsafe fn transpose64x2(x: &mut [uint64x2_t; 64]) {
+    macro_rules! round {
+        ($s:literal, $m:expr) => {{
+            let m = vdupq_n_u64($m);
+            for j in 0..64 {
+                if j & $s == 0 {
+                    let k = j | $s;
+                    let t = vandq_u64(veorq_u64(vshrq_n_u64::<$s>(x[j]), x[k]), m);
+                    x[k] = veorq_u64(x[k], t);
+                    x[j] = veorq_u64(x[j], vshlq_n_u64::<$s>(t));
+                }
+            }
+        }};
+    }
+    round!(32, 0x0000_0000_FFFF_FFFF);
+    round!(16, 0x0000_FFFF_0000_FFFF);
+    round!(8, 0x00FF_00FF_00FF_00FF);
+    round!(4, 0x0F0F_0F0F_0F0F_0F0F);
+    round!(2, 0x3333_3333_3333_3333);
+    round!(1, 0x5555_5555_5555_5555);
+}
+
+/// The 128 x 128 bit transpose: bit `j` of `out[b]` is bit `b` of `rows[j]`. The four 64 x 64
+/// blocks go through [`transpose64x2`] two at a time (low halves of rows `j` and `64 + j` in one
+/// register, high halves in another), which leaves each output row whole in one register.
+pub(super) unsafe fn transpose128(rows: &[B128; 128]) -> [B128; 128] {
+    let r = rows.as_ptr() as *const u64;
+    let mut x = [vdupq_n_u64(0); 64];
+    let mut y = [vdupq_n_u64(0); 64];
+    for j in 0..64 {
+        let a = vld1q_u64(r.add(2 * j));
+        let c = vld1q_u64(r.add(2 * (64 + j)));
+        x[j] = vzip1q_u64(a, c);
+        y[j] = vzip2q_u64(a, c);
+    }
+    transpose64x2(&mut x);
+    transpose64x2(&mut y);
+    let mut out = [B128::ZERO; 128];
+    let o = out.as_mut_ptr() as *mut u64;
+    for b in 0..64 {
+        vst1q_u64(o.add(2 * b), x[b]);
+        vst1q_u64(o.add(2 * (64 + b)), y[b]);
+    }
+    out
 }
 
 /// The scales of [`scaled_pair`]: each as `[s, s with its limbs swapped]`.
@@ -1299,6 +1400,25 @@ mod tests {
         }
     }
 
+
+    #[test]
+    fn transpose128_is_the_bit_transpose() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u128;
+        for _ in 0..4 {
+            let rows: [B128; 128] = core::array::from_fn(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                B128(state)
+            });
+            let t = unsafe { transpose128(&rows) };
+            for b in 0..128 {
+                for j in 0..128 {
+                    assert_eq!((t[b].0 >> j) & 1, (rows[j].0 >> b) & 1, "b={b} j={j}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn lifted_eq_from_point_par_matches_eq_table() {

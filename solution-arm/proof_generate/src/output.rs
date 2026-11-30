@@ -80,22 +80,25 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
     let elements = p.folded.elements();
     assert!(elements.iter().all(|e| e.representation == Representation::Coefficients));
     let addr = out as usize;
-    let ctasks = if p.commitment.is_empty() { 0 } else { 4 };
-    let ftasks = if elements.is_empty() { 0 } else { 4 * par::threads() };
-    par::pool().run(ctasks + ftasks, |i| {
+    // Give each task both a commitment byte range and a fold element range. This
+    // distributes the two kinds of stores across the same workers in one dispatch.
+    let units = p.commitment.len().div_ceil(4096).max(elements.len());
+    let tasks = units.min(2 * par::threads());
+    par::pool().run(tasks, |i| {
         let out = addr as *mut u8;
-        if i < ctasks {
-            let (s, e) = par::block(p.commitment.len(), ctasks, i, 4096);
-            core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
-        } else {
-            let (s, e) = par::block(elements.len(), ftasks, i - ctasks, 1);
-            let mut dst = out.add(layout.folded_at() + 4 * rq::N * s);
-            // The widening loop vectorizes on NEON; the temporary gives it aligned i32 stores.
-            let mut wide = [0i32; rq::N];
-            for element in &elements[s..e] {
-                for (w, &c) in wide.iter_mut().zip(&element.v) { *w = (c as i32).to_le(); }
-                core::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, dst, 4 * rq::N);
-                dst = dst.add(4 * rq::N);
+        let (start, end) = par::block(p.commitment.len(), tasks, i, 4096);
+        core::ptr::copy_nonoverlapping(
+            p.commitment.as_ptr().add(start), out.add(Layout::HEAD + start), end - start,
+        );
+
+        let (s, e) = par::block(elements.len(), tasks, i, 1);
+        // Four wire bytes per signed coefficient, including at unaligned offsets.
+        let dst = out.add(layout.folded_at() + 4 * rq::N * s)
+            .cast::<core::mem::MaybeUninit<[u8; 4]>>();
+        let slots = core::slice::from_raw_parts_mut(dst, (e - s) * rq::N);
+        for (row, element) in slots.chunks_exact_mut(rq::N).zip(&elements[s..e]) {
+            for (slot, &coefficient) in row.iter_mut().zip(&element.v) {
+                slot.write(i32::from(coefficient).to_le_bytes());
             }
         }
     });

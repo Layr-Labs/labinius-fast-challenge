@@ -1628,11 +1628,29 @@ fn apply_images(images: &[F162], x: B128) -> F162 {
     acc
 }
 
+/// Build d, X*d, ..., X^127*d in the GHASH polynomial basis.
+fn scaled_basis(d: B128) -> [B128; PACK] {
+    let mut words = [B128::ZERO; PACK];
+    words[0] = d;
+    for level in 0..LOG_PACK {
+        let span = 1 << level;
+        let (lower, upper) = words[..2 * span].split_at_mut(span);
+        for (&B128(value), dst) in lower.iter().zip(upper) {
+            // X^128 = X^7 + X^2 + X + 1. At most 64 bits spill, so this
+            // polynomial has degree at most 70 and needs no second reduction.
+            let spill = value >> (128 - span);
+            let reduced = spill ^ (spill << 1) ^ (spill << 2) ^ (spill << 7);
+            *dst = B128((value << span) ^ reduced);
+        }
+    }
+    words
+}
+
 /// `L o (x -> d x)` as images: `L'(e_i) = L(d e_i)`.
 fn compose_scale(images: &[F162], d: B128) -> Vec<F162> {
     // Apply the same tiled linear map used by the long passes to the 128 scaled
     // basis words. This avoids 128 unpredictable bit tests for every image.
-    let words: [B128; PACK] = core::array::from_fn(|i| B128(1u128 << i) * d);
+    let words = scaled_basis(d);
     let m = eq_matrices(images);
     let mut out = vec![F162::ZERO; PACK];
     unsafe {
@@ -2920,6 +2938,20 @@ mod lean_tests {
                 assert_eq!(sw.final_eval(), reference.final_eval());
             }
         }
+    }
+
+    #[test]
+    fn scaled_basis_matches_field_products() {
+        let check = |d| {
+            for (i, &word) in scaled_basis(d).iter().enumerate() {
+                assert_eq!(word, B128(1u128 << i) * d, "d={d:?}, basis index {i}");
+            }
+        };
+        for i in 0..PACK {
+            check(B128(1u128 << i));
+        }
+        check(B128::ZERO);
+        check(B128(u128::MAX));
     }
 
     #[test]

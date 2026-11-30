@@ -1526,17 +1526,18 @@ mod bitsliced {
 
     /// The schedule of column group `g` (columns `cs`), and per slot pair the number of its
     /// negative entries (padding included): each adds one to the bias of both slots.
-    fn plan_group<const GROUP: usize>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) { unsafe {
-        // A term's run `[m, end)` of slots meets slot pair `q` when `2q <= end - 1` and
-        // `2q + 1 >= m`, i.e. `q` in `[m / 2, (end - 1) / 2]`; the wrapped run `[0, wrap)`
-        // meets pairs `[0, (wrap - 1) / 2]`, with the opposite sign (`Y^243 = -1`).
-        // `count_diff[negative]`: the entries of each sign per pair, as range differences.
-        let mut count_diff = [[0i32; PAIRS + 1]; 2];
-        let mut paired = [(0u32, 0u32); GROUP];
+    fn plan_group<const GROUP: usize>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) {
+        use crate::challenge::MAX_WEIGHT;
+
+        // Sort the retained terms once by effective sign and start position. The saved
+        // base is relative to slot zero; adding the slot later recovers the plane offset.
+        let mut bounds = [0usize; 2 * SLOTS + 1];
+        let mut keys = [[u16::MAX; MAX_WEIGHT]; GROUP];
+        let mut max_weight = crate::challenge::DEFAULT_WEIGHT;
         for (j, c) in cs.iter().enumerate() {
-            assert!(c.weight <= c.positions.len());
+            assert!(c.weight <= MAX_WEIGHT);
+            max_weight = max_weight.max(c.weight);
             let (moved, removed) = lag81_pairs(c);
-            paired[j] = (moved, removed);
             for t in 0..c.weight {
                 if (removed >> t) & 1 != 0 {
                     continue;
@@ -1544,103 +1545,67 @@ mod bitsliced {
                 let is_moved = (moved >> t) & 1 != 0;
                 let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
                 let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
-                let end = (m + 128).min(SLOTS);
-                count_diff[negative as usize][m / 2] += 1;
-                count_diff[negative as usize][(end + 1) / 2] -= 1;
-                let wrap = (m + 128).saturating_sub(SLOTS);
-                if wrap != 0 {
-                    count_diff[!negative as usize][0] += 1;
-                    count_diff[!negative as usize][(wrap + 1) / 2] -= 1;
+                let key = negative as usize * SLOTS + m;
+                keys[j][t] = key as u16;
+                bounds[key] += 1;
+            }
+        }
+        let mut count = 0;
+        for end in &mut bounds {
+            count += *end;
+            *end = count;
+        }
+        let mut bases = [[0u16; MAX_WEIGHT]; GROUP];
+        let bases = bases.as_flattened_mut();
+        // Filling backwards turns bucket ends into starts, leaving the last sentinel
+        // at count. Within a bucket columns remain in increasing order.
+        for (j, c) in cs.iter().enumerate().rev() {
+            let column = GUARD + j * STRIDE;
+            for &key in keys[j][..c.weight].iter().rev() {
+                if key != u16::MAX {
+                    let key = key as usize;
+                    let m = key % SLOTS;
+                    bounds[key] -= 1;
+                    bases[bounds[key]] = (column as u16).wrapping_sub(m as u16).wrapping_mul(8);
                 }
             }
         }
+
         let mut group = Group {
             first: g * GROUP,
             columns: cs.len(),
             offsets: [0; PAIRS + 1],
             mid: [0; PAIRS],
-            terms: Vec::new(),
+            terms: Vec::with_capacity(terms_capacity(GROUP, max_weight)),
         };
         let mut negatives = [0i32; PAIRS];
-        let mut count = [0i32; 2];
         for q in 0..PAIRS {
-            for (c, diff) in count.iter_mut().zip(&count_diff) {
-                *c += diff[q];
-                debug_assert!(*c >= 0);
-            }
-            let (pos, neg) = ((count[0] as usize + 1) & !1, (count[1] as usize + 1) & !1);
-            group.mid[q] = group.offsets[q] + pos;
-            group.offsets[q + 1] = group.mid[q] + neg;
-            negatives[q] = neg as i32;
-        }
-        // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane.
-        // Only the last entry of a non-empty sign range can be padding (at most 1 entry for
-        // even alignment); presetting that slot to 0 avoids zeroing the whole schedule vector.
-        let total_terms = group.offsets[PAIRS];
-        // [`PF_AHEAD`] trailing zero offsets: the accumulation's look-ahead reads them.
-        // The capacity is the class [`prewarm`] stocked when the group's weights allow it.
-        let weight = cs.iter().map(|c| c.weight).max().unwrap_or(0);
-        let cap = (total_terms + PF_AHEAD).max(terms_capacity(GROUP, weight.max(crate::challenge::DEFAULT_WEIGHT)));
-        group.terms = Vec::with_capacity(cap);
-        core::ptr::write_bytes(group.terms.as_mut_ptr().add(total_terms), 0, PF_AHEAD);
-        let terms_ptr = group.terms.as_mut_ptr();
-        for q in 0..PAIRS {
-            if group.mid[q] > group.offsets[q] {
-                *terms_ptr.add(group.mid[q] - 1) = 0;
-            }
-            if group.offsets[q + 1] > group.mid[q] {
-                *terms_ptr.add(group.offsets[q + 1] - 1) = 0;
-            }
-        }
-        let mut at: [[u32; PAIRS]; 2] = [
-            core::array::from_fn(|q| group.offsets[q] as u32),
-            core::array::from_fn(|q| group.mid[q] as u32),
-        ];
-        for (j, c) in cs.iter().enumerate() {
-            let column = GUARD + j * STRIDE;
-            let (moved, removed) = paired[j];
-            for t in 0..c.weight {
-                if (removed >> t) & 1 != 0 {
-                    continue;
+            let s = 2 * q;
+            // [m, m+127] meets [s, s+1] iff s-127 <= m <= s+1. At the
+            // wrap use s+SLOTS and the opposite sign. Clamp both windows to valid starts.
+            let lo = s.saturating_sub(127);
+            let hi = (s + 2).min(SLOTS);
+            let wrap_lo = (s + SLOTS - 127).min(SLOTS);
+            for sign in 0..2 {
+                let direct = sign * SLOTS;
+                let wrap = (1 - sign) * SLOTS;
+                let direct_bases = &bases[bounds[direct + lo]..bounds[direct + hi]];
+                let wrap_bases = &bases[bounds[wrap + wrap_lo]..bounds[wrap + SLOTS]];
+                group.terms.extend(direct_bases.iter().map(|base| base.wrapping_add((8 * s) as u16)));
+                group.terms.extend(wrap_bases.iter().map(|base| base.wrapping_add((8 * (s + SLOTS)) as u16)));
+                if group.terms.len() % 2 != 0 {
+                    group.terms.push(0);
                 }
-                let is_moved = (moved >> t) & 1 != 0;
-                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
-                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
-                let end = (m + 128).min(SLOTS);
-                // The plane of slot `2q` for the run starting at slot `m`: `column + 2q - m`, which
-                // is the guard before the run when `2q = m - 1`; the odd slot reads one plane
-                // further, the guard after the run when `2q + 1 = end`.
-                let q0 = m / 2;
-                let q1 = (end + 1) / 2;
-                let at_ptr = at[negative as usize].as_mut_ptr();
-                let mut val = (8 * (column + 2 * q0).wrapping_sub(m)) as u16;
-                for q in q0..q1 {
-                    let p = at_ptr.add(q);
-                    let idx = *p as usize;
-                    debug_assert!(idx < if negative { group.offsets[q + 1] } else { group.mid[q] });
-                    *p = idx as u32 + 1;
-                    *terms_ptr.add(idx) = val;
-                    val = val.wrapping_add(16);
-                }
-                let wrap = (m + 128).saturating_sub(SLOTS);
-                if wrap != 0 {
-                    let q1 = (wrap + 1) / 2;
-                    let at_ptr = at[!negative as usize].as_mut_ptr();
-                    let mut val = (8 * (column + (end - m))) as u16;
-                    for q in 0..q1 {
-                        let p = at_ptr.add(q);
-                        let idx = *p as usize;
-                        debug_assert!(idx < if !negative { group.offsets[q + 1] } else { group.mid[q] });
-                        *p = idx as u32 + 1;
-                        *terms_ptr.add(idx) = val;
-                        val = val.wrapping_add(16);
-                    }
+                if sign == 0 {
+                    group.mid[q] = group.terms.len();
                 }
             }
+            group.offsets[q + 1] = group.terms.len();
+            negatives[q] = (group.offsets[q + 1] - group.mid[q]) as i32;
         }
-        group.terms.set_len(total_terms + PF_AHEAD);
+        group.terms.resize(group.terms.len() + PF_AHEAD, 0);
         (group, negatives)
-    } }
+    }
 
     fn plan<const GROUP: usize>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
         let jobs = challenges.len().div_ceil(GROUP);
@@ -3153,6 +3118,44 @@ mod bitsliced {
         fn challenges(n: usize) -> Vec<ShortChallenge> {
             let mut t = Transcript::new(b"labinius/test/bitfold");
             (0..n).map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0).collect()
+        }
+
+        #[test]
+        fn plan_windows_cover_every_start_and_wrap() {
+            for m in 0..SLOTS {
+                for negative in [false, true] {
+                    let mut c = ShortChallenge::zero();
+                    if m < 162 {
+                        c.weight = 1;
+                        c.positions[0] = m as u8;
+                        c.signs = (negative ^ (m % 2 != 0)) as u32;
+                    } else {
+                        // Equal sign bits collapse the two positions to a single moved term.
+                        c.weight = 2;
+                        c.positions[..2].copy_from_slice(&[(m - 162) as u8, (m - 81) as u8]);
+                        c.signs = if negative == (m % 2 != 0) { 3 } else { 0 };
+                    }
+                    let (group, bias) = plan_group::<COL_GROUP>(0, &[c]);
+                    let mut expected = [[[0u16; 2]; 2]; PAIRS];
+                    let mut used = [[0usize; 2]; PAIRS];
+                    for p in 0..128 {
+                        let slot = (m + p) % SLOTS;
+                        let q = slot / 2;
+                        let sign = (negative ^ (m + p >= SLOTS)) as usize;
+                        let plane = GUARD + p - slot % 2;
+                        expected[q][sign][0] = (8 * plane) as u16;
+                        used[q][sign] = 2; // one real entry followed by a zero pad
+                    }
+                    for q in 0..PAIRS {
+                        let cuts = [group.offsets[q], group.mid[q], group.offsets[q + 1]];
+                        for sign in 0..2 {
+                            assert_eq!(&group.terms[cuts[sign]..cuts[sign + 1]],
+                                &expected[q][sign][..used[q][sign]], "start {m}, pair {q}, sign {sign}");
+                        }
+                        assert_eq!(bias[q], used[q][1] as i32);
+                    }
+                }
+            }
         }
 
         #[test]

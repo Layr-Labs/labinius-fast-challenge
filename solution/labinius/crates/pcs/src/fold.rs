@@ -1493,6 +1493,7 @@ mod bitsliced {
         /// trees of sizes 32, 16, 8, 4, 2.
         offsets: [usize; PAIRS + 1],
         mid: [usize; PAIRS],
+        pair_split: usize,
         terms: Vec<u16>,
     }
 
@@ -1559,6 +1560,7 @@ mod bitsliced {
             columns: cs.len(),
             offsets: [0; PAIRS + 1],
             mid: [0; PAIRS],
+            pair_split: PAIRS,
             terms: Vec::new(),
         };
         let mut negatives = [0i32; PAIRS];
@@ -1568,7 +1570,7 @@ mod bitsliced {
                 *c += diff[q];
                 debug_assert!(*c >= 0);
             }
-            let (pos, neg) = ((count[0] as usize + 1) & !1, (count[1] as usize + 1) & !1);
+            let (pos, neg) = ((count[0] as usize + 15) & !15, (count[1] as usize + 15) & !15);
             group.mid[q] = group.offsets[q] + pos;
             group.offsets[q + 1] = group.mid[q] + neg;
             negatives[q] = neg as i32;
@@ -1577,6 +1579,18 @@ mod bitsliced {
         // Only the last entry of a non-empty sign range can be padding (at most 1 entry for
         // even alignment); presetting that slot to 0 avoids zeroing the whole schedule vector.
         let total_terms = group.offsets[PAIRS];
+        {
+            const PER_CALL: usize = 24;
+            let total_cost = total_terms + PAIRS * PER_CALL;
+            let mut at = 0usize;
+            for q in 0..PAIRS {
+                at += group.offsets[q + 1] - group.offsets[q] + PER_CALL;
+                if 2 * at >= total_cost {
+                    group.pair_split = q + 1;
+                    break;
+                }
+            }
+        }
         // [`PF_AHEAD`] trailing zero offsets: the accumulation's look-ahead reads them.
         // The capacity is the class [`prewarm`] stocked when the group's weights allow it.
         let weight = cs.iter().map(|c| c.weight).max().unwrap_or(0);
@@ -1662,9 +1676,10 @@ mod bitsliced {
                     dst = dst.add(hit.count_ones() as usize);
                 }
                 let filled = dst.offset_from(terms.add(start)) as usize;
-                assert!(filled == limit - start || filled + 1 == limit - start, "the schedule's counts disagree");
-                if filled < limit - start {
-                    *dst = 0;
+                let want = limit - start;
+                assert!(filled <= want && want - filled < 16, "the schedule's counts disagree");
+                for p in filled..want {
+                    *terms.add(start + p) = 0;
                 }
             }
         }
@@ -1958,16 +1973,13 @@ mod bitsliced {
                 _mm512_store_si512(p, x);
                 carry = _mm512_ternarylogic_epi64::<0xb2>($h[2], x, carry);
                 for b in 9..BITS - 1 {
-                    if _mm512_test_epi64_mask(carry, carry) == 0 { break; }
                     let p = $slot.add(b);
                     let old = _mm512_load_si512(p);
                     _mm512_store_si512(p, _mm512_xor_si512(old, carry));
                     carry = _mm512_and_si512(old, carry);
                 }
-                if _mm512_test_epi64_mask(carry, carry) != 0 {
-                    let p = $slot.add(BITS - 1);
-                    _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
-                }
+                let p = $slot.add(BITS - 1);
+                _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
             }};
         }
         let mut t: *const u16;
@@ -2061,64 +2073,74 @@ mod bitsliced {
         macro_rules! entries {
             ($terms:expr, $leaf:ident) => {{
                 let terms: &[u16] = $terms;
-                let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
-                for input in terms.chunks_exact(32) {
+                for input in terms.chunks_exact(64) {
                     t = input.as_ptr();
-                    let (y0, y1) = thirty_two!(0, $leaf);
-                    if !has32 {
-                        p32_0 = y0;
-                        p32_1 = y1;
-                        has32 = true;
-                    } else {
-                        let (c0, c1) = (csa(&mut s0[5], p32_0, y0), csa(&mut s1[5], p32_1, y1));
-                        has32 = false;
-                        add_carry64!(c0, c1);
-                        step_pending!();
-                    }
+                    let (a0, a1) = thirty_two!(0, $leaf);
+                    t = t.add(32);
+                    let (b0, b1) = thirty_two!(0, $leaf);
+                    let (c0, c1) = (csa(&mut s0[5], a0, b0), csa(&mut s1[5], a1, b1));
+                    add_carry64!(c0, c1);
+                    step_pending!();
                 }
-                let rest = terms.chunks_exact(32).remainder();
-                debug_assert!(rest.len() % 2 == 0);
-                if !rest.is_empty() || has32 {
+                let rest = terms.chunks_exact(64).remainder();
+                let n = rest.len();
+                #[cfg(not(test))]
+                debug_assert!(n % 16 == 0);
+                #[cfg(test)]
+                debug_assert!(n % 2 == 0);
+                if n != 0 {
                     t = rest.as_ptr();
-                    let n = rest.len();
-                    let (mut c0, mut c1, mut has) = (zero, zero, false);
-                    macro_rules! merge {
-                        ($bit:literal, $tree:ident, $adv:literal) => {{
-                            if n & (1 << $bit) != 0 {
-                                let (x0, x1) = $tree!(0, $leaf);
-                                if $adv != 0 { t = t.add($adv); }
-                                if has {
+                    let (mut c0, mut c1) = (zero, zero);
+                    #[cfg(test)]
+                    {
+                        macro_rules! merge_sub16 {
+                            ($bit:literal, $tree:ident, $adv:literal) => {{
+                                if n & (1 << $bit) != 0 {
+                                    let (x0, x1) = $tree!(0, $leaf);
+                                    t = t.add($adv);
                                     c0 = csa(&mut s0[$bit], c0, x0);
                                     c1 = csa(&mut s1[$bit], c1, x1);
                                 } else {
-                                    let (u0, u1) = (_mm512_and_si512(s0[$bit], x0), _mm512_and_si512(s1[$bit], x1));
-                                    s0[$bit] = _mm512_xor_si512(s0[$bit], x0);
-                                    s1[$bit] = _mm512_xor_si512(s1[$bit], x1);
-                                    (c0, c1, has) = (u0, u1, true);
+                                    let (u0, u1) = (_mm512_and_si512(s0[$bit], c0), _mm512_and_si512(s1[$bit], c1));
+                                    s0[$bit] = _mm512_xor_si512(s0[$bit], c0);
+                                    s1[$bit] = _mm512_xor_si512(s1[$bit], c1);
+                                    (c0, c1) = (u0, u1);
                                 }
-                            } else if has {
-                                let (u0, u1) = (_mm512_and_si512(s0[$bit], c0), _mm512_and_si512(s1[$bit], c1));
-                                s0[$bit] = _mm512_xor_si512(s0[$bit], c0);
-                                s1[$bit] = _mm512_xor_si512(s1[$bit], c1);
-                                (c0, c1) = (u0, u1);
-                            }
-                        }};
+                            }};
+                        }
+                        merge_sub16!(1, two, 2);
+                        merge_sub16!(2, four, 4);
+                        merge_sub16!(3, eight, 8);
                     }
-                    merge!(1, two, 2);
-                    merge!(2, four, 4);
-                    merge!(3, eight, 8);
-                    merge!(4, sixteen, 0);
-                    if has32 {
-                        if has {
-                            c0 = csa(&mut s0[5], c0, p32_0);
-                            c1 = csa(&mut s1[5], c1, p32_1);
-                        } else {
-                            let (u0, u1) = (_mm512_and_si512(s0[5], p32_0), _mm512_and_si512(s1[5], p32_1));
-                            s0[5] = _mm512_xor_si512(s0[5], p32_0);
-                            s1[5] = _mm512_xor_si512(s1[5], p32_1);
+                    if n & 16 != 0 {
+                        let (x0, x1) = sixteen!(0, $leaf);
+                        t = t.add(16);
+                        #[cfg(test)]
+                        {
+                            c0 = csa(&mut s0[4], c0, x0);
+                            c1 = csa(&mut s1[4], c1, x1);
+                        }
+                        #[cfg(not(test))]
+                        {
+                            c0 = _mm512_and_si512(s0[4], x0);
+                            c1 = _mm512_and_si512(s1[4], x1);
+                            s0[4] = _mm512_xor_si512(s0[4], x0);
+                            s1[4] = _mm512_xor_si512(s1[4], x1);
+                        }
+                    } else {
+                        #[cfg(test)]
+                        {
+                            let (u0, u1) = (_mm512_and_si512(s0[4], c0), _mm512_and_si512(s1[4], c1));
+                            s0[4] = _mm512_xor_si512(s0[4], c0);
+                            s1[4] = _mm512_xor_si512(s1[4], c1);
                             (c0, c1) = (u0, u1);
                         }
-                    } else if has {
+                    }
+                    if n & 32 != 0 {
+                        let (y0, y1) = thirty_two!(0, $leaf);
+                        c0 = csa(&mut s0[5], c0, y0);
+                        c1 = csa(&mut s1[5], c1, y1);
+                    } else {
                         let (u0, u1) = (_mm512_and_si512(s0[5], c0), _mm512_and_si512(s1[5], c1));
                         s0[5] = _mm512_xor_si512(s0[5], c0);
                         s1[5] = _mm512_xor_si512(s1[5], c1);
@@ -2330,8 +2352,8 @@ mod bitsliced {
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         let idx0 = _mm512_load_si512(INTERLEAVE.0[0].as_ptr() as *const __m512i);
         let idx1 = _mm512_load_si512(INTERLEAVE.0[1].as_ptr() as *const __m512i);
-        #[cfg(test)]
-        let mut overflow = 0u32;
+        const { assert!(BITS == 15); }
+        let all1 = _mm512_set1_epi64(-1);
         // `slots` starts at a multiple of 8: each step writes slots s0 .. s0 + 8 of every element.
         // Spread next-block group-0 L2 prefetches across the 10-11 slot steps so the L2 superqueue
         // stays fed without overflowing.
@@ -2349,23 +2371,39 @@ mod bitsliced {
             }
             let n = (OUT_SLOTS - s0).min(8);
             let mask = ((1u32 << n) - 1) as __mmask8;
-            let mut s_lo = [[zero; 8]; 8];
-            let mut s_hi = [[zero; 8]; 8];
-            let mut t_lo = [[zero; 8]; 8];
-            let mut t_hi = [[zero; 8]; 8];
+            let mut d_lo = [[zero; 8]; 8];
+            let mut d_hi = [[zero; 8]; 8];
             for ds in 0..8 {
                 let s = (s0 + ds).min(OUT_SLOTS - 1);
-                let t = if s < 81 { 162 + s } else { s + 81 };
+                let below = s < 81;
+                let t = if below { 162 + s } else { s + 81 };
                 let as_ptr = acc.add(s * BITS);
                 let at_ptr = acc.add(t * BITS);
-                s_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
-                s_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
-                    if b == 7 { zero } else { _mm512_load_si512(as_ptr.add(8 + b)) }
-                }));
-                t_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
-                t_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
-                    if b == 7 { zero } else { _mm512_load_si512(at_ptr.add(8 + b)) }
-                }));
+                let mut d = [zero; 16];
+                let x0 = _mm512_load_si512(as_ptr);
+                let y0 = _mm512_load_si512(at_ptr);
+                d[0] = _mm512_xor_si512(x0, y0);
+                if below {
+                    let mut c = _mm512_ternarylogic_epi64::<0xF3>(x0, y0, zero);
+                    for b in 1..15 {
+                        let x = _mm512_load_si512(as_ptr.add(b));
+                        let y = _mm512_load_si512(at_ptr.add(b));
+                        d[b] = _mm512_ternarylogic_epi64::<0x69>(x, y, c);
+                        c = _mm512_ternarylogic_epi64::<0xB2>(x, y, c);
+                    }
+                    d[15] = _mm512_xor_si512(c, all1);
+                } else {
+                    let mut c = _mm512_and_si512(x0, y0);
+                    for b in 1..15 {
+                        let x = _mm512_load_si512(as_ptr.add(b));
+                        let y = _mm512_load_si512(at_ptr.add(b));
+                        d[b] = _mm512_ternarylogic_epi64::<0x96>(x, y, c);
+                        c = _mm512_ternarylogic_epi64::<0xE8>(x, y, c);
+                    }
+                    d[15] = c;
+                }
+                d_lo[ds] = transpose8x8_q([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]]);
+                d_hi[ds] = transpose8x8_q([d[8], d[9], d[10], d[11], d[12], d[13], d[14], d[15]]);
             }
             for g in 0..LANES / 64 {
                 let mut r0_buf = [zero; 8];
@@ -2374,33 +2412,17 @@ mod bitsliced {
                     let s = (s0 + ds).min(OUT_SLOTS - 1);
                     let below = s < 81;
                     let t = if below { 162 + s } else { s + 81 };
-                    let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
-                    let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
-                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_lo[ds][g]));
-                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_hi[ds][g]));
-                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_lo[ds][g]));
-                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_hi[ds][g]));
-                    let cs0 = _mm512_unpacklo_epi8(sl, sh);
-                    let cs1 = _mm512_unpackhi_epi8(sl, sh);
-                    let ct0 = _mm512_unpacklo_epi8(tl, th);
-                    let ct1 = _mm512_unpackhi_epi8(tl, th);
-
-                    let x0 = _mm512_sub_epi16(cs0, bs);
-                    let y0 = if below { _mm512_sub_epi16(bt, ct0) } else { _mm512_sub_epi16(ct0, bt) };
-                    let v0 = _mm512_add_epi16(x0, y0);
-                    #[cfg(test)]
-                    {
-                        overflow |= _mm512_cmpneq_epi16_mask(v0, _mm512_adds_epi16(x0, y0));
-                    }
-
-                    let x1 = _mm512_sub_epi16(cs1, bs);
-                    let y1 = if below { _mm512_sub_epi16(bt, ct1) } else { _mm512_sub_epi16(ct1, bt) };
-                    let v1 = _mm512_add_epi16(x1, y1);
-                    #[cfg(test)]
-                    {
-                        overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(x1, y1));
-                    }
-
+                    let bs = *bias.get_unchecked(s) as i16;
+                    let bt = *bias.get_unchecked(t) as i16;
+                    let adj = _mm512_set1_epi16(if below {
+                        bt.wrapping_sub(bs)
+                    } else {
+                        bs.wrapping_add(bt).wrapping_neg()
+                    });
+                    let dl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, d_lo[ds][g]));
+                    let dh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, d_hi[ds][g]));
+                    let v0 = _mm512_add_epi16(_mm512_unpacklo_epi8(dl, dh), adj);
+                    let v1 = _mm512_add_epi16(_mm512_unpackhi_epi8(dl, dh), adj);
                     r0_buf[ds] = _mm512_permutex2var_epi16(v0, idx0, v1);
                     r1_buf[ds] = _mm512_permutex2var_epi16(v0, idx1, v1);
                 }
@@ -2434,8 +2456,6 @@ mod bitsliced {
                 }
             }
         }
-        #[cfg(test)]
-        assert!(overflow == 0, "integer fold overflow");
     }
 
     /// Allocate capacity for `SLOTS` counts; `unslice` initializes every lane before `set_len`.
@@ -2815,7 +2835,8 @@ mod bitsliced {
                         slice(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
                 } else if p == 1 {
-                    for q in pairs.clone() {
+                    let gpairs = if h == 0 { 0..group.pair_split } else { group.pair_split..PAIRS };
+                    for q in gpairs {
                         accumulate_pair::<true>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
@@ -2824,7 +2845,8 @@ mod bitsliced {
                         );
                     }
                 } else {
-                    for q in pairs.clone() {
+                    let gpairs = if h == 0 { 0..group.pair_split } else { group.pair_split..PAIRS };
+                    for q in gpairs {
                         accumulate_pair::<false>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],

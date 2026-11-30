@@ -1493,6 +1493,7 @@ mod bitsliced {
         /// trees of sizes 32, 16, 8, 4, 2.
         offsets: [usize; PAIRS + 1],
         mid: [usize; PAIRS],
+        pair_split: usize,
         terms: Vec<u16>,
     }
 
@@ -1559,6 +1560,7 @@ mod bitsliced {
             columns: cs.len(),
             offsets: [0; PAIRS + 1],
             mid: [0; PAIRS],
+            pair_split: PAIRS,
             terms: Vec::new(),
         };
         let mut negatives = [0i32; PAIRS];
@@ -1577,6 +1579,18 @@ mod bitsliced {
         // Only the last entry of a non-empty sign range can be padding (at most 1 entry for
         // even alignment); presetting that slot to 0 avoids zeroing the whole schedule vector.
         let total_terms = group.offsets[PAIRS];
+        {
+            const PER_CALL: usize = 24;
+            let total_cost = total_terms + PAIRS * PER_CALL;
+            let mut at = 0usize;
+            for q in 0..PAIRS {
+                at += group.offsets[q + 1] - group.offsets[q] + PER_CALL;
+                if 2 * at >= total_cost {
+                    group.pair_split = q + 1;
+                    break;
+                }
+            }
+        }
         // [`PF_AHEAD`] trailing zero offsets: the accumulation's look-ahead reads them.
         // The capacity is the class [`prewarm`] stocked when the group's weights allow it.
         let weight = cs.iter().map(|c| c.weight).max().unwrap_or(0);
@@ -2815,7 +2829,8 @@ mod bitsliced {
                         slice(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
                 } else if p == 1 {
-                    for q in pairs.clone() {
+                    let gpairs = if h == 0 { 0..group.pair_split } else { group.pair_split..PAIRS };
+                    for q in gpairs {
                         accumulate_pair::<true>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
@@ -2824,7 +2839,8 @@ mod bitsliced {
                         );
                     }
                 } else {
-                    for q in pairs.clone() {
+                    let gpairs = if h == 0 { 0..group.pair_split } else { group.pair_split..PAIRS };
+                    for q in gpairs {
                         accumulate_pair::<false>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],

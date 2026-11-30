@@ -1958,6 +1958,69 @@ unsafe fn fold8(rb: [__m512i; 3], p0: [__m512i; 3], p1: [__m512i; 3]) -> [__m512
     xor3p(p0, super::f162::mul_soa8(rb, xor3p(p0, p1)))
 }
 
+/// Sum a mapped tile against x^(64*tile+i), the fixed basis of the prefix
+/// messages. Accumulate the polynomial in four words before field reduction.
+#[target_feature(enable = "avx512f")]
+unsafe fn basis_tile_dot(av: &[[__m512i; 8]; 3], tile: usize) -> F162 {
+    let mut acc = [_mm512_setzero_si512(); 4];
+    let mut shifts = _mm512_set_epi64(7, 6, 5, 4, 3, 2, 1, 0);
+    for g in 0..8 {
+        let back = _mm512_sub_epi64(_mm512_set1_epi64(64), shifts);
+        let [a, b, c] = [av[0][g], av[1][g], av[2][g]];
+        acc[0] = _mm512_xor_si512(acc[0], _mm512_sllv_epi64(a, shifts));
+        acc[1] = xor3(acc[1], _mm512_sllv_epi64(b, shifts), _mm512_srlv_epi64(a, back));
+        acc[2] = xor3(acc[2], _mm512_sllv_epi64(c, shifts), _mm512_srlv_epi64(b, back));
+        acc[3] = _mm512_xor_si512(acc[3], _mm512_srlv_epi64(c, back));
+        shifts = _mm512_add_epi64(shifts, _mm512_set1_epi64(8));
+    }
+    // A shift by 64 contributes zero in the lane with exponent zero. Tile 1
+    // supplies the extra x^64 by placing these words one limb higher.
+    let mut product = [0u64; 6];
+    for (dst, word) in product[tile..tile + 4].iter_mut().zip(acc) {
+        let lanes: [u64; 8] = core::mem::transmute(word);
+        *dst = lanes.into_iter().fold(0, |sum, x| sum ^ x);
+    }
+    F162::reduce_product(product)
+}
+
+#[cfg(test)]
+mod basis_tile_tests {
+    use super::*;
+
+    #[test]
+    fn basis_shifts_match_scalar_dot() {
+        let mut state = 0xa5ae_22fb_15c9_f015u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for tile in 0..PACK / TILE {
+            for round in 0..4 {
+                let mut words = [[[0u64; 8]; 8]; 3];
+                let mut expected = F162::ZERO;
+                for i in 0..TILE {
+                    let a = match round {
+                        0 => F162::ZERO,
+                        1 => F162([u64::MAX, u64::MAX, (1 << 34) - 1]),
+                        2 => F162([0, 0, 1 << 33]),
+                        _ => F162([next(), next(), next() & ((1 << 34) - 1)]),
+                    };
+                    for k in 0..3 {
+                        words[k][i / 8][i % 8] = a.0[k];
+                    }
+                    let mut basis = [0u64; 3];
+                    basis[tile] = 1 << i;
+                    expected += a * F162(basis);
+                }
+                let av = unsafe { core::mem::transmute(words) };
+                assert_eq!(unsafe { basis_tile_dot(&av, tile) }, expected);
+            }
+        }
+    }
+}
+
 /// The eight lanes of a finished accumulator summed into one element.
 unsafe fn horiz8(acc: [__m512i; 12]) -> F162 {
     let r = super::f162::reduce_soa8(acc);
@@ -2674,15 +2737,6 @@ impl<'a> LeanSwitch<'a> {
     }
 
     fn message_from_blocks_parallel(&self) -> [F162; 2] {
-        static BASIS: [B128; PACK] = {
-            let mut b = [B128::ZERO; PACK];
-            let mut i = 0;
-            while i < PACK {
-                b[i] = B128(1u128 << i);
-                i += 1;
-            }
-            b
-        };
         let sets = self.blocks.as_ref().expect("partial sets");
         let prefix = sets.len().trailing_zeros() as usize;
         let k = self.round;
@@ -2747,17 +2801,9 @@ impl<'a> LeanSwitch<'a> {
                         _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
                     }
                     for (t, (sums, m)) in [(&sums0, &ml), (&sums1, &mlp)].into_iter().enumerate() {
-                        let mut acc = [_mm512_setzero_si512(); 12];
                         let mut av = [[_mm512_setzero_si512(); 8]; 3];
                         map_tile(sums.as_ptr(), m, &mut av);
-                        for g in 0..8 {
-                            super::f162::mac_soa8_word(
-                                &mut acc,
-                                [av[0][g], av[1][g], av[2][g]],
-                                load_words(BASIS.as_ptr().add(start + 8 * g)),
-                            );
-                        }
-                        msg[t] += weight * horiz8(acc);
+                        msg[t] += weight * basis_tile_dot(&av, tile);
                     }
                 }
             }
@@ -3424,3 +3470,5 @@ use super::*;
  }}
 }}
 }
+
+// redraw 1: identical code to the ms2w union, distinct archive

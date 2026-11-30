@@ -2157,7 +2157,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
         let col_words = COLUMN_LEN / 128;
         let blocks = col_words / 512;
-        for b in blocks.saturating_sub(4)..blocks {
+        for b in blocks.saturating_sub(8)..blocks {
             for j in 0..32usize {
                 let base = values.as_ptr().add(j * col_words + b * 512) as *const i8;
                 for k in 0..128 {

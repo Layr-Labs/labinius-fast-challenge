@@ -1543,18 +1543,95 @@ fn partials_from_blocks(v: &[Vec<B128>], r_hi: &[B128]) -> Vec<B128> {
             .fold(B128::ONE, |a, k| a * c[k])
     }).collect();
     let mut out = v[0].clone();
-    let mut scaled = [B128::ZERO; PACK];
-    unsafe {
-        for (vq, &scale) in v[1..].iter().zip(&scales[1..]) {
-            scale_b128_row(vq, scale, scaled.as_mut_ptr());
-            for i in (0..PACK).step_by(4) {
-                let a = _mm512_loadu_si512(out.as_ptr().add(i) as *const __m512i);
-                let b = _mm512_loadu_si512(scaled.as_ptr().add(i) as *const __m512i);
-                _mm512_storeu_si512(out.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
-            }
-        }
+    if v.len() > 1 {
+        unsafe { add_partial_products(&mut out[..PACK], &v[1..], &scales[1..]); }
     }
     out
+}
+
+/// Add a weighted sum of partial rows. XOR the three unreduced Karatsuba
+/// products across rows before assembling and reducing each output just once.
+#[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
+unsafe fn add_partial_products(out: &mut [B128], rows: &[Vec<B128>], scales: &[B128]) {
+    const VECTORS: usize = 4;
+    const WORDS: usize = 4 * VECTORS;
+    assert_eq!(out.len(), PACK);
+    assert_eq!(rows.len(), scales.len());
+    assert!(rows.iter().all(|row| row.len() >= PACK));
+    const { assert!(PACK % WORDS == 0); }
+    let poly = _mm512_set1_epi64(0x87);
+    for start in (0..PACK).step_by(WORDS) {
+        let zero = _mm512_setzero_si512();
+        let mut low = [zero; VECTORS];
+        let mut high = [zero; VECTORS];
+        let mut mixed = [zero; VECTORS];
+        for (row, &factor) in rows.iter().zip(scales) {
+            let halves = _mm_set_epi64x((factor.0 >> 64) as i64, factor.0 as i64);
+            let b = _mm512_broadcast_i32x4(halves);
+            let bx = _mm512_set1_epi64((factor.0 ^ (factor.0 >> 64)) as i64);
+            for j in 0..VECTORS {
+                let a = _mm512_loadu_si512(row.as_ptr().add(start + 4 * j).cast::<__m512i>());
+                let ax = _mm512_xor_si512(a, _mm512_shuffle_epi32::<0x4e>(a));
+                low[j] = _mm512_xor_si512(low[j], _mm512_clmulepi64_epi128::<0x00>(a, b));
+                high[j] = _mm512_xor_si512(high[j], _mm512_clmulepi64_epi128::<0x11>(a, b));
+                mixed[j] = _mm512_xor_si512(mixed[j], _mm512_clmulepi64_epi128::<0x00>(ax, bx));
+            }
+        }
+        for j in 0..VECTORS {
+            let cross = xor3(mixed[j], low[j], high[j]);
+            let lo = _mm512_xor_si512(low[j], _mm512_bslli_epi128::<8>(cross));
+            let hi = _mm512_xor_si512(high[j], _mm512_bsrli_epi128::<8>(cross));
+            // x^128 = 0x87. The high half times 0x87 can itself overflow by
+            // seven bits, which need one more fold into the low polynomial.
+            let h0 = _mm512_clmulepi64_epi128::<0x00>(hi, poly);
+            let h1 = _mm512_clmulepi64_epi128::<0x01>(hi, poly);
+            let carry = _mm512_clmulepi64_epi128::<0x01>(h1, poly);
+            let reduced = xor3(lo, h0, _mm512_bslli_epi128::<8>(h1));
+            let dst = out.as_mut_ptr().add(start + 4 * j).cast::<__m512i>();
+            _mm512_storeu_si512(dst, xor3(_mm512_loadu_si512(dst), reduced, carry));
+        }
+    }
+}
+
+#[cfg(test)]
+mod partial_product_tests {
+    use super::*;
+
+    #[test]
+    fn delayed_reduction_matches_individual_field_products() {
+        let mut state = 0x8513_1357_9bdf_2468_ac48_efa5_698c_3901u128;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            B128(state)
+        };
+        for n in [0, 1, 3, 7, 63, 255] {
+            let mut out: Vec<_> = (0..PACK).map(|_| next()).collect();
+            let mut expected = out.clone();
+            let mut rows = Vec::new();
+            let mut scales = Vec::new();
+            for k in 0..n {
+                let scale = match k % 7 {
+                    0 => B128(1 << 127),
+                    1 => B128(u128::MAX),
+                    2 => B128::ZERO,
+                    3 => B128::ONE,
+                    _ => next(),
+                };
+                let row: Vec<_> = (0..PACK).map(|i| {
+                    if k < 2 { B128(1 << i) } else { next() }
+                }).collect();
+                for (dst, &a) in expected.iter_mut().zip(&row) {
+                    *dst = *dst + a * scale;
+                }
+                rows.push(row);
+                scales.push(scale);
+            }
+            unsafe { add_partial_products(&mut out, &rows, &scales); }
+            assert_eq!(out, expected, "{n} scaled rows");
+        }
+    }
 }
 
 // =============================================================================================

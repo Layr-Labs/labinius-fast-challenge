@@ -1,3 +1,5 @@
+pub static DIAG_SW_P_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 use super::crossfield::{eq_expand_b128, eq_expand_f162};
 use super::neon::{self, ByteTables};
 use super::scalar::{B128, F162};
@@ -89,7 +91,10 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
-        Self::with_prefix(words, r, PREFIX)
+        let t0 = std::time::Instant::now();
+        let r = Self::with_prefix(words, r, PREFIX);
+        DIAG_SW_P_NS.store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        r
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {
@@ -459,6 +464,10 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let _t0 = std::time::Instant::now();
+        struct SwMTimer(std::time::Instant);
+        impl Drop for SwMTimer { fn drop(&mut self) { DIAG_SW_M_NS.store(self.0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed); } }
+        let _guard = SwMTimer(_t0);
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len.max(PLANE_RESERVE / core::mem::size_of::<u64>());

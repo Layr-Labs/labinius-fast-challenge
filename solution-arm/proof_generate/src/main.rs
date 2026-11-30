@@ -959,11 +959,60 @@ struct Timer(std::time::Instant, Vec<String>);
 impl Timer {
     fn lap(&mut self, phase: &str) {
         self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+            .push(format!("{phase}_ns={}", self.0.elapsed().as_nanos()));
         self.0 = std::time::Instant::now();
     }
 }
 
+fn run_r28_diag_parent(args: &[String]) -> ! {
+    const ROUTES: [(&str, &str, &str, &str, &str); 8] = [
+        ("base_309",          "0", "0", "0", "0"),
+        ("zero_branchless",   "0", "1", "0", "0"),
+        ("xs_tiled_24x27",    "1", "0", "0", "0"),
+        ("sink_swpipe",       "2", "0", "0", "0"),
+        ("xs_tiled_swpipe",   "3", "0", "0", "0"),
+        ("fwd_loop6_overlap", "4", "0", "0", "0"),
+        ("mat12_fasm2_zsimd", "0", "2", "1", "1"),
+        ("combo_r28",         "5", "1", "1", "1"),
+    ];
+    let exe = std::env::current_exe().expect("current_exe");
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let tmp_proof = format!("{}.r28_tmp", args[2]);
+    let run_one = |route: usize, out_path: &str| -> (u128, String) {
+        let (_, cm, z, mat, fold) = ROUTES[route];
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--prove").arg(out_path).arg("--table").arg(&args[4]);
+        if args.len() == 7 { cmd.arg(&args[5]).arg(&args[6]); }
+        cmd.env("LABINIUS_DIAG_CHILD", "1")
+           .env("LABINIUS_DIAG_ROUTE", route.to_string())
+           .env("LABINIUS_DIAG_CM", cm)
+           .env("LABINIUS_DIAG_ZERO", z)
+           .env("LABINIUS_DIAG_MAT", mat)
+           .env("LABINIUS_DIAG_FOLD", fold);
+        let t0 = std::time::Instant::now();
+        let out = cmd.output().expect("spawn child");
+        let elapsed = t0.elapsed().as_nanos();
+        assert!(out.status.success(), "child route {route} failed: {}", String::from_utf8_lossy(&out.stderr));
+        let line = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        (elapsed, line)
+    };
+    // Warmup route 0 into final proof path so official verifier always checks route 0 proof.
+    let (w_ns, w_line) = run_one(0, &args[2]);
+    let ref_proof = std::fs::read(&args[2]).expect("read ref proof");
+    eprintln!("diag_warmup route=0 name={} proc_ns={w_ns} len={} {w_line}", ROUTES[0].0, ref_proof.len());
+    for rnd in 0..rounds {
+        for k in 0..ROUTES.len() {
+            let route = (k + rnd * 3) % ROUTES.len();
+            let (p_ns, line) = run_one(route, &tmp_proof);
+            let got = std::fs::read(&tmp_proof).expect("read tmp proof");
+            let eq = got == ref_proof;
+            assert!(eq, "PROOF MISMATCH on round={rnd} route={route} ({})", ROUTES[route].0);
+            eprintln!("diag_trial round={rnd} route={route} name={} proc_ns={p_ns} equal={eq} {line}", ROUTES[route].0);
+        }
+    }
+    let _ = std::fs::remove_file(&tmp_proof);
+    std::process::exit(0);
+}
 fn main() {
     let args: Vec<_> = std::env::args().collect();
     assert!(
@@ -972,6 +1021,7 @@ fn main() {
     );
     assert_eq!(args[1], "--prove", "unknown command");
     assert_eq!(args[3], "--table", "witness table path is required");
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_none() { run_r28_diag_parent(&args); }
     let seed = seed();
     let modulus = if args.len() == 7 {
         assert_eq!(args[5], "--modulus", "unknown prover option");
@@ -993,7 +1043,16 @@ fn main() {
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
+    let route_s = std::env::var("LABINIUS_DIAG_ROUTE").unwrap_or_else(|_| "0".to_string());
+    let sw_p = labinius::fields::lean::DIAG_SW_P_NS.load(std::sync::atomic::Ordering::Relaxed);
+    let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+    let freq = ntt::neon::sms::diag_cntfrq().max(1) as u128;
+    let to_ns = |t: u64| ((t as u128) * 1_000_000_000 / freq) as u64;
+    let w0_fwd = to_ns(ntt::neon::sms::DIAG_W0_FWD_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+    let w0_sink = to_ns(ntt::neon::sms::DIAG_W0_SINK_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+    let w0_inv = to_ns(ntt::neon::sms::DIAG_W0_INV_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+    let w0_zero = to_ns(ntt::neon::sms::DIAG_W0_ZERO_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+    eprintln!("labinius-arm route={route_s} {} sw_p_ns={sw_p} sw_m_ns={sw_m} w0_fwd_ns={w0_fwd} w0_sink_ns={w0_sink} w0_inv_ns={w0_inv} w0_zero_ns={w0_zero}", timer.1.join(" "));
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

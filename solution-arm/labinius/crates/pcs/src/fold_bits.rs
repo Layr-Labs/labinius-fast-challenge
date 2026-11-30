@@ -1482,8 +1482,30 @@ pub mod neon {
     }
 
     /// 8 x 8 bit transpose in each 64-bit lane: byte `r` bit `c` goes to byte `c` bit `r`.
+    fn diag_fold_mode() -> u8 {
+        static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *M.get_or_init(|| std::env::var("LABINIUS_DIAG_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+    #[cfg(target_os = "linux")]
+    core::arch::global_asm!(include_str!("fold_pass_h5.S"));
+    #[cfg(target_os = "linux")]
+    extern "C" {
+        fn labinius_fold_pass_h5_half(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize,
+        );
+    }
     #[inline(always)]
     unsafe fn bits8x8(x: uint64x2_t) -> uint64x2_t {
+        if diag_fold_mode() == 1 {
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
+            let x = veorq_u64(veorq_u64(x, t), vshlq_n_u64::<7>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
+            let x = veorq_u64(veorq_u64(x, t), vshlq_n_u64::<14>(t));
+            let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<28>(x)), vdupq_n_u64(0x0000_0000_F0F0_F0F0));
+            return veorq_u64(veorq_u64(x, t), vshlq_n_u64::<28>(t));
+        }
         let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<7>(x)), vdupq_n_u64(0x00AA_00AA_00AA_00AA));
         let x = eor_plain(veorq_u64(x, t), vshlq_n_u64::<7>(t));
         let t = vandq_u64(veorq_u64(x, vshrq_n_u64::<14>(x)), vdupq_n_u64(0x0000_CCCC_0000_CCCC));
@@ -2282,19 +2304,32 @@ pub mod neon {
                 core::ptr::copy_nonoverlapping(planes.add(MIRROR_FROM), halo, PLANES - MIRROR_FROM);
             }
             let base = halo.cast::<u8>();
-            for i in 0..PAIRS {
-                let w = *g.win.get_unchecked(i);
-                let be = base.wrapping_add(32 * i);
-                pass::<HIGH>(
-                    be,
-                    g.list[0].as_ptr().add(w[0] as usize),
-                    (w[1] - w[0]) as usize / SUB,
-                    g.list[1].as_ptr().add(w[2] as usize),
-                    (w[3] - w[2]) as usize / SUB,
-                    g.tail.get_unchecked(i),
-                    lo.add(2 * LO * i),
-                    hi.add(2 * HIGH * i),
+            #[cfg(target_os = "linux")]
+            let use_fasm = HIGH == 5 && diag_fold_mode() == 1
+                && g.win.iter().all(|w| (w[1] - w[0]) as usize / SUB < 56 && (w[3] - w[2]) as usize / SUB < 48);
+            #[cfg(not(target_os = "linux"))]
+            let use_fasm = false;
+            if use_fasm {
+                #[cfg(target_os = "linux")]
+                labinius_fold_pass_h5_half(
+                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                    g.win.as_ptr(), g.tail.as_ptr(), lo, hi, PAIRS,
                 );
+            } else {
+                for i in 0..PAIRS {
+                    let w = *g.win.get_unchecked(i);
+                    let be = base.wrapping_add(32 * i);
+                    pass::<HIGH>(
+                        be,
+                        g.list[0].as_ptr().add(w[0] as usize),
+                        (w[1] - w[0]) as usize / SUB,
+                        g.list[1].as_ptr().add(w[2] as usize),
+                        (w[3] - w[2]) as usize / SUB,
+                        g.tail.get_unchecked(i),
+                        lo.add(2 * LO * i),
+                        hi.add(2 * HIGH * i),
+                    );
+                }
             }
             if HIGH != HI && checkpoints[check_at].group == gi + 1 {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));

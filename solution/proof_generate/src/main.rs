@@ -1695,10 +1695,7 @@ impl Output {
         let worker_state = state.clone();
         let warm_workers = threads().saturating_sub(1);
         let job = labinius::par::pool().idle(2 + warm_workers, move |i| match i {
-            0 => {
-                worker_state.chunk(0);
-                worker_state.populate_commitment();
-            }
+            0 => worker_state.chunk(0),
             1 => labinius::par::warm_topology(),
             _ => {
                 #[cfg(target_os = "linux")]

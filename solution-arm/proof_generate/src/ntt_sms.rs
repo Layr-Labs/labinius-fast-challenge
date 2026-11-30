@@ -1238,7 +1238,7 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 
 /// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
 /// [`PF_T`] ahead; 1 transform (~4,000 cyc) keeps `wt` hot in 64 KiB L1D without `xs` writeback eviction.
-const PF_L1: usize = 1;
+const PF_L1: usize = 5;
 
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {

@@ -359,6 +359,35 @@ impl Xof {
         }
         u16::from_le_bytes([self.byte(), self.byte()])
     }
+    /// Decode the default Fisher-Yates indices together when their draws are all
+    /// accepted. Commit the cursor only after checking the whole contiguous window.
+    #[inline]
+    fn try_default_indices(&mut self, indices: &mut [u8; MAX_WEIGHT]) -> bool {
+        if self.pos == self.buf.len() {
+            self.reader.fill(&mut self.buf);
+            self.pos = 0;
+        }
+        let Some(words) = self.buf[self.pos..].first_chunk::<{ 2 * DEFAULT_WEIGHT }>() else {
+            return false;
+        };
+        let mut rejected = false;
+        for i in 0..DEFAULT_WEIGHT {
+            let r = u16::from_le_bytes([words[2 * i], words[2 * i + 1]]);
+            let n = (N162 - i) as u16;
+            let reciprocal = DEFAULT_RECIPROCALS[i];
+            // The high half underestimates floor(r/n) by at most one.
+            let q = ((u32::from(r) * u32::from(reciprocal)) >> 16) as u16;
+            let rem = r - q * n;
+            let rem = if rem >= n { rem - n } else { rem };
+            indices[i] = (i as u16 + rem) as u8;
+            rejected |= r > (u32::from(n) * u32::from(reciprocal) - 1) as u16;
+        }
+        if !rejected {
+            self.pos += words.len();
+        }
+        !rejected
+    }
+
     #[inline]
     fn below(&mut self, n: u16) -> u16 {
         let (limit, magic) = DIVIDE[n as usize];
@@ -371,6 +400,16 @@ impl Xof {
         }
     }
 }
+
+const DEFAULT_RECIPROCALS: [u16; DEFAULT_WEIGHT] = {
+    let mut table = [0u16; DEFAULT_WEIGHT];
+    let mut i = 0;
+    while i < DEFAULT_WEIGHT {
+        table[i] = ((1u32 << 16) / (N162 - i) as u32) as u16;
+        i += 1;
+    }
+    table
+};
 
 const DIVIDE: [(u32, u64); N162 + 1] = {
     let mut t = [(0u32, 0u64); N162 + 1];
@@ -670,8 +709,13 @@ fn attempt(x: &mut Xof, weight: usize, perm: &mut [u8; N162]) -> ShortChallenge 
     let mut out = ShortChallenge::zero();
     out.weight = weight;
     let mut seen = [0u64; N162.div_ceil(64)];
-    for i in 0..weight {
-        let j = i + x.below((N162 - i) as u16) as usize;
+    if weight != DEFAULT_WEIGHT || !x.try_default_indices(&mut out.positions) {
+        for (i, j) in out.positions[..weight].iter_mut().enumerate() {
+            *j = i as u8 + x.below((N162 - i) as u16) as u8;
+        }
+    }
+    for (i, &j) in out.positions[..weight].iter().enumerate() {
+        let j = j as usize;
         let p = perm[j];
         perm[j] = perm[i];
         seen[p as usize >> 6] |= 1u64 << (p & 63);
@@ -804,6 +848,41 @@ pub fn sample_short_challenges_parallel(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn default_indices_match_scalar_at_rejection_and_refill_edges() {
+        let reader = Hasher::new().finalize_xof();
+        for pos in [0, 1, 200, 201, 254, 255, 256] {
+            for lane in 0..DEFAULT_WEIGHT {
+                let n = (N162 - lane) as u32;
+                let limit = (65536 / n) * n;
+                for word in [0, n - 1, limit - 1, limit, 65535] {
+                    let mut x = Xof::new(reader.clone());
+                    x.pos = pos;
+                    if pos + 2 * DEFAULT_WEIGHT <= x.buf.len() {
+                        let start = pos + 2 * lane;
+                        x.buf[start..start + 2].copy_from_slice(&(word as u16).to_le_bytes());
+                    }
+                    let mut reference = Xof { reader: reader.clone(), buf: x.buf, pos };
+                    let mut got = [0; MAX_WEIGHT];
+                    let accepted = x.try_default_indices(&mut got);
+                    if pos + 2 * DEFAULT_WEIGHT <= x.buf.len() {
+                        assert_eq!(accepted, word < limit);
+                    } else if pos != x.buf.len() {
+                        assert!(!accepted);
+                    }
+                    for i in 0..DEFAULT_WEIGHT {
+                        let want = i as u8 + reference.below((N162 - i) as u16) as u8;
+                        let index = if accepted { got[i] } else { i as u8 + x.below((N162 - i) as u16) as u8 };
+                        assert_eq!(index, want);
+                    }
+                    for _ in 0..130 {
+                        assert_eq!(x.u16(), reference.u16());
+                    }
+                }
+            }
+        }
+    }
 
     /// The tree-parallel absorb leaves the transcript a sequential absorb leaves: every later
     /// absorb and sample agrees, across prefix lengths, input lengths at and around chunk and

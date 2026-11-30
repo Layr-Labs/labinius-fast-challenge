@@ -3,10 +3,10 @@
 use super::*;
 
 #[repr(C, align(64))]
-struct AlignedLut([[[[i16; 8]; 12]; 3]; 4]);
+struct AlignedLut([[[[i16; 8]; 12]; 3]; 5]);
 
 const fn build_aligned_lut() -> AlignedLut {
-    let mut out = [[[[0i16; 8]; 12]; 3]; 4];
+    let mut out = [[[[0i16; 8]; 12]; 3]; 5];
     let mut q = 0;
     while q < 4 {
         let mut b = 0;
@@ -35,24 +35,24 @@ macro_rules! pass_lut_weighted_body {
         core::arch::asm!(
         "ptrue p7.h",
         "mov {n}, #4",
-        "3:",
+        "ldp q16, q17, [{lut}, #0]",
         "ldp q18, q19, [{lut}, #32]",
+        "ldp q20, q21, [{lut}, #64]",
+        "ldp q22, q23, [{lut}, #96]",
+        "ldp q24, q25, [{lut}, #128]",
+        "ldr q26, [{lut}, #160]",
+        "3:",
         "ld1b {{z0.h}}, p7/z, [{i4}, #-2, mul vl]",
         "ld1b {{z1.h}}, p7/z, [{i2}, #6, mul vl]",
-        "ldp q20, q21, [{lut}, #64]",
         "ld1b {{z2.h}}, p7/z, [{i7}, #-7, mul vl]",
         "ld1b {{z3.h}}, p7/z, [{i1}, #3, mul vl]",
-        "ldp q22, q23, [{lut}, #96]",
         "tbl z8.h, {{z18.h}}, z0.h",
         "tbl z11.h, {{z19.h}}, z1.h",
         "ld1b {{z4.h}}, p7/z, [{i9}, #4, mul vl]",
-        "ldp q16, q17, [{lut}, #0]",
         "tbl z13.h, {{z20.h}}, z2.h",
         "tbl z27.h, {{z21.h}}, z3.h",
-        "ldp q24, q25, [{lut}, #128]",
         "tbl z12.h, {{z23.h}}, z1.h",
         "tbl z28.h, {{z22.h}}, z4.h",
-        "ldr q26, [{lut}, #160]",
         "ld1b {{z5.h}}, p7/z, [{i0}, #-8, mul vl]",
         "ld1b {{z6.h}}, p7/z, [{i4}, #2, mul vl]",
         "ld1b {{z7.h}}, p7/z, [{i3}, #-6, mul vl]",
@@ -1032,23 +1032,30 @@ macro_rules! pass_lut_weighted_body {
         "tbl z15.h, {{z24.h}}, z2.h",
         "tbl z28.h, {{z25.h}}, z29.h",
         "tbl z0.h, {{z26.h}}, z8.h",
+        "add {lut}, {lut}, #576",
         "add v3.8h, v4.8h, v10.8h",
         "add v6.8h, v14.8h, v27.8h",
+        "ldp q16, q17, [{lut}, #0]",
         "add v1.8h, v31.8h, v30.8h",
         "sub v12.8h, v31.8h, v30.8h",
         "add v11.8h, v15.8h, v28.8h",
+        "ldp q18, q19, [{lut}, #32]",
         "add v5.8h, v9.8h, v0.8h",
         "add v7.8h, v3.8h, v6.8h",
         "sub v13.8h, v3.8h, v6.8h",
+        "ldp q20, q21, [{lut}, #64]",
         "add v2.8h, v11.8h, v5.8h",
         "sub v29.8h, v11.8h, v5.8h",
         "sub v8.8h, v1.8h, v7.8h",
+        "ldp q22, q23, [{lut}, #96]",
         "sub v4.8h, v12.8h, v13.8h",
         "add v10.8h, v1.8h, v7.8h",
         "add v14.8h, v12.8h, v13.8h",
+        "ldp q24, q25, [{lut}, #128]",
         "add v27.8h, v1.8h, v2.8h",
         "str q10, [{x}, #416]",
         "add v31.8h, v12.8h, v29.8h",
+        "ldr q26, [{lut}, #160]",
         "str q14, [{x}, #2144]",
         "sub v30.8h, v8.8h, v2.8h",
         "str q27, [{x}, #848]",
@@ -1058,7 +1065,6 @@ macro_rules! pass_lut_weighted_body {
         "str q15, [{x}, #1712]",
         "add {x}, {x}, #2592",
         "add {x1}, {x1}, #2592",
-        "add {lut}, {lut}, #576",
         "subs {n}, {n}, #1",
         "b.ne 3b",
         x = inout(reg) x.as_mut_ptr() => _,

@@ -77,7 +77,7 @@ const RAW: usize = (GROUPS - 1) * GROUP + ROW;
 /// `WITNESS_COEFFICIENTS * RING_ELEMENTS = 2^21` residues below `Q`.
 const FAST_MODULUS: u128 = 1 << 43;
 /// Raw coefficients [`commit`] sums in registers per pass over a column's groups.
-const BLOCK: usize = 32;
+const BLOCK: usize = 64;
 /// A table row stored between a block of zeros on either side, so that every block-sized
 /// window a group can reach reads in bounds, zeros outside the row.
 const PADDED: usize = BLOCK + ROW + BLOCK;

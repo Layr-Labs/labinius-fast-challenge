@@ -2216,6 +2216,126 @@ pub mod neon {
         Some(checkpoints)
     }
 
+    #[cold]
+    #[inline(never)]
+    unsafe fn pass_group_fallback<const HIGH: usize>(
+        base: *const u8, g: &Group, lo: *mut V, hi: *mut V,
+    ) {
+        for q in 0..QUADS {
+            let w = *g.win.get_unchecked(q);
+            let be = base.wrapping_add(32 * q);
+            pass::<HIGH>(
+                be,
+                g.list[0].as_ptr().add(w[0] as usize),
+                (w[1] - w[0]) as usize / SUB,
+                g.list[1].as_ptr().add(w[2] as usize),
+                (w[3] - w[2]) as usize / SUB,
+                g.tail.get_unchecked(q),
+                lo.add(2 * LO * q),
+                hi.add(2 * HIGH * q),
+            );
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn finish_unbounded<const HIGH: usize>(
+        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
+        checkpoints: &[Checkpoint], ws: &mut Workspace, out: *mut RingElement,
+    ) {
+        let z = vdupq_n_u8(0);
+        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 8]);
+        for i in 0..PAIRS {
+            let l = lo.add(LO * i);
+            let h = hi.add(HIGH * i);
+            let p: [V; 16] = core::array::from_fn(|b| {
+                if b < LO { *l.add(b) } else if b < LO + HIGH { *h.add(b - LO) } else { z }
+            });
+            let values = unslice(p);
+            for half in 0..2 {
+                let s = 2 * i + half;
+                if s >= SLOTS { break; }
+                let dst = &mut ws.counts[s];
+                dst.copy_from_slice(&values[8 * half..8 * half + 8]);
+                if HIGH != HI {
+                    let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
+                    let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+                    for x in dst {
+                        *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask));
+                    }
+                }
+            }
+        }
+        for e in 0..BLOCK_ELEMENTS {
+            core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
+        }
+        let mut overflow = vdupq_n_s16(0);
+        for s in 0..Q162 {
+            let below = s < 81;
+            let t = if below { s + 162 } else { s + 81 };
+            let bs = vdupq_n_s16(bias[s] as i16);
+            let bt = vdupq_n_s16(bias[t] as i16);
+            let (cs, ct) = (&ws.counts[s], &ws.counts[t]);
+            for r in 0..8 {
+                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
+                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
+                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
+                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
+                let d0 = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s);
+                let d1 = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s);
+                vst1_s16(d0, vget_low_s16(v));
+                vst1_s16(d1, vget_high_s16(v));
+            }
+        }
+        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "a fold coefficient does not fit the wire codec");
+    }
+
+    #[cold]
+    #[inline(never)]
+    unsafe fn finish_unbounded_i32<const HIGH: usize>(
+        lo: *const V, hi: *const V, bias: &[i32; SLOTS + 1],
+        checkpoints: &[Checkpoint], ws: &mut Workspace, out_i32: *mut i32,
+    ) {
+        let z = vdupq_n_u8(0);
+        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 8]);
+        for i in 0..PAIRS {
+            let l = lo.add(LO * i);
+            let h = hi.add(HIGH * i);
+            let p: [V; 16] = core::array::from_fn(|b| if b < LO { *l.add(b) } else if b < LO + HIGH { *h.add(b - LO) } else { z });
+            let values = unslice(p);
+            for half in 0..2 {
+                let s = 2 * i + half;
+                if s >= SLOTS { break; }
+                let dst = &mut ws.counts[s];
+                dst.copy_from_slice(&values[8 * half..8 * half + 8]);
+                if HIGH != HI {
+                    let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
+                    let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
+                    for x in dst { *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask)); }
+                }
+            }
+        }
+        let mut overflow = vdupq_n_s16(0);
+        for s in 0..Q162 {
+            let below = s < 81;
+            let t = if below { s + 162 } else { s + 81 };
+            let bs = vdupq_n_s16(bias[s] as i16);
+            let bt = vdupq_n_s16(bias[t] as i16);
+            let (cs, ct) = (&ws.counts[s], &ws.counts[t]);
+            for r in 0..8 {
+                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
+                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
+                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
+                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
+                let d0 = out_i32.add((2 * r) * N + 4 * s);
+                let d1 = out_i32.add((2 * r + 1) * N + 4 * s);
+                vst1q_s32(d0, vmovl_s16(vget_low_s16(v)));
+                vst1q_s32(d1, vmovl_high_s16(v));
+            }
+        }
+        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "a fold coefficient does not fit the wire codec");
+    }
+
     #[inline(never)]
     unsafe fn fold_block_static<const HIGH: usize, const WIDTH: i32>(
         words: *const u128,
@@ -2269,20 +2389,7 @@ pub mod neon {
                     g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
                 );
             } else {
-                for q in 0..QUADS {
-                    let w = *g.win.get_unchecked(q);
-                    let be = base.wrapping_add(32 * q);
-                    pass::<HIGH>(
-                        be,
-                        g.list[0].as_ptr().add(w[0] as usize),
-                        (w[1] - w[0]) as usize / SUB,
-                        g.list[1].as_ptr().add(w[2] as usize),
-                        (w[3] - w[2]) as usize / SUB,
-                        g.tail.get_unchecked(q),
-                        lo.add(2 * LO * q),
-                        hi.add(2 * HIGH * q),
-                    );
-                }
+                pass_group_fallback::<HIGH>(base, g, lo, hi);
             }
             if HIGH != HI && checkpoints[check_at].group == gi + 1 {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
@@ -2295,50 +2402,7 @@ pub mod neon {
             fold_finish_two::<HIGH>(lo, hi, bias, lower, out);
             return true;
         }
-        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 8]);
-        for i in 0..PAIRS {
-            let l = lo.add(LO * i);
-            let h = hi.add(HIGH * i);
-            let p: [V; 16] = core::array::from_fn(|b| {
-                if b < LO { *l.add(b) } else if b < LO + HIGH { *h.add(b - LO) } else { z }
-            });
-            let values = unslice(p);
-            for half in 0..2 {
-                let s = 2 * i + half;
-                if s >= SLOTS { break; }
-                let dst = &mut ws.counts[s];
-                dst.copy_from_slice(&values[8 * half..8 * half + 8]);
-                if HIGH != HI {
-                    let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
-                    let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
-                    for x in dst {
-                        *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask));
-                    }
-                }
-            }
-        }
-        for e in 0..BLOCK_ELEMENTS {
-            core::ptr::addr_of_mut!((*out.add(e)).representation).write(Representation::Coefficients);
-        }
-        let mut overflow = vdupq_n_s16(0);
-        for s in 0..Q162 {
-            let below = s < 81;
-            let t = if below { s + 162 } else { s + 81 };
-            let bs = vdupq_n_s16(bias[s] as i16);
-            let bt = vdupq_n_s16(bias[t] as i16);
-            let (cs, ct) = (&ws.counts[s], &ws.counts[t]);
-            for r in 0..8 {
-                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
-                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
-                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
-                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
-                let d0 = (core::ptr::addr_of_mut!((*out.add(2 * r)).v) as *mut i16).add(4 * s);
-                let d1 = (core::ptr::addr_of_mut!((*out.add(2 * r + 1)).v) as *mut i16).add(4 * s);
-                vst1_s16(d0, vget_low_s16(v));
-                vst1_s16(d1, vget_high_s16(v));
-            }
-        }
-        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "a fold coefficient does not fit the wire codec");
+        finish_unbounded::<HIGH>(lo, hi, bias, checkpoints, ws, out);
         true
     }
 
@@ -2442,16 +2506,7 @@ pub mod neon {
                     g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
                 );
             } else {
-                for q in 0..QUADS {
-                    let w = *g.win.get_unchecked(q);
-                    let be = base.wrapping_add(32 * q);
-                    pass::<HIGH>(
-                        be,
-                        g.list[0].as_ptr().add(w[0] as usize), (w[1] - w[0]) as usize / SUB,
-                        g.list[1].as_ptr().add(w[2] as usize), (w[3] - w[2]) as usize / SUB,
-                        g.tail.get_unchecked(q), lo.add(2 * LO * q), hi.add(2 * HIGH * q),
-                    );
-                }
+                pass_group_fallback::<HIGH>(base, g, lo, hi);
             }
             if HIGH != HI && checkpoints[check_at].group == gi + 1 {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
@@ -2464,43 +2519,7 @@ pub mod neon {
             fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
             return true;
         }
-        ws.counts.resize(SLOTS, [vdupq_n_u16(0); 8]);
-        for i in 0..PAIRS {
-            let l = lo.add(LO * i);
-            let h = hi.add(HIGH * i);
-            let p: [V; 16] = core::array::from_fn(|b| if b < LO { *l.add(b) } else if b < LO + HIGH { *h.add(b - LO) } else { z });
-            let values = unslice(p);
-            for half in 0..2 {
-                let s = 2 * i + half;
-                if s >= SLOTS { break; }
-                let dst = &mut ws.counts[s];
-                dst.copy_from_slice(&values[8 * half..8 * half + 8]);
-                if HIGH != HI {
-                    let base = vdupq_n_u16(checkpoints.last().unwrap().lower[s] * 64);
-                    let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
-                    for x in dst { *x = vaddq_u16(base, vandq_u16(vsubq_u16(*x, base), mask)); }
-                }
-            }
-        }
-        let mut overflow = vdupq_n_s16(0);
-        for s in 0..Q162 {
-            let below = s < 81;
-            let t = if below { s + 162 } else { s + 81 };
-            let bs = vdupq_n_s16(bias[s] as i16);
-            let bt = vdupq_n_s16(bias[t] as i16);
-            let (cs, ct) = (&ws.counts[s], &ws.counts[t]);
-            for r in 0..8 {
-                let x = vsubq_s16(vreinterpretq_s16_u16(cs[r]), bs);
-                let y = vsubq_s16(vreinterpretq_s16_u16(ct[r]), bt);
-                let (v, sat) = if below { (vsubq_s16(x, y), vqsubq_s16(x, y)) } else { (vaddq_s16(x, y), vqaddq_s16(x, y)) };
-                overflow = vorrq_s16(overflow, veorq_s16(v, sat));
-                let d0 = out_i32.add((2 * r) * N + 4 * s);
-                let d1 = out_i32.add((2 * r + 1) * N + 4 * s);
-                vst1q_s32(d0, vmovl_s16(vget_low_s16(v)));
-                vst1q_s32(d1, vmovl_high_s16(v));
-            }
-        }
-        assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "a fold coefficient does not fit the wire codec");
+        finish_unbounded_i32::<HIGH>(lo, hi, bias, checkpoints, ws, out_i32);
         true
     }
 

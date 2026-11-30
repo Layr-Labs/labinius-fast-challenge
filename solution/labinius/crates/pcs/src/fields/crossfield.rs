@@ -1677,7 +1677,7 @@ fn partials_from_blocks(v: &[Vec<B128>], r_hi: &[B128]) -> Vec<B128> {
     }).collect();
     let mut out = v[0].clone();
     if v.len() > 1 {
-        unsafe { add_partial_products(&mut out[..PACK], &v[1..], &scales[1..]); }
+        unsafe { add_partial_products(&mut out[..PACK], 0, &v[1..], &scales[1..]); }
     }
     out
 }
@@ -1685,15 +1685,16 @@ fn partials_from_blocks(v: &[Vec<B128>], r_hi: &[B128]) -> Vec<B128> {
 /// Add a weighted sum of partial rows. XOR the three unreduced Karatsuba
 /// products across rows before assembling and reducing each output just once.
 #[target_feature(enable = "avx512f,avx512bw,vpclmulqdq")]
-unsafe fn add_partial_products(out: &mut [B128], rows: &[Vec<B128>], scales: &[B128]) {
+unsafe fn add_partial_products(out: &mut [B128], offset: usize, rows: &[Vec<B128>], scales: &[B128]) {
     const VECTORS: usize = 4;
     const WORDS: usize = 4 * VECTORS;
-    assert_eq!(out.len(), PACK);
+    assert_eq!(out.len() % WORDS, 0);
+    assert!(offset <= PACK && out.len() <= PACK - offset);
     assert_eq!(rows.len(), scales.len());
     assert!(rows.iter().all(|row| row.len() >= PACK));
     const { assert!(PACK % WORDS == 0); }
     let poly = _mm512_set1_epi64(0x87);
-    for start in (0..PACK).step_by(WORDS) {
+    for start in (0..out.len()).step_by(WORDS) {
         let zero = _mm512_setzero_si512();
         let mut low = [zero; VECTORS];
         let mut high = [zero; VECTORS];
@@ -1703,7 +1704,7 @@ unsafe fn add_partial_products(out: &mut [B128], rows: &[Vec<B128>], scales: &[B
             let b = _mm512_broadcast_i32x4(halves);
             let bx = _mm512_set1_epi64((factor.0 ^ (factor.0 >> 64)) as i64);
             for j in 0..VECTORS {
-                let a = _mm512_loadu_si512(row.as_ptr().add(start + 4 * j).cast::<__m512i>());
+                let a = _mm512_loadu_si512(row.as_ptr().add(offset + start + 4 * j).cast::<__m512i>());
                 let ax = _mm512_xor_si512(a, _mm512_shuffle_epi32::<0x4e>(a));
                 low[j] = _mm512_xor_si512(low[j], _mm512_clmulepi64_epi128::<0x00>(a, b));
                 high[j] = _mm512_xor_si512(high[j], _mm512_clmulepi64_epi128::<0x11>(a, b));
@@ -1741,6 +1742,7 @@ mod partial_product_tests {
         };
         for n in [0, 1, 3, 7, 63, 255] {
             let mut out: Vec<_> = (0..PACK).map(|_| next()).collect();
+            let mut tile = out[TILE..].to_vec();
             let mut expected = out.clone();
             let mut rows = Vec::new();
             let mut scales = Vec::new();
@@ -1761,7 +1763,11 @@ mod partial_product_tests {
                 rows.push(row);
                 scales.push(scale);
             }
-            unsafe { add_partial_products(&mut out, &rows, &scales); }
+            unsafe {
+                add_partial_products(&mut out, 0, &rows, &scales);
+                add_partial_products(&mut tile, TILE, &rows, &scales);
+            }
+            assert_eq!(tile, expected[TILE..], "{n} scaled rows, high tile");
             assert_eq!(out, expected, "{n} scaled rows");
         }
     }
@@ -2703,9 +2709,6 @@ impl<'a> LeanSwitch<'a> {
         let ranges = crate::par::ranges(base_tasks * splits, self.threads, 1);
         let parts = crate::par::pool().map(ranges.len(), |runner| {
             let mut msg = [F162::ZERO; 2];
-            let mut sums0 = [B128::ZERO; TILE];
-            let mut sums1 = [B128::ZERO; TILE];
-            let mut tmp = [B128::ZERO; TILE];
             for task in ranges[runner].clone() {
                 let sp = task % splits;
                 let base_task = task / splits;
@@ -2719,27 +2722,19 @@ impl<'a> LeanSwitch<'a> {
                 let g0 = z << (prefix - k);
                 let g1 = g0 | (1 << suffix);
                 unsafe {
+                    let mut sums0 = [B128::ZERO; TILE];
+                    let mut sums1 = [B128::ZERO; TILE];
                     if s0 == 0 {
                         sums0.copy_from_slice(&sets[g0][start..start + TILE]);
                         sums1.copy_from_slice(&sets[g1][start..start + TILE]);
-                    } else {
-                        scale_b128_row(&sets[g0 | s0][start..start + TILE], scales[s0], sums0.as_mut_ptr());
-                        scale_b128_row(&sets[g1 | s0][start..start + TILE], scales[s0], sums1.as_mut_ptr());
                     }
-                    for s in (s0 + 1)..s1 {
-                        let scale = scales[s];
-                        scale_b128_row(&sets[g0 | s][start..start + TILE], scale, tmp.as_mut_ptr());
-                        for i in (0..TILE).step_by(4) {
-                            let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);
-                            let b = _mm512_loadu_si512(tmp.as_ptr().add(i) as *const __m512i);
-                            _mm512_storeu_si512(sums0.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
-                        }
-                        scale_b128_row(&sets[g1 | s][start..start + TILE], scale, tmp.as_mut_ptr());
-                        for i in (0..TILE).step_by(4) {
-                            let a = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
-                            let b = _mm512_loadu_si512(tmp.as_ptr().add(i) as *const __m512i);
-                            _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
-                        }
+                    // Suffix index zero has unit scale and was copied above.
+                    // Reduce the remaining polynomial products together for each output lane.
+                    let first = s0.max(1);
+                    if first < s1 {
+                        let factors = &scales[first..s1];
+                        add_partial_products(&mut sums0, start, &sets[g0 + first..g0 + s1], factors);
+                        add_partial_products(&mut sums1, start, &sets[g1 + first..g1 + s1], factors);
                     }
                     for i in (0..TILE).step_by(4) {
                         let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);

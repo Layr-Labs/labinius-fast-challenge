@@ -771,6 +771,10 @@ fn sample_short_challenge_from(
     }
 }
 
+/// Runs per thread that [`sample_short_challenges_parallel`] cuts its samples into (four samples
+/// a run for the prover's 1024 columns on eight threads).
+const SAMPLE_RUNS_PER_THREAD: usize = 32;
+
 /// `n` consecutive [`sample_short_challenge`]s, bit for bit the same challenges in the same
 /// order, drawn on up to `threads` threads. Sample `i` is one derivation of the transcript at
 /// counter `base + i` whatever the other samples did, so the samples are independent work; the
@@ -785,7 +789,11 @@ pub fn sample_short_challenges_parallel(
     let threads = threads.clamp(1, n.max(1));
     let mut out = vec![ShortChallenge::zero(); n];
     if n > 0 {
-        let runs = crate::par::ranges(n, threads, 1);
+        // Short runs claimed one at a time from the pool's counter, not one run per thread: the
+        // attempts per sample are geometric (about 1.5 on average at the default bound), so
+        // eight fixed runs of 128 end unevenly, and a runner that starts late or shares its core
+        // holds a fixed run up. Which runner draws a sample does not change the sample.
+        let runs = crate::par::ranges(n, threads * SAMPLE_RUNS_PER_THREAD, 1);
         let t_ref = &*t;
         let out_addr = out.as_mut_ptr() as usize;
         crate::par::pool().run(runs.len(), |w| {
@@ -883,5 +891,25 @@ mod parallel_tests {
         a.fill(b"after", &mut x);
         b.fill(b"after", &mut y);
         assert_eq!(x, y, "the counter advanced the same way");
+    }
+
+    /// The prover's shape (1024 columns, eight threads: 256 runs of four) and the edges where
+    /// there are fewer samples than runs or than threads: the same sequence and counter.
+    #[test]
+    fn parallel_sampling_short_runs_match_sequential() {
+        for (n, threads) in [(1024usize, 8usize), (3, 8), (1, 1), (257, 8), (100, 3)] {
+            let mut a = Transcript::new(b"labinius/parallel-sampling-runs");
+            a.absorb_bytes(&(n as u64).to_le_bytes());
+            let mut b = a.clone();
+            let sequential: Vec<ShortChallenge> = (0..n)
+                .map(|_| sample_short_challenge(&mut a, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
+                .collect();
+            let parallel = sample_short_challenges_parallel(&mut b, n, DEFAULT_WEIGHT, DEFAULT_BOUND, threads);
+            assert_eq!(sequential, parallel, "n {n}, threads {threads}");
+            let (mut x, mut y) = ([0u8; 16], [0u8; 16]);
+            a.fill(b"after", &mut x);
+            b.fill(b"after", &mut y);
+            assert_eq!(x, y, "n {n}, threads {threads}: the counter advanced the same way");
+        }
     }
 }

@@ -1215,7 +1215,7 @@ unsafe fn partials_blocks<const G: usize>(
 /// Blocks ahead that [`partials_row`] prefetches. Measured on the judge with a same-run A/B
 /// (rows alternating between variants, four warm runs): two blocks ahead was about 2% faster
 /// per row than one; three blocks ahead, and `prefetcht0` instead of `prefetcht1`, tied two.
-const PARTIALS_AHEAD: usize = 3;
+const PARTIALS_AHEAD: usize = 1;
 
 /// One partial set's accumulator in the layout of [`PartialAcc`]: `acc[h][k].qword[i].byte[t]
 /// .bit[k']` sums `V[8k + 7 - k'][8(8h + i) + t]`.

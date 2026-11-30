@@ -1235,7 +1235,7 @@ static GROUP_IDX: GroupIdx = GroupIdx({
         while l < 8 {
             let mut s = 0;
             while s < 8 {
-                t[h][8 * l + s] = (if s >= 4 { 64 } else { 0 } | (16 * (s & 3) + 8 * h + l)) as u8;
+                t[h][8 * l + s] = (16 * (s & 3) + 8 * h + l) as u8;
                 s += 1;
             }
             l += 1;
@@ -1246,15 +1246,15 @@ static GROUP_IDX: GroupIdx = GroupIdx({
 });
 
 /// The eight words at `p` bit-sliced across the words: `out[h].qword[l].byte[j].bit[s]` is bit
-/// `8(8h + l) + j` of word `7 - s`. Two byte permutes and two bit transposes.
+/// `8(8h + l) + j` of word `7 - s`. Two masked byte permutes and two bit transposes.
 #[inline(always)]
 unsafe fn slice_group(p: *const B128, idx: &[__m512i; 2], ident: __m512i) -> [__m512i; 2] {
     let z0 = _mm512_loadu_si512(p as *const __m512i);
     let z1 = _mm512_loadu_si512(p.add(4) as *const __m512i);
-    [
-        affine(ident, _mm512_permutex2var_epi8(z0, idx[0], z1)),
-        affine(ident, _mm512_permutex2var_epi8(z0, idx[1], z1)),
-    ]
+    let hi_mask: __mmask64 = 0xF0F0_F0F0_F0F0_F0F0;
+    let b0 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(idx[0], z0), hi_mask, idx[0], z1);
+    let b1 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(idx[1], z0), hi_mask, idx[1], z1);
+    [affine(ident, b0), affine(ident, b1)]
 }
 
 /// Per-runner buffers of [`partials_row`]: the row's `eq` and one block's high-half words, sliced.
@@ -2147,7 +2147,7 @@ unsafe fn message_range(
 /// [`BIND_STRETCH`] outputs, the later sweeps adding their reduced sums to the stored ones
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream.
-const MATERIALIZE_AHEAD: usize = 48;
+const MATERIALIZE_AHEAD: usize = 52;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {

@@ -327,6 +327,11 @@ pub fn dot_lifted4_pre(eq: &LiftedEq, xs: [&[B128]; 4]) -> [F162; 4] {
     super::neon::dot_lifted4_pre(eq, xs)
 }
 
+#[cfg(target_arch = "aarch64")]
+pub fn dot_lifted16_pre(eq: &LiftedEq, xs: [&[B128]; 16]) -> [F162; 16] {
+    super::neon::dot_lifted16_pre(eq, xs)
+}
+
 /// `pi0` in the sumcheck's layout: the bits of a `B128` are the low coefficients of an `F162`.
 fn poly_from_b128(pi0: &[B128], out: &mut super::sumcheck::Poly) {
     let n = pi0.len();
@@ -777,6 +782,33 @@ mod tests {
     }
 
     const M34_TEST: u64 = (1 << 34) - 1;
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn dot_lifted16_pre_matches_dot_lifted4_pre() {
+        let mut s = 0x517cc1b727220a95u128;
+        let mut next = || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        for n in [1usize, 2, 16, 256, 512, 513, 1025] {
+            let eq_raw: Vec<F162> = (0..n)
+                .map(|_| F162([next() as u64, next() as u64, (next() as u64) & M34_TEST]))
+                .collect();
+            let pre = LiftedEq::new(&eq_raw);
+            let cols: Vec<Vec<B128>> = (0..16)
+                .map(|_| (0..n).map(|_| B128(next())).collect())
+                .collect();
+            let refs: [&[B128]; 16] = core::array::from_fn(|i| cols[i].as_slice());
+            let got = dot_lifted16_pre(&pre, refs);
+            for q in 0..4 {
+                let want = dot_lifted4_pre(&pre, [refs[4 * q], refs[4 * q + 1], refs[4 * q + 2], refs[4 * q + 3]]);
+                assert_eq!(&got[4 * q..4 * q + 4], &want, "n={n} q={q}");
+            }
+        }
+    }
 
     #[test]
     fn workspace_reuse_is_clean() {

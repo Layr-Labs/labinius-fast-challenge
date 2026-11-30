@@ -543,6 +543,51 @@ pub(super) fn dot_lifted4_pre(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
     }
 }
 
+/// L1D-tiled 16-column dot product against pre-expanded `LiftedEq`: tiles `eq.pairs` in
+/// `TILE = 256` pairs (`20 KiB` < `64 KiB` L1D) across 4 quads of 4 columns, cutting L2
+/// `eq.pairs` bandwidth 4x while keeping the exact 20-register `dot_lifted4_pre` inner loop.
+#[inline(never)]
+pub(super) fn dot_lifted16_pre(eq: &LiftedEq, b: [&[B128]; 16]) -> [F162; 16] {
+    const TILE: usize = 256;
+    let pairs = eq.pairs.len();
+    debug_assert!(b.iter().all(|c| c.len() == 2 * pairs + usize::from(eq.tail.is_some())));
+    unsafe {
+        let mut acc = [[[vdupq_n_u64(0); 5]; 4]; 4];
+        let mut t0 = 0usize;
+        while t0 < pairs {
+            let count = (pairs - t0).min(TILE);
+            for q in 0..4 {
+                let mut qa = acc[q];
+                let mut ep = eq.pairs.as_ptr().add(t0) as *const u64;
+                let mut ps: [*const u64; 4] = core::array::from_fn(|c| b[4 * q + c].as_ptr().add(2 * t0) as *const u64);
+                for _ in 0..count {
+                    let ka: [uint64x2_t; 5] = core::array::from_fn(|k| whole(vld1q_u64(ep.add(2 * k))));
+                    ep = ep.add(10);
+                    for c in 0..4 {
+                        let bb = vld2q_u64(ps[c]);
+                        ps[c] = ps[c].add(4);
+                        let kb = [bb.0, bb.1, x2(bb.0, bb.1), bb.0, bb.1];
+                        for k in 0..5 {
+                            qa[c][k] = x2(qa[c][k], pmul_lo(ka[k], kb[k]));
+                            qa[c][k] = x2(qa[c][k], pmul_hi(ka[k], kb[k]));
+                        }
+                    }
+                }
+                acc[q] = qa;
+            }
+            t0 += count;
+        }
+        core::array::from_fn(|idx| {
+            let a = acc[idx / 4][idx % 4];
+            let mut out = reduce(assemble([to_u128(a[0]), to_u128(a[1]), 0, to_u128(a[2]), to_u128(a[3]), to_u128(a[4])]));
+            if let Some(t) = eq.tail {
+                out += t * F162::from_b128(b[idx][2 * pairs]);
+            }
+            out
+        })
+    }
+}
+
 pub(super) fn dot_lifted4(a: &[F162], b: [&[B128]; 4]) -> [F162; 4] {
     assert!(b.iter().all(|c| c.len() == a.len()));
     unsafe {

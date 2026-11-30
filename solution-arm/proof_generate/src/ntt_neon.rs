@@ -1727,7 +1727,7 @@ unsafe fn ungauge_narrowed_row(src: &[int16x8_t; N], dst: &mut [int16x8_t; N]) {
 
 /// Production pair inverse for ungauged `seq_keys` digit rows (`inv_l654_diag_nofpsr` + `inv_l3210_odd_pair_opt`).
 #[inline(always)]
-pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
+pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag_cfg<const AL6: bool>(
     narrowed: [&[int16x8_t; N]; 2],
     x: [&mut [int16x8_t; N]; 2],
     inv: &LazyInverse,
@@ -1737,8 +1737,13 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
     let (ldc, lkc) = (inv.l654_diag_c.as_ptr(), inv.l654_kc.as_ptr());
     let ldf = &inv.l654_diag_fixed as *const [i16; 8];
     core::arch::asm!("msr fpsr, xzr", options(nostack));
-    inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
-    inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    if AL6 {
+        inv_asm::inv_l654_diag_nofpsr_al6(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+        inv_asm::inv_l654_diag_nofpsr_al6(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    } else {
+        inv_asm::inv_l654_diag_nofpsr(narrowed[0].as_ptr(), xs[0], ldc, lkc, ldf);
+        inv_asm::inv_l654_diag_nofpsr(narrowed[1].as_ptr(), xs[1], ldc, lkc, ldf);
+    }
     let status: u64;
     core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
     if status & (1 << 27) != 0 {
@@ -1749,7 +1754,21 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
             inv_asm::inv_l654_exact(tmp.as_ptr(), xs[h], lc, lkc);
         }
     }
-    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    if AL6 {
+        inv_asm::inv_l3210_odd_pair_opt_al6(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    } else {
+        inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    }
+}
+
+#[inline(always)]
+#[allow(dead_code)]
+pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
+    narrowed: [&[int16x8_t; N]; 2],
+    x: [&mut [int16x8_t; N]; 2],
+    inv: &LazyInverse,
+) {
+    inverse_lazy_digit_phase_pair_diag_cfg::<false>(narrowed, x, inv);
 }
 
 /// The last inverse outputs reach the callback as four degree-324 pairs.

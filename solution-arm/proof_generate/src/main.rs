@@ -465,29 +465,68 @@ fn dot_lifted(eq: &[F162], column: &[B128]) -> F162 {
     cf::dot_lifted(eq, column)
 }
 
+static DIAG_ROW_EQ_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_ROW_DOT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_SW_TR_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_SW_PRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_SW_LIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
     let mut out = vec![F162::ZERO; COLUMNS];
     #[cfg(target_arch = "aarch64")]
     {
+        static ROW_MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        let row_tiled = *ROW_MODE.get_or_init(|| std::env::var("LABINIUS_DIAG_ROW").ok().and_then(|v| v.parse().ok()).unwrap_or(0)) == 1;
+        let t_eq = std::time::Instant::now();
         let pre = cf::LiftedEq::from_point_par(p0);
+        DIAG_ROW_EQ_NS.store(t_eq.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         let pre = &pre;
-        labinius::par::for_each(
-            out.chunks_mut(ROW_BATCH).zip(values.chunks(ROW_BATCH * COLUMN_LEN)),
-            |(block, columns)| {
-                for (quad, cols) in block.chunks_exact_mut(4).zip(columns.chunks_exact(4 * COLUMN_LEN)) {
-                    let cs: [&[B128]; 4] = core::array::from_fn(|c| &cols[c * COLUMN_LEN..][..COLUMN_LEN]);
-                    quad.copy_from_slice(&cf::dot_lifted4_pre(pre, cs));
-                }
-                let quads = block.len() / 4 * 4;
-                let (block, columns) = (&mut block[quads..], &columns[(quads * COLUMN_LEN).min(columns.len())..]);
-                for (pair, cols) in block.chunks_exact_mut(2).zip(columns.chunks_exact(2 * COLUMN_LEN)) {
-                    let (c0, c1) = cols.split_at(COLUMN_LEN);
-                    let [v0, v1] = cf::dot_lifted2_pre(pre, c0, c1);
-                    pair[0] = v0;
-                    pair[1] = v1;
-                }
-            },
-        );
+        let t_dot = std::time::Instant::now();
+        if row_tiled {
+            const ROW_BATCH16: usize = 16;
+            labinius::par::for_each(
+                out.chunks_mut(ROW_BATCH16).zip(values.chunks(ROW_BATCH16 * COLUMN_LEN)),
+                |(block, columns)| {
+                    for (grp, cols) in block.chunks_exact_mut(16).zip(columns.chunks_exact(16 * COLUMN_LEN)) {
+                        let cs: [&[B128]; 16] = core::array::from_fn(|c| &cols[c * COLUMN_LEN..][..COLUMN_LEN]);
+                        grp.copy_from_slice(&cf::dot_lifted16_pre(pre, cs));
+                    }
+                    let done16 = block.len() / 16 * 16;
+                    let (block, columns) = (&mut block[done16..], &columns[(done16 * COLUMN_LEN).min(columns.len())..]);
+                    for (quad, cols) in block.chunks_exact_mut(4).zip(columns.chunks_exact(4 * COLUMN_LEN)) {
+                        let cs: [&[B128]; 4] = core::array::from_fn(|c| &cols[c * COLUMN_LEN..][..COLUMN_LEN]);
+                        quad.copy_from_slice(&cf::dot_lifted4_pre(pre, cs));
+                    }
+                    let quads = block.len() / 4 * 4;
+                    let (block, columns) = (&mut block[quads..], &columns[(quads * COLUMN_LEN).min(columns.len())..]);
+                    for (pair, cols) in block.chunks_exact_mut(2).zip(columns.chunks_exact(2 * COLUMN_LEN)) {
+                        let (c0, c1) = cols.split_at(COLUMN_LEN);
+                        let [v0, v1] = cf::dot_lifted2_pre(pre, c0, c1);
+                        pair[0] = v0;
+                        pair[1] = v1;
+                    }
+                },
+            );
+        } else {
+            labinius::par::for_each(
+                out.chunks_mut(ROW_BATCH).zip(values.chunks(ROW_BATCH * COLUMN_LEN)),
+                |(block, columns)| {
+                    for (quad, cols) in block.chunks_exact_mut(4).zip(columns.chunks_exact(4 * COLUMN_LEN)) {
+                        let cs: [&[B128]; 4] = core::array::from_fn(|c| &cols[c * COLUMN_LEN..][..COLUMN_LEN]);
+                        quad.copy_from_slice(&cf::dot_lifted4_pre(pre, cs));
+                    }
+                    let quads = block.len() / 4 * 4;
+                    let (block, columns) = (&mut block[quads..], &columns[(quads * COLUMN_LEN).min(columns.len())..]);
+                    for (pair, cols) in block.chunks_exact_mut(2).zip(columns.chunks_exact(2 * COLUMN_LEN)) {
+                        let (c0, c1) = cols.split_at(COLUMN_LEN);
+                        let [v0, v1] = cf::dot_lifted2_pre(pre, c0, c1);
+                        pair[0] = v0;
+                        pair[1] = v1;
+                    }
+                },
+            );
+        }
+        DIAG_ROW_DOT_NS.store(t_dot.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         return out;
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -882,6 +921,7 @@ impl Proof {
 fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
     #[cfg(target_arch = "aarch64")]
     if let Some(prepared) = labinius::fields::lean::Prepared::new(values, hi) {
+        let t_pre = std::time::Instant::now();
         let partials = prepared.partials();
         let value = partials.iter().zip(cf::eq_expand_b128(lo))
             .fold(B128::ZERO, |a, (&v, e)| a + v * e);
@@ -891,7 +931,13 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
         let mut switch = labinius::fields::lean::Switch::new(values, prepared, &batch);
         let mut rounds = Vec::with_capacity(LOG_PACKED);
         let mut coords = Vec::with_capacity(LOG_PACKED);
-        for _ in 0..LOG_PACKED {
+        let mut t_lin = None;
+        for round in 0..LOG_PACKED {
+            if round == 8 {
+                let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+                DIAG_SW_PRE_NS.store((t_pre.elapsed().as_nanos() as u64).saturating_sub(sw_m), std::sync::atomic::Ordering::Relaxed);
+                t_lin = Some(std::time::Instant::now());
+            }
             let msg = switch.msg();
             t.absorb_f162(&msg);
             let r = t.sample_f162(b"switch-round", 1)[0];
@@ -899,7 +945,11 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
             coords.push(r);
             switch.fold(r);
         }
-        return (partials, rounds, coords, switch.final_eval());
+        let opened = switch.final_eval();
+        if let Some(tl) = t_lin {
+            DIAG_SW_LIN_NS.store(tl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        return (partials, rounds, coords, opened);
     }
     let mut ws = cf::Workspace::new(LOG_PACKED, 1);
     let partials = ws.partial_evals(0, values, hi);
@@ -934,9 +984,11 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     // No output prefault here: the switch that follows runs on every core from its first
     // round, and idle population workers measurably slowed it. The final encode faults the
     // file pages itself, in parallel.
+    let t_tr = std::time::Instant::now();
     let mut t = transcript(seed, modulus, &commitment);
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
+    DIAG_SW_TR_NS.store(t_tr.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
     t.absorb_f162(&[opened]);
     timer.lap("switch");
@@ -944,6 +996,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
+    timer.lap("fold_chal");
     let mut folded_opt = None;
     #[cfg(target_arch = "aarch64")]
     if challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
@@ -973,24 +1026,19 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
 }
 
 /// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+struct Timer(std::time::Instant, Vec<String>, Vec<(String, u64)>);
 
 impl Timer {
     fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+        let d = self.0.elapsed();
+        self.1.push(format!("{phase}_ms={}", d.as_millis()));
+        self.2.push((phase.to_owned(), d.as_nanos() as u64));
         self.0 = std::time::Instant::now();
     }
 }
 
-fn main() {
-    let args: Vec<_> = std::env::args().collect();
-    assert!(
-        args.len() == 5 || args.len() == 7,
-        "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
-    );
-    assert_eq!(args[1], "--prove", "unknown command");
-    assert_eq!(args[3], "--table", "witness table path is required");
+fn run_single_prove(args: &[String], child_mode: bool) {
+    let t_entry = std::time::Instant::now();
     let seed = seed();
     let modulus = if args.len() == 7 {
         assert_eq!(args[5], "--modulus", "unknown prover option");
@@ -1004,7 +1052,8 @@ fn main() {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
+    let startup_ns = t_entry.elapsed().as_nanos() as u64;
+    let mut timer = Timer(std::time::Instant::now(), Vec::new(), Vec::new());
     let values = read_table(&args[4]);
     // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
@@ -1041,19 +1090,120 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
+    let total_inner_ns = t_entry.elapsed().as_nanos() as u64;
+    if child_mode {
+        let mut parts: Vec<String> = timer.2.iter().map(|(k, v)| format!("{k}_ns={v}")).collect();
+        parts.push(format!("startup_ns={startup_ns}"));
+        parts.push(format!("inner_ns={total_inner_ns}"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sw_tr = DIAG_SW_TR_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_p = labinius::fields::lean::DIAG_SW_P_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_pre = DIAG_SW_PRE_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_lin = DIAG_SW_LIN_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let row_eq = DIAG_ROW_EQ_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let row_dot = DIAG_ROW_DOT_NS.load(std::sync::atomic::Ordering::Relaxed);
+            parts.push(format!("sw_tr_ns={sw_tr} sw_p_ns={sw_p} sw_pre_ns={sw_pre} sw_m_ns={sw_m} sw_lin_ns={sw_lin} row_eq_ns={row_eq} row_dot_ns={row_dot}"));
+            let frq = ntt::neon::sms::diag_cntfrq().max(1);
+            let cw = ntt::neon::sms::DIAG_COMMIT_WORKERS.load(std::sync::atomic::Ordering::Relaxed).max(1);
+            let fw = threads().max(1) as u64;
+            let to_ns = |t: u64| ((t as u128 * 1_000_000_000u128) / frq as u128) as u64;
+            let af = to_ns(ntt::neon::sms::DIAG_AVG_FWD_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let as_ = to_ns(ntt::neon::sms::DIAG_AVG_SINK_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let ai = to_ns(ntt::neon::sms::DIAG_AVG_INV_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let az = to_ns(ntt::neon::sms::DIAG_AVG_ZERO_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let zb = to_ns(ntt::neon::sms::DIAG_Z_BODY_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let zf = to_ns(ntt::neon::sms::DIAG_Z_FLUSH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let zr = to_ns(ntt::neon::sms::DIAG_Z_REC_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let zrc = ntt::neon::sms::DIAG_Z_REC_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let zsc = ntt::neon::sms::DIAG_Z_SLOW_CALLS.load(std::sync::atomic::Ordering::Relaxed);
+            let afl = to_ns(ntt::neon::sms::DIAG_AVG_FLUSH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let aen = to_ns(ntt::neon::sms::DIAG_AVG_END_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let wmax = to_ns(ntt::neon::sms::DIAG_MAX_W_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let wmin_raw = ntt::neon::sms::DIAG_MIN_W_TICKS.load(std::sync::atomic::Ordering::Relaxed);
+            let wmin = if wmin_raw == u64::MAX { 0 } else { to_ns(wmin_raw) };
+            let fidx = to_ns(ntt::neon::sms::DIAG_FWD_IDX_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let flut = to_ns(ntt::neon::sms::DIAG_FWD_LUT_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let fdig = to_ns(ntt::neon::sms::DIAG_FWD_DIAG_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let fr = ntt::neon::sms::DIAG_FWD_REPLAYS.load(std::sync::atomic::Ordering::Relaxed);
+            let fls = to_ns(labinius::fold_bits::neon::DIAG_FL_SLICE_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            let flp = to_ns(labinius::fold_bits::neon::DIAG_FL_PASS_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            let flf = to_ns(labinius::fold_bits::neon::DIAG_FL_FINISH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            parts.push(format!(
+                "avg_fwd_ns={af} avg_sink_ns={as_} avg_inv_ns={ai} avg_zero_ns={az} z_body_ns={zb} z_flush_ns={zf} z_rec_ns={zr} z_rec_calls={zrc} z_slow_calls={zsc} avg_flush_ns={afl} avg_end_ns={aen} w_max_ns={wmax} w_min_ns={wmin} fwd_idx_ns={fidx} fwd_lut_ns={flut} fwd_diag_ns={fdig} fwd_replays={fr} fl_slice_ns={fls} fl_pass_ns={flp} fl_fin_ns={flf}"
+            ));
+        }
+        eprintln!("diag_child {}", parts.join(" "));
+    } else {
+        eprintln!("labinius-arm {}", timer.1.join(" "));
+    }
     std::mem::forget((values, proof, output));
     #[cfg(target_os = "linux")]
     unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
-        }
+        extern "C" { fn _exit(status: i32) -> !; }
         _exit(0);
     }
     #[cfg(not(target_os = "linux"))]
     std::process::exit(0);
+}
+
+fn main() {
+    let args: Vec<_> = std::env::args().collect();
+    assert!(
+        args.len() == 5 || args.len() == 7,
+        "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
+    );
+    assert_eq!(args[1], "--prove", "unknown command");
+    assert_eq!(args[3], "--table", "witness table path is required");
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_some() {
+        run_single_prove(&args, true);
+        return;
+    }
+    if std::env::var_os("LABINIUS_DIAG_DIRECT").is_some() {
+        run_single_prove(&args, false);
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    // (name, ZCFG, INVAL6, ROW)
+    let routes: [(&str, &str, &str, &str); 8] = [
+        ("base_23f400c",           "0", "0", "0"),
+        ("zero_lazy_rec",          "1", "0", "0"),
+        ("zero_lazy_ld1r",         "2", "0", "0"),
+        ("zero_lazy_ld2r",         "3", "0", "0"),
+        ("zero_lazy_fl_nopf",      "4", "0", "0"),
+        ("zero_lazy_fl_l2_inval6", "5", "1", "0"),
+        ("zero_lazy_row16_zal6",   "6", "0", "1"),
+        ("combo_r41",              "7", "1", "1"),
+    ];
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut ref_proof: Option<Vec<u8>> = None;
+    for rnd in 0..rounds {
+        for step in 0..8 {
+            let r = (rnd * 3 + step) % 8;
+            let (name, zcfg, inval6, row) = routes[r];
+            let t0 = std::time::Instant::now();
+            let out = std::process::Command::new(&exe)
+                .args(&args[1..])
+                .env("LABINIUS_DIAG_CHILD", "1")
+                .env("LABINIUS_DIAG_ZCFG", zcfg)
+                .env("LABINIUS_DIAG_INVAL6", inval6)
+                .env("LABINIUS_DIAG_ROW", row)
+                .output()
+                .expect("spawn diag child");
+            let proc_ns = t0.elapsed().as_nanos() as u64;
+            assert!(out.status.success(), "diag child failed route={r} ({name}): {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&args[2]).expect("read child proof");
+            let equal = match &ref_proof {
+                Some(rp) => *rp == bytes,
+                None => { ref_proof = Some(bytes); true }
+            };
+            assert!(equal, "BIT-EXACT MISMATCH on route={r} ({name})!");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let child_line = stderr.lines().find_map(|l| l.strip_prefix("diag_child ")).unwrap_or("");
+            eprintln!("diag_trial round={rnd} route={r} name={name} proc_ns={proc_ns} equal={equal} {child_line}");
+        }
+    }
 }
 
 #[cfg(test)]

@@ -381,59 +381,243 @@ pub(super) const ROW_FIRST: u8 = 0;
 pub(super) const ROW_ACC: u8 = 1;
 pub(super) const ROW_FLUSH: u8 = 2;
 
+const SIDE_LUT_BIAS: i32 = 256;
+const fn side_lut() -> [u16; 512] {
+    let mut lut = [0u16; 512];
+    let mut i = 0;
+    while i < 512 {
+        let s = i as i32 - SIDE_LUT_BIAS;
+        lut[i] = ((-s * INV_P).rem_euclid(Q)) as u16;
+        i += 1;
+    }
+    lut
+}
+static SIDE_LUT: [u16; 512] = side_lut();
+
+#[inline(always)]
+fn norm_side(s: i16) -> i32 {
+    let idx = (i32::from(s) + SIDE_LUT_BIAS) as usize;
+    if idx < 512 {
+        i32::from(SIDE_LUT[idx])
+    } else {
+        (-i32::from(s) * INV_P).rem_euclid(Q)
+    }
+}
+
+#[inline(always)]
+fn solve_fast(s: i32, t: i32) -> Option<([Move; 2], usize)> {
+    if s == 0 || t == 0 {
+        return (s == 0 && t == 0).then_some(([NONE; 2], 0));
+    }
+    if FIELD.1[s as usize] == t {
+        return Some(([INDEX[s as usize], NONE], 1));
+    }
+    let delta = (s * s - 4 * s * FIELD.1[t as usize]).rem_euclid(Q);
+    let root = i32::from(FIELD.0[delta as usize]);
+    if root < 0 {
+        return None;
+    }
+    let half = (Q + 1) / 2;
+    let x = ((s + root) * half % Q) as usize;
+    let y = ((s - root) * half).rem_euclid(Q) as usize;
+    if x == 0 || y == 0 {
+        return None;
+    }
+    let (a, b) = (INDEX[x], INDEX[y]);
+    if a.site != b.site {
+        Some(([a, b], 2))
+    } else {
+        let (u, v) = (a.a + b.a, a.b + b.b);
+        let weight = u.abs().max(v.abs()).max((u + v).abs()) as usize;
+        Some(([Move { site: a.site, a: u, b: v }, NONE], weight))
+    }
+}
+
+/// Exact scalar equivalent of one `(class, lane, site)` entry from `materialize_phase_class`,
+/// avoiding materializing all 81 sites x 8 lanes when the fast guarded check passes (~98% of dirty lanes).
+#[inline(always)]
+unsafe fn pair_phase_scalar(
+    raw_ptr: *const int16x8_t, phase_ptr: *const i16, class: usize, lane: usize, site: usize,
+) -> (i32, i32) {
+    let k = 4 * site + class;
+    let raw_i16 = raw_ptr as *const i16;
+    let pk = super::PHASE_EXACT_K as i16;
+    let r_lo = *raw_i16.add(8 * k + lane);
+    let r_hi = *raw_i16.add(8 * (k + MATE) + lane);
+    let a_raw = (*phase_ptr.add(k)).wrapping_add(r_lo.wrapping_mul(pk));
+    let b_raw = (*phase_ptr.add(k + MATE)).wrapping_add(r_hi.wrapping_mul(pk));
+    let a = (i32::from(a_raw) * -P) >> 16;
+    let b = (i32::from(b_raw) * -P) >> 16;
+    let ab = a + b;
+    let sum = ab.abs();
+    let diff = (a - b).abs();
+    let score = sum + ((sum + diff) >> 1);
+    if score <= P {
+        (a, b)
+    } else {
+        let dir = if ab >= 0 { P } else { -P };
+        if a.abs() >= b.abs() {
+            (a - dir, b)
+        } else {
+            (a, b - dir)
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
 unsafe fn recover_phase_class(
     raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
     side0: int16x8_t, side1: int16x8_t, mass: uint16x8_t, demand: uint16x8_t,
-    row: usize, ctx: &Repair, wide: *mut i32,
+    row: usize, ctx: &Repair, wide: *mut i32, z_cnt: &mut [u64; 2],
 ) {
+    z_cnt[0] += 1;
+    z_cnt[1] += 1;
     materialize_phase_class(raw_ptr, phase_ptr, class);
     let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
     recover(r, class, [side0, side1], mass, demand, row, ctx, wide);
 }
 
+#[cold]
 #[inline(never)]
-unsafe fn linear_row_phase<const MODE: u8>(
+unsafe fn recover_phase_class_slow(
+    raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
+    left: &[i16; 8], right: &[i16; 8], mass_arr: &[u16; 8], mut slow_mask: u64,
+    row: usize, ctx: &Repair, wide: *mut i32, z_cnt: &mut [u64; 2],
+) {
+    z_cnt[1] += 1;
+    materialize_phase_class(raw_ptr, phase_ptr, class);
+    let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
+    while slow_mask != 0 {
+        let lane = (slow_mask.trailing_zeros() >> 3) as usize;
+        slow_mask ^= 0xffu64 << (8 * lane);
+        let sides = [norm_side(left[lane]), norm_side(right[lane])];
+        recover_lane::<0>(r, class, lane, sides, i32::from(mass_arr[lane]), row, ctx, wide);
+    }
+}
+
+/// Hot lazy recovery path: ~35% of phase classes have a dirty lane, and ~98% of those resolve
+/// immediately with 1 (or 2) scalar `pair_phase_scalar` evaluations and zero `materialize_phase_class`.
+#[inline(never)]
+unsafe fn recover_phase_class_lazy(
+    raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
+    side0: int16x8_t, side1: int16x8_t, mass: uint16x8_t, mut rem: u64,
+    row: usize, ctx: &Repair, wide: *mut i32, z_cnt: &mut [u64; 2],
+) {
+    z_cnt[0] += 1;
+    let left: [i16; 8] = core::mem::transmute(side0);
+    let right: [i16; 8] = core::mem::transmute(side1);
+    let mass_arr: [u16; 8] = core::mem::transmute(mass);
+    let mut slow_mask = 0u64;
+    while rem != 0 {
+        let lane = (rem.trailing_zeros() >> 3) as usize;
+        rem ^= 0xffu64 << (8 * lane);
+        if ctx.words[lane].1 == 0 {
+            continue;
+        }
+        let s0 = norm_side(left[lane]);
+        let s1 = norm_side(right[lane]);
+        let m_lane = i32::from(mass_arr[lane]);
+        if let Some((moves, weight)) = solve_fast(s0, s1) {
+            let mut cost = 0i64;
+            if moves[0].site != SITES {
+                let m0 = moves[0];
+                let (a0, b0) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, m0.site);
+                let metric0 = m0.a * m0.a + m0.a * m0.b + m0.b * m0.b;
+                cost += P_SQUARE * i64::from(metric0)
+                    + i64::from(P * ((2 * a0 + b0) * m0.a + (a0 + 2 * b0) * m0.b));
+                if moves[1].site != SITES {
+                    let m1 = moves[1];
+                    let (a1, b1) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, m1.site);
+                    let metric1 = m1.a * m1.a + m1.a * m1.b + m1.b * m1.b;
+                    cost += P_SQUARE * i64::from(metric1)
+                        + i64::from(P * ((2 * a1 + b1) * m1.a + (a1 + 2 * b1) * m1.b));
+                }
+            }
+            let count = (5 - weight) as i64;
+            let facets = count as i32 * i32::from(PIVOT) + 4 * m_lane;
+            let lower = count * P_SQUARE - i64::from(P) * i64::from(facets);
+            if 32 * (lower - cost) > MARGIN {
+                if moves[0].site != SITES {
+                    let m0 = moves[0];
+                    let k0 = 4 * m0.site + class;
+                    *wide.add(8 * k0 + lane) += P * m0.a;
+                    *wide.add(8 * (k0 + MATE) + lane) += P * m0.b;
+                    if moves[1].site != SITES {
+                        let m1 = moves[1];
+                        let k1 = 4 * m1.site + class;
+                        *wide.add(8 * k1 + lane) += P * m1.a;
+                        *wide.add(8 * (k1 + MATE) + lane) += P * m1.b;
+                    }
+                }
+                continue;
+            }
+        }
+        slow_mask |= 0xffu64 << (8 * lane);
+    }
+    if slow_mask != 0 {
+        recover_phase_class_slow(raw_ptr, phase_ptr, class, &left, &right, &mass_arr, slow_mask, row, ctx, wide, z_cnt);
+    }
+}
+
+#[inline(never)]
+unsafe fn linear_row_phase<const MODE: u8, const LAZY: bool, const LD_MODE: u8, const PF: u8, const AL6: bool>(
     raw_ptr: *mut int16x8_t, phase_ptr: *const i16, carry: *mut int16x8_t,
     sides: &MeanSide, row: usize, ctx: &Repair, dev: *mut int32x4_t,
+    z_sub: &mut [u64; 3], z_cnt: &mut [u64; 2],
 ) {
     let wide = dev.cast::<i32>();
     for pair in 0..2 {
         let c0 = 2 * pair;
         let c1 = c0 + 1;
+        let t0 = super::diag_cntvct();
         let ((side0, mass0), (side1, mass1)) = match MODE {
-            ROW_FIRST => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, true>(
+            ROW_FIRST => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, true, LD_MODE, AL6>(
                 raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
             ),
-            ROW_FLUSH => predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }>(
+            ROW_FLUSH => predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }, LD_MODE, PF, AL6>(
                 raw_ptr, phase_ptr, carry, dev, c0, sides[c0], sides[c1],
             ),
-            _ => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false>(
+            _ => predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, LD_MODE, AL6>(
                 raw_ptr, phase_ptr, carry, c0, sides[c0], sides[c1],
             ),
         };
+        let t1 = super::diag_cntvct();
+        if MODE == ROW_FLUSH {
+            z_sub[1] += t1 - t0;
+        } else {
+            z_sub[0] += t1 - t0;
+        }
         #[inline(always)]
-        unsafe fn check_class(
+        unsafe fn check_class<const LAZY: bool>(
             raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
             side: [int16x8_t; 2], mass: uint16x8_t, row: usize, ctx: &Repair, wide: *mut i32,
+            z_cnt: &mut [u64; 2],
         ) {
             let either = vreinterpretq_u16_s16(vorrq_s16(side[0], side[1]));
             let dirty = vtstq_u16(either, either);
             let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
-            if vmaxvq_u16(demand) != 0 {
-                recover_phase_class(raw_ptr, phase_ptr, class, side[0], side[1], mass, demand, row, ctx, wide);
+            if LAZY {
+                let d64 = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(demand)));
+                if d64 != 0 {
+                    recover_phase_class_lazy(raw_ptr, phase_ptr, class, side[0], side[1], mass, d64, row, ctx, wide, z_cnt);
+                }
+            } else if vmaxvq_u16(demand) != 0 {
+                recover_phase_class(raw_ptr, phase_ptr, class, side[0], side[1], mass, demand, row, ctx, wide, z_cnt);
             }
         }
-        check_class(raw_ptr, phase_ptr, c0, side0, mass0, row, ctx, wide);
-        check_class(raw_ptr, phase_ptr, c1, side1, mass1, row, ctx, wide);
+        check_class::<LAZY>(raw_ptr, phase_ptr, c0, side0, mass0, row, ctx, wide, z_cnt);
+        check_class::<LAZY>(raw_ptr, phase_ptr, c1, side1, mass1, row, ctx, wide, z_cnt);
+        let t2 = super::diag_cntvct();
+        z_sub[2] += t2 - t1;
     }
 }
 
 #[inline(never)]
-pub(super) unsafe fn linear_row(
+pub(super) unsafe fn linear_row_diag(
     raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
-    row: usize, ctx: &Repair, dev: *mut int32x4_t, mode: u8,
+    row: usize, ctx: &Repair, dev: *mut int32x4_t, mode: u8, z_cfg: u8,
+    z_sub: &mut [u64; 3], z_cnt: &mut [u64; 2],
 ) {
     let wide = dev.cast::<i32>();
     let raw_ptr = raw.as_mut_ptr();
@@ -442,10 +626,24 @@ pub(super) unsafe fn linear_row(
     if let Some(sides) = sides {
         if let Some(phase) = phase {
             let phase_ptr = phase.as_ptr();
-            match mode {
-                ROW_FIRST => linear_row_phase::<ROW_FIRST>(raw_ptr, phase_ptr, carry, sides, row, ctx, dev),
-                ROW_FLUSH => linear_row_phase::<ROW_FLUSH>(raw_ptr, phase_ptr, carry, sides, row, ctx, dev),
-                _ => linear_row_phase::<ROW_ACC>(raw_ptr, phase_ptr, carry, sides, row, ctx, dev),
+            macro_rules! dispatch_mode {
+                ($lazy:expr, $ld:expr, $pf:expr, $al6:expr) => {
+                    match mode {
+                        ROW_FIRST => linear_row_phase::<ROW_FIRST, $lazy, $ld, $pf, $al6>(raw_ptr, phase_ptr, carry, sides, row, ctx, dev, z_sub, z_cnt),
+                        ROW_FLUSH => linear_row_phase::<ROW_FLUSH, $lazy, $ld, $pf, $al6>(raw_ptr, phase_ptr, carry, sides, row, ctx, dev, z_sub, z_cnt),
+                        _ => linear_row_phase::<ROW_ACC, $lazy, $ld, $pf, $al6>(raw_ptr, phase_ptr, carry, sides, row, ctx, dev, z_sub, z_cnt),
+                    }
+                };
+            }
+            match z_cfg {
+                1 => dispatch_mode!(true, 0, 0, false),
+                2 => dispatch_mode!(true, 1, 0, false),
+                3 => dispatch_mode!(true, 2, 0, false),
+                4 => dispatch_mode!(true, 0, 1, false),
+                5 => dispatch_mode!(true, 0, 2, false),
+                6 => dispatch_mode!(true, 0, 0, true),
+                7 => dispatch_mode!(true, 2, 1, true),
+                _ => dispatch_mode!(false, 0, 0, false),
             }
         } else {
             for (class, &mean) in sides.iter().enumerate() {
@@ -477,6 +675,16 @@ pub(super) unsafe fn linear_row(
             }
         }
     }
+}
+
+#[inline(always)]
+pub(super) unsafe fn linear_row(
+    raw: &mut [int16x8_t; N], means: &[i16], carry: *mut int16x8_t, sides: Option<&MeanSide>,
+    row: usize, ctx: &Repair, dev: *mut int32x4_t, mode: u8,
+) {
+    let mut z_sub = [0u64; 3];
+    let mut z_cnt = [0u64; 2];
+    linear_row_diag(raw, means, carry, sides, row, ctx, dev, mode, 0, &mut z_sub, &mut z_cnt);
 }
 
 #[cfg(test)]
@@ -876,7 +1084,7 @@ static PRED_PAIR_CONSTS: [i16; 8] = [super::PHASE_EXACT_K as i16, 1, 2, 0, 0, 0,
 /// GPR->SIMD transfers), shared `PAIR_WEIGHTS` loads, and balanced cold `mla`/`mls` for carry
 /// accumulation and pair-weight linear combinations.
 #[inline(always)]
-unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
+unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool, const LD_MODE: u8, const AL6: bool>(
     raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, class: usize,
     side0: [i16; 2], side1: [i16; 2],
 ) -> (([int16x8_t; 2], uint16x8_t), ([int16x8_t; 2], uint16x8_t)) {
@@ -890,11 +1098,99 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
     let mut rev1_lo = vdupq_n_s32(i32::from(side1[1]));
     let mut rev1_hi = rev1_lo;
     let mut mass1 = vdupq_n_u16(0);
+    let pstride: usize = if LD_MODE == 1 { 6 } else { 8 };
     core::arch::asm!(
         ".if {sve}",
         "ptrue p0.h, vl8",
         ".endif",
+        ".if {al6}",
+        ".p2align 6",
+        ".endif",
         "2:",
+        ".if {ld} == 2",
+        "ld2r {{v25.8h, v26.8h}}, [{phase_lo}], {pstride}",
+        "ld2r {{v21.8h, v22.8h}}, [{phase_hi}], {pstride}",
+        "ldp q8, q10, [{raw_lo}]",
+        "ldp q9, q11, [{raw_hi}]",
+        "ld2r {{v29.8h, v30.8h}}, [{phase_lo}], {pstride}",
+        "ld2r {{v23.8h, v24.8h}}, [{phase_hi}], {pstride}",
+        "ldp q19, q12, [{raw_lo}, #64]",
+        "ldp q20, q13, [{raw_hi}, #64]",
+        "add {raw_lo}, {raw_lo}, #128",
+        "add {raw_hi}, {raw_hi}, #128",
+        "mla v25.8h, v8.8h, v5.h[0]",
+        "mla v21.8h, v9.8h, v5.h[0]",
+        "mla v29.8h, v19.8h, v5.h[0]",
+        "mla v23.8h, v20.8h, v5.h[0]",
+        "mla v30.8h, v12.8h, v5.h[0]",
+        "mla v24.8h, v13.8h, v5.h[0]",
+        "mla v26.8h, v10.8h, v5.h[0]",
+        "mla v22.8h, v11.8h, v5.h[0]",
+        ".if {sve}",
+        "smulh z8.h, z25.h, z6.h",
+        "smulh z9.h, z21.h, z6.h",
+        "smulh z19.h, z29.h, z6.h",
+        "smulh z20.h, z23.h, z6.h",
+        "smulh z12.h, z30.h, z6.h",
+        "smulh z13.h, z24.h, z6.h",
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "smulh z10.h, z26.h, z6.h",
+        "smulh z11.h, z22.h, z6.h",
+        "add v29.8h, v19.8h, v20.8h",
+        "sabd v30.8h, v19.8h, v20.8h",
+        ".else",
+        "sqdmulh v8.8h, v25.8h, v6.8h",
+        "sqdmulh v9.8h, v21.8h, v6.8h",
+        "sqdmulh v19.8h, v29.8h, v6.8h",
+        "sqdmulh v20.8h, v23.8h, v6.8h",
+        "sqdmulh v12.8h, v30.8h, v6.8h",
+        "sqdmulh v13.8h, v24.8h, v6.8h",
+        "sqdmulh v10.8h, v26.8h, v6.8h",
+        "sqdmulh v11.8h, v22.8h, v6.8h",
+        "sshr v8.8h, v8.8h, #1",
+        "sshr v9.8h, v9.8h, #1",
+        "sshr v19.8h, v19.8h, #1",
+        "sshr v20.8h, v20.8h, #1",
+        "sshr v12.8h, v12.8h, #1",
+        "sshr v13.8h, v13.8h, #1",
+        "sshr v10.8h, v10.8h, #1",
+        "sshr v11.8h, v11.8h, #1",
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "add v29.8h, v19.8h, v20.8h",
+        "sabd v30.8h, v19.8h, v20.8h",
+        ".endif",
+        "abs v25.8h, v24.8h",
+        "abs v26.8h, v29.8h",
+        "shadd v21.8h, v25.8h, v23.8h",
+        "shadd v22.8h, v26.8h, v30.8h",
+        "add v31.8h, v25.8h, v21.8h",
+        "add v25.8h, v26.8h, v22.8h",
+        "smax v26.8h, v31.8h, v25.8h",
+        "smax v21.8h, v31.8h, v23.8h",
+        "smax v22.8h, v25.8h, v30.8h",
+        ".else",
+        ".if {ld} == 1",
+        "ld1r {{v25.8h}}, [{phase_lo}], #2",
+        "ld1r {{v26.8h}}, [{phase_hi}], #2",
+        "ldp q8, q10, [{raw_lo}]",
+        "ldp q9, q11, [{raw_hi}]",
+        "ld1r {{v21.8h}}, [{phase_lo}], {pstride}",
+        "ld1r {{v22.8h}}, [{phase_hi}], {pstride}",
+        "ldp q19, q12, [{raw_lo}, #64]",
+        "ldp q20, q13, [{raw_hi}, #64]",
+        "add {raw_lo}, {raw_lo}, #128",
+        "add {raw_hi}, {raw_hi}, #128",
+        "ld1r {{v29.8h}}, [{phase_lo}], #2",
+        "ld1r {{v30.8h}}, [{phase_hi}], #2",
+        "mla v25.8h, v8.8h, v5.h[0]",
+        "mla v26.8h, v9.8h, v5.h[0]",
+        "ld1r {{v31.8h}}, [{phase_lo}], {pstride}",
+        "ld1r {{v2.8h}}, [{phase_hi}], {pstride}",
+        "mla v29.8h, v19.8h, v5.h[0]",
+        "mla v30.8h, v20.8h, v5.h[0]",
+        ".else",
         "ldr q24, [{phase_lo}], #16",
         "ldr q23, [{phase_hi}], #16",
         "ldp q8, q10, [{raw_lo}]",
@@ -915,6 +1211,7 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "mla v30.8h, v20.8h, v5.h[0]",
         "dup v31.8h, v24.h[5]",
         "dup v2.8h, v23.h[5]",
+        ".endif",
         ".if {sve}",
         "smulh z8.h, z25.h, z6.h",
         "smulh z9.h, z26.h, z6.h",
@@ -966,6 +1263,7 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "smax v26.8h, v31.8h, v25.8h",
         "smax v21.8h, v31.8h, v23.8h",
         "smax v22.8h, v25.8h, v30.8h",
+        ".endif",
         ".if {sve}",
         "cmpgt p1.h, p0/z, z26.h, z16.h",
         "b.ne 4f",
@@ -1294,6 +1592,9 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "7:",
         sve = const { SVE as u8 },
         first = const { FIRST as u8 },
+        ld = const { LD_MODE },
+        al6 = const { AL6 as u8 },
+        pstride = in(reg) pstride,
         raw_lo = inout(reg) raw.add(class) => _,
         raw_hi = inout(reg) raw.add(class + MATE) => _,
         carry_lo = inout(reg) carry.add(class) => _,
@@ -1332,7 +1633,7 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
 /// reads `carry` (`dev16`), adds this chunk's nearest deviations in `i16`, and widens+accumulates
 /// directly into 32-bit `dev` (`devs`) without writing dead `dev16` back or running `flush16_nozero`.
 #[inline(always)]
-unsafe fn predicate_exact_pair_flush<const SVE: bool>(
+unsafe fn predicate_exact_pair_flush<const SVE: bool, const LD_MODE: u8, const PF: u8, const AL6: bool>(
     raw: *mut int16x8_t, phase: *const i16, carry: *mut int16x8_t, dev: *mut int32x4_t,
     class: usize, side0: [i16; 2], side1: [i16; 2],
 ) -> (([int16x8_t; 2], uint16x8_t), ([int16x8_t; 2], uint16x8_t)) {
@@ -1346,10 +1647,12 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
     let mut rev1_lo = vdupq_n_s32(i32::from(side1[1]));
     let mut rev1_hi = rev1_lo;
     let mut mass1 = vdupq_n_u16(0);
+    let pstride: usize = if LD_MODE == 1 { 6 } else { 8 };
     core::arch::asm!(
         ".if {sve}",
         "ptrue p0.h, vl8",
         ".endif",
+        ".if {pf} == 0",
         "prfm pstl1keep, [{dev_lo}, #0]",
         "prfm pstl1keep, [{dev_lo}, #128]",
         "prfm pstl1keep, [{dev_lo}, #256]",
@@ -1362,7 +1665,104 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         "prfm pstl1keep, [{dev_hi}, #384]",
         "prfm pstl1keep, [{dev_hi}, #512]",
         "prfm pstl1keep, [{dev_hi}, #640]",
+        ".elseif {pf} == 2",
+        "prfm pstl2keep, [{dev_lo}, #0]",
+        "prfm pstl2keep, [{dev_lo}, #128]",
+        "prfm pstl2keep, [{dev_lo}, #256]",
+        "prfm pstl2keep, [{dev_lo}, #384]",
+        "prfm pstl2keep, [{dev_lo}, #512]",
+        "prfm pstl2keep, [{dev_lo}, #640]",
+        "prfm pstl2keep, [{dev_hi}, #0]",
+        "prfm pstl2keep, [{dev_hi}, #128]",
+        "prfm pstl2keep, [{dev_hi}, #256]",
+        "prfm pstl2keep, [{dev_hi}, #384]",
+        "prfm pstl2keep, [{dev_hi}, #512]",
+        "prfm pstl2keep, [{dev_hi}, #640]",
+        ".endif",
+        ".if {al6}",
+        ".p2align 6",
+        ".endif",
         "2:",
+        ".if {ld} == 2",
+        "ld2r {{v25.8h, v26.8h}}, [{phase_lo}], {pstride}",
+        "ld2r {{v21.8h, v22.8h}}, [{phase_hi}], {pstride}",
+        "ldp q8, q10, [{raw_lo}], #128",
+        "ldp q9, q11, [{raw_hi}], #128",
+        "ld2r {{v29.8h, v30.8h}}, [{phase_lo}], {pstride}",
+        "ld2r {{v23.8h, v24.8h}}, [{phase_hi}], {pstride}",
+        "ldp q19, q12, [{raw_lo}, #-64]",
+        "ldp q20, q13, [{raw_hi}, #-64]",
+        "mla v25.8h, v8.8h, v5.8h",
+        "mla v21.8h, v9.8h, v5.8h",
+        "mla v29.8h, v19.8h, v5.8h",
+        "mla v23.8h, v20.8h, v5.8h",
+        "mla v30.8h, v12.8h, v5.8h",
+        "mla v24.8h, v13.8h, v5.8h",
+        "mla v26.8h, v10.8h, v5.8h",
+        "mla v22.8h, v11.8h, v5.8h",
+        ".if {sve}",
+        "smulh z8.h, z25.h, z6.h",
+        "smulh z9.h, z21.h, z6.h",
+        "smulh z19.h, z29.h, z6.h",
+        "smulh z20.h, z23.h, z6.h",
+        "smulh z12.h, z30.h, z6.h",
+        "smulh z13.h, z24.h, z6.h",
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "smulh z10.h, z26.h, z6.h",
+        "smulh z11.h, z22.h, z6.h",
+        "add v29.8h, v19.8h, v20.8h",
+        "sabd v30.8h, v19.8h, v20.8h",
+        ".else",
+        "sqdmulh v8.8h, v25.8h, v6.8h",
+        "sqdmulh v9.8h, v21.8h, v6.8h",
+        "sqdmulh v19.8h, v29.8h, v6.8h",
+        "sqdmulh v20.8h, v23.8h, v6.8h",
+        "sqdmulh v12.8h, v30.8h, v6.8h",
+        "sqdmulh v13.8h, v24.8h, v6.8h",
+        "sqdmulh v10.8h, v26.8h, v6.8h",
+        "sqdmulh v11.8h, v22.8h, v6.8h",
+        "sshr v8.8h, v8.8h, #1",
+        "sshr v9.8h, v9.8h, #1",
+        "sshr v19.8h, v19.8h, #1",
+        "sshr v20.8h, v20.8h, #1",
+        "sshr v12.8h, v12.8h, #1",
+        "sshr v13.8h, v13.8h, #1",
+        "sshr v10.8h, v10.8h, #1",
+        "sshr v11.8h, v11.8h, #1",
+        "add v24.8h, v8.8h, v9.8h",
+        "sabd v23.8h, v8.8h, v9.8h",
+        "add v29.8h, v19.8h, v20.8h",
+        "sabd v30.8h, v19.8h, v20.8h",
+        ".endif",
+        "abs v25.8h, v24.8h",
+        "abs v26.8h, v29.8h",
+        "shadd v21.8h, v25.8h, v23.8h",
+        "shadd v22.8h, v26.8h, v30.8h",
+        "add v31.8h, v25.8h, v21.8h",
+        "add v25.8h, v26.8h, v22.8h",
+        "smax v26.8h, v31.8h, v25.8h",
+        "smax v21.8h, v31.8h, v23.8h",
+        "smax v22.8h, v25.8h, v30.8h",
+        ".else",
+        ".if {ld} == 1",
+        "ld1r {{v25.8h}}, [{phase_lo}], #2",
+        "ld1r {{v26.8h}}, [{phase_hi}], #2",
+        "ldp q8, q10, [{raw_lo}], #128",
+        "ldp q9, q11, [{raw_hi}], #128",
+        "ld1r {{v21.8h}}, [{phase_lo}], {pstride}",
+        "ld1r {{v22.8h}}, [{phase_hi}], {pstride}",
+        "ldp q19, q12, [{raw_lo}, #-64]",
+        "ldp q20, q13, [{raw_hi}, #-64]",
+        "ld1r {{v29.8h}}, [{phase_lo}], #2",
+        "ld1r {{v30.8h}}, [{phase_hi}], #2",
+        "mla v25.8h, v8.8h, v5.8h",
+        "mla v26.8h, v9.8h, v5.8h",
+        "ld1r {{v31.8h}}, [{phase_lo}], {pstride}",
+        "ld1r {{v2.8h}}, [{phase_hi}], {pstride}",
+        "mla v29.8h, v19.8h, v5.8h",
+        "mla v30.8h, v20.8h, v5.8h",
+        ".else",
         "ldr q24, [{phase_lo}], #16",
         "ldr q23, [{phase_hi}], #16",
         "ldp q8, q10, [{raw_lo}], #128",
@@ -1381,6 +1781,7 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         "mla v30.8h, v20.8h, v5.8h",
         "dup v31.8h, v24.h[5]",
         "dup v2.8h, v23.h[5]",
+        ".endif",
         ".if {sve}",
         "smulh z8.h, z25.h, z6.h",
         "smulh z9.h, z26.h, z6.h",
@@ -1433,6 +1834,7 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         "smax v26.8h, v31.8h, v25.8h",
         "smax v21.8h, v31.8h, v23.8h",
         "smax v22.8h, v25.8h, v30.8h",
+        ".endif",
         ".if {sve}",
         "cmpgt p1.h, p0/z, z26.h, z16.h",
         "b.ne 4f",
@@ -1548,10 +1950,17 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         "saddw2 v30.4s, v30.4s, v11.8h",
         "stp q20, q13, [{dev_hi}, #-128]",
         "stp q29, q30, [{dev_hi}, #-96]",
+        ".if {pf} == 0",
         "prfm pstl1keep, [{dev_lo}, #512]",
         "prfm pstl1keep, [{dev_lo}, #640]",
         "prfm pstl1keep, [{dev_hi}, #512]",
         "prfm pstl1keep, [{dev_hi}, #640]",
+        ".elseif {pf} == 2",
+        "prfm pstl2keep, [{dev_lo}, #512]",
+        "prfm pstl2keep, [{dev_lo}, #640]",
+        "prfm pstl2keep, [{dev_hi}, #512]",
+        "prfm pstl2keep, [{dev_hi}, #640]",
+        ".endif",
         "subs {left}, {left}, #1",
         "b.ne 2b",
         // Final site (site = 80)
@@ -1769,6 +2178,10 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         "b 11b",
         "7:",
         sve = const { SVE as u8 },
+        ld = const { LD_MODE },
+        pf = const { PF },
+        al6 = const { AL6 as u8 },
+        pstride = in(reg) pstride,
         raw_lo = inout(reg) raw.add(class) => _,
         raw_hi = inout(reg) raw.add(class + MATE) => _,
         carry_lo = inout(reg) carry.add(class) => _,
@@ -2251,10 +2664,10 @@ fn predicate_exact_pair_flush_matches_pair_plus_flush16() {
             for pair in 0..2 {
                 let c0 = 2 * pair;
                 let c1 = c0 + 1;
-                let r0 = predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false>(
+                let r0 = predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, 0, false>(
                     raw0.as_mut_ptr(), phase.as_ptr(), carry0.as_mut_ptr(), c0, sides[c0], sides[c1],
                 );
-                let r1 = predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }>(
+                let r1 = predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }, 0, 0, false>(
                     raw1.as_mut_ptr(), phase.as_ptr(), carry1.as_mut_ptr(), dev1.as_mut_ptr(), c0, sides[c0], sides[c1],
                 );
                 assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(r0.0.0), core::mem::transmute::<_, [[i16; 8]; 2]>(r1.0.0), "case {case} pair {pair} side0");
@@ -2324,6 +2737,119 @@ fn predicate_class_matches_facet_for_every_centered_pair() {
                         == core::mem::transmute::<_, [i16; 8]>(reference[j]));
                     assert!(core::mem::transmute::<_, [i16; 8]>(carry[j])
                         == core::mem::transmute::<_, [i16; 8]>(reference_carry[j]));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn r41_lazy_scalar_and_ld_variants_are_bit_exact() {
+    // 1. Exhaustive norm_side & solve_fast equivalence
+    for s in -512..=512i16 {
+        assert_eq!(norm_side(s), (-i32::from(s) * INV_P).rem_euclid(Q), "norm_side({s})");
+    }
+    for s in 0..Q {
+        for t in 0..Q {
+            assert_eq!(solve_fast(s, t), solve(s, t), "solve_fast({s},{t})");
+        }
+    }
+    // 2. pair_phase_scalar matches materialize_phase_class across random + extreme inputs
+    unsafe {
+        let mut raw = [vdupq_n_s16(0); N];
+        let mut phase = [0i16; N];
+        let mut state = 0xabcdef0123456789u64;
+        for case in 0..16 {
+            for i in 0..N {
+                let a: [i16; 8] = core::array::from_fn(|l| match (case, l) {
+                    (0, 0) => i16::MIN,
+                    (0, 1) => i16::MAX,
+                    (0, 2) => -16384,
+                    (0, 3) => 16384,
+                    (0, 4) => 0,
+                    _ => ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16,
+                });
+                raw[i] = vld1q_s16(a.as_ptr());
+                phase[i] = ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16;
+            }
+            for class in 0..4 {
+                let mut mat = raw;
+                materialize_phase_class(mat.as_mut_ptr(), phase.as_ptr(), class);
+                let r = &*mat.as_ptr().cast::<[[i16; 8]; N]>();
+                for site in 0..SITES {
+                    for lane in 0..8 {
+                        let got = pair_phase_scalar(raw.as_ptr(), phase.as_ptr(), class, lane, site);
+                        let want = pair(r, class, lane, site);
+                        assert_eq!(got, want, "case={case} class={class} site={site} lane={lane}");
+                    }
+                }
+            }
+        }
+        // 3. LD=1 (ld1r) & LD=2 (ld2r) & PF=1/2 & AL6=true match LD=0, PF=0, AL6=false bit-exact
+        for case in 0..8 {
+            let mut raw = [vdupq_n_s16(0); N];
+            let mut carry_init = [vdupq_n_s16(0); N];
+            let mut dev_init = [vdupq_n_s32(0); 2 * N];
+            let mut phase = [0i16; N];
+            for i in 0..N {
+                let a: [i16; 8] = core::array::from_fn(|_| ((crate::ntt::tests::xorshift(&mut state) % 32769) as i32 - 16384) as i16);
+                let c: [i16; 8] = core::array::from_fn(|_| ((crate::ntt::tests::xorshift(&mut state) % 51841) as i32 - 25920) as i16);
+                let d0: [i32; 4] = core::array::from_fn(|_| ((crate::ntt::tests::xorshift(&mut state) % 400001) as i32) - 200000);
+                let d1: [i32; 4] = core::array::from_fn(|_| ((crate::ntt::tests::xorshift(&mut state) % 400001) as i32) - 200000);
+                raw[i] = vld1q_s16(a.as_ptr());
+                carry_init[i] = vld1q_s16(c.as_ptr());
+                dev_init[2 * i] = vld1q_s32(d0.as_ptr());
+                dev_init[2 * i + 1] = vld1q_s32(d1.as_ptr());
+                phase[i] = ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16;
+            }
+            let sides: MeanSide = [[-117, 203], [55, -189], [243, -243], [0, 17]];
+            for pair in 0..2 {
+                let c0 = 2 * pair;
+                let c1 = c0 + 1;
+                // FIRST=false
+                let mut c_ref = carry_init;
+                let r_ref = predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, 0, false>(
+                    raw.as_mut_ptr(), phase.as_ptr(), c_ref.as_mut_ptr(), c0, sides[c0], sides[c1],
+                );
+                let mut c_ld1 = carry_init;
+                let r_ld1 = predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, 1, false>(
+                    raw.as_mut_ptr(), phase.as_ptr(), c_ld1.as_mut_ptr(), c0, sides[c0], sides[c1],
+                );
+                let mut c_ld2 = carry_init;
+                let r_ld2 = predicate_exact_pair::<{ cfg!(target_feature = "sve") }, false, 2, true>(
+                    raw.as_mut_ptr(), phase.as_ptr(), c_ld2.as_mut_ptr(), c0, sides[c0], sides[c1],
+                );
+                for (tag, res, car) in [("ld1r", r_ld1, &c_ld1), ("ld2r", r_ld2, &c_ld2)] {
+                    assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(r_ref.0.0), core::mem::transmute::<_, [[i16; 8]; 2]>(res.0.0), "{tag} side0 case={case}");
+                    assert_eq!(core::mem::transmute::<_, [u16; 8]>(r_ref.0.1), core::mem::transmute::<_, [u16; 8]>(res.0.1), "{tag} mass0 case={case}");
+                    assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(r_ref.1.0), core::mem::transmute::<_, [[i16; 8]; 2]>(res.1.0), "{tag} side1 case={case}");
+                    assert_eq!(core::mem::transmute::<_, [u16; 8]>(r_ref.1.1), core::mem::transmute::<_, [u16; 8]>(res.1.1), "{tag} mass1 case={case}");
+                    for s in 0..N {
+                        assert_eq!(core::mem::transmute::<_, [i16; 8]>(c_ref[s]), core::mem::transmute::<_, [i16; 8]>(car[s]), "{tag} carry[{s}]");
+                    }
+                }
+                // FLUSH
+                let mut d_ref = dev_init;
+                let f_ref = predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }, 0, 0, false>(
+                    raw.as_mut_ptr(), phase.as_ptr(), carry_init.as_mut_ptr(), d_ref.as_mut_ptr(), c0, sides[c0], sides[c1],
+                );
+                let mut d_ld1 = dev_init;
+                let f_ld1 = predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }, 1, 2, false>(
+                    raw.as_mut_ptr(), phase.as_ptr(), carry_init.as_mut_ptr(), d_ld1.as_mut_ptr(), c0, sides[c0], sides[c1],
+                );
+                let mut d_ld2 = dev_init;
+                let f_ld2 = predicate_exact_pair_flush::<{ cfg!(target_feature = "sve") }, 2, 1, true>(
+                    raw.as_mut_ptr(), phase.as_ptr(), carry_init.as_mut_ptr(), d_ld2.as_mut_ptr(), c0, sides[c0], sides[c1],
+                );
+                for (tag, res, dv) in [("fl_ld1r", f_ld1, &d_ld1), ("fl_ld2r", f_ld2, &d_ld2)] {
+                    assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(f_ref.0.0), core::mem::transmute::<_, [[i16; 8]; 2]>(res.0.0), "{tag} side0");
+                    assert_eq!(core::mem::transmute::<_, [u16; 8]>(f_ref.0.1), core::mem::transmute::<_, [u16; 8]>(res.0.1), "{tag} mass0");
+                    assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(f_ref.1.0), core::mem::transmute::<_, [[i16; 8]; 2]>(res.1.0), "{tag} side1");
+                    assert_eq!(core::mem::transmute::<_, [u16; 8]>(f_ref.1.1), core::mem::transmute::<_, [u16; 8]>(res.1.1), "{tag} mass1");
+                    for s in 0..2 * N {
+                        assert_eq!(core::mem::transmute::<_, [i32; 4]>(d_ref[s]), core::mem::transmute::<_, [i32; 4]>(dv[s]), "{tag} dev[{s}]");
+                    }
                 }
             }
         }

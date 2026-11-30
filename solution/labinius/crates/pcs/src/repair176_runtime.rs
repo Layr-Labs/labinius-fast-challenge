@@ -8,7 +8,7 @@
 //! It is not a guarantee for arbitrary adversarial Boolean tables.
 #![allow(dead_code)]
 use std::arch::x86_64::*;
-const N:usize=648;const D:usize=6;const P:i64=9721;const M:i64=55*65536;
+const N:usize=648;const D:usize=5;const P:i64=9721;const M:i64=55*65536;
 #[derive(Clone,Copy)]struct Term{base:usize,mask:u64,perm:__m512i,negative:bool}
 #[derive(Clone,Copy)]struct Segment{terms:[Term;2],n:usize}
 unsafe fn plans(m:usize)->[Segment;8]{

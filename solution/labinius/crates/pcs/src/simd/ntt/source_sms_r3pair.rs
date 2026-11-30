@@ -245,7 +245,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
 
             core::arch::asm!("/* {0} */", inout(zmm_reg) bv, options(pure, nomem, nostack, preserves_flags));
             macro_rules! run_rows {
-                ($red04:expr, $r0_mask:expr) => {{
+                ($red04:expr) => {{
                     let bs = r3pair_blk_vecs(H);
                     let pairs = H / 2;
                     if pairs > 0 {
@@ -322,15 +322,8 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                                         let u1 = _mm512_add_epi16(a0, $t1);
                                         let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16($t0, $t1));
                                         let mut v0 = _mm512_add_epi16(b0, $d0);
-                                        let mut v1 = _mm512_add_epi16(b0, $d1);
+                                        let v1 = _mm512_add_epi16(b0, $d1);
                                         let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16($d0, $d1));
-                                        if $r0_mask != 0 && i == 9 * band {
-                                            v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
-                                            if $r0_mask & 1 != 0 {
-                                                u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
-                                                v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
-                                            }
-                                        }
                                         if $red04 {
                                             u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                             v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
@@ -392,15 +385,8 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let u1 = _mm512_add_epi16(a0, t1);
                             let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16(t0, t1));
                             let mut v0 = _mm512_add_epi16(b0, d0);
-                            let mut v1 = _mm512_add_epi16(b0, d1);
+                            let v1 = _mm512_add_epi16(b0, d1);
                             let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
-                            if $r0_mask != 0 && off == 0 {
-                                v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
-                                if $r0_mask & 1 != 0 {
-                                    u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
-                                    v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
-                                }
-                            }
                             if $red04 {
                                 u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                 v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
@@ -416,11 +402,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 }};
             }
             if band != 0 {
-                run_rows!(true, 0u8);
-            } else if BAND0_ROW0_BARRETT[k] != 0 {
-                run_rows!(false, BAND0_ROW0_BARRETT[k]);
+                run_rows!(true);
             } else {
-                run_rows!(false, 0u8);
+                run_rows!(false);
             }
         }
         let cv = t.cv.as_ptr() as *const i16;
@@ -435,6 +419,19 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             // Block j of the H lockstep batches: H consecutive blocks, transformed in place by
             // one run of the block's leaf (Q == 9721 and SPARSE512 are asserted above).
             let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
+            // Apply the 4 `BAND0_ROW0_BARRETT` row-0 reductions right before `tail27_sms_run`
+            // consumes block `j` (avoiding a 1.25 KiB peeled copy of `run_rows!` for `band == 0`
+            // while warming block `j`'s row 0 into L1D).
+            if (BAND0_ROW0_BARRETT[k] >> j) & 1 != 0 {
+                let bv0 = bc(&t.bv);
+                let q0 = bc(&t.qd);
+                for h in 0..core::hint::black_box(H) {
+                    let p = bpj.add(32 * 27 * h);
+                    let x = _mm512_load_si512(p.cast());
+                    let r = _mm512_sub_epi16(x, _mm512_mullo_epi16(_mm512_mulhrs_epi16(x, bv0), q0));
+                    _mm512_store_si512(p.cast(), r);
+                }
+            }
             let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
             tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
         }

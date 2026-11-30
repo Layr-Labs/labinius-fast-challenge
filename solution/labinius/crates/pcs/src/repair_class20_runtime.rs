@@ -1,7 +1,7 @@
 //! Compact public parity in four bit classes, interleaved by 64-bit word index.
 //! This preserves the existing guarded parity window and its explicit failure budget.
 use std::arch::x86_64::*;
-const N:usize=648;const D:usize=6;const LENGTH:usize=1159;
+const N:usize=648;const D:usize=5;const LENGTH:usize=1159;
 pub const STRIDE:usize=20;pub const MIN_CUT:i16=1024;
 fn at(poly:&[i8],j:i32)->i16{if(0..N as i32).contains(&j){poly[j as usize]as i16}else{0}}
 fn expanded(poly:&[i8],j:usize)->i16{let t=323-j as i32;at(poly,t)-at(poly,t+648)-at(poly,t+972)}

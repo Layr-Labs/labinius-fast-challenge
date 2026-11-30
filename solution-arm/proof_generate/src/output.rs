@@ -195,9 +195,36 @@ impl Drop for Mapped {
 }
 const CHUNK: usize = 2 << 20;
 
+/// Commitment-buffer bytes per [`BufferFault`] claim: the 3.2 MiB buffer is 13 pieces, so all
+/// eight threads get work with 4 KiB pages; with huge pages, threads on one 2 MiB page share its fault.
+const BUFFER_CHUNK: usize = 256 << 10;
+
+/// The commitment buffer's first-touch faults, in [`BUFFER_CHUNK`]-sized pieces that any thread can take.
+struct BufferFault {
+    addr: usize,
+    len: usize,
+    /// Per chunk: some thread has taken its faults on.
+    claimed: Vec<std::sync::atomic::AtomicBool>,
+    /// Chunks not yet faulted; the thread that faults the last one sets `buffer_ready`.
+    left: std::sync::atomic::AtomicUsize,
+}
+impl BufferFault {
+    fn new(addr: usize, len: usize) -> Self {
+        let chunks = len.div_ceil(BUFFER_CHUNK);
+        Self {
+            addr,
+            len,
+            claimed: (0..chunks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
+            left: std::sync::atomic::AtomicUsize::new(chunks),
+        }
+    }
+    fn empty() -> Self { Self::new(0, 0) }
+}
+
 struct State {
     /// The commitment buffer's pages are faulted in: the commit may write it.
     buffer_ready: std::sync::atomic::AtomicBool,
+    buffer: BufferFault,
     path: String,
     layout: Layout,
     map: OnceLock<Option<Mapped>>,
@@ -236,6 +263,24 @@ impl State {
         #[cfg(target_os = "linux")]
         unsafe { sys::madvise((map.addr + at) as *mut u8, len, 23); }
     }
+    /// Writes one byte per 4 KiB page of commitment-buffer chunk `i`, unless some thread has
+    /// already taken that chunk on. The buffer is fresh and zero, so the zero writes only fault it in.
+    fn fault_buffer_once(&self, i: usize) {
+        use std::sync::atomic::Ordering;
+        let b = &self.buffer;
+        if b.claimed[i].swap(true, Ordering::Relaxed) { return; }
+        let end = ((i + 1) * BUFFER_CHUNK).min(b.len);
+        for offset in (i * BUFFER_CHUNK..end).step_by(4096) {
+            unsafe { core::ptr::write_volatile((b.addr + offset) as *mut u8, 0); }
+        }
+        if b.left.fetch_sub(1, Ordering::AcqRel) == 1 {
+            self.buffer_ready.store(true, Ordering::Release);
+        }
+    }
+    /// [`State::fault_buffer_once`] for every chunk, in order.
+    fn fault_buffer(&self) {
+        for i in 0..self.buffer.claimed.len() { self.fault_buffer_once(i); }
+    }
     /// [`State::populate`], unless some thread has already taken chunk `i` on.
     fn populate_once(&self, i: usize) {
         if !self.claimed[i].swap(true, std::sync::atomic::Ordering::Relaxed) { self.populate(i); }
@@ -252,10 +297,14 @@ impl Output {
     pub fn start(path: &str, q: u128) -> Self {
         let layout = Layout::instance(q);
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        let state = Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(false), path: path.to_owned(), layout, map: OnceLock::new(), claimed });
         let mut commitment = vec![0u8; layout.commitment];
         let addr = commitment.as_mut_ptr() as usize;
         let bytes = commitment.len();
+        let state = Arc::new(State {
+            buffer_ready: std::sync::atomic::AtomicBool::new(bytes == 0),
+            buffer: BufferFault::new(addr, bytes),
+            path: path.to_owned(), layout, map: OnceLock::new(), claimed,
+        });
         let worker = Arc::downgrade(&state);
         // Kernel-owned code still uses scoped threads. Starting seven spinning workers now
         let setup = std::thread::spawn(move || {
@@ -266,19 +315,23 @@ impl Output {
             // between the commit threads' batch pairs ([`Output::between`]).
             // The commitment buffer first: the commit waits only for it, and the proof file is
             // created and mapped while the commit runs.
-            let state = worker.upgrade();
-            for offset in (0..bytes).step_by(4096) {
-                unsafe { core::ptr::write_volatile((addr + offset) as *mut u8, 0); }
-            }
-            if let Some(state) = &state {
-                state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+            // Chunk by chunk, so that the pool can take the remaining chunks over in parallel when
+            // `main` reaches the commit first ([`Output::wait_setup`]).
+            if let Some(state) = worker.upgrade() {
+                state.fault_buffer();
                 let _ = state.mapped();
             }
         });
         Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
     }
     /// Waits until the commitment buffer is faulted in; the proof file may still be in the works.
+    /// If the set-up thread is not done with the buffer yet, the pool faults the chunks it has not
+    /// reached, on every core, instead of waiting for one thread to walk the whole buffer.
     pub fn wait_setup(&self) {
+        if !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
+            let state = &*self.state;
+            par::pool().run(par::threads(), |_| state.fault_buffer());
+        }
         while !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
             if self.setup.lock().unwrap().as_ref().map_or(true, |t| t.is_finished()) { break; }
             std::hint::spin_loop();
@@ -477,7 +530,7 @@ mod tests {
         let map = OnceLock::new();
         if force_write { assert!(map.set(None).is_ok()); }
         Output {
-            state: Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(true), path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
+            state: Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(true), buffer: BufferFault::empty(), path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
             setup: Mutex::new(None),
             populate: OnceLock::new(),
             commitment: Mutex::new(None),

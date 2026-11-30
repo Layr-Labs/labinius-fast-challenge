@@ -29,6 +29,7 @@ const BITS: usize = 512;
 
 /// One prime's constants in the order the passes read them. A twiddle `w` is stored as the pair
 /// `(w, round(w 2^15 / p))`, both centered.
+#[repr(C, align(64))]
 pub struct Kernel {
     /// `[p, round(2^26 / p), eps, eps', 0, 0, 0, 0]`, `eps = zeta^648`.
     k: [i16; 8],
@@ -37,6 +38,7 @@ pub struct Kernel {
     /// Levels 0 and 1 of a general transform, as pairs: `zeta^324, zeta^1620, zeta^162,
     /// zeta^810`.
     g: [i16; 8],
+    _pad0: [i16; 8],
     /// Levels 2 and 3, per level-1 node `n`: the radix-3 pairs of level-2 nodes `2n`, `2n + 1`,
     /// then the radix-2 pair of node `n`.
     b: [[i16; 16]; 4],
@@ -188,6 +190,7 @@ impl Kernel {
             k,
             a,
             g,
+            _pad0: [0; 8],
             b,
             c: cc,
             d,

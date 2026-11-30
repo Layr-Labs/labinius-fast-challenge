@@ -2,6 +2,30 @@
 #[cfg(target_feature = "sve")]
 use super::*;
 
+#[repr(C, align(64))]
+struct AlignedLut([[[[i16; 8]; 12]; 3]; 4]);
+
+const fn build_aligned_lut() -> AlignedLut {
+    let mut out = [[[[0i16; 8]; 12]; 3]; 4];
+    let mut q = 0;
+    while q < 4 {
+        let mut b = 0;
+        while b < 3 {
+            let mut v = 0;
+            while v < 11 {
+                out[q][b][v] = LUT[q][b][v];
+                v += 1;
+            }
+            b += 1;
+        }
+        q += 1;
+    }
+    AlignedLut(out)
+}
+
+#[cfg(target_feature = "sve")]
+static LUT_ALIGNED: AlignedLut = build_aligned_lut();
+
 /// Levels 0 to 3 for prime 9721 (3-band scaled, unified 78-stp, overlapped table reloads).
 #[cfg(target_feature = "sve")]
 macro_rules! pass_lut_weighted_body {
@@ -13,35 +37,35 @@ macro_rules! pass_lut_weighted_body {
         "mov {n}, #4",
         "3:",
         "ldp q18, q19, [{lut}, #32]",
-        "ldp q20, q21, [{lut}, #64]",
-        "ldp q22, q23, [{lut}, #96]",
         "ld1b {{z0.h}}, p7/z, [{i4}, #-2, mul vl]",
         "ld1b {{z1.h}}, p7/z, [{i2}, #6, mul vl]",
+        "ldp q20, q21, [{lut}, #64]",
         "ld1b {{z2.h}}, p7/z, [{i7}, #-7, mul vl]",
         "ld1b {{z3.h}}, p7/z, [{i1}, #3, mul vl]",
+        "ldp q22, q23, [{lut}, #96]",
+        "tbl z8.h, {{z18.h}}, z0.h",
+        "tbl z11.h, {{z19.h}}, z1.h",
         "ld1b {{z4.h}}, p7/z, [{i9}, #4, mul vl]",
         "ldp q16, q17, [{lut}, #0]",
+        "tbl z13.h, {{z20.h}}, z2.h",
+        "tbl z27.h, {{z21.h}}, z3.h",
         "ldp q24, q25, [{lut}, #128]",
+        "tbl z12.h, {{z23.h}}, z1.h",
+        "tbl z28.h, {{z22.h}}, z4.h",
         "ldr q26, [{lut}, #160]",
         "ld1b {{z5.h}}, p7/z, [{i0}, #-8, mul vl]",
         "ld1b {{z6.h}}, p7/z, [{i4}, #2, mul vl]",
         "ld1b {{z7.h}}, p7/z, [{i3}, #-6, mul vl]",
-        "tbl z8.h, {{z18.h}}, z0.h",
         "ld1b {{z9.h}}, p7/z, [{i7}, #-3, mul vl]",
         "ld1b {{z10.h}}, p7/z, [{i1}, #7, mul vl]",
-        "tbl z11.h, {{z19.h}}, z1.h",
-        "tbl z12.h, {{z23.h}}, z1.h",
-        "tbl z13.h, {{z20.h}}, z2.h",
-        "ld1b {{z14.h}}, p7/z, [{i10}, #-8, mul vl]",
-        "ld1b {{z15.h}}, p7/z, [{i0}, #-4, mul vl]",
-        "tbl z27.h, {{z21.h}}, z3.h",
-        "tbl z28.h, {{z22.h}}, z4.h",
-        "ld1b {{z29.h}}, p7/z, [{i4}, #6, mul vl]",
-        "ld1b {{z30.h}}, p7/z, [{i3}, #-2, mul vl]",
         "tbl z31.h, {{z24.h}}, z2.h",
         "tbl z0.h, {{z25.h}}, z3.h",
+        "ld1b {{z14.h}}, p7/z, [{i10}, #-8, mul vl]",
+        "ld1b {{z15.h}}, p7/z, [{i0}, #-4, mul vl]",
         "tbl z1.h, {{z16.h, z17.h}}, z5.h",
         "tbl z2.h, {{z26.h}}, z4.h",
+        "ld1b {{z29.h}}, p7/z, [{i4}, #6, mul vl]",
+        "ld1b {{z30.h}}, p7/z, [{i3}, #-2, mul vl]",
         "add v3.8h, v13.8h, v27.8h",
         "add v5.8h, v11.8h, v28.8h",
         "ld1b {{z4.h}}, p7/z, [{i5}, #-6, mul vl]",
@@ -339,17 +363,17 @@ macro_rules! pass_lut_weighted_body {
         "tbl z4.h, {{z22.h}}, z15.h",
         "tbl z9.h, {{z25.h}}, z28.h",
         "tbl z28.h, {{z26.h}}, z15.h",
-        "ldp q18, q19, [{lut}, #208]",
+        "ldp q18, q19, [{lut}, #224]",
         "tbl z15.h, {{z16.h, z17.h}}, z31.h",
-        "ldp q20, q21, [{lut}, #240]",
-        "ldp q22, q23, [{lut}, #272]",
+        "ldp q20, q21, [{lut}, #256]",
+        "ldp q22, q23, [{lut}, #288]",
         "add v31.8h, v29.8h, v7.8h",
         "add v29.8h, v6.8h, v4.8h",
         "add v7.8h, v3.8h, v9.8h",
-        "ldp q24, q25, [{lut}, #304]",
-        "ldr q26, [{lut}, #336]",
+        "ldp q24, q25, [{lut}, #320]",
+        "ldr q26, [{lut}, #352]",
         "add v6.8h, v2.8h, v28.8h",
-        "ldp q16, q17, [{lut}, #176]",
+        "ldp q16, q17, [{lut}, #192]",
         "add v4.8h, v15.8h, v5.8h",
         "sub v3.8h, v15.8h, v5.8h",
         "add v9.8h, v31.8h, v29.8h",
@@ -655,12 +679,12 @@ macro_rules! pass_lut_weighted_body {
         "add v13.8h, v4.8h, v11.8h",
         "sub v5.8h, v4.8h, v11.8h",
         "tbl z10.h, {{z16.h, z17.h}}, z31.h",
-        "ldp q18, q19, [{lut}, #384]",
+        "ldp q18, q19, [{lut}, #416]",
         "add v4.8h, v29.8h, v2.8h",
         "sub v11.8h, v29.8h, v2.8h",
         "sub v31.8h, v14.8h, v13.8h",
         "sub v29.8h, v12.8h, v5.8h",
-        "ldp q16, q17, [{lut}, #352]",
+        "ldp q16, q17, [{lut}, #384]",
         "add v2.8h, v14.8h, v13.8h",
         "add v13.8h, v12.8h, v5.8h",
         "add v5.8h, v14.8h, v4.8h",
@@ -673,14 +697,14 @@ macro_rules! pass_lut_weighted_body {
         "tbl z8.h, {{z24.h}}, z8.h",
         "tbl z6.h, {{z25.h}}, z6.h",
         "tbl z9.h, {{z26.h}}, z9.h",
-        "ldp q20, q21, [{lut}, #416]",
-        "ldp q22, q23, [{lut}, #448]",
+        "ldp q20, q21, [{lut}, #448]",
+        "ldp q22, q23, [{lut}, #480]",
         "add v4.8h, v4.8h, v29.8h",
         "add v29.8h, v7.8h, v11.8h",
         "add v7.8h, v10.8h, v27.8h",
         "sub v11.8h, v10.8h, v27.8h",
-        "ldp q24, q25, [{lut}, #480]",
-        "ldr q26, [{lut}, #512]",
+        "ldp q24, q25, [{lut}, #512]",
+        "ldr q26, [{lut}, #544]",
         "add v10.8h, v8.8h, v6.8h",
         "add v27.8h, v3.8h, v9.8h",
         "tbl z8.h, {{z19.h}}, z15.h",
@@ -1023,18 +1047,18 @@ macro_rules! pass_lut_weighted_body {
         "add v10.8h, v1.8h, v7.8h",
         "add v14.8h, v12.8h, v13.8h",
         "add v27.8h, v1.8h, v2.8h",
-        "add v31.8h, v12.8h, v29.8h",
-        "sub v30.8h, v8.8h, v2.8h",
-        "sub v15.8h, v4.8h, v29.8h",
         "str q10, [{x}, #416]",
+        "add v31.8h, v12.8h, v29.8h",
         "str q14, [{x}, #2144]",
+        "sub v30.8h, v8.8h, v2.8h",
         "str q27, [{x}, #848]",
+        "sub v15.8h, v4.8h, v29.8h",
         "str q31, [{x}, #2576]",
         "str q30, [{x}, #1280]",
         "str q15, [{x}, #1712]",
         "add {x}, {x}, #2592",
         "add {x1}, {x1}, #2592",
-        "add {lut}, {lut}, #528",
+        "add {lut}, {lut}, #576",
         "subs {n}, {n}, #1",
         "b.ne 3b",
         x = inout(reg) x.as_mut_ptr() => _,
@@ -1051,7 +1075,7 @@ macro_rules! pass_lut_weighted_body {
         i9 = in(reg) (idx.as_ptr() as *const u8).add(1216),
         i10 = in(reg) (idx.as_ptr() as *const u8).add(1344),
         i11 = in(reg) (idx.as_ptr() as *const u8).add(1472),
-        lut = inout(reg) LUT.as_ptr() => _,
+        lut = inout(reg) LUT_ALIGNED.0.as_ptr() => _,
         n = out(reg) _,
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         out("p7") _,

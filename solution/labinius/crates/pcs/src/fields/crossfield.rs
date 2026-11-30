@@ -2178,6 +2178,8 @@ pub struct LeanSwitch<'a> {
     half: usize,
     round: usize,
     pending: Option<[F162; 2]>,
+    /// Explicit equality and witness evaluations for the final seven rounds.
+    dense_tail: Option<(Poly, Poly)>,
     threads: usize,
 }
 
@@ -2300,6 +2302,7 @@ impl<'a> LeanSwitch<'a> {
             half: n,
             round: 0,
             pending: None,
+            dense_tail: None,
             threads: threads.max(1),
         })
     }
@@ -2537,6 +2540,31 @@ impl<'a> LeanSwitch<'a> {
         self.message(self.src(), self.half)
     }
 
+    /// At 128 live entries, the equality polynomial fits in two map tiles.
+    /// All its subsequent folds can use the ordinary product sumcheck.
+    fn materialize_tail(&self) -> (Poly, Poly) {
+        let n = 2 * TILE;
+        let mut a = Poly::zero(n);
+        let matrix = eq_matrices(&self.l);
+        let eq = self.eq.src();
+        let mut buf = EqTile([B128::ZERO; TILE]);
+        unsafe {
+            let dst = a.w.each_mut().map(|limb| limb.as_mut_ptr());
+            for j in (0..n).step_by(TILE) {
+                let mut mapped = [[_mm512_setzero_si512(); 8]; 3];
+                map_tile(eq.tile(j, &mut buf), &matrix, &mut mapped);
+                for g in 0..8 {
+                    store_p(dst, j + 8 * g, mapped.each_ref().map(|limb| limb[g]));
+                }
+            }
+        }
+        // Only the live prefix of each plane has been initialized.
+        let w = self.p.each_ref().map(|plane| unsafe {
+            core::slice::from_raw_parts(plane.as_ptr(), n).to_vec()
+        });
+        (a, Poly { w, n })
+    }
+
     /// Bind the round's challenge: fold `p`, advance the map, and — when a round follows —
     /// compute its message in the same pass. Prefix-block messages defer the first
     /// writes until all prefix challenges are known, then bind the words directly.
@@ -2546,6 +2574,21 @@ impl<'a> LeanSwitch<'a> {
         let last = self.round + 1 == self.r_hi.len();
         let src = self.src();
         let dst = self.dst();
+        // Before the virtual prefix is bound, p may still be implicit and eq
+        // may cover fewer than two tiles. Keep that representation in that case.
+        if half == TILE && matches!(src, Src::Planes(_)) && self.eq.len() >= 2 * TILE {
+            self.dense_tail = Some(self.materialize_tail());
+        }
+        if let Some((a, p)) = &mut self.dense_tail {
+            super::sumcheck::fold(a, p, half, r);
+            if last {
+                unsafe { set_p(dst, 0, p.get(0)) };
+            } else {
+                self.pending = Some(super::sumcheck::msg(a, p, hh));
+            }
+            self.round += 1;
+            return;
+        }
         // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate.
         for i in 0..PACK {
             self.l[i] = self.l[i] + r * self.lp[i];
@@ -2662,10 +2705,6 @@ impl<'a> LeanSwitch<'a> {
 // `dst` on disjoint ranges.
 unsafe impl Send for Src {}
 unsafe impl Sync for Src {}
-
-/// [`Poly`] is referenced for the fallback path's type; keep the import live.
-#[allow(dead_code)]
-fn _poly_type_marker(_: &Poly) {}
 
 #[cfg(test)]
 mod lean_tests {
@@ -2919,6 +2958,44 @@ mod lean_tests {
                 }
                 assert_eq!(sw.final_eval(), reference.final_eval());
             }
+        }
+    }
+
+    #[test]
+    fn dense_tail_matches_at_the_prefix_boundary() {
+        let mut x = 0x32af_19c4_ea26_fde5u128;
+        for log in [10, 11, 12] {
+            let n = 1 << log;
+            let block = n / 16;
+            let words: Vec<_> = (0..n).map(|_| B128(next(&mut x))).collect();
+            let mut hi: Vec<_> = (0..log).map(|_| B128(next(&mut x))).collect();
+            hi[3] = B128::ZERO;
+            let eq = eq_expand_b128(&hi);
+            let sets = words.chunks_exact(block)
+                .map(|w| partial_evals(w, &eq[..block])).collect();
+            // Keep rows one tile long to exercise the second factor row at entry.
+            let prefix = hi[..4].iter().fold(B128::ONE, |a, &r| a * (B128::ONE + r));
+            let high = eq_expand_b128(&hi[4..log - 6]).into_iter().map(|r| prefix * r).collect();
+            let low = eq_expand_b128(&hi[log - 6..]);
+            let factors = EqFactors { high, low, h: 6 };
+            let mut field = || F162([next(&mut x) as u64, next(&mut x) as u64,
+                next(&mut x) as u64 & ((1 << 34) - 1)]);
+            let batch: Vec<_> = (0..PACK).map(|_| field()).collect();
+            let mut reference = SwitchProver::new(&words, &eq, &batch);
+            let mut sw = LeanSwitch::with_sets_factored(&words, factors, &hi, &batch, 1,
+                LeanSwitch::planes(n), sets).unwrap();
+            for k in 0..log {
+                assert_eq!(sw.msg(), reference.msg(), "log {log}, round {k}");
+                let r = match k % 3 {
+                    0 => F162::ZERO,
+                    1 => F162::ONE,
+                    _ => field(),
+                };
+                reference.fold(r);
+                sw.fold(r);
+                assert_eq!(sw.dense_tail.is_some(), block >= 2 * TILE && k >= log - 7);
+            }
+            assert_eq!(sw.final_eval(), reference.final_eval());
         }
     }
 

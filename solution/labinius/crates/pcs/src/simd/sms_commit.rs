@@ -575,22 +575,11 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
             let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
             let k = self.k.add(j * STREAMS * LOCK);
             let a = self.acc.add(j * STREAMS * 16);
-            if PREFETCH_SLOTS > 0 {
-                let p = k.wrapping_add(PREFETCH_SLOTS * STREAMS * LOCK) as *const i8;
-                let p2 = p.wrapping_add(N * STREAMS * LOCK * 4);
-                _mm_prefetch::<_MM_HINT_T0>(p);
-                _mm_prefetch::<_MM_HINT_T0>(p2);
-                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(128));
-                _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(192));
-                _mm_prefetch::<_MM_HINT_T0>(p2.wrapping_add(192));
-            }
+
             macro_rules! call {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
                     core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
-                        $($xn = in(zmm_reg) x[$xi],)*
+                        $($xn = inout(zmm_reg) x[$xi] => _,)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
@@ -599,7 +588,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
                     core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
                         in("zmm27") fold_m, in("zmm28") fold_x,
-                        $($xn = in(zmm_reg) x[$xi],)*
+                        $($xn = inout(zmm_reg) x[$xi] => _,)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
@@ -608,7 +597,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
                     core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
                         b = in(reg) self.b.add(j * DIGITS),
-                        $($xn = in(zmm_reg) x[$xi],)*
+                        $($xn = inout(zmm_reg) x[$xi] => _,)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
@@ -618,7 +607,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                     core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
                         b = in(reg) self.b.add(j * DIGITS),
                         in("zmm27") fold_m, in("zmm28") fold_x,
-                        $($xn = in(zmm_reg) x[$xi],)*
+                        $($xn = inout(zmm_reg) x[$xi] => _,)*
                         out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
                         out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
@@ -1403,7 +1392,40 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
     let steal = mode == 0;
     let waitpkg = has_waitpkg();
     let parts = parts(np, if mode == 1 { END_PARTS } else { &[] });
-    let units = groups * parts.len();
+    let mut schedule: Vec<(usize, core::ops::Range<usize>)> = Vec::with_capacity(groups * parts.len() + 16);
+    let cph = chunks_per_half(np);
+    if mode == 0 && parts.len() == 2 && groups >= 8 && cph > 2 {
+        // Split the final 4 groups' second half into 2-chunk (~2.3 ms) range-major sub-units so
+        // adjacent sibling pairs stay on the same key range in L2 while eliminating ~1.1-1.4 ms
+        // end-of-commit straggler tail caused by a core delayed at startup (e.g. populate_commitment).
+        let tail_groups = 4usize;
+        let sub_chunks = 2usize;
+        let head = groups - tail_groups;
+        for gi in 0..groups {
+            schedule.push((gi, parts[0].clone()));
+        }
+        for gi in 0..head {
+            schedule.push((gi, parts[1].clone()));
+        }
+        let hl = np / 2;
+        let at = |c: usize| hl + (c * CHUNK_PAIRS).min(hl);
+        let mut c = 0usize;
+        while c < cph {
+            let nc = (c + sub_chunks).min(cph);
+            let r = at(c)..at(nc);
+            for gi in head..groups {
+                schedule.push((gi, r.clone()));
+            }
+            c = nc;
+        }
+    } else {
+        for p in &parts {
+            for gi in 0..groups {
+                schedule.push((gi, p.clone()));
+            }
+        }
+    }
+    let units = schedule.len();
     assert!(groups < 1 << 12 && np < 1 << 16);
     let locks: Vec<std::sync::Mutex<usize>> = (0..groups).map(|_| std::sync::Mutex::new(0)).collect();
     // Per runner: the unit it is running (span_pack; 0: none), and the tags' source.
@@ -1510,8 +1532,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 }
             };
             let Some(u) = unit else { break };
-            let (part, gi) = (u / groups, u % groups);
-            let range = parts[part].clone();
+            let (gi, ref range) = schedule[u];
             let ws = ws.get_or_insert_with(SmsWorker::new);
             ran += 1;
             let (from, base) = (range.start, progressed);
@@ -1579,7 +1600,8 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
             if let Some(u) = pending.iter().find_map(|p| p.lock().unwrap().take()) {
                 let ws = ws.get_or_insert_with(SmsWorker::new);
                 ran += 1;
-                run(u % groups, parts[u / groups].clone(), ws, &mut |_| {});
+                let (gi, ref range) = schedule[u];
+                run(gi, range.clone(), ws, &mut |_| {});
                 out_of_work = None;
                 continue;
             }
@@ -1686,12 +1708,26 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     let groups = columns.len().div_ceil(g);
     let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
     let dst = rows.as_mut_ptr() as usize;
-    // Pre-fault each 2 MiB huge page once so 8 workers in write_rows do not race on do_huge_pmd_anonymous_page.
+    // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
+    // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
+    // on the main thread before commit_paired starts.
     let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
-    let mut off = 0usize;
-    while off < total_bytes {
-        unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
-        off += 2 << 20;
+    let pages = total_bytes.div_ceil(2 << 20);
+    if pages > 1 && workers > 1 {
+        let runners = pages.min(workers);
+        crate::par::pool().run(runners, |p| {
+            let mut idx = p;
+            while idx < pages {
+                unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
+                idx += runners;
+            }
+        });
+    } else {
+        let mut off = 0usize;
+        while off < total_bytes {
+            unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+            off += 2 << 20;
+        }
     }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };
     if let Some(placement) = paired {

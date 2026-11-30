@@ -1728,7 +1728,8 @@ impl Output {
             if i == 0 {
                 worker_state.chunk(0);
                 let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
-                for k in first_k..=chunks {
+                let split_k = (first_k + 2).min(chunks + 1);
+                for k in first_k..split_k {
                     worker_state.chunk(k);
                 }
                 return;
@@ -2115,9 +2116,18 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
         }
     };
     let switch_time = clock.elapsed();
+    let tail_state = output.map(|o| o.state.clone());
     let pre_fold = labinius::par::pool().idle(1, move |_| {
         labinius::challenge::warm();
         labinius::fold::prewarm(COLUMNS, workers);
+        if let Some(st) = &tail_state {
+            let chunks = st.layout.len().div_ceil(POPULATE_CHUNK);
+            let first_k = (st.layout.commitment_at() + st.layout.commitment_bytes) / POPULATE_CHUNK + 1;
+            let split_k = (first_k + 2).min(chunks + 1);
+            for k in split_k..=chunks {
+                st.chunk(k);
+            }
+        }
     });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));

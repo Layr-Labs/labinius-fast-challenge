@@ -2348,8 +2348,314 @@ pub mod neon {
         true
     }
 
+    fn diag_fold_group() -> usize {
+        static G: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+        *G.get_or_init(|| std::env::var("LABINIUS_DIAG_FG").ok().and_then(|v| v.parse().ok()).unwrap_or(GROUP))
+    }
+
+    const BIAS_BIG: usize = 256;
+
+    fn group_of_custom<const G: usize, const BIG: bool>(challenges: &[Challenge], g: usize) -> Group {
+        let n = challenges.len();
+        let ng = n.div_ceil(G);
+        let first = g * n / ng;
+        let cs = &challenges[first..(g + 1) * n / ng];
+        let bias_p = if BIG { BIAS_BIG } else { BIAS_PLANES };
+        let mut start = [[0u16; KEYS + 1]; 2];
+        let mut paired = [(0, 0); G];
+        for (jl, c) in cs.iter().enumerate() {
+            paired[jl] = lag81_pairs(c, GUARD + jl * STRIDE + bias_p);
+        }
+        let each = |f: &mut dyn FnMut(usize, usize, u16)| {
+            for (jl, c) in cs.iter().enumerate() {
+                let col = (GUARD + jl * STRIDE + bias_p) as i32;
+                let (moved, removed) = paired[jl];
+                for t in 0..c.weight {
+                    if (removed >> t) & 1 == 1 { continue; }
+                    let moved = (moved >> t) & 1 == 1;
+                    let p = c.positions[t] as usize + usize::from(moved) * Q162;
+                    let negative = ((c.signs >> t) & 1 == 1) ^ (p % 2 == 1) ^ moved;
+                    let m = p as i32;
+                    let off = if BIG { (col - m) as u16 } else { (16 * (col - m)) as u16 };
+                    f(negative as usize, (m + KEY0) as usize, off);
+                    if p + WORD_BITS > SLOTS {
+                        let m = m - SLOTS as i32;
+                        let off = if BIG { (col - m) as u16 } else { (16 * (col - m)) as u16 };
+                        f(!negative as usize, (m + KEY0) as usize, off);
+                    }
+                }
+            }
+        };
+        each(&mut |sign, key, _| start[sign][key + 1] += 1);
+        for st in start.iter_mut() { for k in 0..KEYS { st[k + 1] += st[k]; } }
+        let mut at = start;
+        let mut list = [vec![0u16; start[0][KEYS] as usize], vec![0u16; start[1][KEYS] as usize]];
+        each(&mut |sign, key, off| { list[sign][at[sign][key] as usize] = off; at[sign][key] += 1; });
+        let win: Vec<[u16; 4]> = (0..PAIRS).map(|i| {
+            let lo = 2 * i;
+            let hi = (2 * i + 1 + KEY0 as usize + 1).min(KEYS);
+            [start[0][lo], start[0][hi], start[1][lo], start[1][hi]]
+        }).collect();
+        let tail = win.iter().enumerate().map(|(i, w)| {
+            core::array::from_fn(|sign| {
+                let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
+                let full = lo + (hi - lo) / SUB * SUB;
+                let pad_p = pad_zero(cs.len()) + 2 * sign;
+                let pad = if BIG {
+                    ((bias_p + pad_p) as i32 - 2 * i as i32) as u16
+                } else {
+                    (16 * (bias_p + pad_p) - 32 * i) as u16
+                };
+                core::array::from_fn(|k| if full + k < hi { list[sign][full + k] } else { pad })
+            })
+        }).collect();
+        let leaves = (0..SLOTS).map(|s| {
+            let edge = if s % 2 == 0 { s as i32 + 1 } else { s as i32 - 128 };
+            let at = (edge + KEY0) as usize;
+            let guard = |sign: usize| if at < KEYS { start[sign][at + 1] - start[sign][at] } else { 0 };
+            let [p0, p1, n0, n1] = win[s / 2];
+            [p1 - p0 - guard(0), n1 - n0 - guard(1), guard(1)]
+        }).collect();
+        Group { first, columns: cs.len(), leaves, list, win, tail }
+    }
+
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn pass_big<const HIGH: usize>(
+        be: *const V, pos: *const u16, pos8: usize, neg: *const u16, neg8: usize,
+        tail: &[[u16; SUB]; 2], lo: *mut V, hi: *mut V,
+    ) {
+        let bo = be.add(1);
+        let z = vdupq_n_u8(0);
+        let ones = vdupq_n_u8(0xFF);
+        let mut s0: [V; LO] = core::array::from_fn(|b| *lo.add(b));
+        let mut s1: [V; LO] = core::array::from_fn(|b| *lo.add(LO + b));
+        let (mut r0, mut r1) = (z, z);
+        let mut h0 = [z; HB];
+        let mut h1 = [z; HB];
+        let mut hn = 0usize;
+        let (mut w0, mut w1) = (z, z);
+        let mut t: *const u16;
+        macro_rules! add_h { ($c0:expr, $c1:expr) => {{
+            let (mut c0, mut c1) = ($c0, $c1);
+            for b in 0..HB - 1 {
+                let u0 = vandq_u8(h0[b], c0); h0[b] = veorq_u8(h0[b], c0);
+                let u1 = vandq_u8(h1[b], c1); h1[b] = veorq_u8(h1[b], c1);
+                (c0, c1) = (u0, u1);
+            }
+            h0[HB - 1] = veorq_u8(h0[HB - 1], c0);
+            h1[HB - 1] = veorq_u8(h1[HB - 1], c1);
+        }}; }
+        macro_rules! two { ($off:expr, $neg:literal) => {{
+            let w = (t.add($off & !3) as *const u64).read_unaligned();
+            let o0 = (w >> (16 * ($off % 4))) as u16 as usize;
+            let o1 = (w >> (16 * ($off % 4 + 1))) as u16 as usize;
+            let a0 = *be.add(o0); let a1 = *bo.add(o0);
+            let b0 = *be.add(o1); let b1 = *bo.add(o1);
+            if ($off / 2) % 2 == 0 { (fa3(&mut s0[0], a0, b0), fa3(&mut s1[0], a1, b1)) }
+            else { (fa(&mut r0, a0, b0), fa(&mut r1, a1, b1)) }
+        }}; }
+        macro_rules! level { ($bit:literal, $lower:ident, $off:expr, $neg:literal) => {{
+            let (x0, x1) = $lower!($off, $neg);
+            let (y0, y1) = $lower!($off + (1 << $bit), $neg);
+            (fa3(&mut s0[$bit], x0, y0), fa3(&mut s1[$bit], x1, y1))
+        }}; }
+        macro_rules! four { ($off:expr, $neg:literal) => { level!(1, two, $off, $neg) }; }
+        macro_rules! eight { ($off:expr, $neg:literal) => { level!(2, four, $off, $neg) }; }
+        macro_rules! fix { ($c:expr, $neg:literal) => { if $neg { vmvnq_u8($c) } else { $c } }; }
+        macro_rules! half5 { ($e0:expr, $e1:expr, $neg:literal) => {{
+            let (e0, e1) = ($e0, $e1);
+            let (c0, c1) = if $neg { (vbicq_u8(e0, s0[5]), vbicq_u8(e1, s1[5])) }
+                           else { (vandq_u8(e0, s0[5]), vandq_u8(e1, s1[5])) };
+            s0[5] = veorq_u8(s0[5], e0); s1[5] = veorq_u8(s1[5], e1);
+            add_h!(c0, c1);
+        }}; }
+        macro_rules! entries { ($list:expr, $n8:expr, $tail:expr, $neg:literal, $merge:literal) => {{
+            let none = if $neg { ones } else { z };
+            let (mut p30, mut p31) = (none, none);
+            let (mut p40, mut p41) = (none, none);
+            t = $list;
+            macro_rules! tree32 { () => {{
+                let (a0, a1) = eight!(0, $neg);
+                let (b0, b1) = eight!(SUB, $neg);
+                let d0 = fa3(&mut s0[3], a0, b0); let d1 = fa3(&mut s1[3], a1, b1);
+                let (a0, a1) = eight!(2 * SUB, $neg);
+                let (b0, b1) = eight!(3 * SUB, $neg);
+                let f0 = fa3(&mut s0[3], a0, b0); let f1 = fa3(&mut s1[3], a1, b1);
+                let e = (fa3(&mut s0[4], d0, f0), fa3(&mut s1[4], d1, f1));
+                t = t.add(4 * SUB);
+                e
+            }}; }
+            macro_rules! need_h { () => {{
+                if hn == H_MAX {
+                    flush::<HIGH>(hi, &h0); flush::<HIGH>(hi.add(HIGH), &h1);
+                    h0 = [z; HB]; h1 = [z; HB]; hn = 0;
+                }
+            }}; }
+            for _ in 0..$n8 / 8 {
+                let (x0, x1) = tree32!();
+                let (y0, y1) = tree32!();
+                let c0 = fa3(&mut s0[5], x0, y0); let c1 = fa3(&mut s1[5], x1, y1);
+                need_h!(); add_h!(fix!(c0, $neg), fix!(c1, $neg)); hn += 1;
+            }
+            if ($n8 / 4) % 2 == 1 {
+                let (e0, e1) = tree32!();
+                need_h!(); half5!(fix!(e0, $neg), fix!(e1, $neg), $neg); hn += 1;
+            }
+            let left = $n8 % 4;
+            if left != 0 {
+                (p30, p31) = eight!(0, $neg); t = t.add(SUB);
+                if left != 1 {
+                    let (c0, c1) = eight!(0, $neg); t = t.add(SUB);
+                    p40 = fa3(&mut s0[3], p30, c0); p41 = fa3(&mut s1[3], p31, c1);
+                    (p30, p31) = (none, none);
+                    if left != 2 { (p30, p31) = eight!(0, $neg); }
+                }
+            }
+            t = $tail.as_ptr();
+            let (c0, c1) = if $merge {
+                let (x0, x1) = four!(0, $neg);
+                let (u0, u1) = two!(4, $neg);
+                let w = (t.add(4) as *const u64).read_unaligned();
+                let o = (w >> 32) as u16 as usize;
+                let a0 = *be.add(o); let a1 = *bo.add(o);
+                let (v0, v1) = (fa(&mut s0[0], a0, r0), fa(&mut s1[0], a1, r1));
+                let (y0, y1) = (fa3(&mut s0[1], u0, v0), fa3(&mut s1[1], u1, v1));
+                (fa3(&mut s0[2], x0, y0), fa3(&mut s1[2], x1, y1))
+            } else { eight!(0, $neg) };
+            let d0 = fa3(&mut s0[3], p30, c0); let d1 = fa3(&mut s1[3], p31, c1);
+            let e0 = fa3(&mut s0[4], p40, d0); let e1 = fa3(&mut s1[4], p41, d1);
+            if $merge {
+                let (x0, x1) = (vmvnq_u8(w0), vmvnq_u8(w1));
+                let c0 = fa3(&mut s0[5], e0, x0); let c1 = fa3(&mut s1[5], e1, x1);
+                need_h!(); add_h!(fix!(c0, $neg), fix!(c1, $neg)); hn += 1;
+            } else { (w0, w1) = (e0, e1); }
+        }}; }
+        entries!(pos, pos8, tail[0], false, false);
+        for b in 0..LO { s0[b] = vmvnq_u8(s0[b]); s1[b] = vmvnq_u8(s1[b]); }
+        (r0, r1) = (vmvnq_u8(r0), vmvnq_u8(r1));
+        entries!(neg, neg8, tail[1], true, true);
+        for b in 0..LO { s0[b] = vmvnq_u8(s0[b]); s1[b] = vmvnq_u8(s1[b]); }
+        flush::<HIGH>(hi, &h0); flush::<HIGH>(hi.add(HIGH), &h1);
+        for b in 0..LO { *lo.add(b) = s0[b]; *lo.add(LO + b) = s1[b]; }
+    }
+
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn fold_block_static_big<const HIGH: usize, const WIDTH: i32, const G: usize>(
+        words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
+        checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out: *mut RingElement,
+    ) -> bool {
+        let z = vdupq_n_u8(0);
+        let need_planes = BIAS_BIG + GUARD + G * STRIDE + 4;
+        if ws.planes.len() < need_planes { ws.planes.resize(need_planes, z); }
+        ws.lo.fill(z);
+        if ws.hi.len() < PAIRS * 2 * HIGH { ws.hi.resize(PAIRS * 2 * HIGH, z); }
+        ws.hi[..PAIRS * 2 * HIGH].fill(z);
+        let halo = ws.planes.as_mut_ptr();
+        let planes = halo.add(BIAS_BIG);
+        let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
+        let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let mut failed = z;
+        let mut check_at = 0;
+        for (gi, g) in groups.iter().enumerate() {
+            if g.columns > 0 {
+                pf_slice_l2strm(src(g.first, block));
+                for jl in 0..g.columns {
+                    let dst = planes.add(GUARD + jl * STRIDE);
+                    if jl + 1 < g.columns {
+                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                    } else {
+                        slice(src(g.first + jl, block), dst, tmp);
+                    }
+                }
+            }
+            let padding = planes.add(pad_zero(g.columns));
+            padding.write(z); padding.add(1).write(z);
+            padding.add(2).write(vdupq_n_u8(0xFF)); padding.add(3).write(vdupq_n_u8(0xFF));
+            for i in 0..PAIRS {
+                let w = *g.win.get_unchecked(i);
+                pass_big::<HIGH>(
+                    halo.add(2 * i),
+                    g.list[0].as_ptr().add(w[0] as usize), (w[1] - w[0]) as usize / SUB,
+                    g.list[1].as_ptr().add(w[2] as usize), (w[3] - w[2]) as usize / SUB,
+                    g.tail.get_unchecked(i), lo.add(2 * LO * i), hi.add(2 * HIGH * i),
+                );
+            }
+            if HIGH != HI && checkpoints[check_at].group == gi + 1 {
+                failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
+                check_at += 1;
+            }
+        }
+        if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
+        if bounded {
+            let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
+            fold_finish_two::<HIGH>(lo, hi, bias, lower, out);
+            return true;
+        }
+        false
+    }
+
+    fn fold_custom<const G: usize, const BIG: bool>(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
+        use std::sync::OnceLock;
+        let elements = column_words / 4;
+        let blocks = column_words / LANES;
+        let ngroups = challenges.len().div_ceil(G);
+        let built: Vec<OnceLock<Group>> = (0..ngroups).map(|_| OnceLock::new()).collect();
+        let workers = threads.clamp(1, blocks.max(1));
+        let pool = crate::par::pool();
+        pool.run(ngroups, |g| { let _ = built[g].set(group_of_custom::<G, BIG>(challenges, g)); });
+        let groups: Vec<&Group> = built.iter().map(|g| g.get().expect("group")).collect();
+        let (bias, bounded) = schedule_bounds(&groups);
+        let plan = if threads == 8 && blocks == 128 && challenges.len() == 1024 {
+            plan_greedy::<5, 16>(&groups).or_else(|| plan::<5, 16, 3>(&groups))
+        } else { None };
+        let checkpoints = plan.as_deref();
+        let mut out: Vec<RingElement> = Vec::with_capacity(elements);
+        let out_addr = out.as_mut_ptr() as usize;
+        let words_addr = words.as_ptr() as usize;
+        let (groups, bias) = (&groups, &bias);
+        pool.run(workers, |w| {
+            let mut ws = Workspace::width(if checkpoints.is_some() { 5 } else { HI });
+            let start = w * blocks / workers;
+            let end = (w + 1) * blocks / workers;
+            for b in start..end {
+                unsafe {
+                    let wp = words_addr as *const u128;
+                    let outp = (out_addr as *mut RingElement).add(b * BLOCK_ELEMENTS);
+                    if BIG {
+                        let ok = if let Some(cps) = checkpoints {
+                            fold_block_static_big::<5, 16, G>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp)
+                        } else { false };
+                        if !ok {
+                            let ok2 = fold_block_static_big::<HI, 1, G>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                            assert!(ok2);
+                        }
+                    } else {
+                        if let Some(cps) = checkpoints {
+                            if !fold_block_static::<5, 16>(wp, column_words, groups, bias, cps, bounded, b, &mut ws, outp) {
+                                let ok2 = fold_block_static::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                                debug_assert!(ok2);
+                            }
+                        } else {
+                            let ok = fold_block_static::<HI, 1>(wp, column_words, groups, bias, &[], bounded, b, &mut ws, outp);
+                            debug_assert!(ok);
+                        }
+                    }
+                }
+            }
+        });
+        unsafe { out.set_len(elements) };
+        out
+    }
     /// `v = sum_j c_j W_j` for every ring element of the `columns` columns of `column_words`
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
+        match diag_fold_group() {
+            24 => return fold_custom::<24, false>(words, column_words, challenges, threads),
+            40 => return fold_custom::<40, true>(words, column_words, challenges, threads),
+            48 => return fold_custom::<48, true>(words, column_words, challenges, threads),
+            _ => {}
+        }
         use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");

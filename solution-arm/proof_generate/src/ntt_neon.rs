@@ -876,7 +876,7 @@ unsafe fn pass_d<const S: usize, const MAC: bool>(
 mod asm;
 #[path = "ntt_neon_forward_diagonal.rs"]
 mod forward_diagonal;
-pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline};
+pub use forward_diagonal::{pass_tail_band_exact_diagonal, pass_tail_guarded_diagonal, pass_tail_guarded_diagonal_nomsr, pass_tail_guarded_diagonal_nomsr_inline, pass_tail_guarded_diagonal_nochk_inline};
 #[path = "ntt_neon_inv_asm.rs"]
 mod inv_asm;
 #[path = "ntt_neon_idx.rs"]
@@ -1722,6 +1722,8 @@ unsafe fn ungauge_narrowed_row(src: &[int16x8_t; N], dst: &mut [int16x8_t; N]) {
     }
 }
 
+pub(super) static INV_DIAG_CLIPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Production pair inverse for ungauged `seq_keys` digit rows (`inv_l654_diag_nofpsr` + `inv_l3210_odd_pair_opt`).
 #[inline(always)]
 pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
@@ -1739,6 +1741,7 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
     let status: u64;
     core::arch::asm!("mrs {s}, fpsr", s = lateout(reg) status, options(nostack));
     if status & (1 << 27) != 0 {
+        INV_DIAG_CLIPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let lc = inv.l654_c.as_ptr();
         let mut tmp = [vdupq_n_s16(0); N];
         for h in 0..2 {

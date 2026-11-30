@@ -811,6 +811,19 @@ extern "C" {
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_pf3(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_pf4(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+}
+#[cfg(target_os = "linux")]
+fn diag_sw_pf() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| match std::env::var("LABINIUS_DIAG_SWPF").ok().as_deref() {
+        Some("3") => 3,
+        Some("4") => 4,
+        _ => 2,
+    })
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -891,8 +904,14 @@ pub(super) fn partial_evals_sums(
             if count == PASS {
                 // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
                 // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                match diag_sw_pf() {
+                    3 => labinius_partials_blocks_pf3(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    4 => labinius_partials_blocks_pf4(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                    _ => labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t),
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {

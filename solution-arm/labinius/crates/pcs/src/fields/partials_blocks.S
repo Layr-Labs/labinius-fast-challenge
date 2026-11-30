@@ -5,9 +5,11 @@
 	.text
 	.align	2
 	.p2align 5,,15
-	.global	labinius_partials_blocks_v1
-	.type	labinius_partials_blocks_v1, %function
-labinius_partials_blocks_v1:
+	.macro	partials_blocks_impl sym, pfx, pf
+	.p2align 5,,15
+	.global	\sym
+	.type	\sym, %function
+\sym:
 	sub	sp, sp, #1536
 	stp	x29, x30, [sp, #0]
 	mov	x29, sp
@@ -16,7 +18,7 @@ labinius_partials_blocks_v1:
 	stp	x23, x24, [sp, #48]
 	stp	x25, x26, [sp, #64]
 	stp	x27, x28, [sp, #80]
-	cbz	x5, .Lp10_done
+	cbz	x5, .Lp10_\pfx\()_done
 	stp	x1, x2, [sp, #96]
 	stp	x3, x4, [sp, #112]
 	lsl	x8, x2, #4
@@ -40,23 +42,23 @@ labinius_partials_blocks_v1:
 	movi	v3.16b, #0x55
 	movi	v2.16b, #0x33
 	.p2align 4,,15
-.Lp10_block:
+.Lp10_\pfx\()_block:
 	ldr	x7, [sp, #152]
 	ldr	x8, [sp, #128]
-	add	x2, x7, #2
+	add	x2, x7, #\pf
 	ldp	x3, x4, [sp, #112]
 	cmp	x2, x8
-	b.lo	.Lp10_pf_same
+	b.lo	.Lp10_\pfx\()_pf_same
 	sub	x2, x2, x8
 	add	x3, x3, #80
 	cmp	x2, x8
-	b.hs	.Lp10_nopf
+	b.hs	.Lp10_\pfx\()_nopf
 	cmp	x2, x7
-	b.eq	.Lp10_nopf
-.Lp10_pf_same:
+	b.eq	.Lp10_\pfx\()_nopf
+.Lp10_\pfx\()_pf_same:
 	add	x5, x3, #80
 	cmp	x5, x4
-	b.hi	.Lp10_nopf
+	b.hi	.Lp10_\pfx\()_nopf
 	ldp	x1, x6, [sp, #96]
 	madd	x2, x2, x6, x3
 	add	x2, x1, x2, lsl #4
@@ -80,12 +82,12 @@ labinius_partials_blocks_v1:
 	prfm	pldl2strm, [x2, #1088]
 	prfm	pldl2strm, [x2, #1152]
 	prfm	pldl2strm, [x2, #1216]
-.Lp10_nopf:
+.Lp10_\pfx\()_nopf:
 	ldr	x1, [sp, #144]
 	ldr	x2, [sp, #168]
 	add	x4, x1, #1280
 	.p2align 4,,15
-.Lp10_pat:
+.Lp10_\pfx\()_pat:
 	ldp	q4, q1, [x1]
 	ldp	q16, q18, [x1, #32]
 	ldp	q0, q6, [x1, #64]
@@ -144,11 +146,11 @@ labinius_partials_blocks_v1:
 	stp	q17, q0, [x2, #-96]
 	stp	q6, q5, [x2, #-32]
 	cmp	x1, x4
-	b.ne	.Lp10_pat
+	b.ne	.Lp10_\pfx\()_pat
 	ldp	x1, x3, [sp, #160]
 	add	x6, x1, #2048
 	.p2align 5,,15
-.Lp10_look:
+.Lp10_\pfx\()_look:
 	ldp	q16, q17, [x1]
 	ldp	q18, q19, [x1, #32]
 	ldp	q20, q21, [x1, #64]
@@ -370,7 +372,7 @@ labinius_partials_blocks_v1:
 	eor3	v23.16b, v23.16b, v5.16b, v6.16b
 	stp	q22, q23, [x1, #-32]
 	cmp	x1, x6
-	b.ne	.Lp10_look
+	b.ne	.Lp10_\pfx\()_look
 	str	x1, [sp, #160]
 	ldp	x4, x5, [sp, #128]
 	ldp	x2, x3, [sp, #144]
@@ -378,8 +380,8 @@ labinius_partials_blocks_v1:
 	add	x3, x3, #1
 	stp	x2, x3, [sp, #144]
 	cmp	x3, x4
-	b.lo	.Lp10_block
-.Lp10_done:
+	b.lo	.Lp10_\pfx\()_block
+.Lp10_\pfx\()_done:
 	ldp	x27, x28, [sp, #80]
 	ldp	x25, x26, [sp, #64]
 	ldp	x23, x24, [sp, #48]
@@ -388,4 +390,10 @@ labinius_partials_blocks_v1:
 	ldp	x29, x30, [sp, #0]
 	add	sp, sp, #1536
 	ret
-	.size	labinius_partials_blocks_v1, .-labinius_partials_blocks_v1
+	.size	\sym, .-\sym
+
+	.endm
+
+	partials_blocks_impl labinius_partials_blocks_v1, p2, 2
+	partials_blocks_impl labinius_partials_blocks_pf3, p3, 3
+	partials_blocks_impl labinius_partials_blocks_pf4, p4, 4

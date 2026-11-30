@@ -1423,7 +1423,7 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
 }
 
 macro_rules! forward_diagonal_nomsr_asm {
-    ($x:expr, $y:expr, $kern:expr) => {{
+    ($x:expr, $y:expr, $kern:expr, $end_op:literal) => {{
         let x = $x;
         let y = $y;
         let kern = $kern;
@@ -2826,7 +2826,7 @@ macro_rules! forward_diagonal_nomsr_asm {
         "nop",
         "nop",
         "9:",
-        "mrs {status}, fpsr",
+        $end_op,
         x = inout(reg) x.as_ptr() => _,
         y = inout(reg) y.as_mut_ptr() => _,
         c = inout(reg) kern.forward_diagonal.as_ptr() => _,
@@ -2843,12 +2843,17 @@ macro_rules! forward_diagonal_nomsr_asm {
 
 #[inline(never)]
 pub unsafe fn pass_tail_guarded_diagonal_nomsr(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    forward_diagonal_nomsr_asm!(x, y, kern)
+    forward_diagonal_nomsr_asm!(x, y, kern, "mrs {status}, fpsr")
 }
 
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_nomsr_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    forward_diagonal_nomsr_asm!(x, y, kern)
+    forward_diagonal_nomsr_asm!(x, y, kern, "mrs {status}, fpsr")
+}
+
+#[inline(always)]
+pub unsafe fn pass_tail_guarded_diagonal_nochk_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) {
+    let _ = forward_diagonal_nomsr_asm!(x, y, kern, "mov {status}, xzr");
 }
 
 

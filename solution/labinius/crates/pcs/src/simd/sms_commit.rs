@@ -1686,12 +1686,26 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     let groups = columns.len().div_ceil(g);
     let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
     let dst = rows.as_mut_ptr() as usize;
-    // Pre-fault each 2 MiB huge page once so 8 workers in write_rows do not race on do_huge_pmd_anonymous_page.
+    // Pre-fault each 2 MiB huge page in parallel across workers so 8 workers in write_rows do
+    // not race on do_huge_pmd_anonymous_page, while avoiding serializing 3 x 2 MiB page clears
+    // on the main thread before commit_paired starts.
     let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
-    let mut off = 0usize;
-    while off < total_bytes {
-        unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
-        off += 2 << 20;
+    let pages = total_bytes.div_ceil(2 << 20);
+    if pages > 1 && workers > 1 {
+        let runners = pages.min(workers);
+        crate::par::pool().run(runners, |p| {
+            let mut idx = p;
+            while idx < pages {
+                unsafe { core::ptr::write_volatile((dst + (idx << 21)) as *mut u8, 0) };
+                idx += runners;
+            }
+        });
+    } else {
+        let mut off = 0usize;
+        while off < total_bytes {
+            unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+            off += 2 << 20;
+        }
     }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };
     if let Some(placement) = paired {

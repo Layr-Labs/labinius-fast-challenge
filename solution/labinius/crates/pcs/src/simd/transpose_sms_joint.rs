@@ -37,8 +37,24 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_rows_into(
     slice_b128_cols16_sms_body::<true>(cols, out);
 }
 
-/// Compact variant emitting paired rows `27..81` directly into `out.r12` (`[[u8; 32]; 54]`)
-/// using 256-bit YMM pairing, halving store/reload traffic for the 6-bit pair indices.
+/// One little-endian index pair per lane. The four quarters reuse this layout.
+#[inline(always)]
+unsafe fn pack_pair_indices(p: __m256i, q: __m256i) -> __m512i {
+    const ORDER: [u8; 64] = {
+        let mut order = [0; 64];
+        let mut i = 0;
+        while i < 32 {
+            order[2 * i] = i as u8;
+            order[2 * i + 1] = (32 + i) as u8;
+            i += 1;
+        }
+        order
+    };
+    let halves = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p), q);
+    _mm512_permutexvar_epi8(_mm512_loadu_si512(ORDER.as_ptr().cast()), halves)
+}
+
+/// Emit both six-bit indices into the same two-byte lane of the compact row.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
@@ -406,17 +422,18 @@ unsafe fn uv_sms_step_compact<const T: usize, const BASE: usize>(
                                 let partner = if row < 54 { row + 27 } else { row - 27 };
                                 let slot = if row < 54 { row - 27 } else { row - 54 };
                                 if EMIT_ORDER[partner] < EMIT_ORDER[row] {
-                                    let other = _mm256_load_si256(out.r12[slot][0].as_ptr().cast());
+                                    let other = _mm256_load_si256(out.r12[slot].as_ptr().cast());
                                     let (a, b) = if row < 54 { (cur, other) } else { (other, cur) };
                                     let mask = _mm256_set1_epi8(0x15);
                                     let swap = _mm256_set1_epi64x(0x0201080420108040u64 as i64);
                                     let q = _mm256_ternarylogic_epi64::<0xe4>(a, b, mask);
                                     let w = _mm256_ternarylogic_epi64::<0xe4>(b, a, mask);
                                     let p = _mm256_gf2p8affine_epi64_epi8::<0>(w, swap);
-                                    let pq = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p), q);
+                                    let pq = pack_pair_indices(p, q);
                                     _mm512_store_si512(out.r12[slot].as_mut_ptr().cast(), pq);
                                 } else {
-                                    _mm256_store_si256(out.r12[slot][0].as_mut_ptr().cast(), cur);
+                                    // Until its partner arrives, the first 32 bytes hold this row.
+                                    _mm256_store_si256(out.r12[slot].as_mut_ptr().cast(), cur);
                                 }
                             }
                         }

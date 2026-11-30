@@ -1,7 +1,8 @@
 #[repr(C, align(64))]
 pub(crate) struct SmsR3PairIndex32 {
     pub(crate) r0: [[u16; 32]; 27],
-    pub(crate) r12: [[[u8; 32]; 2]; 27],
+    /// Each lane stores its first and second six-bit lookup index, respectively.
+    pub(crate) r12: [[[u8; 2]; 32]; 27],
 }
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
@@ -9,8 +10,7 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
     cols: &[*const crate::fields::scalar::B128; 16],
     out: &mut SmsR3PairIndex32,
 ) {
-    // Emit rows 0..27 as 16-bit byte-split indices and paired rows 27..81 as compact 8-bit
-    // 6-bit indices (256-bit YMM pairing), shrinking SmsR3PairIndex32 from 5184 B to 3456 B.
+    // Rows 0..27 keep their byte tags. Rows 27..81 share one 64-byte row per pair.
     slice_b128_cols16_sms_r3pair_compact_into(cols, out);
 }
 #[cfg(test)]
@@ -50,13 +50,13 @@ mod r3pair_index_guard {
                     _mm512_store_si512(want.rows[i + 27].as_mut_ptr().cast(), _mm512_gf2p8affine_epi64_epi8::<0>(v, swap));
                     _mm512_store_si512(want.rows[i + 54].as_mut_ptr().cast(), q);
                 }
-                let mut got = SmsR3PairIndex32 { r0: [[0xa5a5; 32]; 27], r12: [[[0xa5; 32]; 2]; 27] };
+                let mut got = SmsR3PairIndex32 { r0: [[0xa5a5; 32]; 27], r12: [[[0xa5; 2]; 32]; 27] };
                 slice_b128_cols16_r3pair_into(&ptrs, &mut got);
                 assert!(got.r0 == want.rows[..27], "fixture={fixture} r0");
                 for r in 0..27 {
                     for lane in 0..32 {
-                        assert_eq!(got.r12[r][0][lane] as u16, want.rows[27 + r][lane], "fixture={fixture} r={r} b=0 lane={lane}");
-                        assert_eq!(got.r12[r][1][lane] as u16, want.rows[54 + r][lane], "fixture={fixture} r={r} b=1 lane={lane}");
+                        assert_eq!(got.r12[r][lane][0] as u16, want.rows[27 + r][lane], "fixture={fixture} r={r} b=0 lane={lane}");
+                        assert_eq!(got.r12[r][lane][1] as u16, want.rows[54 + r][lane], "fixture={fixture} r={r} b=1 lane={lane}");
                     }
                 }
             }

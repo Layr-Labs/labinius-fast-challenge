@@ -68,59 +68,6 @@ const fn sms_r3pair_lut() -> SmsJointPairLut {
 }
 static SMS_R3PAIR_LUT: SmsJointPairLut = sms_r3pair_lut();
 
-#[repr(C, align(64))]
-struct SmsR3PairByteLut([[[[[[u8; 64]; 2]; 2]; 2]; 4]; 3]);
-
-const fn sms_r3pair_byte_lut() -> SmsR3PairByteLut {
-    let src = sms_r3pair_lut();
-    let mut out = [[[[[[0u8; 64]; 2]; 2]; 2]; 4]; 3];
-    let mut band = 0;
-    while band < 3 {
-        let mut k = 0;
-        while k < 4 {
-            let mut rr = 0;
-            while rr < 2 {
-                let mut ab = 0;
-                while ab < 2 {
-                    let mut n = 0;
-                    while n < 64 {
-                        let v = src.0[band][k][rr][ab][n] as u16;
-                        out[band][k][rr][ab][0][n] = v as u8;
-                        out[band][k][rr][ab][1][n] = (v >> 8) as u8;
-                        n += 1;
-                    }
-                    ab += 1;
-                }
-                rr += 1;
-            }
-            k += 1;
-        }
-        band += 1;
-    }
-    SmsR3PairByteLut(out)
-}
-static SMS_R3PAIR_BYTE_LUT: SmsR3PairByteLut = sms_r3pair_byte_lut();
-
-#[repr(C, align(64))]
-struct DupBytes([u8; 64]);
-static DUP_LO_BYTES: DupBytes = DupBytes({
-    let mut a = [0u8; 64];
-    let mut i = 0;
-    while i < 64 {
-        a[i] = (i / 2) as u8;
-        i += 1;
-    }
-    a
-});
-static DUP_HI_BYTES: DupBytes = DupBytes({
-    let mut a = [0u8; 64];
-    let mut i = 0;
-    while i < 64 {
-        a[i] = (32 + i / 2) as u8;
-        i += 1;
-    }
-    a
-});
 /// Per quarter, the band-0 rows whose `v2` (tail block 3) the prefix reduces.
 const V2_BARRETT: [u32; 4] = [1 << 3, 0, 0, 0];
 /// Whether the prefix Barrett-reduces tail block `block`'s row `row` of band `band` in quarter
@@ -164,7 +111,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         om: bc(&t.om[0]),
         omp: bc(&t.om[1]),
     };
-    let mut bv = bc(&t.bv);
+    let bv = bc(&t.bv);
     // Prefix blocks use the callback buffer's block-major layout. A leaf loads
     // all 27 input vectors before storing any output, so its pointers may alias.
     let buf = |j: usize| -> [*mut i16; H] {
@@ -188,17 +135,16 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 _mm512_load_si512(lut.add(64 * (r * 2 + ab)) as *const __m512i)
             };
             let (l000, l001) = (l(0, 0), l(0, 1));
-            let pair_band = SMS_R3PAIR_BYTE_LUT.0.get_unchecked(band).get_unchecked(k);
-            let pair_b = |r: usize, s: usize, lh: usize| {
-                _mm512_load_si512(pair_band[r][s][lh].as_ptr().cast())
+            let pair_band = &SMS_R3PAIR_LUT.0[band][k];
+            let halves = |pair: &[i16; 64]| {
+                let ptr = pair.as_ptr();
+                (_mm512_load_si512(ptr.cast()), _mm512_load_si512(ptr.add(32).cast()))
             };
-            let (a1_lo, a1_hi, b1_lo, b1_hi) = (pair_b(0, 0, 0), pair_b(0, 0, 1), pair_b(0, 1, 0), pair_b(0, 1, 1));
-            let (a2_lo, a2_hi, b2_lo, b2_hi) = (pair_b(1, 0, 0), pair_b(1, 0, 1), pair_b(1, 1, 0), pair_b(1, 1, 1));
-            let dup_lo = _mm512_load_si512(DUP_LO_BYTES.0.as_ptr().cast());
-            let dup_hi = _mm512_load_si512(DUP_HI_BYTES.0.as_ptr().cast());
-            let mut hi_mask: __mmask64 = 0xAAAA_AAAA_AAAA_AAAAu64;
+            let (a1_lo, a1_hi) = halves(&pair_band[0][0]);
+            let (b1_lo, b1_hi) = halves(&pair_band[0][1]);
+            let (a2_lo, a2_hi) = halves(&pair_band[1][0]);
+            let (b2_lo, b2_hi) = halves(&pair_band[1][1]);
 
-            core::arch::asm!("/* {0} {1} */", inout(zmm_reg) bv, inout(kreg) hi_mask, options(pure, nomem, nostack, preserves_flags));
             macro_rules! run_rows {
                 ($red04:expr, $red3:expr) => {{
                     for h in 0..core::hint::black_box(H) {
@@ -221,17 +167,17 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             _mm_prefetch::<_MM_HINT_T0>(np12.add(64 * ni));
                             let nx = ldb(ip0, i);
                             let ny = _mm512_srli_epi16::<4>(nx);
-                            let raw = _mm512_load_si512(ip12.add(64 * i) as *const __m512i);
-                            let n1 = _mm512_permutexvar_epi8(dup_lo, raw);
-                            let n2 = _mm512_permutexvar_epi8(dup_hi, raw);
+                            // Word lookups select on bits 0..5 and ignore the other byte.
+                            let n1 = _mm512_load_si512(ip12.add(64 * i).cast());
+                            let n2 = _mm512_srli_epi16::<8>(n1);
                             let x = _mm512_permutexvar_epi8(nx, l000);
                             let y = _mm512_permutexvar_epi8(ny, l001);
                             let a0 = _mm512_add_epi16(x, y);
                             let b0 = _mm512_sub_epi16(x, y);
-                            let a1 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(n1, a1_lo), hi_mask, n1, a1_hi);
-                            let b1 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(n1, b1_lo), hi_mask, n1, b1_hi);
-                            let a2 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(n2, a2_lo), hi_mask, n2, a2_hi);
-                            let b2 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(n2, b2_lo), hi_mask, n2, b2_hi);
+                            let a1 = _mm512_permutex2var_epi16(a1_lo, n1, a1_hi);
+                            let b1 = _mm512_permutex2var_epi16(b1_lo, n1, b1_hi);
+                            let a2 = _mm512_permutex2var_epi16(a2_lo, n2, a2_hi);
+                            let b2 = _mm512_permutex2var_epi16(b2_lo, n2, b2_hi);
 
                             let t0 = _mm512_add_epi16(a1, a2);
                             let t1 = _mm512_add_epi16(b1, b2);
@@ -334,7 +280,7 @@ mod sms_r3pair_source_guards {
             let mut joint: Vec<SmsR3PairIndex32> = (0..H)
                 .map(|_| SmsR3PairIndex32 {
                     r0: [[0; 32]; 27],
-                    r12: [[[0; 32]; 2]; 27],
+                    r12: [[[0; 2]; 32]; 27],
                 })
                 .collect();
             for h in 0..H {
@@ -377,7 +323,7 @@ mod sms_r3pair_source_guards {
             let mut ij: Vec<SmsR3PairIndex32> = (0..H)
                 .map(|_| SmsR3PairIndex32 {
                     r0: [[0x7531; 32]; 27],
-                    r12: [[[0x31; 32]; 2]; 27],
+                    r12: [[[0x31; 2]; 32]; 27],
                 })
                 .collect();
             let mut wb = vec![poison; 6 * H * 27 + 2];
@@ -518,17 +464,15 @@ mod r3pair_tail_interval_proof {
                 }
             }
             let ptrs = core::array::from_fn(|i| columns[i].as_ptr());
-            let mut out = SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 32]; 2]; 27] };
+            let mut out = SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 2]; 32]; 27] };
             unsafe { slice_b128_cols16_r3pair_into(&ptrs, &mut out) };
             for r in 0..27 {
                 for &w in &out.r0[r] {
                     sets[0].insert(w);
                 }
-                for &w in &out.r12[r][0] {
-                    sets[1].insert(w as u16);
-                }
-                for &w in &out.r12[r][1] {
-                    sets[2].insert(w as u16);
+                for &[p, q] in &out.r12[r] {
+                    sets[1].insert(p as u16);
+                    sets[2].insert(q as u16);
                 }
             }
         }

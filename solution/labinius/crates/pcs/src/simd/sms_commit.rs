@@ -426,7 +426,7 @@ const _: () = assert!(STREAMS == 7 && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 2;
+const PREFETCH_SLOTS: usize = 9;
 
 // Quarter-scaled witnesses and reciprocal public keys preserve every product.
 // The64-pair window retains the baseline's statistical accumulation strategy;
@@ -568,6 +568,8 @@ unsafe fn wide_sink_rows<const RED: bool, const FIRST: bool>(kp: *const u32, acc
 impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
     #[inline(always)]
     unsafe fn rows_inline(&self, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+        let fold_m = if RED { _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i) } else { _mm512_setzero_si512() };
+        let fold_x = if RED { _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i) } else { _mm512_setzero_si512() };
         for i in r0..r1 {
             let j = 27 * blk + i;
             let x: [__m512i; LOCK] = core::array::from_fn(|h| _mm512_load_si512((w0.add(32 * 27 * h) as *const __m512i).add(i)));
@@ -593,6 +595,15 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
             }
+            macro_rules! call_red {
+                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
+                    core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
+                        in("zmm27") fold_m, in("zmm28") fold_x,
+                        $($xn = in(zmm_reg) x[$xi],)*
+                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
+                        out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
+                };
+            }
             macro_rules! call_first {
                 ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
                     core::arch::asm!(concat!($m!($mode), "/* {f} {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK), f = in(reg) FOLD.0.as_ptr(),
@@ -602,10 +613,20 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
                         out("zmm26") _, out("zmm27") _, out("zmm28") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
                 };
             }
+            macro_rules! call_red_first {
+                ($m:ident, $mode:ident, $($xn:ident = $xi:expr),*) => {
+                    core::arch::asm!(concat!($m!($mode), "/* {w} {k2} */"), w = in(reg) w0.add(32*i + 10368), a = in(reg) a, k = in(reg) k, k2 = in(reg) k.add(N * STREAMS * LOCK),
+                        b = in(reg) self.b.add(j * DIGITS),
+                        in("zmm27") fold_m, in("zmm28") fold_x,
+                        $($xn = in(zmm_reg) x[$xi],)*
+                        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _, out("zmm24") _, out("zmm25") _,
+                        out("zmm26") _, out("zmm29") _, out("zmm30") _, out("k1") _, options(nostack, preserves_flags))
+                };
+            }
             if LOCK == 8 {
-                if RED && FIRST { call_first!(sms_wide16, reduce_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
+                if RED && FIRST { call_red_first!(sms_wide16, reduce_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
                 else if FIRST { call_first!(sms_wide16, plain_first, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
-                else if RED { call!(sms_wide16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
+                else if RED { call_red!(sms_wide16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
                 else { call!(sms_wide16, plain, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK) }
             } else if LOCK == 16 {
                 call!(sms_slot16, reduce, x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4 % LOCK, x5 = 5 % LOCK, x6 = 6 % LOCK, x7 = 7 % LOCK,
@@ -661,12 +682,15 @@ unsafe fn finish_stream_pair_blk_interleaved(a: &mut SAcc, s0: usize, s1: usize,
     let p0 = (a.v.as_mut_ptr() as *mut __m512i).add(s0);
     let p1 = (a.v.as_mut_ptr() as *mut __m512i).add(s1);
     let j0 = 162 * blk;
+    let recip = _mm512_set1_epi16(FOLDED_RECIP);
+    let q16 = _mm512_set1_epi16(P as i16);
     for j in j0..j0 + 162 {
         let x0 = _mm512_load_si512(p0.add(STREAMS * j));
         let x1 = _mm512_load_si512(p1.add(STREAMS * j));
-        let r0 = red_folded(x0);
-        let r1 = red_folded(x1);
-        let u = _mm512_mask_blend_epi16(0xAAAA_AAAA, r0, _mm512_slli_epi32::<16>(r1));
+        let x = _mm512_mask_blend_epi16(0xAAAA_AAAA, x0, _mm512_slli_epi32::<16>(x1));
+        let s = _mm512_mask_blend_epi16(0xAAAA_AAAA, _mm512_srai_epi32::<12>(x0), _mm512_slli_epi32::<4>(x1));
+        let qh = _mm512_mulhrs_epi16(s, recip);
+        let u = _mm512_sub_epi16(x, _mm512_mullo_epi16(qh, q16));
         _mm512_store_si512(out.v[j].as_mut_ptr() as *mut __m512i, u);
     }
 }
@@ -696,7 +720,7 @@ unsafe fn record_repair_flags_vec(vx: __m512i, vy: __m512i, m: usize, mut mx: u3
 /// Fused final inverse pass (`ipass_a_sms_scaled`) and Phi24 octet reconstruction with repair
 /// threshold checking: consumes the pre-interleaved `Batch32` directly in registers without
 /// storing or reloading the 41.5 KiB coefficient batch.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
     b: &Batch32,
     d0: usize,
@@ -713,6 +737,8 @@ unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
     let (u1, v1) = digit_weight(d1);
     let pack = |a: i32, b: i32| _mm512_set1_epi32((a as u16 as u32 | ((b as u16 as u32) << 16)) as i32);
     let (wu, wv) = (pack(u0, u1), pack(v0, v1));
+    debug_assert!(v0 as i16 != i16::MIN && v1 as i16 != i16::MIN);
+    let wv_neg = pack(-(v0 as i16 as i32), -(v1 as i16 as i32));
     let high = |v: i32| (v - v as i16 as i32) / 65536;
     let (hu, hv) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)));
     let data = keys.repair.expect("repair public data required");
@@ -735,32 +761,32 @@ unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
         flag!(x1, x5, 1);
         flag!(x2, x6, 2);
         flag!(x3, x7, 3);
-        let mut add = |j: usize, low: __m512i, high: __m512i| {
-            let pt = total.t[j].as_mut_ptr().cast::<__m512i>();
-            if HIGH {
-                let ph = total.hi[j].as_mut_ptr().cast::<__m512i>();
-                let (lo, hi) = split_add(_mm512_load_si512(pt), _mm512_load_si512(ph), low, high);
-                _mm512_store_si512(pt, lo);
-                _mm512_store_si512(ph, hi);
-            } else {
-                _mm512_store_si512(pt, _mm512_add_epi32(_mm512_load_si512(pt), low));
-            }
-        };
         macro_rules! emit {
-            ($k:expr, $a:expr, $b:expr, $op:ident) => {{
-                let low = $op(_mm512_madd_epi16($a, wu), _mm512_madd_epi16($b, wv));
-                let high = if HIGH { $op(_mm512_madd_epi16($a, hu), _mm512_madd_epi16($b, hv)) } else { _mm512_setzero_si512() };
-                add(m + 81 * $k, low, high);
+            ($k:expr, $a:expr, $b:expr, $op:ident, $wvb:expr) => {{
+                let j = m + 81 * $k;
+                let pt = total.t[j].as_mut_ptr().cast::<__m512i>();
+                if HIGH {
+                    let low = $op(_mm512_madd_epi16($a, wu), _mm512_madd_epi16($b, wv));
+                    let high = $op(_mm512_madd_epi16($a, hu), _mm512_madd_epi16($b, hv));
+                    let ph = total.hi[j].as_mut_ptr().cast::<__m512i>();
+                    let (lo, hi) = split_add(_mm512_load_si512(pt), _mm512_load_si512(ph), low, high);
+                    _mm512_store_si512(pt, lo);
+                    _mm512_store_si512(ph, hi);
+                } else {
+                    let t = _mm512_dpwssd_epi32(_mm512_load_si512(pt), $a, wu);
+                    let t = _mm512_dpwssd_epi32(t, $b, $wvb);
+                    _mm512_store_si512(pt, t);
+                }
             }};
         }
-        emit!(0, x0, x7, _mm512_sub_epi32);
-        emit!(1, x1, x0, _mm512_add_epi32);
-        emit!(2, x2, x1, _mm512_add_epi32);
-        emit!(3, x3, x2, _mm512_add_epi32);
-        emit!(4, x4, _mm512_add_epi16(x3, x7), _mm512_add_epi32);
-        emit!(5, x5, x4, _mm512_add_epi32);
-        emit!(6, x6, x5, _mm512_add_epi32);
-        emit!(7, x7, x6, _mm512_add_epi32);
+        emit!(0, x0, x7, _mm512_sub_epi32, wv_neg);
+        emit!(1, x1, x0, _mm512_add_epi32, wv);
+        emit!(2, x2, x1, _mm512_add_epi32, wv);
+        emit!(3, x3, x2, _mm512_add_epi32, wv);
+        emit!(4, x4, _mm512_add_epi16(x3, x7), _mm512_add_epi32, wv);
+        emit!(5, x5, x4, _mm512_add_epi32, wv);
+        emit!(6, x6, x5, _mm512_add_epi32, wv);
+        emit!(7, x7, x6, _mm512_add_epi32, wv);
     }
 }
 
@@ -1207,7 +1233,7 @@ fn bench_mode() -> u32 {
 /// A batch counter on a cache line of its own.
 #[repr(align(128))]
 struct Progress(std::sync::atomic::AtomicUsize);
-const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(6000);
+const SIBLING_WAIT: std::time::Duration = std::time::Duration::from_micros(10000);
 /// Maximum lead (in pair batches) between two hyperthread siblings on one physical core.
 const PAIR_LEAD: usize = 2 * PP;
 /// Longest single `umwait` of a waiting sibling, in TSC cycles (a few microseconds): the wait
@@ -1660,6 +1686,13 @@ pub fn commit_columns_rows(keys: &SmsKeys, columns: &[&[B128]], workers: usize) 
     let groups = columns.len().div_ceil(g);
     let mut rows: Vec<[u32; N]> = Vec::with_capacity(columns.len() * 2);
     let dst = rows.as_mut_ptr() as usize;
+    // Pre-fault each 2 MiB huge page once so 8 workers in write_rows do not race on do_huge_pmd_anonymous_page.
+    let total_bytes = columns.len() * 2 * core::mem::size_of::<[u32; N]>();
+    let mut off = 0usize;
+    while off < total_bytes {
+        unsafe { core::ptr::write_volatile((dst + off) as *mut u8, 0) };
+        off += 2 << 20;
+    }
     let paired = if workers >= 2 && workers % 2 == 0 && groups > 1 { crate::par::CorePlacement::for_sibling_pairs(workers) } else { None };
     if let Some(placement) = paired {
         commit_paired(keys, columns, np, workers, Some(&placement), dst);

@@ -2787,26 +2787,22 @@ mod bitsliced {
                         slice(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
                 } else if p == 1 {
-                    let mut q = h;
-                    while q < PAIRS {
+                    for q in pairs.clone() {
                         accumulate_pair::<true>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
                             acc.add(2 * q * BITS),
                         );
-                        q += 2;
                     }
                 } else {
-                    let mut q = h;
-                    while q < PAIRS {
+                    for q in pairs.clone() {
                         accumulate_pair::<false>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
                             acc.add(2 * q * BITS),
                         );
-                        q += 2;
                     }
                 }
             } else if part && p == 2 * n {

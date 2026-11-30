@@ -176,6 +176,273 @@ unsafe fn pack_r12_pair(
     }
 }
 
+/// Software-pipelined, port-0/5-balanced prefix pass for `band != 0` (`band = 1, 2`, even `H`).
+/// Overlaps row `i`'s 40 flexible p05 ALU/Barrett ops + 12 spread non-SIB `disp8` stores with
+/// row `i`'s `b1/b2` (8 p5) and row `i+1`'s `r0/a1/a2` (12 p5) shuffles so `p5/p0 -> ~1.02`,
+/// eliminating both the 10-miss LFB burst across the back-edge and all 11-byte SIB+`disp32` stores.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
+unsafe fn r3pair_band12_run(
+    idx: *const crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    lut_r0: *const u8,
+    lut_r12: *const u8,
+    cv: *const i16,
+    band: usize,
+    pairs: usize,
+    bs_bytes: usize,
+) {
+    const _: () = assert!(
+        core::mem::size_of::<crate::simd::transpose_f162::SmsR3PairIndex32>() == 3456
+    );
+    debug_assert!(band == 1 || band == 2);
+    debug_assert!(pairs > 0);
+    let row0 = 9 * band;
+    let inp = core::ptr::addr_of!((*idx).r0).cast::<u8>().add(64 * row0);
+    let pf_last_base = if band + 1 < 3 { 9 * (band + 1) } else { 0 };
+    let pf_last = core::ptr::addr_of!((*idx).r0).cast::<u8>().add(64 * pf_last_base);
+    let o0 = (wbuf as *mut u8).add(64 * row0);
+    let o1 = o0.add(bs_bytes);
+    let o2 = o1.add(bs_bytes);
+    let o3 = o2.add(bs_bytes);
+    let o4 = o3.add(bs_bytes);
+    let o5 = o4.add(bs_bytes);
+
+    core::arch::asm!(
+        // Load all 12 constant LUTs + q/bv once across all `pairs` x 9 rows
+        "vmovdqa64 zmm0, zmmword ptr [{pf}]",
+        "vmovdqa64 zmm1, zmmword ptr [{pf} + 64]",
+        "vmovdqa64 zmm2, zmmword ptr [{rcnt}]",
+        "vmovdqa64 zmm3, zmmword ptr [{rcnt} + 64]",
+        "vmovdqa64 zmm4, zmmword ptr [{rcnt} + 128]",
+        "vmovdqa64 zmm5, zmmword ptr [{rcnt} + 192]",
+        "vmovdqa64 zmm6, zmmword ptr [{rcnt} + 256]",
+        "vmovdqa64 zmm7, zmmword ptr [{rcnt} + 320]",
+        "vmovdqa64 zmm8, zmmword ptr [{rcnt} + 384]",
+        "vmovdqa64 zmm9, zmmword ptr [{rcnt} + 448]",
+        "vmovdqa64 zmm10, zmmword ptr [{cv}]",
+        "vmovdqa64 zmm11, zmmword ptr [{cv} + 192]",
+        // Outer pair loop (m = 0..pairs; prevents LLVM from peeling m == pairs - 1)
+        ".p2align 4",
+        "3:",
+        "lea {pf}, [{inp} + 6912]",
+        "cmp {pcnt}, 1",
+        "cmove {pf}, {pf_last}",
+        "mov {rcnt}, 8",
+        // Prologue: row 0 loads + r0/a1/a2 -> zmm12..zmm21
+        "vmovdqa64 zmm22, zmmword ptr [{inp}]",
+        "vmovdqa64 zmm23, zmmword ptr [{inp} + 3456]",
+        "vmovdqa64 zmm20, zmmword ptr [{inp} + 1728]",
+        "vmovdqa64 zmm21, zmmword ptr [{inp} + 5184]",
+        "add {inp}, 64",
+        "vpsrlw zmm24, zmm22, 4",
+        "vpermb zmm22, zmm22, zmm0",
+        "vpsrlw zmm25, zmm23, 4",
+        "vpermb zmm23, zmm23, zmm0",
+        "vpermb zmm24, zmm24, zmm1",
+        "vpermb zmm25, zmm25, zmm1",
+        "vpermb zmm26, zmm20, zmm2",
+        "vpermb zmm27, zmm20, zmm3",
+        "vpaddw zmm12, zmm22, zmm24",
+        "vpsubw zmm13, zmm22, zmm24",
+        "vpunpcklbw zmm22, zmm26, zmm27",
+        "vpaddw zmm14, zmm23, zmm25",
+        "vpunpckhbw zmm24, zmm26, zmm27",
+        "vpsubw zmm15, zmm23, zmm25",
+        "vpermb zmm26, zmm21, zmm6",
+        "vpermb zmm27, zmm21, zmm7",
+        "vpunpcklbw zmm23, zmm26, zmm27",
+        "vpunpckhbw zmm25, zmm26, zmm27",
+        "vpaddw zmm16, zmm22, zmm23",
+        "vpsubw zmm17, zmm22, zmm23",
+        "vpaddw zmm18, zmm24, zmm25",
+        "vpsubw zmm19, zmm24, zmm25",
+        // Steady state: rows i = 0..7 (interleaves row i finish + row i+1 prologue)
+        ".p2align 6",
+        "2:",
+        "vpaddw zmm22, zmm12, zmm16",
+        "vpermb zmm26, zmm20, zmm4",
+        "vpaddw zmm23, zmm13, zmm17",
+        "vpermb zmm20, zmm20, zmm5",
+        "vpaddw zmm24, zmm14, zmm18",
+        "prefetcht0 [{pf}]",
+        "vpaddw zmm25, zmm15, zmm19",
+        "vpermb zmm27, zmm21, zmm8",
+        "vpmulhrsw zmm28, zmm22, zmm11",
+        "vpermb zmm21, zmm21, zmm9",
+        "vpmulhrsw zmm29, zmm23, zmm11",
+        "vpunpcklbw zmm30, zmm26, zmm20",
+        "vpunpckhbw zmm20, zmm26, zmm20",
+        "vpunpcklbw zmm26, zmm27, zmm21",
+        "vpunpckhbw zmm21, zmm27, zmm21",
+        "vpaddw zmm27, zmm30, zmm26",
+        "vpsubw zmm26, zmm30, zmm26",
+        "vpmulhrsw zmm30, zmm24, zmm11",
+        "vpmulhrsw zmm31, zmm25, zmm11",
+        "vpmullw zmm28, zmm28, zmm10",
+        "vpaddw zmm16, zmm16, zmm27",
+        "vpaddw zmm27, zmm12, zmm27",
+        "vmovdqa64 zmmword ptr [{o1}], zmm27",
+        "vpmullw zmm29, zmm29, zmm10",
+        "vpsubw zmm12, zmm12, zmm16",
+        "vmovdqa64 zmmword ptr [{o2}], zmm12",
+        "vpaddw zmm17, zmm17, zmm26",
+        "vpaddw zmm26, zmm13, zmm26",
+        "vmovdqa64 zmmword ptr [{o5}], zmm26",
+        "vpsubw zmm13, zmm13, zmm17",
+        "vmovdqa64 zmmword ptr [{o3}], zmm13",
+        "prefetcht0 [{pf} + 1728]",
+        "vpaddw zmm26, zmm20, zmm21",
+        "vpsubw zmm27, zmm20, zmm21",
+        "vmovdqa64 zmm20, zmmword ptr [{inp} + 1728]",
+        "vmovdqa64 zmm21, zmmword ptr [{inp} + 5184]",
+        "vmovdqa64 zmm16, zmmword ptr [{inp}]",
+        "vmovdqa64 zmm12, zmmword ptr [{inp} + 3456]",
+        "add {inp}, 64",
+        "vpsrlw zmm13, zmm16, 4",
+        "vpermb zmm16, zmm16, zmm0",
+        "vpsubw zmm22, zmm22, zmm28",
+        "vpermb zmm13, zmm13, zmm1",
+        "vmovdqa64 zmmword ptr [{o0}], zmm22",
+        "vpmullw zmm30, zmm30, zmm10",
+        "vpermb zmm22, zmm20, zmm2",
+        "vpsubw zmm23, zmm23, zmm29",
+        "vpermb zmm28, zmm20, zmm3",
+        "vmovdqa64 zmmword ptr [{o4}], zmm23",
+        "vpmullw zmm31, zmm31, zmm10",
+        "vpsrlw zmm17, zmm12, 4",
+        "vpermb zmm23, zmm12, zmm0",
+        "vpaddw zmm18, zmm18, zmm26",
+        "vpermb zmm17, zmm17, zmm1",
+        "prefetcht0 [{pf} + 3456]",
+        "vpaddw zmm26, zmm14, zmm26",
+        "vpermb zmm29, zmm21, zmm6",
+        "vmovdqa64 zmmword ptr [{o1} + 1728], zmm26",
+        "vpsubw zmm14, zmm14, zmm18",
+        "vpermb zmm12, zmm21, zmm7",
+        "vmovdqa64 zmmword ptr [{o2} + 1728], zmm14",
+        "vpaddw zmm19, zmm19, zmm27",
+        "vpunpcklbw zmm26, zmm22, zmm28",
+        "vpaddw zmm27, zmm15, zmm27",
+        "vpunpckhbw zmm22, zmm22, zmm28",
+        "vmovdqa64 zmmword ptr [{o5} + 1728], zmm27",
+        "vpsubw zmm15, zmm15, zmm19",
+        "vpunpcklbw zmm27, zmm29, zmm12",
+        "vmovdqa64 zmmword ptr [{o3} + 1728], zmm15",
+        "vpunpckhbw zmm28, zmm29, zmm12",
+        "prefetcht0 [{pf} + 5184]",
+        "vpsubw zmm24, zmm24, zmm30",
+        "vpaddw zmm12, zmm16, zmm13",
+        "vpsubw zmm13, zmm16, zmm13",
+        "vmovdqa64 zmmword ptr [{o0} + 1728], zmm24",
+        "vpsubw zmm25, zmm25, zmm31",
+        "vpaddw zmm14, zmm23, zmm17",
+        "vpsubw zmm15, zmm23, zmm17",
+        "vmovdqa64 zmmword ptr [{o4} + 1728], zmm25",
+        "vpaddw zmm16, zmm26, zmm27",
+        "vpsubw zmm17, zmm26, zmm27",
+        "vpaddw zmm18, zmm22, zmm28",
+        "vpsubw zmm19, zmm22, zmm28",
+        "add {pf}, 64",
+        "add {o0}, 64",
+        "add {o1}, 64",
+        "add {o2}, 64",
+        "add {o3}, 64",
+        "add {o4}, 64",
+        "add {o5}, 64",
+        "dec {rcnt}",
+        "jnz 2b",
+        // Epilogue: row 8
+        "vpaddw zmm22, zmm12, zmm16",
+        "vpermb zmm26, zmm20, zmm4",
+        "vpaddw zmm23, zmm13, zmm17",
+        "vpermb zmm20, zmm20, zmm5",
+        "vpaddw zmm24, zmm14, zmm18",
+        "prefetcht0 [{pf}]",
+        "vpaddw zmm25, zmm15, zmm19",
+        "vpermb zmm27, zmm21, zmm8",
+        "vpmulhrsw zmm28, zmm22, zmm11",
+        "vpermb zmm21, zmm21, zmm9",
+        "vpmulhrsw zmm29, zmm23, zmm11",
+        "vpunpcklbw zmm30, zmm26, zmm20",
+        "vpunpckhbw zmm20, zmm26, zmm20",
+        "vpunpcklbw zmm26, zmm27, zmm21",
+        "vpunpckhbw zmm21, zmm27, zmm21",
+        "vpaddw zmm27, zmm30, zmm26",
+        "vpsubw zmm26, zmm30, zmm26",
+        "vpmulhrsw zmm30, zmm24, zmm11",
+        "vpmulhrsw zmm31, zmm25, zmm11",
+        "vpmullw zmm28, zmm28, zmm10",
+        "vpaddw zmm16, zmm16, zmm27",
+        "vpaddw zmm27, zmm12, zmm27",
+        "vmovdqa64 zmmword ptr [{o1}], zmm27",
+        "vpmullw zmm29, zmm29, zmm10",
+        "vpsubw zmm12, zmm12, zmm16",
+        "vmovdqa64 zmmword ptr [{o2}], zmm12",
+        "vpaddw zmm17, zmm17, zmm26",
+        "vpaddw zmm26, zmm13, zmm26",
+        "vmovdqa64 zmmword ptr [{o5}], zmm26",
+        "vpsubw zmm13, zmm13, zmm17",
+        "vmovdqa64 zmmword ptr [{o3}], zmm13",
+        "prefetcht0 [{pf} + 1728]",
+        "vpaddw zmm26, zmm20, zmm21",
+        "vpsubw zmm27, zmm20, zmm21",
+        "vpsubw zmm22, zmm22, zmm28",
+        "vmovdqa64 zmmword ptr [{o0}], zmm22",
+        "vpmullw zmm30, zmm30, zmm10",
+        "vpsubw zmm23, zmm23, zmm29",
+        "vmovdqa64 zmmword ptr [{o4}], zmm23",
+        "vpmullw zmm31, zmm31, zmm10",
+        "vpaddw zmm18, zmm18, zmm26",
+        "prefetcht0 [{pf} + 3456]",
+        "vpaddw zmm26, zmm14, zmm26",
+        "vmovdqa64 zmmword ptr [{o1} + 1728], zmm26",
+        "vpsubw zmm14, zmm14, zmm18",
+        "vmovdqa64 zmmword ptr [{o2} + 1728], zmm14",
+        "vpaddw zmm19, zmm19, zmm27",
+        "vpaddw zmm27, zmm15, zmm27",
+        "vmovdqa64 zmmword ptr [{o5} + 1728], zmm27",
+        "vpsubw zmm15, zmm15, zmm19",
+        "vmovdqa64 zmmword ptr [{o3} + 1728], zmm15",
+        "prefetcht0 [{pf} + 5184]",
+        "vpsubw zmm24, zmm24, zmm30",
+        "vmovdqa64 zmmword ptr [{o0} + 1728], zmm24",
+        "vpsubw zmm25, zmm25, zmm31",
+        "vmovdqa64 zmmword ptr [{o4} + 1728], zmm25",
+        // Advance pointers to next pair (m + 1)
+        "add {inp}, 6336",
+        "add {o0}, 2944",
+        "add {o1}, 2944",
+        "add {o2}, 2944",
+        "add {o3}, 2944",
+        "add {o4}, 2944",
+        "add {o5}, 2944",
+        "dec {pcnt}",
+        "jnz 3b",
+        inp = inout(reg) inp => _,
+        pf = inout(reg) lut_r0 => _,
+        rcnt = inout(reg) lut_r12 => _,
+        cv = in(reg) cv,
+        pf_last = in(reg) pf_last,
+        pcnt = inout(reg) pairs => _,
+        o0 = inout(reg) o0 => _,
+        o1 = inout(reg) o1 => _,
+        o2 = inout(reg) o2 => _,
+        o3 = inout(reg) o3 => _,
+        o4 = inout(reg) o4 => _,
+        o5 = inout(reg) o5 => _,
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        options(nostack),
+    );
+}
+
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
 pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
@@ -227,6 +494,29 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             }
         }
         for band in 0..core::hint::black_box(3usize) {
+            if band != 0 && H % 2 == 0 && H > 0 {
+                let lut_r0 = SMS_JOINT_R0_LUT
+                    .0
+                    .get_unchecked(band)
+                    .get_unchecked(k)
+                    .as_ptr() as *const u8;
+                let lut_r12 = SMS_R3PAIR_BYTE_LUT
+                    .0
+                    .get_unchecked(band)
+                    .get_unchecked(k)
+                    .as_ptr() as *const u8;
+                r3pair_band12_run(
+                    idx,
+                    wbuf,
+                    lut_r0,
+                    lut_r12,
+                    t.cv.as_ptr().cast(),
+                    band,
+                    H / 2,
+                    64 * r3pair_blk_vecs(H),
+                );
+                continue;
+            }
             let lut = SMS_JOINT_R0_LUT
                 .0
                 .get_unchecked(band)
@@ -245,7 +535,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
 
             core::arch::asm!("/* {0} */", inout(zmm_reg) bv, options(pure, nomem, nostack, preserves_flags));
             macro_rules! run_rows {
-                ($red04:expr, $r0_mask:expr) => {{
+                ($red04:expr) => {{
                     let bs = r3pair_blk_vecs(H);
                     let pairs = H / 2;
                     if pairs > 0 {
@@ -322,15 +612,8 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                                         let u1 = _mm512_add_epi16(a0, $t1);
                                         let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16($t0, $t1));
                                         let mut v0 = _mm512_add_epi16(b0, $d0);
-                                        let mut v1 = _mm512_add_epi16(b0, $d1);
+                                        let v1 = _mm512_add_epi16(b0, $d1);
                                         let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16($d0, $d1));
-                                        if $r0_mask != 0 && i == 9 * band {
-                                            v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
-                                            if $r0_mask & 1 != 0 {
-                                                u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
-                                                v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
-                                            }
-                                        }
                                         if $red04 {
                                             u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                             v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
@@ -392,15 +675,8 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let u1 = _mm512_add_epi16(a0, t1);
                             let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16(t0, t1));
                             let mut v0 = _mm512_add_epi16(b0, d0);
-                            let mut v1 = _mm512_add_epi16(b0, d1);
+                            let v1 = _mm512_add_epi16(b0, d1);
                             let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
-                            if $r0_mask != 0 && off == 0 {
-                                v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
-                                if $r0_mask & 1 != 0 {
-                                    u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
-                                    v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
-                                }
-                            }
                             if $red04 {
                                 u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                 v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
@@ -416,11 +692,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 }};
             }
             if band != 0 {
-                run_rows!(true, 0u8);
-            } else if BAND0_ROW0_BARRETT[k] != 0 {
-                run_rows!(false, BAND0_ROW0_BARRETT[k]);
+                run_rows!(true);
             } else {
-                run_rows!(false, 0u8);
+                run_rows!(false);
             }
         }
         let cv = t.cv.as_ptr() as *const i16;
@@ -435,6 +709,19 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             // Block j of the H lockstep batches: H consecutive blocks, transformed in place by
             // one run of the block's leaf (Q == 9721 and SPARSE512 are asserted above).
             let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
+            // Apply the 4 `BAND0_ROW0_BARRETT` row-0 reductions right before `tail27_sms_run`
+            // consumes block `j` (avoiding a 1.25 KiB peeled copy of `run_rows!` for `band == 0`
+            // while warming block `j`'s row 0 into L1D).
+            if (BAND0_ROW0_BARRETT[k] >> j) & 1 != 0 {
+                let bv0 = bc(&t.bv);
+                let q0 = bc(&t.qd);
+                for h in 0..core::hint::black_box(H) {
+                    let p = bpj.add(32 * 27 * h);
+                    let x = _mm512_load_si512(p.cast());
+                    let r = _mm512_sub_epi16(x, _mm512_mullo_epi16(_mm512_mulhrs_epi16(x, bv0), q0));
+                    _mm512_store_si512(p.cast(), r);
+                }
+            }
             let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
             tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
         }

@@ -817,6 +817,7 @@ unsafe fn ipass_c5<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
 }
 
 /// Level 4 for one 27-block: 9 butterflies, one per position class `i` of the 9-block.
+#[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn ipass_c4<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
     let q = _mm512_set1_epi32(Tw::<Q>::QD as i32);
@@ -945,6 +946,7 @@ unsafe fn ipass_a<const Q: u16, const AUX: bool>(p: *mut __m512i) {
 
 /// Fused inverse levels 6 and 5 (radix-9) for one 27-block: keeps all 9 vectors of each
 /// 9-block in ZMM registers across level 6 into level 5, eliminating the intermediate store/load.
+#[allow(dead_code)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn ipass_d_c5<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) {
     let q = _mm512_set1_epi32(Tw::<Q>::QD as i32);
@@ -991,6 +993,155 @@ unsafe fn ipass_d_c5<const Q: u16, const AUX: bool>(p: *mut __m512i, k4: usize) 
     }
 }
 
+#[repr(C, align(16))]
+struct Inv9721Consts([u32; 4]);
+static INV9721_C: Inv9721Consts = Inv9721Consts([
+    Tw::<9721>::QD,
+    Tw::<9721>::BV,
+    Tw::<9721>::OM[0],
+    Tw::<9721>::OM[1],
+]);
+
+macro_rules! ir3_bar_asm {
+    ($a:literal, $b:literal, $c:literal, $tw:ident, $o0:literal, $o1:literal, $o2:literal, $o3:literal) => {
+        concat!(
+            "vpsubw zmm28, zmm", $c, ", zmm", $b, "\n",
+            "vpaddw zmm29, zmm", $b, ", zmm", $c, "\n",
+            "vpsubw zmm", $b, ", zmm", $a, ", zmm", $b, "\n",
+            "vpsubw zmm", $c, ", zmm", $a, ", zmm", $c, "\n",
+            "vpaddw zmm", $a, ", zmm", $a, ", zmm29\n",
+            "vpbroadcastd zmm29, dword ptr [{c} + 8]\n",
+            "vpmullw zmm30, zmm28, zmm29\n",
+            "vpbroadcastd zmm29, dword ptr [{c} + 12]\n",
+            "vpmulhw zmm28, zmm28, zmm29\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+            "vpaddw zmm", $b, ", zmm", $b, ", zmm28\n",
+            "vpsubw zmm", $c, ", zmm", $c, ", zmm28\n",
+            "vpbroadcastd zmm28, dword ptr [{c} + 4]\n",
+            "vpmulhrsw zmm29, zmm", $a, ", zmm28\n",
+            "vpbroadcastd zmm28, dword ptr [{", stringify!($tw), "} + ", $o0, "]\n",
+            "vpmullw zmm30, zmm", $b, ", zmm28\n",
+            "vpbroadcastd zmm28, dword ptr [{", stringify!($tw), "} + ", $o1, "]\n",
+            "vpmulhw zmm", $b, ", zmm", $b, ", zmm28\n",
+            "vpbroadcastd zmm31, dword ptr [{", stringify!($tw), "} + ", $o2, "]\n",
+            "vpmullw zmm28, zmm", $c, ", zmm31\n",
+            "vpbroadcastd zmm31, dword ptr [{", stringify!($tw), "} + ", $o3, "]\n",
+            "vpmulhw zmm", $c, ", zmm", $c, ", zmm31\n",
+            "vpmullw zmm29, zmm29, zmm27\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpmulhw zmm28, zmm28, zmm27\n",
+            "vpsubw zmm", $a, ", zmm", $a, ", zmm29\n",
+            "vpsubw zmm", $b, ", zmm", $b, ", zmm30\n",
+            "vpsubw zmm", $c, ", zmm", $c, ", zmm28\n",
+        )
+    };
+}
+
+macro_rules! ir3_l6_asm {
+    ($a:literal, $b:literal, $c:literal, $p0:literal, $p1:literal, $p2:literal, $o0:literal, $o1:literal, $o2:literal, $o3:literal) => {
+        concat!(
+            "vmovdqa64 zmm", $a, ", zmmword ptr [{p} + ", $p0, "]\n",
+            "vmovdqa64 zmm", $b, ", zmmword ptr [{p} + ", $p1, "]\n",
+            "vmovdqa64 zmm", $c, ", zmmword ptr [{p} + ", $p2, "]\n",
+            ir3_bar_asm!($a, $b, $c, t6, $o0, $o1, $o2, $o3),
+        )
+    };
+}
+
+macro_rules! ir3_l4_asm {
+    ($a:literal, $b:literal, $c:literal, $p0:literal, $p1:literal, $p2:literal) => {
+        concat!(
+            ir3_bar_asm!($a, $b, $c, t4, 0, 4, 8, 12),
+            "vmovdqa64 zmmword ptr [{p} + ", $p0, "], zmm", $a, "\n",
+            "vmovdqa64 zmmword ptr [{p} + ", $p1, "], zmm", $b, "\n",
+            "vmovdqa64 zmmword ptr [{p} + ", $p2, "], zmm", $c, "\n",
+        )
+    };
+}
+
+/// Fused inverse levels 6, 5, and 4 (radix-27) across all 6 27-blocks of one 162-slot quarter
+/// `blk` for `Q == 9721, AUX == true` (`BAR_IN = false`, `BAR_S6 = true`, `BAR_S5 = [true; 3]`,
+/// `BAR_S4 = [true; 9]`): holds all 27 vectors in `zmm0..zmm26` across L6 -> L5 -> L4, replacing
+/// 12 out-of-line `ipass_d_c5` + `ipass_c4` calls, 12 `vzeroupper`s, and 162 ZMM store+reload
+/// pairs per quarter with one zero-spill, zero-`disp32` loop.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn ipass_d_c5_c4_blk_9721(p: *mut __m512i, blk: usize) {
+    const _: () = {
+        assert!(!TwI::<9721, true>::BAR_IN);
+        assert!(TwI::<9721, true>::BAR_S6);
+        assert!(TwI::<9721, true>::BAR_S5[0] && TwI::<9721, true>::BAR_S5[1] && TwI::<9721, true>::BAR_S5[2]);
+        let mut i = 0;
+        while i < 9 {
+            assert!(TwI::<9721, true>::BAR_S4[i]);
+            i += 1;
+        }
+    };
+    let k4_0 = 6 * blk;
+    let ptr = p.add(27 * k4_0);
+    let t6 = TwI::<9721, true>::IL6.as_ptr().add(36 * k4_0);
+    let t5 = TwI::<9721, true>::IL5.as_ptr().add(12 * k4_0);
+    let t4 = TwI::<9721, true>::IL4.as_ptr().add(4 * k4_0);
+    let cnt: usize = 6;
+    core::arch::asm!(
+        "vpbroadcastd zmm27, dword ptr [{c}]\n",
+        ".p2align 6\n",
+        "2:\n",
+        // Level 6: load 27 vectors into zmm0..zmm26 and run all 9 butterflies.
+        ir3_l6_asm!(0, 1, 2, 0, 64, 128, 0, 4, 8, 12),
+        ir3_l6_asm!(3, 4, 5, 192, 256, 320, 16, 20, 24, 28),
+        ir3_l6_asm!(6, 7, 8, 384, 448, 512, 32, 36, 40, 44),
+        ir3_l6_asm!(9, 10, 11, 576, 640, 704, 48, 52, 56, 60),
+        ir3_l6_asm!(12, 13, 14, 768, 832, 896, 64, 68, 72, 76),
+        ir3_l6_asm!(15, 16, 17, 960, 1024, 1088, 80, 84, 88, 92),
+        ir3_l6_asm!(18, 19, 20, 1152, 1216, 1280, 96, 100, 104, 108),
+        ir3_l6_asm!(21, 22, 23, 1344, 1408, 1472, 112, 116, 120, 124),
+        ir3_l6_asm!(24, 25, 26, 1536, 1600, 1664, 128, 132, 136, 140),
+        // Level 5: 3 groups of 9 vectors in-register (zero L1 traffic).
+        ir3_bar_asm!(0, 3, 6, t5, 0, 4, 8, 12),
+        ir3_bar_asm!(1, 4, 7, t5, 0, 4, 8, 12),
+        ir3_bar_asm!(2, 5, 8, t5, 0, 4, 8, 12),
+        ir3_bar_asm!(9, 12, 15, t5, 16, 20, 24, 28),
+        ir3_bar_asm!(10, 13, 16, t5, 16, 20, 24, 28),
+        ir3_bar_asm!(11, 14, 17, t5, 16, 20, 24, 28),
+        ir3_bar_asm!(18, 21, 24, t5, 32, 36, 40, 44),
+        ir3_bar_asm!(19, 22, 25, t5, 32, 36, 40, 44),
+        ir3_bar_asm!(20, 23, 26, t5, 32, 36, 40, 44),
+        // Level 4: 9 butterflies in-register and store 27 vectors directly to memory.
+        ir3_l4_asm!(0, 9, 18, 0, 576, 1152),
+        ir3_l4_asm!(1, 10, 19, 64, 640, 1216),
+        ir3_l4_asm!(2, 11, 20, 128, 704, 1280),
+        ir3_l4_asm!(3, 12, 21, 192, 768, 1344),
+        ir3_l4_asm!(4, 13, 22, 256, 832, 1408),
+        ir3_l4_asm!(5, 14, 23, 320, 896, 1472),
+        ir3_l4_asm!(6, 15, 24, 384, 960, 1536),
+        ir3_l4_asm!(7, 16, 25, 448, 1024, 1600),
+        ir3_l4_asm!(8, 17, 26, 512, 1088, 1664),
+        "add {p}, 1728\n",
+        "add {t6}, 144\n",
+        "add {t5}, 48\n",
+        "add {t4}, 16\n",
+        "dec {cnt}\n",
+        "jnz 2b\n",
+        p = inout(reg) ptr => _,
+        t6 = inout(reg) t6 => _,
+        t5 = inout(reg) t5 => _,
+        t4 = inout(reg) t4 => _,
+        cnt = inout(reg) cnt => _,
+        c = in(reg) INV9721_C.0.as_ptr(),
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        options(nostack)
+    );
+}
+
 /// Shared inverse implementation; public entry points specify the input contract.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
@@ -998,9 +1149,13 @@ unsafe fn intt_core<const Q: u16, const AUX: bool, const SMS_SCALED: bool>(b: &m
     debug_assert_eq!(b.representation, Representation::Ntt);
     let p = b.v.as_mut_ptr() as *mut __m512i;
     for blk in 0..4 {
-        for k4 in 6 * blk..6 * blk + 6 {
-            ipass_d_c5::<Q, AUX>(p, k4);
-            ipass_c4::<Q, AUX>(p, k4);
+        if Q == 9721 && AUX {
+            ipass_d_c5_c4_blk_9721(p, blk);
+        } else {
+            for k4 in 6 * blk..6 * blk + 6 {
+                ipass_d_c5::<Q, AUX>(p, k4);
+                ipass_c4::<Q, AUX>(p, k4);
+            }
         }
         ipass_b::<Q, AUX>(p, blk);
     }
@@ -1208,10 +1363,7 @@ unsafe fn ipass_a_sms_scaled(p: *mut __m512i) {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 pub unsafe fn intt_sms_scaled_blk_9721(b: &mut Batch32, blk: usize) {
     let p = b.v.as_mut_ptr() as *mut __m512i;
-    for k4 in 6 * blk..6 * blk + 6 {
-        ipass_d_c5::<9721, true>(p, k4);
-        ipass_c4::<9721, true>(p, k4);
-    }
+    ipass_d_c5_c4_blk_9721(p, blk);
     ipass_b::<9721, true>(p, blk);
 }
 

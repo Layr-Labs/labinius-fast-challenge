@@ -86,6 +86,44 @@ fn low_bit(x: u64) -> u64 {
     x & x.wrapping_neg()
 }
 
+/// Fold an aligned, complete subtree of non-root chaining values in place.
+fn reduce_piece_cvs(cvs: &mut [ChainingValue]) -> ChainingValue {
+    // BLAKE3's unkeyed IV and PARENT domain flag. A parent hashes exactly one
+    // 64-byte block (left CV || right CV), with counter zero and no chunk flags.
+    const IV: [u32; 8] = [
+        0x6A09E667, 0xBB67AE85, 0x3C6EF372, 0xA54FF53A,
+        0x510E527F, 0x9B05688C, 0x1F83D9AB, 0x5BE0CD19,
+    ];
+    const PARENT: u8 = 4;
+    const BATCH: usize = 16;
+    assert!(cvs.len().is_power_of_two());
+    let platform = blake3::platform::Platform::detect();
+    let mut width = cvs.len();
+    while width > 2 {
+        for first in (0..width / 2).step_by(BATCH) {
+            let n = (width / 2 - first).min(BATCH);
+            let mut blocks = [&[0u8; 64]; BATCH];
+            for (dst, pair) in blocks[..n].iter_mut().zip(cvs[2 * first..2 * (first + n)].chunks_exact(2)) {
+                *dst = pair.as_flattened().try_into().unwrap();
+            }
+            let mut parents = [[0u8; 32]; BATCH];
+            platform.hash_many(
+                &blocks[..n], &IV, 0, blake3::IncrementCounter::No,
+                PARENT, 0, 0, parents[..n].as_flattened_mut(),
+            );
+            // All input in this batch has been consumed. Writes end before the
+            // next unread pair, including when compacting the first batch in place.
+            cvs[first..first + n].copy_from_slice(&parents[..n]);
+        }
+        width /= 2;
+    }
+    if width == 2 {
+        hazmat::merge_subtrees_non_root(&cvs[0], &cvs[1], Mode::Hash)
+    } else {
+        cvs[0]
+    }
+}
+
 impl Stream {
     fn new() -> Self {
         Stream {
@@ -178,7 +216,7 @@ impl Stream {
         }
         debug_assert_eq!(at, x);
         let plain = &self.tail;
-        let cvs = crate::par::pool().map(pieces.len(), |i| {
+        let mut cvs = crate::par::pool().map(pieces.len(), |i| {
             let (start, len) = pieces[i];
             if start == 0 {
                 // The first piece continues the stream absorbed so far.
@@ -195,14 +233,7 @@ impl Stream {
         let mut left = [[0u8; 32]; MAX_DEPTH];
         for (d, &(first, count)) in subtrees.iter().enumerate() {
             // Aligned siblings merge pairwise up to the subtree's root; more input follows.
-            let mut level: Vec<ChainingValue> = cvs[first..first + count as usize].to_vec();
-            while level.len() > 1 {
-                level = level
-                    .chunks_exact(2)
-                    .map(|p| hazmat::merge_subtrees_non_root(&p[0], &p[1], Mode::Hash))
-                    .collect();
-            }
-            left[d] = level[0];
+            left[d] = reduce_piece_cvs(&mut cvs[first..first + count as usize]);
         }
         let mut tail = Hasher::new();
         tail.set_input_offset(x);
@@ -804,6 +835,22 @@ pub fn sample_short_challenges_parallel(
 #[cfg(test)]
 mod parallel_tests {
     use super::*;
+
+    #[test]
+    fn batched_piece_parents_match_hazmat() {
+        for log_leaves in 0..=8 {
+            let count = 1 << log_leaves;
+            let mut cvs = vec![[0u8; 32]; count];
+            Hasher::new().finalize_xof().fill(cvs.as_flattened_mut());
+            let mut reference = cvs.clone();
+            while reference.len() > 1 {
+                reference = reference.chunks_exact(2)
+                    .map(|p| hazmat::merge_subtrees_non_root(&p[0], &p[1], Mode::Hash))
+                    .collect();
+            }
+            assert_eq!(reduce_piece_cvs(&mut cvs), reference[0], "{count} leaves");
+        }
+    }
 
     /// The tree-parallel absorb leaves the transcript a sequential absorb leaves: every later
     /// absorb and sample agrees, across prefix lengths, input lengths at and around chunk and

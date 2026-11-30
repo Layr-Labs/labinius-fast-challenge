@@ -852,6 +852,9 @@ pub struct HugeBuf<T> {
     ptr: *mut T,
     len: usize,
     layout: std::alloc::Layout,
+    /// Whether `ptr` is an allocation of `layout` that the buffer frees ([`borrowed`]
+    /// (Self::borrowed) memory is not).
+    owned: bool,
 }
 
 unsafe impl<T: Send> Send for HugeBuf<T> {}
@@ -876,7 +879,19 @@ impl<T> HugeBuf<T> {
                 madvise(ptr as *mut core::ffi::c_void, bytes, 14);
             }
         }
-        HugeBuf { ptr, len, layout }
+        HugeBuf { ptr, len, layout, owned: true }
+    }
+
+    /// `len` elements at `ptr`, in memory the caller provides: nothing is allocated, nothing is
+    /// faulted in that the caller has not already, and nothing is freed when the buffer is
+    /// dropped. Uninitialised like any other [`HugeBuf`].
+    ///
+    /// # Safety
+    /// `ptr` must be aligned for `T` and valid for reads and writes of `len` elements for as
+    /// long as the buffer lives, and nothing else may use that memory meanwhile.
+    pub unsafe fn borrowed(ptr: *mut T, len: usize) -> Self {
+        let layout = std::alloc::Layout::new::<T>();
+        HugeBuf { ptr, len, layout, owned: false }
     }
 
     pub fn len(&self) -> usize {
@@ -931,7 +946,9 @@ pub unsafe fn touch_pages(addr: usize, bytes: usize) {
 
 impl<T> Drop for HugeBuf<T> {
     fn drop(&mut self) {
-        unsafe { std::alloc::dealloc(self.ptr as *mut u8, self.layout) };
+        if self.owned {
+            unsafe { std::alloc::dealloc(self.ptr as *mut u8, self.layout) };
+        }
     }
 }
 
@@ -1235,7 +1252,7 @@ static GROUP_IDX: GroupIdx = GroupIdx({
         while l < 8 {
             let mut s = 0;
             while s < 8 {
-                t[h][8 * l + s] = (if s >= 4 { 64 } else { 0 } | (16 * (s & 3) + 8 * h + l)) as u8;
+                t[h][8 * l + s] = (16 * (s & 3) + 8 * h + l) as u8;
                 s += 1;
             }
             l += 1;
@@ -1246,15 +1263,15 @@ static GROUP_IDX: GroupIdx = GroupIdx({
 });
 
 /// The eight words at `p` bit-sliced across the words: `out[h].qword[l].byte[j].bit[s]` is bit
-/// `8(8h + l) + j` of word `7 - s`. Two byte permutes and two bit transposes.
+/// `8(8h + l) + j` of word `7 - s`. Two masked byte permutes and two bit transposes.
 #[inline(always)]
 unsafe fn slice_group(p: *const B128, idx: &[__m512i; 2], ident: __m512i) -> [__m512i; 2] {
     let z0 = _mm512_loadu_si512(p as *const __m512i);
     let z1 = _mm512_loadu_si512(p.add(4) as *const __m512i);
-    [
-        affine(ident, _mm512_permutex2var_epi8(z0, idx[0], z1)),
-        affine(ident, _mm512_permutex2var_epi8(z0, idx[1], z1)),
-    ]
+    let hi_mask: __mmask64 = 0xF0F0_F0F0_F0F0_F0F0;
+    let b0 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(idx[0], z0), hi_mask, idx[0], z1);
+    let b1 = _mm512_mask_permutexvar_epi8(_mm512_permutexvar_epi8(idx[1], z0), hi_mask, idx[1], z1);
+    [affine(ident, b0), affine(ident, b1)]
 }
 
 /// Per-runner buffers of [`partials_row`]: the row's `eq` and one block's high-half words, sliced.
@@ -1287,6 +1304,7 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
     nr: usize, scratch: &mut RowScratch,
 ) {
     const K: usize = 8;
+    const TILE_G: usize = 32;
     debug_assert!(groups % 2 == 0 && scratch.xs.len() >= groups * nr && scratch.aps.len() >= groups * nr);
     if groups == 0 || nr == 0 {
         return;
@@ -1301,9 +1319,8 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
     for g in 0..total_groups {
         *xs_all.add(g) = slice_group(eqs.add(8 * g), &idx, ident);
     }
-    let aps_all = scratch.aps.as_mut_ptr();
+    let aps_tile = scratch.aps.as_mut_ptr();
     let blocks = acc.len();
-    let row_words = 8 * groups;
     #[repr(C, align(64))]
     struct LoRing([[__m512i; 2]; 2]);
     let mut lo_ring = core::mem::MaybeUninit::<LoRing>::uninit();
@@ -1312,39 +1329,63 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
     for (q, acc_q) in acc.iter_mut().enumerate() {
         let w_blk = words.add(q * stride);
         let next_blk = if q + AHEAD < blocks { w_blk.add(AHEAD * stride) } else { w_blk };
+        let mut pf = next_blk as *const i8;
+        let mut g0 = 0usize;
+        while g0 < total_groups {
+            let len = (total_groups - g0).min(TILE_G);
+            let w_tile = w_blk.add(8 * g0);
+            let xs_tile = xs_all.add(g0);
 
-        // Bank 0 across all `nr` contiguous rows in block `q` with `a0/a1` resident in registers!
-        {
-            let mut a0 = [
-                acc_q[0][0], acc_q[0][1], acc_q[0][2], acc_q[0][3],
-                acc_q[0][4], acc_q[0][5], acc_q[0][6], acc_q[0][7],
-            ];
-            let mut a1 = [
-                acc_q[1][0], acc_q[1][1], acc_q[1][2], acc_q[1][3],
-                acc_q[1][4], acc_q[1][5], acc_q[1][6], acc_q[1][7],
-            ];
-            let mut pf = next_blk as *const i8;
-            let s0 = slice_group(w_blk, &idx, ident);
-            let s1 = slice_group(w_blk.add(8), &idx, ident);
-            *lo_base = [s0[0], s1[0]];
-            *aps_all = s0[1];
-            *aps_all.add(1) = s1[1];
-            let mut slot = 0usize;
-            let mut g = 0usize;
-            while g + 2 < total_groups {
+            // Bank 0 over this 32-group L1D tile (`4 KiB w + 4 KiB xs + 2 KiB aps_tile + 2 KiB acc_q`
+            // = `12 KiB`/HT = `24 KiB`/core <= `48 KiB` L1D) so `aps_tile` (first 2 KiB of `scratch.aps`)
+            // and `xs_tile` stay 100% L1D-resident for Bank 1 with zero L1D->L2 writebacks or reloads.
+            {
+                let mut a0 = [
+                    acc_q[0][0], acc_q[0][1], acc_q[0][2], acc_q[0][3],
+                    acc_q[0][4], acc_q[0][5], acc_q[0][6], acc_q[0][7],
+                ];
+                let mut a1 = [
+                    acc_q[1][0], acc_q[1][1], acc_q[1][2], acc_q[1][3],
+                    acc_q[1][4], acc_q[1][5], acc_q[1][6], acc_q[1][7],
+                ];
+                let s0 = slice_group(w_tile, &idx, ident);
+                let s1 = slice_group(w_tile.add(8), &idx, ident);
+                *lo_base = [s0[0], s1[0]];
+                *aps_tile = s0[1];
+                *aps_tile.add(1) = s1[1];
+                let mut slot = 0usize;
+                let mut t = 0usize;
+                while t + 2 < len {
+                    _mm_prefetch::<_MM_HINT_T1>(pf);
+                    _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
+                    pf = pf.add(128);
+
+                    let nslot = slot ^ 1;
+                    let ns0 = slice_group(w_tile.add(8 * (t + 2)), &idx, ident);
+                    let ns1 = slice_group(w_tile.add(8 * (t + 3)), &idx, ident);
+                    *lo_base.add(nslot) = [ns0[0], ns1[0]];
+                    *aps_tile.add(t + 2) = ns0[1];
+                    *aps_tile.add(t + 3) = ns1[1];
+
+                    let x0 = *xs_tile.add(t);
+                    let x1 = *xs_tile.add(t + 1);
+                    let cur = lo_base.add(slot) as *const i64;
+                    let m0 = cur;
+                    let m1 = cur.add(8);
+                    for k in 0..K {
+                        let b0 = _mm512_set1_epi64(*m0.add(k));
+                        let b1 = _mm512_set1_epi64(*m1.add(k));
+                        a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
+                        a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
+                    }
+                    slot = nslot;
+                    t += 2;
+                }
                 _mm_prefetch::<_MM_HINT_T1>(pf);
                 _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
                 pf = pf.add(128);
-
-                let nslot = slot ^ 1;
-                let ns0 = slice_group(w_blk.add(8 * (g + 2)), &idx, ident);
-                let ns1 = slice_group(w_blk.add(8 * (g + 3)), &idx, ident);
-                *lo_base.add(nslot) = [ns0[0], ns1[0]];
-                *aps_all.add(g + 2) = ns0[1];
-                *aps_all.add(g + 3) = ns1[1];
-
-                let x0 = *xs_all.add(g);
-                let x1 = *xs_all.add(g + 1);
+                let x0 = *xs_tile.add(t);
+                let x1 = *xs_tile.add(t + 1);
                 let cur = lo_base.add(slot) as *const i64;
                 let m0 = cur;
                 let m1 = cur.add(8);
@@ -1354,59 +1395,48 @@ unsafe fn partials_rows_chunk<const AHEAD: usize>(
                     a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
                     a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
                 }
-                slot = nslot;
-                g += 2;
+                acc_q[0][0..K].copy_from_slice(&a0);
+                acc_q[1][0..K].copy_from_slice(&a1);
             }
-            _mm_prefetch::<_MM_HINT_T1>(pf);
-            _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
-            let x0 = *xs_all.add(g);
-            let x1 = *xs_all.add(g + 1);
-            let cur = lo_base.add(slot) as *const i64;
-            let m0 = cur;
-            let m1 = cur.add(8);
-            for k in 0..K {
-                let b0 = _mm512_set1_epi64(*m0.add(k));
-                let b1 = _mm512_set1_epi64(*m1.add(k));
-                a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
-                a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
-            }
-            acc_q[0][0..K].copy_from_slice(&a0);
-            acc_q[1][0..K].copy_from_slice(&a1);
-        }
+            // Keep Bank 0 and Bank 1 accumulators from being hoisted simultaneously across `g0`
+            // (which exceeds 32 ZMMs and causes stack spills).
+            core::arch::asm!("", options(nostack, preserves_flags));
 
-        // Bank 1 across all `nr` rows in block `q`, consuming `aps_all` and prefetching the second half of `next_blk`.
-        {
-            let mut a0 = [
-                acc_q[0][8], acc_q[0][9], acc_q[0][10], acc_q[0][11],
-                acc_q[0][12], acc_q[0][13], acc_q[0][14], acc_q[0][15],
-            ];
-            let mut a1 = [
-                acc_q[1][8], acc_q[1][9], acc_q[1][10], acc_q[1][11],
-                acc_q[1][12], acc_q[1][13], acc_q[1][14], acc_q[1][15],
-            ];
-            let mut pf = next_blk.add(4 * total_groups) as *const i8;
-            let mut g = 0usize;
-            while g < total_groups {
-                _mm_prefetch::<_MM_HINT_T1>(pf);
-                _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
-                pf = pf.add(128);
+            // Bank 1 over the same L1D-hot 32-group tile, consuming `aps_tile` and `xs_tile`
+            // while advancing the monotonic `next_blk` L2 prefetch stream.
+            {
+                let mut a0 = [
+                    acc_q[0][8], acc_q[0][9], acc_q[0][10], acc_q[0][11],
+                    acc_q[0][12], acc_q[0][13], acc_q[0][14], acc_q[0][15],
+                ];
+                let mut a1 = [
+                    acc_q[1][8], acc_q[1][9], acc_q[1][10], acc_q[1][11],
+                    acc_q[1][12], acc_q[1][13], acc_q[1][14], acc_q[1][15],
+                ];
+                let mut t = 0usize;
+                while t < len {
+                    _mm_prefetch::<_MM_HINT_T1>(pf);
+                    _mm_prefetch::<_MM_HINT_T1>(pf.add(64));
+                    pf = pf.add(128);
 
-                let x0 = *xs_all.add(g);
-                let x1 = *xs_all.add(g + 1);
-                let m0 = aps_all.add(g) as *const i64;
-                let m1 = aps_all.add(g + 1) as *const i64;
-                for k in 0..K {
-                    let b0 = _mm512_set1_epi64(*m0.add(k));
-                    let b1 = _mm512_set1_epi64(*m1.add(k));
-                    a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
-                    a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
+                    let x0 = *xs_tile.add(t);
+                    let x1 = *xs_tile.add(t + 1);
+                    let m0 = aps_tile.add(t) as *const i64;
+                    let m1 = aps_tile.add(t + 1) as *const i64;
+                    for k in 0..K {
+                        let b0 = _mm512_set1_epi64(*m0.add(k));
+                        let b1 = _mm512_set1_epi64(*m1.add(k));
+                        a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
+                        a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
+                    }
+                    t += 2;
                 }
-                g += 2;
+                acc_q[0][8..16].copy_from_slice(&a0);
+                acc_q[1][8..16].copy_from_slice(&a1);
             }
-            acc_q[0][8..16].copy_from_slice(&a0);
-            acc_q[1][8..16].copy_from_slice(&a1);
+            core::arch::asm!("", options(nostack, preserves_flags));
+            g0 += len;
         }
-        let _ = row_words;
     }
 }
 
@@ -2483,6 +2513,13 @@ impl<'a> LeanSwitch<'a> {
         (n / 4).max(1)
     }
 
+    /// The elements of each plane a switch over `n` words with `sets` prefix-block partial
+    /// sets writes: with four or more sets the first elements stored are the `n / sets` of the
+    /// binding pass (every later round folds within them); with fewer, or none, `p_2`'s `n / 4`.
+    pub fn plane_len_for(n: usize, sets: usize) -> usize {
+        (n / sets.max(4)).max(1)
+    }
+
     /// `None` when some coordinate of `r_hi` is one, which the caller treats with
     /// [`SwitchProver`]. `planes` are the three buffers `p` lives in, at least
     /// [`plane_len`](Self::plane_len) elements each; they may be prefaulted ahead of time.
@@ -2575,8 +2612,9 @@ impl<'a> LeanSwitch<'a> {
             }
         }
         assert_eq!(batch.len(), PACK, "one batch weight per bit");
+        let need = blocks.as_ref().map_or(Self::plane_len(n), |v| Self::plane_len_for(n, v.len()));
         for plane in &planes {
-            assert!(plane.len() >= Self::plane_len(n), "a plane is too short");
+            assert!(plane.len() >= need, "a plane is too short");
         }
         if r_hi.iter().any(|&r| r == B128::ONE) {
             return None;
@@ -3422,5 +3460,23 @@ use super::*;
    }}}
   }
  }}
+}}
+#[test]fn partials_rows_chunk_subtile_matches_reference(){unsafe{
+ let mut state=0x51a7c0de99u64;let mut next=||{state^=state<<13;state^=state>>7;state^=state<<17;state};
+ for groups in [2usize,4,16,30,32,34,64] {for nr in [1usize,2] {for blocks in [1usize,2,3,7] {
+  let row_words=8*groups;let stride=row_words*nr+16;
+  let words:Vec<B128>=(0..stride*blocks).map(|_|B128((next()as u128)<<64|next()as u128)).collect();
+  let eqs:Vec<B128>=(0..row_words*nr).map(|_|B128((next()as u128)<<64|next()as u128)).collect();
+  let mut a:Vec<RawAcc>=vec![[[_mm512_setzero_si512();16];2];blocks];
+  for block in &mut a {for half in block {for value in half {*value=_mm512_set_epi64(next()as i64,next()as i64,next()as i64,next()as i64,next()as i64,next()as i64,next()as i64,next()as i64);}}}
+  let mut b=a.clone();let mut sa=RowScratch::new(groups*nr);let mut sb=RowScratch::new(groups);
+  partials_rows_chunk::<2>(&mut a,words.as_ptr(),stride,eqs.as_ptr(),groups,nr,&mut sa);
+  for r in 0..nr {
+   partials_row_reference(&mut b,words.as_ptr().add(r*row_words),stride,eqs.as_ptr().add(r*row_words),groups,&mut sb,core::ptr::null());
+  }
+  for q in 0..blocks {for h in 0..2 {for k in 0..16 {
+   assert_eq!(_mm512_cmpeq_epi64_mask(a[q][h][k],b[q][h][k]),255,"groups={groups} nr={nr} blocks={blocks} q={q} h={h} k={k}");
+  }}}
+ }}}
 }}
 }

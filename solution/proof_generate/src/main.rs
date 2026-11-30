@@ -1564,6 +1564,8 @@ struct Output {
     state: std::sync::Arc<OutputState>,
     job: &'static labinius::par::IdleJob,
     populate: std::sync::OnceLock<&'static labinius::par::IdleJob>,
+    /// The commitment's rows buffer, its huge pages faulted in by the setup's idle work.
+    rows: std::sync::Mutex<Option<Vec<[u32; N]>>>,
 }
 
 struct OutputState {
@@ -1694,21 +1696,41 @@ impl Output {
         // fill a separate buffer of its own that the encoding then copied into the file).
         let worker_state = state.clone();
         let warm_workers = threads().saturating_sub(1);
-        let job = labinius::par::pool().idle(2 + warm_workers, move |i| match i {
+        // The SMS commitment's rows (2 per column), allocated here so that their huge pages are
+        // faulted in by idle workers now, not by a dispatch of their own at the commitment's start.
+        let rows: Option<Vec<[u32; N]>> = (modulus == modulus_choice::SMS_MODULUS).then(|| Vec::with_capacity(2 * COLUMNS));
+        let rows_at = rows.as_ref().map_or(0, |r| r.as_ptr() as usize);
+        let rows_bytes = if rows.is_some() { 2 * COLUMNS * core::mem::size_of::<[u32; N]>() } else { 0 };
+        let rows_pages = rows_bytes.div_ceil(2 << 20);
+        let job = labinius::par::pool().idle(2 + warm_workers + rows_pages, move |i| match i {
             0 => {
                 worker_state.chunk(0);
                 worker_state.populate_commitment();
             }
             1 => labinius::par::warm_topology(),
-            _ => {
+            i if i < 2 + warm_workers => {
                 #[cfg(target_os = "linux")]
                 huge::warm_carve();
+            }
+            i => {
+                // `MADV_POPULATE_WRITE` faults the page in without writing to it, so the
+                // commitment may already be filling it.
+                #[cfg(target_os = "linux")]
+                {
+                    let off = (i - 2 - warm_workers) << 21;
+                    if off < rows_bytes {
+                        unsafe {
+                            sys::madvise((rows_at + off) as *mut core::ffi::c_void, (2usize << 20).min(rows_bytes - off), sys::MADV_POPULATE_WRITE)
+                        };
+                    }
+                }
             }
         });
         Output {
             state,
             job,
             populate: std::sync::OnceLock::new(),
+            rows: std::sync::Mutex::new(rows),
         }
     }
 
@@ -1930,7 +1952,10 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
                 sms_built.keys()
             }
         };
-        labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers)
+        match output.and_then(|o| o.rows.lock().ok().and_then(|mut r| r.take())) {
+            Some(buf) => labinius::simd::commit::sms::commit_columns_rows_into(&keys, &columns, workers, buf),
+            None => labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers),
+        }
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2152,33 +2177,7 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
-    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
-    // the challenges (the main thread used to issue them itself, before the sampling).
-    #[cfg(target_arch = "x86_64")]
-    let fold_prefetch = {
-        const PF_BLOCKS: usize = 16;
-        const PF_CHUNKS: usize = 16;
-        let at = values.as_ptr() as usize;
-        let col_words = COLUMN_LEN / 128;
-        let blocks = col_words / 512;
-        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
-            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
-            let lo = blocks.saturating_sub(PF_BLOCKS);
-            let per = (blocks - lo).div_ceil(PF_CHUNKS);
-            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
-            for b in b0..b1 {
-                for j in 0..32usize {
-                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
-                    for k in 0..128 {
-                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
-                    }
-                }
-            }
-        })
-    };
     let challenges = folding_challenges(&mut t, &row);
-    #[cfg(target_arch = "x86_64")]
-    labinius::par::pool().quiesce(fold_prefetch);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
         FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(

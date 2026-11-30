@@ -1452,8 +1452,9 @@ mod bitsliced {
             terms.push(v);
         }
         let teams = (workers / 2).max(1);
-        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(teams + workers);
-        for _ in 0..teams {
+        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(3 * teams);
+        // Two plane buffers per team ([`Team`]).
+        for _ in 0..2 * teams {
             let mut v: Vec<__m512i> = Vec::with_capacity(GUARD + COL_GROUP * STRIDE);
             touch(v.as_mut_ptr() as *mut u8, (GUARD + COL_GROUP * STRIDE) * 64);
             vectors.push(v);
@@ -1807,18 +1808,21 @@ mod bitsliced {
     /// The 128 planes of a block of 512 words to `out`; the guard planes around them are the
     /// caller's.
     ///
-    /// The 8 KB the next call slices (`next`, any readable address) are prefetched a tile at a
-    /// time: the blocks of a group are 256 KB apart, two fresh pages each, which the hardware
-    /// prefetchers only start on after the first misses, and the table comes from DRAM.
+    /// With `AHEAD`, the 8 KB the next call slices (`next`, any readable address) are prefetched
+    /// a tile at a time: the blocks of a group are 256 KB apart, two fresh pages each, which the
+    /// hardware prefetchers only start on after the first misses, and the table comes from DRAM.
+    /// Without, the caller has requested this call's lines itself ([`Stream`]).
     #[inline(always)]
-    unsafe fn slice(words: *const B128, out: *mut __m512i, next: *const B128) {
+    unsafe fn slice<const AHEAD: bool>(words: *const B128, out: *mut __m512i, next: *const B128) {
         let mut tiles = core::mem::MaybeUninit::<[[__m512i; 8]; 16]>::uninit();
         let tiles_ptr = tiles.as_mut_ptr() as *mut __m512i;
         let perm = _mm512_load_si512(PERM.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
-            for i in 0..16 {
-                _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
+            if AHEAD {
+                for i in 0..16 {
+                    _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
+                }
             }
             transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
         }
@@ -1924,15 +1928,37 @@ mod bitsliced {
         _mm512_store_si512(acc.add(14), b14);
     }
 
+    /// Table lines a team member requests while it accumulates: the lines `at .. end` of the
+    /// column it slices next, [`STREAM_LINES`] of them per 32-entry chunk of the accumulation.
+    struct Stream {
+        at: *const i8,
+        end: *const i8,
+    }
+
+    impl Stream {
+        const fn none() -> Stream {
+            Stream { at: core::ptr::null(), end: core::ptr::null() }
+        }
+    }
+
+    /// Lines of the [`Stream`] requested per 32-entry chunk: a column's 128 lines over 32
+    /// chunks, about two of the four slot pairs between two columns. They go to L2 and come
+    /// from DRAM; each occupies a line fill buffer for the round trip, and the accumulation's
+    /// own L2 reads need those too. A slot pair's share requested in one burst cost the
+    /// accumulation 3.4 ms; 8 per chunk cost it 0.5 ms more than 4, 5 and 6 measured like 4,
+    /// and 2 or 3 left the slicing waiting for its lines.
+    const STREAM_LINES: usize = 4;
+
     /// Two consecutive slots at once: every scheduled offset is the plane of the even slot, and
     /// the odd slot's plane is the next one, so one scalar offset serves two vector loads. Each
     /// slot keeps the six low counter bits of a 64-input tree in registers, plus a three-bit
     /// counter of the trees' weight-64 carries; every seventh chunk that counter is added into
     /// the nine upper counter bits in memory. The `pos` entries add their planes, the `neg`
-    /// entries their complements (leaf full adders by [`csa_neg`]).
+    /// entries their complements (leaf full adders by [`csa_neg`]). Every whole chunk also
+    /// requests the next lines of `stream`.
     #[target_feature(enable = "avx512f")]
     #[inline(never)]
-    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i) {
+    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
         let planes = planes as *const u64;
         let (even, odd) = (acc, acc.add(BITS));
         let zero = _mm512_setzero_si512();
@@ -2064,6 +2090,12 @@ mod bitsliced {
                 let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
                 for input in terms.chunks_exact(32) {
                     t = input.as_ptr();
+                    if stream.at < stream.end {
+                        for k in 0..STREAM_LINES {
+                            _mm_prefetch::<_MM_HINT_T1>(stream.at.add(64 * k));
+                        }
+                        stream.at = stream.at.add(64 * STREAM_LINES);
+                    }
                     let (y0, y1) = thirty_two!(0, $leaf);
                     if !has32 {
                         p32_0 = y0;
@@ -2315,9 +2347,6 @@ mod bitsliced {
         bias: &[i32; SLOTS],
         output: usize,
         slots: core::ops::Range<usize>,
-        pf_base: *const B128,
-        pf_col_words: usize,
-        pf_cols: usize,
     ) {
         if !WIRE && slots.start == 0 {
             let output = output as *mut RingElement;
@@ -2333,20 +2362,7 @@ mod bitsliced {
         #[cfg(test)]
         let mut overflow = 0u32;
         // `slots` starts at a multiple of 8: each step writes slots s0 .. s0 + 8 of every element.
-        // Spread next-block group-0 L2 prefetches across the 10-11 slot steps so the L2 superqueue
-        // stays fed without overflowing.
-        let mut pf_c = 0usize;
         for s0 in slots.step_by(8) {
-            if pf_c < pf_cols {
-                let end_c = (pf_c + 2).min(pf_cols);
-                while pf_c < end_c {
-                    let base = pf_base.add(pf_c * pf_col_words) as *const i8;
-                    for k in 0..128 {
-                        _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
-                    }
-                    pf_c += 1;
-                }
-            }
             let n = (OUT_SLOTS - s0).min(8);
             let mask = ((1u32 << n) - 1) as __mmask8;
             let mut s_lo = [[zero; 8]; 8];
@@ -2502,7 +2518,7 @@ mod bitsliced {
                     } else {
                         src
                     };
-                    slice(src, planes.as_mut_ptr().add(GUARD + j * STRIDE), next_src);
+                    slice::<true>(src, planes.as_mut_ptr().add(GUARD + j * STRIDE), next_src);
                 }
                 #[cfg(test)]
                 if let Some(start) = start { times[0] += start.elapsed(); }
@@ -2514,6 +2530,7 @@ mod bitsliced {
                         &group.terms[group.offsets[q]..group.mid[q]],
                         &group.terms[group.mid[q]..group.offsets[q + 1]],
                         acc.as_mut_ptr().add(2 * q * BITS),
+                        &mut Stream::none(),
                     );
                 }
                 #[cfg(test)]
@@ -2528,7 +2545,7 @@ mod bitsliced {
                 } else {
                     out_addr + element * core::mem::size_of::<RingElement>()
                 };
-                write_acc::<WIRE>(acc.as_ptr(), bias, output, 0..OUT_SLOTS, core::ptr::null(), 0, 0);
+                write_acc::<WIRE>(acc.as_ptr(), bias, output, 0..OUT_SLOTS);
                 #[cfg(test)]
                 if let Some(start) = start { times[2] += start.elapsed(); }
                 continue;
@@ -2572,43 +2589,74 @@ mod bitsliced {
 
     /// The two hyperthreads of one physical core folding one block together: a team.
     ///
-    /// A block's work is a chain of phases: for each column group, slice (stream 8 KB per
-    /// column of the table into bit planes) then accumulate (about a hundred reads of the
-    /// L2-resident planes per table byte), and at the end the block's output write. With
-    /// independent workers the two hyperthreads of a core each hold their own planes and
-    /// counters, and while one of them streams the table into L2 the other may be accumulating
-    /// out of it. A team shares one plane buffer and one counter set and moves through the
-    /// phases together: every phase has two halves (half the group's columns, the slot pairs on
-    /// either side of [`pair_split`], the output slots on either side of row 88), one per member.
-    /// The core's L2 then holds one working set instead of two, and no table stream runs while
-    /// the core accumulates.
+    /// A block's work is, per column group, slicing (8 KB per column of the table into bit
+    /// planes) and accumulating (about a hundred reads of the L2-resident planes per table
+    /// byte), and at the end the block's output write. With independent workers the two
+    /// hyperthreads of a core each hold their own planes and counters; a team shares the plane
+    /// buffers and one counter set, and every phase of its task has two halves (half the
+    /// columns, the slot pairs on either side of [`pair_split`], the output slots on either
+    /// side of row 80), one per member, so the core's L2 holds one working set instead of two.
+    ///
+    /// The table comes from DRAM, and a core takes it in at its peak streaming rate only while
+    /// it slices: a phase that only slices waits for memory (5.3 of the fold's 18 ms on the
+    /// scored CPU, at the 50 GB/s the four cores read at best), and a phase that only
+    /// accumulates leaves the memory idle for twice as long. So a team has two plane buffers,
+    /// used in turn, and a member slices its half of the *next* group's columns between the
+    /// slot pairs of the group it accumulates: column `i` of its `c` columns after `(i + 1) /
+    /// (c + 1)` of its pairs, the column's lines requested through the accumulation before
+    /// ([`Stream`]) so that they are in L2 when it is sliced. A member requests at most
+    /// [`STREAM_AHEAD`] columns beyond the ones it has sliced: a block's slices of the columns
+    /// are 256 KB apart, the same 128 sets of the L2 (its ways are 128 KB) under the 2 MB
+    /// pages the table is mapped with, and a whole group's 32 slices evict each other there
+    /// (requested a group ahead, the table's lines entered the L2 twice, 4.3 M more fills per
+    /// fold, and the slicing still waited for most of them).
+    ///
+    /// The phases of a task (a block) of `n` column groups: phase 0 slices group 0, for a
+    /// team's first task only; phase `p` in `1 ..= n` accumulates group `p - 1` and slices
+    /// group `p`, or, in phase `n`, group 0 of the team's next task, which is fetched when
+    /// that phase opens; phase `n + 1` writes the block. Group `i` of a task is in plane
+    /// buffer `(base + i) % 2`, [`Team::base`] being where the task's group 0 went.
     ///
     /// The team's progress is one word, [`Team::state`]: the task in progress, its phase, which
     /// halves of the phase are claimed and which are done. A member claims a free half of the
     /// open phase only; the member whose half completes the phase opens the next one and claims
-    /// its own half of it in the same update, or, at the end of a task, fetches the next task.
+    /// its own half of it in the same update, or, at the end of a task, starts the next task.
     /// A member therefore waits only for a half its sibling is running, and holds nothing while
     /// it waits. If the sibling does not finish within [`TEAM_WAIT`] (it has lost its CPU: under
     /// `SCHED_IDLE` any other runnable task takes it at once), the waiting member leaves the team
     /// and runs the remaining tasks as a team of its own with its own buffers; the sibling, once
     /// it runs again, finds no one holding a half and completes its task, and every later one,
     /// alone. A member that never arrives is the same case: the other runs every half in turn.
-    ///
-    /// Tasks are whole blocks, except the last [`Shared::split`] blocks handed out, which are
-    /// split into two tasks by column groups so that the teams' last tasks are half as long.
-    /// The part that finishes first leaves its counters to the other ([`Shared::pending`]) and
-    /// continues with spare ones; the other adds them to its own (counts are additive, and a
-    /// block's total stays within the 15-bit range [`fits`] checks) and writes the block.
     #[repr(C, align(128))]
     struct Team {
         state: std::sync::atomic::AtomicU64,
         _pad: [u8; 120],
-        planes: usize,
+        planes: [usize; 2],
         /// The counters of the team's current task.
-        acc: std::sync::atomic::AtomicUsize,
-        /// The other part's counters, while the second part of a split block merges them.
-        src: std::sync::atomic::AtomicUsize,
+        acc: usize,
+        /// The plane buffer holding group 0 of the current task.
+        base: std::sync::atomic::AtomicUsize,
+        /// The team's next task (a value `>= tasks`: there is none), set when phase `n` opens.
+        reserved: std::sync::atomic::AtomicUsize,
     }
+
+    impl Team {
+        fn new(planes: [usize; 2], acc: usize) -> Team {
+            Team {
+                state: std::sync::atomic::AtomicU64::new(team_pack(TEAM_IDLE, 0, 0, 0)),
+                _pad: [0; 120],
+                planes,
+                acc,
+                base: std::sync::atomic::AtomicUsize::new(0),
+                reserved: std::sync::atomic::AtomicUsize::new(usize::MAX),
+            }
+        }
+    }
+
+    /// Columns a member's [`Stream`] may run ahead of its slicing (see [`Team`]): with 2, the
+    /// two members hold at most four columns' slices in the L2 sets they share; 3 measured the
+    /// same and 4 measured 0.3 ms slower.
+    const STREAM_AHEAD: usize = 2;
 
     /// What the teams of one fold share.
     struct Shared<'a> {
@@ -2617,48 +2665,11 @@ mod bitsliced {
         groups: &'a [Group],
         bias: &'a [i32; SLOTS],
         pair_split: usize,
-        /// Blocks of the fold, and how many of them (the last handed out: blocks `0 .. split`)
-        /// are split into two tasks.
+        /// Tasks of the fold, one per block: task `t` is block `blocks - 1 - t`.
         blocks: usize,
-        split: usize,
-        /// Task counter: tasks `0 .. blocks - split` are blocks `blocks - 1` down to `split`,
-        /// then two tasks per split block, from block `split - 1` down to block 0.
+        /// Task counter.
         next: &'a std::sync::atomic::AtomicUsize,
         out_addr: usize,
-        /// Per split block, the counters its first finished part left (0: none yet).
-        pending: &'a [std::sync::atomic::AtomicUsize],
-        /// Spare counter buffers, and the owner of every counter buffer of the fold.
-        spares: &'a std::sync::Mutex<Vec<usize>>,
-        store: &'a std::sync::Mutex<Vec<Vec<__m512i>>>,
-    }
-
-    impl Shared<'_> {
-        fn tasks(&self) -> usize {
-            self.blocks + self.split
-        }
-
-        /// Task `t`'s block, column groups, and whether it is one of a split block's two parts.
-        fn task(&self, t: usize) -> (usize, core::ops::Range<usize>, bool) {
-            let whole = self.blocks - self.split;
-            let g = self.groups.len();
-            if t < whole {
-                (self.blocks - 1 - t, 0..g, false)
-            } else {
-                let k = t - whole;
-                (self.split - 1 - k / 2, if k % 2 == 0 { 0..g / 2 } else { g / 2..g }, true)
-            }
-        }
-
-        /// A counter buffer for a team whose counters went to the other part of a block.
-        fn spare(&self) -> usize {
-            if let Some(p) = self.spares.lock().unwrap().pop() {
-                return p;
-            }
-            let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
-            let p = v.as_mut_ptr() as usize;
-            self.store.lock().unwrap().push(v);
-            p
-        }
     }
 
     /// How long a team member waits for its sibling's half before leaving the team: a half
@@ -2685,22 +2696,6 @@ mod bitsliced {
         ((s >> 32) as u32, ((s >> 8) & 0xFF_FFFF) as usize, s & 3, (s >> 2) & 3)
     }
 
-    /// Add the counters `src` to `dst` for the slot pairs `pairs`: a bit-sliced ripple-carry
-    /// add of the 15-bit counts (the sum of two parts of a block is the block's count).
-    #[target_feature(enable = "avx512f")]
-    unsafe fn add_acc(dst: *mut __m512i, src: *const __m512i, pairs: core::ops::Range<usize>) {
-        for s in 2 * pairs.start..2 * pairs.end {
-            let (d, c) = (dst.add(s * BITS), src.add(s * BITS));
-            let mut carry = _mm512_setzero_si512();
-            for b in 0..BITS {
-                let x = _mm512_load_si512(d.add(b));
-                let y = _mm512_load_si512(c.add(b));
-                _mm512_store_si512(d.add(b), _mm512_ternarylogic_epi64::<0x96>(x, y, carry));
-                carry = _mm512_ternarylogic_epi64::<0xE8>(x, y, carry);
-            }
-        }
-    }
-
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
     /// team for a stalled sibling (the caller then runs the remaining tasks on its own).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
@@ -2710,10 +2705,10 @@ mod bitsliced {
         #[cfg(test)] worker: usize,
     ) -> (u32, bool) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
-        let zero = _mm512_setzero_si512();
-        let planes = team.planes as *mut __m512i;
         let (words, column_words, groups) = (sh.words, sh.column_words, sh.groups);
-        let tasks = sh.tasks();
+        let (tasks, n) = (sh.blocks, groups.len());
+        debug_assert!(n >= 1);
+        let acc = team.acc as *mut __m512i;
         // The write's two halves: whole 8-slot rows, balanced 80 / 82 instead of 88 / 74.
         let slot_split = (OUT_SLOTS / 2) & !7;
         let state = &team.state;
@@ -2738,6 +2733,7 @@ mod bitsliced {
                                     state.store(team_pack(TEAM_END, 0, 0, 0), Release);
                                     return (ran, false);
                                 }
+                                team.base.store(0, Relaxed);
                                 s = team_pack(t as u32, 0, 1, 0);
                                 state.store(s, Release);
                                 break (t as u32, 0, 0);
@@ -2788,53 +2784,72 @@ mod bitsliced {
                 TEST_STALL_WORKER.store(0, Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            let (block, gr, part) = sh.task(task as usize);
-            let n = gr.len();
-            let acc = team.acc.load(Relaxed) as *mut __m512i;
-            let pairs = if h == 0 { 0..sh.pair_split } else { sh.pair_split..PAIRS };
-            if p < 2 * n {
-                let gi = gr.start + p / 2;
+            let block = sh.blocks - 1 - task as usize;
+            // Written by the member that opened this task, before it published the task.
+            let base = team.base.load(Relaxed);
+            if p == 0 {
+                // A team's first task: nothing was sliced ahead, its first group is a phase.
+                let group = &groups[0];
+                let planes = team.planes[base] as *mut __m512i;
+                let half = group.columns / 2;
+                let cols = if h == 0 { 0..half } else { half..group.columns };
+                for j in cols.clone() {
+                    let src = words.as_ptr().add((group.first + j) * column_words + block * LANES);
+                    let next_src = if j + 1 < cols.end { src.add(column_words) } else { src };
+                    slice::<true>(src, planes.add(GUARD + j * STRIDE), next_src);
+                }
+            } else if p <= n {
+                let gi = p - 1;
                 let group = &groups[gi];
-                if p % 2 == 0 {
-
-                    let half = group.columns / 2;
-                    let cols = if h == 0 { 0..half } else { half..group.columns };
-                    for j in cols.clone() {
-                        let src = words.as_ptr().add((group.first + j) * column_words + block * LANES);
-                        // What this member likely slices next: the next column of its half, else
-                        // the same half's first column of the task's next group.
-                        let next_src = if j + 1 < cols.end {
-                            src.add(column_words)
-                        } else if gi + 1 < gr.end {
-                            let g2 = &groups[gi + 1];
-                            let j2 = if h == 0 { 0 } else { g2.columns / 2 };
-                            words.as_ptr().add((g2.first + j2) * column_words + block * LANES)
-                        } else {
-                            src
-                        };
-                        slice(src, planes.add(GUARD + j * STRIDE), next_src);
-                    }
-                } else if p == 1 {
-                    for q in pairs.clone() {
-                        accumulate_pair::<true>(
-                            planes,
-                            &group.terms[group.offsets[q]..group.mid[q]],
-                            &group.terms[group.mid[q]..group.offsets[q + 1]],
-                            acc.add(2 * q * BITS),
-                        );
-                    }
+                let cur = team.planes[(base + gi) & 1] as *const __m512i;
+                let next = team.planes[(base + gi + 1) & 1] as *mut __m512i;
+                let pairs = if h == 0 { 0..sh.pair_split } else { sh.pair_split..PAIRS };
+                // What this member slices meanwhile: its half of the next group's columns, in
+                // the last phase those of group 0 of the team's next task (written when this
+                // phase was opened).
+                let (next_block, next_group) = if p < n {
+                    (block, Some(&groups[gi + 1]))
                 } else {
-                    for q in pairs.clone() {
-                        accumulate_pair::<false>(
-                            planes,
-                            &group.terms[group.offsets[q]..group.mid[q]],
-                            &group.terms[group.mid[q]..group.offsets[q + 1]],
-                            acc.add(2 * q * BITS),
-                        );
+                    let r = team.reserved.load(Relaxed);
+                    if r < tasks { (sh.blocks - 1 - r, Some(&groups[0])) } else { (0, None) }
+                };
+                let (c0, c1, first) = match next_group {
+                    Some(g) => {
+                        let half = g.columns / 2;
+                        if h == 0 { (0, half, g.first) } else { (half, g.columns, g.first) }
+                    }
+                    None => (0, 0, 0),
+                };
+                let (columns, npairs) = (c1 - c0, pairs.len());
+                let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
+                let (mut sliced, mut requested) = (0usize, 0usize);
+                let mut stream = Stream::none();
+                for (k, q) in pairs.clone().enumerate() {
+                    while sliced < columns && (sliced + 1) * npairs <= k * (columns + 1) {
+                        let src = column(c0 + sliced);
+                        slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
+                        sliced += 1;
+                    }
+                    if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
+                        let at = column(c0 + requested) as *const i8;
+                        stream = Stream { at, end: at.add(LANES * core::mem::size_of::<B128>()) };
+                        requested += 1;
+                    }
+                    let pos = &group.terms[group.offsets[q]..group.mid[q]];
+                    let neg = &group.terms[group.mid[q]..group.offsets[q + 1]];
+                    if p == 1 {
+                        accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                    } else {
+                        accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
                     }
                 }
-            } else if part && p == 2 * n {
-                add_acc(acc, team.src.load(Relaxed) as *const __m512i, pairs);
+                // The columns the pairs did not reach (a half without pairs slices here).
+                while sliced < columns {
+                    let src = column(c0 + sliced);
+                    let next_src = if sliced + 1 < columns { src.add(column_words) } else { src };
+                    slice::<true>(src, next.add(GUARD + (c0 + sliced) * STRIDE), next_src);
+                    sliced += 1;
+                }
             } else {
                 let element = block * (LANES / 4);
                 let output = if WIRE {
@@ -2843,66 +2858,42 @@ mod bitsliced {
                     sh.out_addr + element * core::mem::size_of::<RingElement>()
                 };
                 let slots = if h == 0 { 0..slot_split } else { slot_split..OUT_SLOTS };
-                let nt = sh.next.load(Relaxed);
-                let (pf_base, pf_cols) = if nt < sh.blocks && !groups.is_empty() {
-                    let nblk = sh.blocks - 1 - nt;
-                    let g0 = &groups[0];
-                    let nh = g0.columns / 2;
-                    let (c0, c1) = if h == 0 { (0, nh) } else { (nh, g0.columns) };
-                    (words.as_ptr().add((g0.first + c0) * column_words + nblk * LANES), c1 - c0)
-                } else {
-                    (core::ptr::null(), 0)
-                };
-                write_acc::<WIRE>(acc, sh.bias, output, slots, pf_base, column_words, pf_cols);
+                write_acc::<WIRE>(acc, sh.bias, output, slots);
             }
             // Mark the half done. The member that completes the phase opens the next one and
-            // claims its own half of it, or finishes the task and fetches the next (once each);
-            // a member whose sibling has not claimed the phase's other half claims it as well.
-            // A split block's part, after its last accumulation, leaves its counters to the
-            // other part if that one has not finished yet (the team continues with spare
-            // counters), else adds the other part's counters to its own and writes the block.
-            let mut fetched: Option<usize> = None;
-            let mut handoff: Option<bool> = None;
-            let mut released = false;
+            // claims its own half of it; a member whose sibling has not claimed the phase's
+            // other half claims it as well. Opening phase `n` fetches the team's next task,
+            // whose group 0 that phase slices; a finished task is followed by that task at
+            // phase 1, its group 0 in the buffer after the finished task's last. (Once both
+            // halves are done nobody else writes the state, so what `opened` did is published
+            // by the exchange that follows it.)
+            let mut opened: Option<(u64, Option<(u32, usize, usize)>)> = None;
             s = state.load(Acquire);
             loop {
                 let (t2, p2, claimed, done) = team_unpack(s);
                 debug_assert!(t2 == task && p2 == p && claimed >> h & 1 == 1 && done >> h & 1 == 0);
+                let _ = (t2, p2);
                 let done = done | 1 << h;
                 let (new, then) = if done == 3 {
-                    let q = p + 1;
-                    let finished = if !part {
-                        q == 2 * n + 1
-                    } else if q == 2 * n {
-                        *handoff.get_or_insert_with(|| {
-                            match sh.pending[block].compare_exchange(0, acc as usize, AcqRel, Acquire) {
-                                Ok(_) => {
-                                    team.acc.store(sh.spare(), Relaxed);
-                                    true
-                                }
-                                Err(other) => {
-                                    team.src.store(other, Relaxed);
-                                    false
-                                }
+                    *opened.get_or_insert_with(|| {
+                        let q = p + 1;
+                        if q == n + 2 {
+                            let r = team.reserved.load(Relaxed);
+                            if r >= tasks {
+                                return (team_pack(TEAM_END, 0, 0, 0), None);
                             }
-                        })
-                    } else {
-                        q == 2 * n + 2
-                    };
-                    if finished {
-                        if part && q == 2 * n + 2 && !released {
-                            released = true;
-                            sh.spares.lock().unwrap().push(team.src.load(Relaxed));
-                        }
-                        let t = *fetched.get_or_insert_with(|| sh.next.fetch_add(1, Relaxed));
-                        if t >= tasks {
-                            (team_pack(TEAM_END, 0, 0, 0), None)
+                            team.base.store((base + n) & 1, Relaxed);
+                            if n == 1 {
+                                team.reserved.store(sh.next.fetch_add(1, Relaxed), Relaxed);
+                            }
+                            (team_pack(r as u32, 1, 1 << h, 0), Some((r as u32, 1, h)))
                         } else {
-                            (team_pack(t as u32, 0, 1 << h, 0), Some((t as u32, 0, h)))
+                            if q == n {
+                                team.reserved.store(sh.next.fetch_add(1, Relaxed), Relaxed);
+                            }
+                            (team_pack(task, q, 1 << h, 0), Some((task, q, h)))
                         }
-                    } else {
-                        (team_pack(task, q, 1 << h, 0), Some((task, q, h)))
-                    }
+                    })
                 } else if claimed == 3 {
                     (team_pack(task, p, 3, done), None)
                 } else {
@@ -3004,7 +2995,7 @@ mod bitsliced {
         let t0 = std::time::Instant::now();
         // Teams of hyperthread siblings ([`Team`]) when the workers can be placed as pairs on
         // the cores' two hyperthreads (the placement the commitment uses).
-        let paired = if FUSED && workers >= 4 && workers % 2 == 0 && tasks >= workers / 2 {
+        let paired = if FUSED && workers >= 4 && workers % 2 == 0 && tasks >= workers / 2 && !groups.is_empty() {
             crate::par::CorePlacement::for_sibling_pairs(workers)
         } else {
             None
@@ -3014,8 +3005,8 @@ mod bitsliced {
         if let Some(placement) = paired {
             let teams = workers / 2;
             // Planes and counters at the capacities [`run_worker`] allocates (the size classes
-            // [`prewarm`] stocks), the planes with the same zero guards; a spare counter buffer
-            // per team for the split blocks' hand-over.
+            // [`prewarm`] stocks), the planes with the same zero guards: two plane buffers and
+            // one counter set per team.
             let team_planes = || -> Vec<__m512i> {
                 unsafe {
                     let zero = _mm512_setzero_si512();
@@ -3028,24 +3019,17 @@ mod bitsliced {
                     planes
                 }
             };
-            let mut planes: Vec<Vec<__m512i>> = (0..teams).map(|_| team_planes()).collect();
-            let mut accs: Vec<Vec<__m512i>> = (0..teams).map(|_| Vec::with_capacity(2 * PAIRS * BITS)).collect();
-            let acc_ptrs: Vec<usize> = accs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
-            let store = std::sync::Mutex::new(accs);
-            let spares = std::sync::Mutex::new(Vec::new());
+            let team_acc = || -> Vec<__m512i> { Vec::with_capacity(2 * PAIRS * BITS) };
+            let mut planes: Vec<Vec<__m512i>> = (0..2 * teams).map(|_| team_planes()).collect();
+            let mut accs: Vec<Vec<__m512i>> = (0..teams).map(|_| team_acc()).collect();
             let team: Vec<Team> = (0..teams)
-                .map(|t| Team {
-                    state: std::sync::atomic::AtomicU64::new(team_pack(TEAM_IDLE, 0, 0, 0)),
-                    _pad: [0; 120],
-                    planes: planes[t].as_mut_ptr() as usize,
-                    acc: std::sync::atomic::AtomicUsize::new(acc_ptrs[t]),
-                    src: std::sync::atomic::AtomicUsize::new(0),
+                .map(|t| {
+                    Team::new(
+                        [planes[2 * t].as_mut_ptr() as usize, planes[2 * t + 1].as_mut_ptr() as usize],
+                        accs[t].as_mut_ptr() as usize,
+                    )
                 })
                 .collect();
-            // The last two blocks per team are handed out as two tasks each, split by column
-            // groups (a fold of one column group is not split).
-            let split = if groups.len() >= 2 { 0 } else { 0 };
-            let pending: Vec<std::sync::atomic::AtomicUsize> = (0..split).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
             let sh = Shared {
                 words,
                 column_words,
@@ -3053,21 +3037,17 @@ mod bitsliced {
                 bias: &bias,
                 pair_split: pair_split(&groups),
                 blocks: tasks,
-                split,
                 next: &next,
                 out_addr,
-                pending: &pending,
-                spares: &spares,
-                store: &store,
             };
             let taken: Vec<std::sync::atomic::AtomicBool> = (0..workers).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-            let (sh, team, placement, taken, team_planes) = (&sh, &team, &placement, &taken, &team_planes);
+            let (sh, team, placement, taken, team_planes, team_acc) = (&sh, &team, &placement, &taken, &team_planes, &team_acc);
             crate::par::pool().run(workers, |_| unsafe {
                 // The slot of the CPU this runner is on, so that pinning it moves nothing.
                 let worker = placement.claim(taken);
                 let _guard = placement.pin(worker);
                 let init_t = worker / 2;
-                if init_t < sh.blocks && !sh.groups.is_empty() {
+                if init_t < sh.blocks {
                     let iblk = sh.blocks - 1 - init_t;
                     let g0 = &sh.groups[0];
                     let nh = g0.columns / 2;
@@ -3088,14 +3068,8 @@ mod bitsliced {
                 if detached {
                     // Left a stalled sibling: the remaining tasks as a team of its own.
                     super::FOLD_DETACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let mut own = team_planes();
-                    let solo = Team {
-                        state: std::sync::atomic::AtomicU64::new(team_pack(TEAM_IDLE, 0, 0, 0)),
-                        _pad: [0; 120],
-                        planes: own.as_mut_ptr() as usize,
-                        acc: std::sync::atomic::AtomicUsize::new(sh.spare()),
-                        src: std::sync::atomic::AtomicUsize::new(0),
-                    };
+                    let (mut own0, mut own1, mut own_acc) = (team_planes(), team_planes(), team_acc());
+                    let solo = Team::new([own0.as_mut_ptr() as usize, own1.as_mut_ptr() as usize], own_acc.as_mut_ptr() as usize);
                     ran += run_team::<GROUP, WIRE>(
                         &solo,
                         sh,
@@ -3103,7 +3077,7 @@ mod bitsliced {
                         worker,
                     )
                     .0;
-                    drop(own);
+                    drop((own0, own1, own_acc));
                 }
                 if worker < 16 {
                     use std::sync::atomic::Ordering::Relaxed;
@@ -3111,9 +3085,8 @@ mod bitsliced {
                     super::FOLD_TASKS[worker].store(ran, Relaxed);
                 }
             });
-            drop(planes);
-            // Every block was written by the team (or the member that left one) that ran it
-            // whole, or that ran the second part of it to finish.
+            drop((planes, accs));
+            // Every block was written by the team (or the member that left one) that ran it.
             if !WIRE { unsafe { out.set_len(len) }; }
             return out;
         }
@@ -3153,8 +3126,8 @@ mod bitsliced {
       for fixture in 0..12{
        for slot in 0..SLOTS {let counts:[u16;LANES]=core::array::from_fn(|lane|{state^=state<<13;state^=state>>7;state^=state<<17;match fixture{0=>0,1=>32767,2=>16384,3=>if (lane+slot)&1==0{0}else{32767},_=>(state&32767)as u16}});
         for bit in 0..BITS {let bits:[u64;8]=core::array::from_fn(|word|{let mut v=0;for b in 0..64{v|=(((counts[64*word+b]>>bit)&1)as u64)<<b;}v});acc[slot*BITS+bit]=core::mem::transmute(bits);}}
-       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS,core::ptr::null(),0,0);old.set_len(LANES/4);
-       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS,core::ptr::null(),0,0);
+       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS);old.set_len(LANES/4);
+       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS);
        assert!(got[..32].iter().chain(got[32+LANES/4*N..].iter()).all(|&x|x==0x1a2b3c4d));
        for (i,e)in old.iter().enumerate(){for j in 0..N{assert_eq!(got[32+i*N+j],e.v[j]as i32,"fixture={fixture} e={i} j={j}");}}
       }
@@ -3185,7 +3158,7 @@ mod bitsliced {
             unsafe {
                 let zero = _mm512_setzero_si512();
                 let mut planes = vec![zero; STRIDE];
-                slice(words.as_ptr(), planes.as_mut_ptr(), words.as_ptr());
+                slice::<true>(words.as_ptr(), planes.as_mut_ptr(), words.as_ptr());
                 for p in 0..128 {
                     let bits: [u64; 8] = core::mem::transmute(planes[p]);
                     for lane in 0..LANES {
@@ -3270,7 +3243,7 @@ mod bitsliced {
                                 }
                             }
                         }
-                        accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr());
+                        accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr(), &mut Stream::none());
                     }
                     for slot in 0..2 {
                         let mut got = [0i16; LANES];

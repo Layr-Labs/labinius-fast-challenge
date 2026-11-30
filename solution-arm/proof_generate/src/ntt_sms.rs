@@ -175,9 +175,6 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
 fn map_image(_: &'static [u8]) -> Option<usize> { None }
 
 /// [`map_key`]'s mapping of `image`, if there is one.
-pub fn key_mapping() -> Option<(usize, usize)> {
-    KEY.get().map(|&(_, at, len)| (at, len))
-}
 fn key_copy(image: &'static [u8]) -> Option<&'static [u8]> {
     // SAFETY: the mapping holds `len` bytes of the read-only executable and is never unmapped.
     KEY.get().filter(|(src, _, len)| *src == image.as_ptr() as usize && *len == image.len())
@@ -1355,7 +1352,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 12;
+const PF_T: usize = 13;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table

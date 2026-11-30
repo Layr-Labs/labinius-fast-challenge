@@ -84,7 +84,7 @@ const PADDED: usize = BLOCK + ROW + BLOCK;
 /// Output blocks per column, covering the raw product.
 const BLOCKS: usize = RAW.div_ceil(BLOCK);
 /// How many blocks ahead [`add_block`] prefetches each group's table window; 0 disables it.
-const PREFETCH_BLOCKS: usize = 4;
+const PREFETCH_BLOCKS: usize = 2;
 
 #[cfg(test)]
 #[derive(Serialize)]
@@ -994,29 +994,6 @@ fn main() {
     output.write(&proof);
     timer.lap("write");
     eprintln!("labinius-arm {}", timer.1.join(" "));
-    #[cfg(target_os = "linux")]
-    {
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
-        ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
-        if let Some((ka, kl)) = ntt::neon::sms::key_mapping() {
-            ranges.push((ka, kl));
-        }
-        if proof.commitment.len() >= 65536 {
-            ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
-        }
-        let parts = 8usize;
-        labinius::par::pool().run(parts, |part| {
-            for &(addr, bytes) in &ranges {
-                let (lo, hi) = (addr & !4095, (addr + bytes + 4095) & !4095);
-                let pages = (hi - lo) / 4096;
-                let a = lo + 4096 * (pages * part / parts);
-                let b = lo + 4096 * (pages * (part + 1) / parts);
-                if b > a {
-                    unsafe { table_sys::madvise(a as *mut u8, b - a, 4) };
-                }
-            }
-        });
-    }
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

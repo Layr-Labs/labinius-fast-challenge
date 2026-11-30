@@ -121,17 +121,19 @@ static DUP_HI_BYTES: DupBytes = DupBytes({
     }
     a
 });
-/// Per quarter, the band-0 rows whose `v2` (tail block 3) the prefix reduces.
-const V2_BARRETT: [u32; 4] = [1 << 3, 0, 0, 0];
+/// Per quarter, bitmask of tail blocks `j in 0..6` whose `band = 0, row = 0` output is
+/// Barrett-reduced in the prefix so that all 24 all-Barrett `tail27_sms_run` blocks stay within
+/// signed `i16` (`worst = 32651 <= 32767`). Quarter 2 reduces `v0` (`j = 4`); quarter 3 reduces
+/// `u0, v0, v1` (`j = 0, 4, 5`).
+const BAND0_ROW0_BARRETT: [u8; 4] = [0, 0, 1 << 4, (1 << 0) | (1 << 4) | (1 << 5)];
 /// Whether the prefix Barrett-reduces tail block `block`'s row `row` of band `band` in quarter
-/// `k` (blocks 1, 2, 5 are never reduced). The kernel and r3pair_tail_interval_proof both read
-/// this, so the proof covers exactly the reductions the kernel performs.
+/// `k`. Both the kernel and the interval proofs read this, so the proofs cover the exact
+/// reductions the kernel performs.
 #[inline(always)]
 const fn prefix_reduces(block: usize, band: usize, k: usize, row: usize) -> bool {
     match block {
-        0 | 4 => band != 0,
-        3 => band == 0 && V2_BARRETT[k] >> row & 1 == 1,
-        _ => false,
+        0 | 4 if band != 0 => true,
+        _ => band == 0 && row == 0 && (BAND0_ROW0_BARRETT[k] >> block) & 1 == 1,
     }
 }
 #[inline(never)]
@@ -200,7 +202,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
 
             core::arch::asm!("/* {0} {1} */", inout(zmm_reg) bv, inout(kreg) hi_mask, options(pure, nomem, nostack, preserves_flags));
             macro_rules! run_rows {
-                ($red04:expr, $red3:expr) => {{
+                ($red04:expr, $r0_mask:expr) => {{
                     for h in 0..core::hint::black_box(H) {
                         let ip0 = core::ptr::addr_of!((*idx.add(h)).r0).cast::<u8>();
                         let ip12 = core::ptr::addr_of!((*idx.add(h)).r12).cast::<u8>();
@@ -241,13 +243,14 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let u1 = _mm512_add_epi16(a0, t1);
                             let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16(t0, t1));
                             let mut v0 = _mm512_add_epi16(b0, d0);
-                            let v1 = _mm512_add_epi16(b0, d1);
-                            let mut v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
-                            if $red3 && V2_BARRETT[k] >> (i - 9 * band) & 1 == 1 {
-                                v2 = _mm512_sub_epi16(
-                                    v2,
-                                    _mm512_mullo_epi16(_mm512_mulhrs_epi16(v2, bv), c.q),
-                                );
+                            let mut v1 = _mm512_add_epi16(b0, d1);
+                            let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
+                            if $r0_mask != 0 && off == 0 {
+                                v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
+                                if $r0_mask & 1 != 0 {
+                                    u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
+                                    v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
+                                }
                             }
                             if $red04 {
                                 u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
@@ -264,11 +267,11 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 }};
             }
             if band != 0 {
-                run_rows!(true, false);
-            } else if V2_BARRETT[k] != 0 {
-                run_rows!(false, true);
+                run_rows!(true, 0u8);
+            } else if BAND0_ROW0_BARRETT[k] != 0 {
+                run_rows!(false, BAND0_ROW0_BARRETT[k]);
             } else {
-                run_rows!(false, false);
+                run_rows!(false, 0u8);
             }
         }
         let cv = t.cv.as_ptr() as *const i16;
@@ -420,7 +423,7 @@ mod sms_r3pair_source_guards {
                     .zip(&expected.output[h].0)
                     .enumerate()
                 {
-                    assert!(a.abs() <= 31296, "bound {a}");
+                    assert!((a as i64).abs() <= SMS_SOURCE_BOUND, "bound {a}");
                     assert_eq!(
                         (a as i32 - b as i32).rem_euclid(9721),
                         0,
@@ -688,7 +691,7 @@ mod r3pair_tail_interval_proof {
                     i += 3;
                     continue;
                 }
-                "prefetchw" => {}
+                "prefetchw" | "prefetcht0" => {}
                 other => panic!("unsupported {other}: {l}"),
             }
             i += 1;
@@ -696,38 +699,39 @@ mod r3pair_tail_interval_proof {
         (worst, out_worst)
     }
 
+    const TAIL_RUN_SCALED: &str = concat!(tail27_l4_scaled!(), tail27_l56_shared!());
+    const TAIL_RUN_BAND0: &str = concat!(tail27_l4_band0!(), tail27_l56_shared!());
+    const TAIL_RUN_BAND4: &str = concat!(tail27_l4_band4_renamed!(), tail27_l56_shared!());
+
     #[test]
     fn prefix_reductions_keep_every_tail_word_bounded() {
         let sets = words_seen();
         // Complete by construction: R0 tables of 16 and 8 entries (16 x 8 nx encodings), 6-bit n1/n2.
         assert_eq!((sets[0].len(), sets[1].len(), sets[2].len()), (128, 64, 64), "index encodings");
         let t = tables::<9721>();
-        // Per block j and band b: is that band's row r reduced? (old prefix, kernel)
-        let old = |j: usize, b: usize, _k: usize, _r: usize| j == 0 || j == 4 || (j == 3 && b == 0);
-        let new = |j: usize, b: usize, k: usize, r: usize| prefix_reduces(j, b, k, r);
-        let configs: [(&str, &dyn Fn(usize, usize, usize, usize) -> bool); 2] = [("old", &old), ("kernel", &new)];
-        for (name, reduced) in configs {
-            let mut worst = (0, 0);
-            for k in 0..4 {
-                let rr: Vec<_> = (0..3).map(|b| prefix_raw_red(b, k, &sets)).collect();
-                for j in 0..6 {
-                    let kk = 6 * k + j;
-                    let mut ptrs: HashMap<&str, *const u8> = HashMap::new();
-                    ptrs.insert("t4", SMS_BAND_T4.0.as_ptr().wrapping_add(4 * kk).cast());
-                    ptrs.insert("t5", SMS_TWIDDLES.t5.as_ptr().wrapping_add(12 * kk).cast());
-                    ptrs.insert("t6", SMS_TWIDDLES.t6.as_ptr().wrapping_add(36 * kk).cast());
-                    ptrs.insert("c", t.cv.as_ptr().cast());
-                    let rows: [(i64, i64); 27] = core::array::from_fn(|r| {
-                        let b = r / 9;
-                        if reduced(j, b, k, r % 9) { rr[b].1[j] } else { rr[b].0[j] }
-                    });
-                    let text = match j { 0 => tail27_sms_band0_held!(), 4 => tail27_sms_band4_held!(), _ => TAIL };
-                    let (w, o) = run_leaf(text, &rows, &ptrs);
-                    assert!(w <= 32767 && o <= SMS_SOURCE_BOUND, "{name} k={k} j={j}: ({w}, {o})");
-                    worst = (worst.0.max(w), worst.1.max(o));
-                }
+        let mut worst = (0, 0);
+        for k in 0..4 {
+            let rr: Vec<_> = (0..3).map(|b| prefix_raw_red(b, k, &sets)).collect();
+            for j in 0..6 {
+                let kk = 6 * k + j;
+                let mut ptrs: HashMap<&str, *const u8> = HashMap::new();
+                ptrs.insert("t4", SMS_BAND_T4.0.as_ptr().wrapping_add(4 * kk).cast());
+                ptrs.insert("t5", SMS_TWIDDLES.t5.as_ptr().wrapping_add(12 * kk).cast());
+                ptrs.insert("t6", SMS_TWIDDLES.t6.as_ptr().wrapping_add(36 * kk).cast());
+                ptrs.insert("c", t.cv.as_ptr().cast());
+                let rows: [(i64, i64); 27] = core::array::from_fn(|r| {
+                    let b = r / 9;
+                    if prefix_reduces(j, b, k, r % 9) { rr[b].1[j] } else { rr[b].0[j] }
+                });
+                let text_held = match j { 0 => tail27_sms_band0_held!(), 4 => tail27_sms_band4_held!(), _ => TAIL };
+                let text_run = match j { 0 => TAIL_RUN_BAND0, 4 => TAIL_RUN_BAND4, _ => TAIL_RUN_SCALED };
+                let (w, o) = run_leaf(text_run, &rows, &ptrs);
+                let (wh, oh) = run_leaf(text_held, &rows, &ptrs);
+                assert_eq!((w, o), (wh, oh));
+                assert!(w <= 32767 && o <= SMS_SOURCE_BOUND, "kernel k={k} j={j}: ({w}, {o})");
+                worst = (worst.0.max(w), worst.1.max(o));
             }
-            eprintln!("{name}: worst word {} worst output {}", worst.0, worst.1);
         }
+        eprintln!("kernel: worst word {} worst output {}", worst.0, worst.1);
     }
 }

@@ -1175,7 +1175,7 @@ unsafe fn partials_blocks<const G: usize>(
     // Rows are handed out a few at a time from a shared counter, so a runner that starts late
     // or shares its core does less of them instead of holding the others up.
     let rows = high.len();
-    let chunk = 2usize.min(rows).max(1);
+    let chunk = 4usize.min(rows).max(1);
     let chunks = rows.div_ceil(chunk);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runners = threads.max(1).min(chunks);
@@ -1211,6 +1211,60 @@ unsafe fn partials_blocks<const G: usize>(
     let total = total.into_inner().unwrap();
     let v = core::array::from_fn(|q| finish_raw(&total[q]));
     (v, EqFactors { high, low, h })
+}
+
+// WAVE5-DIAG: parameterized partials_blocks chunk sweep (4 vs 8 vs 16 vs 32).
+pub fn partials_blocks_w5_diag<const CHUNK: usize>(
+    r: &[B128],
+    pi0: &[B128],
+    threads: usize,
+) -> [Vec<B128>; 64] {
+    unsafe {
+        const G: usize = 64;
+        let n = r.len();
+        let prefix = G.trailing_zeros() as usize;
+        let block_len = 1usize << (n - prefix);
+        let rest = &r[prefix..];
+        let h = rest.len() / 2;
+        let scale = r[..prefix].iter().fold(B128::ONE, |a, &ri| a * (B128::ONE + ri));
+        let high: Vec<B128> = eq_expand_b128(&rest[..rest.len() - h]).into_iter().map(|x| x * scale).collect();
+        let low = eq_expand_b128(&rest[rest.len() - h..]);
+        let groups = low.len() / 8;
+        let rows = high.len();
+        let chunk = CHUNK.min(rows).max(1);
+        let chunks = rows.div_ceil(chunk);
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let runners = threads.max(1).min(chunks);
+        let pi0_addr = pi0.as_ptr() as usize;
+        let total = std::sync::Mutex::new([[[_mm512_setzero_si512(); 16]; 2]; G]);
+        crate::par::pool().run(runners, |_| {
+            let pi0 = pi0_addr as *const B128;
+            let mut acc: [RawAcc; G] = [[[_mm512_setzero_si512(); 16]; 2]; G];
+            let mut scratch = RowScratch::new(groups * chunk);
+            let mut row = vec![B128::ZERO; low.len() * chunk];
+            loop {
+                let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if c >= chunks { break; }
+                let start = c * chunk;
+                let end = (start + chunk).min(rows);
+                let nr = end - start;
+                for rr in 0..nr {
+                    scale_b128_row(&low, high[start + rr], row.as_mut_ptr().add(rr * low.len()));
+                }
+                partials_rows_chunk::<2>(&mut acc, pi0.add(start << h), block_len, row.as_ptr(), groups, nr, &mut scratch);
+            }
+            let mut g = total.lock().unwrap();
+            for (t, p) in g.iter_mut().zip(&acc) {
+                for hh in 0..2 {
+                    for k in 0..16 {
+                        t[hh][k] = _mm512_xor_si512(t[hh][k], p[hh][k]);
+                    }
+                }
+            }
+        });
+        let total = total.into_inner().unwrap();
+        core::array::from_fn(|q| finish_raw(&total[q]))
+    }
 }
 
 /// Blocks ahead that [`partials_row`] prefetches. Measured on the judge with a same-run A/B
@@ -2245,6 +2299,46 @@ const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
 const BIND_STRETCH: usize = 2048;
 
+// WAVE5-DIAG: parameterized materialize_prefix_range for LeanSwitch tuning.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,gfni")]
+unsafe fn materialize_prefix_range_w5<const WAYS: usize, const STRETCH: usize>(
+    words: *const B128,
+    len: usize,
+    weights: &[[__m512i; 4]],
+    dst: [*mut u64; 3],
+    range: core::ops::Range<usize>,
+) {
+    let mut j0 = range.start;
+    while j0 < range.end {
+        let j1 = (j0 + STRETCH).min(range.end);
+        let last = j1.saturating_sub(8);
+        for (s, ws) in weights.chunks(WAYS).enumerate() {
+            let q0 = s * WAYS;
+            for j in (j0..j1).step_by(8) {
+                let ahead = (j + MATERIALIZE_AHEAD).min(last);
+                let a0 = words.wrapping_add(ahead + q0 * len) as *const i8;
+                _mm_prefetch::<_MM_HINT_T1>(a0);
+                _mm_prefetch::<_MM_HINT_T1>(a0.wrapping_add(64));
+                let mut acc = prods_word10(ws[0], split_words(words.add(j + q0 * len)));
+                for (i, &weight) in ws.iter().enumerate().skip(1) {
+                    let q = q0 + i;
+                    let a = words.wrapping_add(ahead + q * len) as *const i8;
+                    _mm_prefetch::<_MM_HINT_T1>(a);
+                    _mm_prefetch::<_MM_HINT_T1>(a.wrapping_add(64));
+                    mac_word10(&mut acc, weight, split_words(words.add(j + q * len)));
+                }
+                let mut v = reduce_word10(acc);
+                if s > 0 {
+                    v = xor3p(v, load_p(Src::Planes(dst.map(|p| p as *const u64)), j));
+                }
+                store_p(dst, j, v);
+            }
+        }
+        j0 = j1;
+    }
+}
+
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
 /// the pool's workers are still spinning, not parked: splitting the rounds from 2^10 elements
@@ -3020,6 +3114,57 @@ impl<'a> LeanSwitch<'a> {
             unsafe { *self.p[1].as_ptr() },
             unsafe { *self.p[2].as_ptr() },
         ])
+    }
+
+    // WAVE5-DIAG: LeanSwitch fold with parameterized materialize_prefix_range + plane reuse.
+    pub fn into_planes(self) -> [HugeBuf<u64>; 3] {
+        self.p
+    }
+
+    pub fn fold_w5_diag<const WAYS: usize, const STRETCH: usize>(&mut self, r: F162) {
+        if self.blocks.as_ref().is_some_and(|v| self.round + 1 == v.len().trailing_zeros() as usize) {
+            let half = self.half;
+            let hh = half / 2;
+            let dst = self.dst();
+            for i in 0..PACK {
+                self.l[i] = self.l[i] + r * self.lp[i];
+            }
+            self.lp = compose_scale(&self.l, b128_inv(B128::ONE + self.r_hi[self.round + 1]));
+            extend_prefix_weights(&mut self.prefix_weights, r);
+            let weights: Vec<_> = self.prefix_weights.iter().map(|&w| unsafe { bcast4(w) }).collect();
+            let words = self.pi0.as_ptr() as usize;
+            let dst = dst.map(|p| p as usize);
+            let chunk = (half / (16 * self.threads)).clamp(8, 1 << 12) & !7;
+            let ml = eq_matrices(&self.l);
+            let mlp = eq_matrices(&self.lp);
+            let eq = self.eq.src();
+            let lo_chunks = hh / chunk;
+            let ways = if lo_chunks % 2 == 0 { 2 } else { 1 };
+            let next = std::sync::atomic::AtomicUsize::new(0);
+            let parts: Vec<[F162; 2]> = crate::par::pool().map(self.threads.min(lo_chunks), |_| {
+                let mut m = [F162::ZERO; 2];
+                loop {
+                    let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if k >= lo_chunks {
+                        break m;
+                    }
+                    let c = (k % ways) * (lo_chunks / ways) + k / ways;
+                    let lo = c * chunk..(c + 1) * chunk;
+                    let hi = hh + lo.start..hh + lo.end;
+                    unsafe {
+                        materialize_prefix_range_w5::<WAYS, STRETCH>(words as *const B128, half, &weights, dst.map(|p| p as *mut u64), lo.clone());
+                        materialize_prefix_range_w5::<WAYS, STRETCH>(words as *const B128, half, &weights, dst.map(|p| p as *mut u64), hi);
+                        let rr = message_range(eq, Src::Planes(dst.map(|p| p as *const u64)), hh, &ml, &mlp, lo);
+                        m[0] += rr[0];
+                        m[1] += rr[1];
+                    }
+                }
+            });
+            self.pending = Some(parts.into_iter().fold([F162::ZERO; 2], |a, p| [a[0] + p[0], a[1] + p[1]]));
+            self.round += 1;
+            return;
+        }
+        self.fold(r);
     }
 }
 

@@ -3146,6 +3146,8 @@ mod bitsliced {
         out
     }
 
+    include!("fold_diag_wave5.rs");
+
     #[cfg(test)]mod wire_guards{use super::*;
     #[test]fn wire_writer_matches_i16_extremes_and_tail(){unsafe{
       use crate::params::N;
@@ -3498,6 +3500,20 @@ mod bitsliced {
         }
     }
 
+}
+
+// WAVE5-DIAG: public wrapper for fold slice prefetch sweep.
+pub fn fold_witness_bitsliced_into_w5_diag<const PF_MODE: u8>(
+    words: &[B128],
+    columns: usize,
+    challenges: &[ShortChallenge],
+    len_ring: usize,
+    workers: usize,
+    dst: &mut [i32],
+) {
+    assert_eq!(challenges.len(), columns);
+    let column_words = 4 * len_ring;
+    bitsliced::fold_words_into_w5_diag::<PF_MODE>(words, challenges, column_words, workers, dst);
 }
 
 #[cfg(test)]mod wire_api_tests {

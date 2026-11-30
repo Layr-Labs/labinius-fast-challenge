@@ -1179,8 +1179,6 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
     let out_addr = out.as_mut_ptr() as usize;
     let placement = labinius::par::CorePlacement::for_logical(runs.len());
     let taken: Vec<std::sync::atomic::AtomicBool> = (0..runs.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-    let p = sms::P as u64;
-    let inv = sms::inv_tail();
     labinius::par::pool().run(runs.len(), |_| {
         let _affinity = placement.as_ref().and_then(|p| p.pin(p.claim(&taken)));
         let mut residues = [0i16; 32 * N];
@@ -1202,49 +1200,65 @@ fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &
                 }
             } else {
                 for (i, word) in dst.chunks_exact_mut(5).enumerate() {
-                    let r = (residues[i] as i64).rem_euclid(p as i64) as u64;
-                    let t = rows[2 * (c0 + i / N) + 1][i % N] as u64;
-                    let k = ((r + p - t % p) * inv) % p;
-                    let value = t + k*sms::TAIL_MODULUS as u64;
-                    word.copy_from_slice(&value.to_le_bytes()[..5]);
+                    let t = rows[2 * (c0 + i / N) + 1][i % N];
+                    let bits = sms_wire_bits(residues[i], t);
+                    word.copy_from_slice(&bits.to_le_bytes()[..5]);
                 }
             }
         }
     });
 }
 
-/// [`commitment_into_sms`]'s lift of one column, eight coefficients per step in 64-bit lanes:
-/// `r` brought into `[0, 9721)`, `d = r - t mod 9721` in `[0, 9721)` (the `t mod 9721` and the
-/// product's reduction by Barrett's `floor(x ceil(2^45 / 9721) / 2^45)`, exact for `x < 9721^2`
-/// as in [`lift_hybrid_column`]), `value=t+M*(d*M^-1 mod9721)`, packed into 5-byte words.
+const SMS_WIRE_BIAS: f64 = (1u64 << 52) as f64;
+const _: () = {
+    use labinius::simd::commit::sms;
+    assert!(sms::TAIL_MODULUS + 32768 < 1 << 22);
+    assert!(sms::P < 1 << 15 && sms::inv_tail() < sms::P as u64);
+    assert!(sms::MODULUS < 1 << 40);
+};
+
+/// The low five bytes hold the canonical CRT coefficient. See `lift_sms_column`.
+fn sms_wire_bits(residue: i16, tail: u32) -> u64 {
+    use labinius::simd::commit::sms;
+    let p = f64::from(sms::P);
+    let inv = sms::inv_tail() as f64;
+    let x = f64::from(residue) - f64::from(tail);
+    let quotient = x.mul_add(inv / p, 0.5 / p).floor();
+    let k = (-quotient).mul_add(p, x * inv);
+    k.mul_add(f64::from(sms::TAIL_MODULUS), SMS_WIRE_BIAS + f64::from(tail)).to_bits()
+}
+
+/// Reconstruct eight SMS coefficients at once. With x = r - t and I = M^-1 mod P,
+/// floor((x*I + 1/2)/P) is the Euclidean quotient, even for negative x. Before
+/// flooring, the quotient is at least 1/(2P) from either integer boundary.
+/// The bounds above limit binary64 error in the scaled FMA to less than 2^-29. All later values are
+/// exact integers. Bits 0..39 of the significand of 2^52 + v are v's wire bytes.
 ///
 /// # Safety
-/// AVX-512 F, BW and VBMI; `r` must hold `N` centered residues and `out` be `5 N` bytes.
+/// Requires AVX-512 F, BW and VBMI. The tail entries are canonical modulo M.
 #[cfg(target_arch = "x86_64")]
 #[target_feature(enable = "avx512f,avx512bw,avx512vbmi")]
 unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
     use core::arch::x86_64::*;
     use labinius::simd::commit::sms;
     assert!(r.len() == N && out.len() == 5 * N && N % 8 == 0);
-    let q = _mm512_set1_epi64(sms::P as i64);
-    let inv = _mm512_set1_epi64(sms::inv_tail() as i64);
-    const _:()=assert!(((3_619_418_999u64*9721-(1u64<<45))*9720*9720)<(1u64<<45));
-    let magic = _mm512_set1_epi64(3_619_418_999);
-    let pick = _mm512_loadu_si512(LIFT_BYTES.as_ptr() as *const _);
-    let keep: __mmask64 = (1u64 << 40) - 1;
-    let modq = |x: __m512i| -> __m512i {
-        let qq = _mm512_srli_epi64::<45>(_mm512_mul_epu32(x, magic));
-        _mm512_sub_epi64(x, _mm512_mul_epu32(qq, q))
-    };
+    let p = _mm512_set1_pd(f64::from(sms::P));
+    let inv = _mm512_set1_pd(sms::inv_tail() as f64);
+    let slope = _mm512_set1_pd(sms::inv_tail() as f64 / f64::from(sms::P));
+    let half_step = _mm512_set1_pd(0.5 / f64::from(sms::P));
+    let modulus = _mm512_set1_pd(f64::from(sms::TAIL_MODULUS));
+    let wire_bias = _mm512_set1_pd(SMS_WIRE_BIAS);
+    let pick = _mm512_loadu_si512(LIFT_BYTES.as_ptr().cast::<__m512i>());
     for j in 0..N / 8 {
-        let a = _mm512_cvtepi16_epi64(_mm_loadu_si128(r.as_ptr().add(8 * j) as *const __m128i));
-        let a = _mm512_add_epi64(a, _mm512_and_si512(_mm512_srai_epi64::<63>(a), q));
-        let t = _mm512_cvtepu32_epi64(_mm256_loadu_si256(tail.as_ptr().add(8 * j) as *const __m256i));
-        let d = _mm512_sub_epi64(a, modq(t));
-        let d = _mm512_add_epi64(d, _mm512_and_si512(_mm512_srai_epi64::<63>(d), q));
-        let k = modq(_mm512_mul_epu32(d, inv));
-        let value = _mm512_add_epi64(t, _mm512_mul_epu32(k,_mm512_set1_epi64(sms::TAIL_MODULUS as i64)));
-        _mm512_mask_storeu_epi8(out.as_mut_ptr().add(40 * j) as *mut i8, keep, _mm512_permutexvar_epi8(pick, value));
+        let residue = _mm256_cvtepi16_epi32(_mm_loadu_si128(r.as_ptr().add(8 * j).cast()));
+        let t = _mm256_loadu_si256(tail.as_ptr().add(8 * j).cast::<__m256i>());
+        let x = _mm512_cvtepi32_pd(_mm256_sub_epi32(residue, t));
+        let quotient = _mm512_roundscale_pd::<1>(_mm512_fmadd_pd(x, slope, half_step));
+        let k = _mm512_fnmadd_pd(quotient, p, _mm512_mul_pd(x, inv));
+        let base = _mm512_add_pd(wire_bias, _mm512_cvtepi32_pd(t));
+        let bits = _mm512_castpd_si512(_mm512_fmadd_pd(k, modulus, base));
+        let bytes = _mm512_permutexvar_epi8(pick, bits);
+        _mm512_mask_storeu_epi8(out.as_mut_ptr().add(40 * j).cast(), (1u64 << 40) - 1, bytes);
     }
 }
 
@@ -2664,6 +2678,36 @@ mod tests {
                 assert_eq!(v % sms::TAIL_MODULUS as u64, tail[i] as u64);
                 assert_eq!((v % sms::P as u64) as i64, (r[i] as i64).rem_euclid(sms::P as i64));
             }
+        }
+    }
+
+    #[test]
+    fn sms_lift_preserves_wire_bytes_at_quotient_boundaries() {
+        use labinius::simd::commit::sms;
+        let wide = lift_hybrid_wide_available();
+        let p = i64::from(sms::P);
+        let m = i64::from(sms::TAIL_MODULUS);
+        let residues = [i16::MIN, -4860, -1, 0, 1, 4860, i16::MAX];
+        let r: [i16; N] = core::array::from_fn(|i| residues[i % residues.len()]);
+        let mut storage = vec![0xa5; 5 * N + 2];
+        // Set (r - t)*I mod P to 0, 1 or P-1, near either end of the tail range.
+        for k in [0, 1, p - 1] {
+            let tail = core::array::from_fn(|i| {
+                let low = (i64::from(r[i]) - k * m).rem_euclid(p);
+                (if i % 2 == 0 { low } else { low + ((m - 1 - low) / p) * p }) as u32
+            });
+            if wide {
+                unsafe { lift_sms_column(&r, &tail, &mut storage[1..=5 * N]) };
+            }
+            for (i, word) in storage[1..=5 * N].chunks_exact(5).enumerate() {
+                let expected = i64::from(tail[i]) + m * k;
+                let expected_bytes = expected.to_le_bytes();
+                assert_eq!(&sms_wire_bits(r[i], tail[i]).to_le_bytes()[..5], &expected_bytes[..5]);
+                if wide {
+                    assert_eq!(word, &expected_bytes[..5]);
+                }
+            }
+            assert_eq!((storage[0], storage[5 * N + 1]), (0xa5, 0xa5));
         }
     }
 

@@ -1382,7 +1382,23 @@ pub fn fold_witness_bitsliced_into(
     if !cfg!(target_endian = "little") || bpc % 4 != 0 || !bitsliced::fits(challenges) {
         return false;
     }
-    bitsliced::fold_words_into(words, challenges, 128 * bpc, workers, dst);
+    bitsliced::fold_words_into::<0>(words, challenges, 128 * bpc, workers, dst);
+    true
+}
+
+/// Wave 6 diagnostic entry point testing `bitsliced::slice` variants (`0` = T2 base,
+/// `1` = nopf, `2` = T1, `3` = permfold + T2).
+pub fn diag_fold_witness_bitsliced_into<const SLICE_MODE: u8>(
+    words: &[B128], columns: usize, challenges: &[ShortChallenge], bpc: usize,
+    workers: usize, dst: &mut [i32],
+) -> bool {
+    assert_eq!(challenges.len(), columns, "one challenge per column");
+    assert!(bpc > 0 && words.len() == columns * 128 * bpc, "the words are not whole columns");
+    assert_eq!(dst.len(), bpc * 32 * N, "the destination has one word per coefficient");
+    if !cfg!(target_endian = "little") || bpc % 4 != 0 || !bitsliced::fits(challenges) {
+        return false;
+    }
+    bitsliced::fold_words_into::<SLICE_MODE>(words, challenges, 128 * bpc, workers, dst);
     true
 }
 
@@ -1701,7 +1717,7 @@ mod bitsliced {
     /// the vector-slot bit 3-r with the byte-position bit 3-r. Constant pair indices let the
     /// compiler keep all sixteen vectors in registers instead of indexing a stack array.
     #[inline(always)]
-    unsafe fn transpose_tile(
+    unsafe fn transpose_tile<const SKIP_PERM: bool>(
         src: *const B128,
         tiles_ptr: *mut __m512i,
         t: usize,
@@ -1761,12 +1777,71 @@ mod bitsliced {
             shift!(14, 15, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
         }
         for i in 0..16 {
-            let v = _mm512_permutexvar_epi8(
-                perm,
-                _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i]),
-            );
+            let g = _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i]);
+            let v = if SKIP_PERM { g } else { _mm512_permutexvar_epi8(perm, g) };
             _mm512_store_si512(tiles_ptr.add(8 * i + t), v);
         }
+    }
+
+    const PERM_UNPACK_LO: Aligned<[u8; 64]> = Aligned({
+        let mut a = [0; 64];
+        let mut l = 0;
+        while l < 4 {
+            let mut r = 0;
+            while r < 8 {
+                let p = PERM.0[16 * l + r];
+                a[16 * l + r] = p;
+                a[16 * l + 8 + r] = 64 + p;
+                r += 1;
+            }
+            l += 1;
+        }
+        a
+    });
+    const PERM_UNPACK_HI: Aligned<[u8; 64]> = Aligned({
+        let mut a = [0; 64];
+        let mut l = 0;
+        while l < 4 {
+            let mut r = 0;
+            while r < 8 {
+                let p = PERM.0[16 * l + 8 + r];
+                a[16 * l + r] = p;
+                a[16 * l + 8 + r] = 64 + p;
+                r += 1;
+            }
+            l += 1;
+        }
+        a
+    });
+
+    #[inline(always)]
+    unsafe fn transpose8x8_q_permfold(r: [__m512i; 8], perm_lo: __m512i, perm_hi: __m512i) -> [__m512i; 8] {
+        let a0 = _mm512_permutex2var_epi8(r[0], perm_lo, r[1]);
+        let a1 = _mm512_permutex2var_epi8(r[0], perm_hi, r[1]);
+        let a2 = _mm512_permutex2var_epi8(r[2], perm_lo, r[3]);
+        let a3 = _mm512_permutex2var_epi8(r[2], perm_hi, r[3]);
+        let a4 = _mm512_permutex2var_epi8(r[4], perm_lo, r[5]);
+        let a5 = _mm512_permutex2var_epi8(r[4], perm_hi, r[5]);
+        let a6 = _mm512_permutex2var_epi8(r[6], perm_lo, r[7]);
+        let a7 = _mm512_permutex2var_epi8(r[6], perm_hi, r[7]);
+        let b0 = _mm512_shuffle_i64x2::<0x88>(a0, a2);
+        let b1 = _mm512_shuffle_i64x2::<0xDD>(a0, a2);
+        let b2 = _mm512_shuffle_i64x2::<0x88>(a4, a6);
+        let b3 = _mm512_shuffle_i64x2::<0xDD>(a4, a6);
+        let b4 = _mm512_shuffle_i64x2::<0x88>(a1, a3);
+        let b5 = _mm512_shuffle_i64x2::<0xDD>(a1, a3);
+        let b6 = _mm512_shuffle_i64x2::<0x88>(a5, a7);
+        let b7 = _mm512_shuffle_i64x2::<0xDD>(a5, a7);
+        [
+            _mm512_shuffle_i64x2::<0x88>(b0, b2),
+            _mm512_shuffle_i64x2::<0x88>(b4, b6),
+            _mm512_shuffle_i64x2::<0x88>(b1, b3),
+            _mm512_shuffle_i64x2::<0x88>(b5, b7),
+            _mm512_shuffle_i64x2::<0xDD>(b0, b2),
+            _mm512_shuffle_i64x2::<0xDD>(b4, b6),
+            _mm512_shuffle_i64x2::<0xDD>(b1, b3),
+            _mm512_shuffle_i64x2::<0xDD>(b5, b7),
+        ]
     }
 
     // Byte transpose inside each vector, and its inverse with reversed GFNI matrix rows and
@@ -1811,22 +1886,44 @@ mod bitsliced {
     /// time: the blocks of a group are 256 KB apart, two fresh pages each, which the hardware
     /// prefetchers only start on after the first misses, and the table comes from DRAM.
     #[inline(always)]
-    unsafe fn slice(words: *const B128, out: *mut __m512i, next: *const B128) {
+    unsafe fn slice<const SLICE_MODE: u8>(words: *const B128, out: *mut __m512i, next: *const B128) {
         let mut tiles = core::mem::MaybeUninit::<[[__m512i; 8]; 16]>::uninit();
         let tiles_ptr = tiles.as_mut_ptr() as *mut __m512i;
         let perm = _mm512_load_si512(PERM.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
-            for i in 0..16 {
-                _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
+            if SLICE_MODE == 0 || SLICE_MODE == 3 {
+                for i in 0..16 {
+                    _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
+                }
+            } else if SLICE_MODE == 2 {
+                for i in 0..16 {
+                    _mm_prefetch::<{ _MM_HINT_T1 }>((next as *const i8).add(1024 * t + 64 * i));
+                }
             }
-            transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
+            if SLICE_MODE == 3 {
+                transpose_tile::<true>(words.add(64 * t), tiles_ptr, t, perm, ident);
+            } else {
+                transpose_tile::<false>(words.add(64 * t), tiles_ptr, t, perm, ident);
+            }
         }
-        for b in 0..16 {
-            let rows = core::array::from_fn(|t| _mm512_load_si512(tiles_ptr.add(8 * b + t)));
-            let planes = transpose8x8_q(rows);
-            for p in 0..8 {
-                _mm512_store_si512(out.add(8 * b + p), planes[p]);
+        if SLICE_MODE == 3 {
+            let perm_lo = _mm512_load_si512(PERM_UNPACK_LO.0.as_ptr() as *const __m512i);
+            let perm_hi = _mm512_load_si512(PERM_UNPACK_HI.0.as_ptr() as *const __m512i);
+            for b in 0..16 {
+                let rows = core::array::from_fn(|t| _mm512_load_si512(tiles_ptr.add(8 * b + t)));
+                let planes = transpose8x8_q_permfold(rows, perm_lo, perm_hi);
+                for p in 0..8 {
+                    _mm512_store_si512(out.add(8 * b + p), planes[p]);
+                }
+            }
+        } else {
+            for b in 0..16 {
+                let rows = core::array::from_fn(|t| _mm512_load_si512(tiles_ptr.add(8 * b + t)));
+                let planes = transpose8x8_q(rows);
+                for p in 0..8 {
+                    _mm512_store_si512(out.add(8 * b + p), planes[p]);
+                }
             }
         }
     }
@@ -2445,7 +2542,7 @@ mod bitsliced {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-    unsafe fn run_worker<const GROUP: usize, const FUSED: bool, const WIRE: bool>(
+    unsafe fn run_worker<const GROUP: usize, const FUSED: bool, const WIRE: bool, const SLICE_MODE: u8>(
         worker: usize,
         words: &[B128],
         column_words: usize,
@@ -2502,7 +2599,7 @@ mod bitsliced {
                     } else {
                         src
                     };
-                    slice(src, planes.as_mut_ptr().add(GUARD + j * STRIDE), next_src);
+                    slice::<SLICE_MODE>(src, planes.as_mut_ptr().add(GUARD + j * STRIDE), next_src);
                 }
                 #[cfg(test)]
                 if let Some(start) = start { times[0] += start.elapsed(); }
@@ -2704,7 +2801,7 @@ mod bitsliced {
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
     /// team for a stalled sibling (the caller then runs the remaining tasks on its own).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-    unsafe fn run_team<const GROUP: usize, const WIRE: bool>(
+    unsafe fn run_team<const GROUP: usize, const WIRE: bool, const SLICE_MODE: u8>(
         team: &Team,
         sh: &Shared,
         #[cfg(test)] worker: usize,
@@ -2812,7 +2909,7 @@ mod bitsliced {
                         } else {
                             src
                         };
-                        slice(src, planes.add(GUARD + j * STRIDE), next_src);
+                        slice::<SLICE_MODE>(src, planes.add(GUARD + j * STRIDE), next_src);
                     }
                 } else if p == 1 {
                     for q in pairs.clone() {
@@ -2947,18 +3044,18 @@ mod bitsliced {
         column_words: usize,
         workers: usize,
     ) -> Vec<RingElement> {
-        fold_config::<COL_GROUP, true, false>(words, challenges, column_words, workers, None)
+        fold_config::<COL_GROUP, true, false, 0>(words, challenges, column_words, workers, None)
     }
 
-    pub(super) fn fold_words_into(
+    pub(super) fn fold_words_into<const SLICE_MODE: u8>(
         words: &[B128], challenges: &[ShortChallenge], column_words: usize,
         workers: usize, dst: &mut [i32],
     ) {
-        let empty = fold_config::<COL_GROUP, true, true>(words, challenges, column_words, workers, Some(dst));
+        let empty = fold_config::<COL_GROUP, true, true, SLICE_MODE>(words, challenges, column_words, workers, Some(dst));
         debug_assert!(empty.is_empty());
     }
 
-    fn fold_config<const GROUP: usize, const FUSED: bool, const WIRE: bool>(
+    fn fold_config<const GROUP: usize, const FUSED: bool, const WIRE: bool, const SLICE_MODE: u8>(
         words: &[B128],
         challenges: &[ShortChallenge],
         column_words: usize,
@@ -3079,7 +3176,7 @@ mod bitsliced {
                         }
                     }
                 }
-                let (mut ran, detached) = run_team::<GROUP, WIRE>(
+                let (mut ran, detached) = run_team::<GROUP, WIRE, SLICE_MODE>(
                     &team[worker / 2],
                     sh,
                     #[cfg(test)]
@@ -3096,7 +3193,7 @@ mod bitsliced {
                         acc: std::sync::atomic::AtomicUsize::new(sh.spare()),
                         src: std::sync::atomic::AtomicUsize::new(0),
                     };
-                    ran += run_team::<GROUP, WIRE>(
+                    ran += run_team::<GROUP, WIRE, SLICE_MODE>(
                         &solo,
                         sh,
                         #[cfg(test)]
@@ -3119,7 +3216,7 @@ mod bitsliced {
         }
         let (groups, bias, cuts, pending, free, next) = (&groups, &bias, &cuts, &pending, &free, &next);
         crate::par::pool().run(workers.clamp(1, tasks), |worker| unsafe {
-            let ran = run_worker::<GROUP, FUSED, WIRE>(
+            let ran = run_worker::<GROUP, FUSED, WIRE, SLICE_MODE>(
                 worker,
                 words,
                 column_words,
@@ -3185,7 +3282,7 @@ mod bitsliced {
             unsafe {
                 let zero = _mm512_setzero_si512();
                 let mut planes = vec![zero; STRIDE];
-                slice(words.as_ptr(), planes.as_mut_ptr(), words.as_ptr());
+                slice::<0>(words.as_ptr(), planes.as_mut_ptr(), words.as_ptr());
                 for p in 0..128 {
                     let bits: [u64; 8] = core::mem::transmute(planes[p]);
                     for lane in 0..LANES {
@@ -3430,7 +3527,7 @@ mod bitsliced {
                     }
                 }
                 let mut wire = vec![0i32; blocks * 128 * crate::params::N];
-                fold_words_into(&words, &cs, blocks * LANES, 8, &mut wire);
+                fold_words_into::<0>(&words, &cs, blocks * LANES, 8, &mut wire);
                 for (i, e) in one.iter().enumerate() {
                     for j in 0..crate::params::N {
                         assert_eq!(wire[i * crate::params::N + j], e.v[j] as i32);
@@ -3480,8 +3577,8 @@ mod bitsliced {
             for (group, workers) in [(16, 4), (31, 4), (31, 2), (16, 2)] {
                 let start = std::time::Instant::now();
                 let v = match group {
-                    16 => fold_config::<16, false, false>(&words, &cs, 1 << 14, workers, None),
-                    31 => fold_config::<31, false, false>(&words, &cs, 1 << 14, workers, None),
+                    16 => fold_config::<16, false, false, 0>(&words, &cs, 1 << 14, workers, None),
+                    31 => fold_config::<31, false, false, 0>(&words, &cs, 1 << 14, workers, None),
                     _ => unreachable!(),
                 };
                 eprintln!("bitfold group={} workers={} exact_us={}", group, workers, start.elapsed().as_micros());

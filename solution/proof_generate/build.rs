@@ -48,6 +48,8 @@ fn main() {
     std::fs::write(dir.join("sms-means.bin"), means).expect("write exact public means");
     std::fs::write(dir.join("sms-limits.bin"), limits).expect("write repair thresholds");
     std::fs::write(dir.join("sms-parity.bin"), parity).expect("write public parity bitmap");
+    #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
+    native_diagnostics(&dir);
 }
 
 /// Link the prover statically on linux-gnu: no `ld.so`, no shared libc, libm and libgcc_s to map

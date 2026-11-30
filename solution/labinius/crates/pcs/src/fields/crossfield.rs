@@ -1175,7 +1175,7 @@ unsafe fn partials_blocks<const G: usize>(
     // Rows are handed out a few at a time from a shared counter, so a runner that starts late
     // or shares its core does less of them instead of holding the others up.
     let rows = high.len();
-    let chunk = 2usize.min(rows).max(1);
+    let chunk = 4usize.min(rows).max(1);
     let chunks = rows.div_ceil(chunk);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let runners = threads.max(1).min(chunks);
@@ -1212,6 +1212,7 @@ unsafe fn partials_blocks<const G: usize>(
     let v = core::array::from_fn(|q| finish_raw(&total[q]));
     (v, EqFactors { high, low, h })
 }
+
 
 /// Blocks ahead that [`partials_row`] prefetches. Measured on the judge with a same-run A/B
 /// (rows alternating between variants, four warm runs): two blocks ahead was about 2% faster
@@ -2245,6 +2246,7 @@ const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
 const BIND_STRETCH: usize = 2048;
 
+
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
 /// the pool's workers are still spinning, not parked: splitting the rounds from 2^10 elements
@@ -3021,6 +3023,7 @@ impl<'a> LeanSwitch<'a> {
             unsafe { *self.p[2].as_ptr() },
         ])
     }
+
 }
 
 // `Src` holds raw pointers into buffers that outlive every pass and are only written through

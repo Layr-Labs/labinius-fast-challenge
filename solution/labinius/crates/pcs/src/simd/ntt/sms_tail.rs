@@ -473,7 +473,7 @@ bfly!(8,17,26,28),
 unsafe fn tail27_sms_band0_leaf(
     bp: *const i16,
     op: *mut i16,
-    t4: *const u32,
+    _t4: *const u32,
     t5: *const u32,
     t6: *const u32,
     cv: *const i16,
@@ -651,7 +651,7 @@ band4_fold!(8,17,26),
 unsafe fn tail27_sms_band4_leaf(
     bp: *const i16,
     op: *mut i16,
-    t4: *const u32,
+    _t4: *const u32,
     t5: *const u32,
     t6: *const u32,
     cv: *const i16,
@@ -741,7 +741,7 @@ macro_rules! bfly_ip {
 
 macro_rules! pfw1 {
     ($off:literal) => {
-        concat!("prefetchw [{i}+", $off, "]\n")
+        concat!("prefetcht0 [{i}+", $off, "]\n")
     };
 }
 
@@ -961,16 +961,10 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "vmovdqa64 zmm27, [{c}]",
         "vmovdqa64 zmm31, [{c}+128]",
         "test {kind}, {kind}",
-        "jz 7f",
+        "jz 2f",
         "cmp {kind}, 1",
-        "jne 8f",
-        "lea {kind}, [rip + 3f]",
-        "jmp 3f",
-        "8:",
-        "lea {kind}, [rip + 4f]",
+        "je 3f",
         "jmp 4f",
-        "7:",
-        "lea {kind}, [rip + 2f]",
         ".p2align 6",
         "2:",
         tail27_l4_scaled!(),
@@ -979,7 +973,11 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "add {i}, 1728",
         "dec {n}",
         "jz 6f",
-        "jmp {kind}",
+        "test {kind}, {kind}",
+        "jz 2b",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
         ".p2align 6",
         "3:",
         tail27_l4_band0!(),
@@ -991,7 +989,7 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "6:",
         i = inout(reg) bp => _,
         n = inout(reg) n => _,
-        kind = inout(reg) kind => _,
+        kind = in(reg) kind,
         t4 = in(reg) t4,
         t5 = in(reg) t5,
         t6 = in(reg) t6,
@@ -1045,6 +1043,450 @@ unsafe fn tail27_sms_band0_run(bp: *mut i16, n: usize, t5: *const u32, t6: *cons
 #[inline(always)]
 unsafe fn tail27_sms_band4_run(bp: *mut i16, n: usize, t5: *const u32, t6: *const u32, cv: *const i16) {
     tail27_sms_run(bp, n, 2, core::ptr::null(), t5, t6, cv);
+}
+
+// =============================================================================================
+// Wave 6 diagnostic variants for tail27_sms_run:
+//   - t27-lutbar: replace all 5 bar_a0! (2 p0 muls) with vpsrlw+vpermw+vpaddw (1 p0 + 1 p5)
+//   - t27-pf14:   14 prefetcht0 (1 per 128B sector) instead of 27
+//   - t27-pf2blk: 27 prefetcht0 two blocks ahead (+3456..5120) instead of one (+1728..3392)
+// =============================================================================================
+macro_rules! lut_a0 {
+    ($a0:literal) => {
+        concat!(
+            "vpsrlw zmm30, zmm", $a0, ", 11\n",
+            "vpermw zmm30, zmm30, zmmword ptr [{c}+512]\n",
+            "vpaddw zmm", $a0, ", zmm", $a0, ", zmm30\n",
+        )
+    };
+}
+macro_rules! tail27_l4_scaled_lut {
+    () => {
+        concat!(
+            level4_mem!(plain 0, 9, 18, 0, 576, 1152, 28, "zmm31"),
+            level4_mem!(plain 3, 12, 21, 192, 768, 1344, 29, "zmm31"),
+            bfly!(0, 9, 18, 28),
+            level4_mem!(plain 6, 15, 24, 384, 960, 1536, 28, "zmm31"),
+            bfly!(3, 12, 21, 29),
+            level4_mem!(lut 1, 10, 19, 64, 640, 1216, 29, "zmm31"),
+            bfly!(6, 15, 24, 28),
+            level4_mem!(plain 4, 13, 22, 256, 832, 1408, 28, "zmm31"),
+            bfly!(1, 10, 19, 29),
+            level4_mem!(plain 7, 16, 25, 448, 1024, 1600, 29, "zmm31"),
+            bfly!(4, 13, 22, 28),
+            level4_mem!(lut 2, 11, 20, 128, 704, 1280, 28, "zmm31"),
+            bfly!(7, 16, 25, 29),
+            level4_mem!(plain 5, 14, 23, 320, 896, 1472, 29, "zmm31"),
+            bfly!(2, 11, 20, 28),
+            level4_mem!(plain 8, 17, 26, 512, 1088, 1664, 28, "zmm31"),
+            bfly!(5, 14, 23, 29),
+            bfly!(8, 17, 26, 28),
+        )
+    };
+}
+macro_rules! tail27_l4_band0_lut {
+    () => {
+        concat!(
+            band0_prep!(plain 0, 9, 18, 0, 576, 1152, 28),
+            band0_prep!(plain 3, 12, 21, 192, 768, 1344, 29),
+            bfly!(0, 9, 18, 28),
+            band0_prep!(plain 6, 15, 24, 384, 960, 1536, 28),
+            bfly!(3, 12, 21, 29),
+            band0_prep!(plain 1, 10, 19, 64, 640, 1216, 29), lut_a0!(1),
+            bfly!(6, 15, 24, 28),
+            band0_prep!(plain 4, 13, 22, 256, 832, 1408, 28),
+            bfly!(1, 10, 19, 29),
+            band0_prep!(plain 7, 16, 25, 448, 1024, 1600, 29),
+            bfly!(4, 13, 22, 28),
+            band0_prep!(plain 2, 11, 20, 128, 704, 1280, 28), lut_a0!(2),
+            bfly!(7, 16, 25, 29),
+            band0_prep!(plain 5, 14, 23, 320, 896, 1472, 29),
+            bfly!(2, 11, 20, 28),
+            band0_prep!(plain 8, 17, 26, 512, 1088, 1664, 28),
+            bfly!(5, 14, 23, 29),
+            bfly!(8, 17, 26, 28),
+        )
+    };
+}
+macro_rules! tail27_l4_band4_lut {
+    () => {
+        concat!(
+            band4_prep!(plain 18, 0, 9, 0, 576, 1152, 28),
+            band4_prep!(plain 21, 3, 12, 192, 768, 1344, 29),
+            band4_bfly!(18, 0, 9, 28),
+            band4_prep!(plain 24, 6, 15, 384, 960, 1536, 28),
+            band4_bfly!(21, 3, 12, 29),
+            band4_prep!(plain 19, 1, 10, 64, 640, 1216, 29), lut_a0!(19),
+            band4_bfly!(24, 6, 15, 28),
+            band4_prep!(plain 22, 4, 13, 256, 832, 1408, 28),
+            band4_bfly!(19, 1, 10, 29),
+            band4_prep!(plain 25, 7, 16, 448, 1024, 1600, 29),
+            band4_bfly!(22, 4, 13, 28),
+            band4_prep!(plain 20, 2, 11, 128, 704, 1280, 28), lut_a0!(20),
+            band4_bfly!(25, 7, 16, 29),
+            band4_prep!(plain 23, 5, 14, 320, 896, 1472, 29),
+            band4_bfly!(20, 2, 11, 28),
+            band4_prep!(plain 26, 8, 17, 512, 1088, 1664, 28),
+            band4_bfly!(23, 5, 14, 29),
+            band4_bfly!(26, 8, 17, 28),
+        )
+    };
+}
+macro_rules! tail27_l56_lut {
+    () => {
+        concat!(
+            lut_a0!(0),
+            mont_mem!("t5", "", 3, 6, 28, "zmm31"),
+            pfw1!(1728),
+            lut_a0!(18),
+            mont_mem!("t5", "+16", 21, 24, 29, "zmm31"),
+            pfw1!(2304),
+            bfly!(0, 3, 6, 28),
+            pfw1!(2880),
+            lut_a0!(9),
+            mont_mem!("t5", "+32", 12, 15, 28, "zmm31"),
+            pfw1!(1920),
+            bfly!(18, 21, 24, 29),
+            pfw1!(2496),
+            mont_mem!("t5", "", 4, 7, 29, "zmm31"),
+            pfw1!(3072),
+            bfly!(9, 12, 15, 28),
+            pfw1!(2112),
+            mont_mem!("t5", "+16", 22, 25, 28, "zmm31"),
+            pfw1!(2688),
+            bfly!(1, 4, 7, 29),
+            pfw1!(3264),
+            mont_mem!("t5", "+32", 13, 16, 29, "zmm31"),
+            pfw1!(1792),
+            bfly!(19, 22, 25, 28),
+            pfw1!(2368),
+            mont_mem!("t5", "", 5, 8, 28, "zmm31"),
+            pfw1!(2944),
+            bfly!(10, 13, 16, 29),
+            pfw1!(1984),
+            mont_mem!("t5", "+16", 23, 26, 29, "zmm31"),
+            pfw1!(2560),
+            bfly!(2, 5, 8, 28),
+            pfw1!(3136),
+            mont_mem!("t5", "+32", 14, 17, 28, "zmm31"),
+            pfw1!(2176),
+            bfly!(20, 23, 26, 29),
+            pfw1!(2752),
+            bfly!(11, 14, 17, 28),
+            pfw1!(3328),
+            level6_mem!(plain "", 0, 1, 2, 28, "zmm31"),
+            pfw1!(1856),
+            level6_mem!(plain "+16", 6, 7, 8, 29, "zmm31"),
+            pfw1!(2432),
+            bfly_ip!(0, 1, 2, 28, 0, 64, 128),
+            level6_mem!(plain "+32", 3, 4, 5, 28, "zmm31"),
+            pfw1!(3008),
+            bfly_ip!(6, 7, 8, 29, 192, 256, 320),
+            level6_mem!(plain "+48", 18, 19, 20, 29, "zmm31"),
+            pfw1!(2048),
+            bfly_ip!(3, 4, 5, 28, 384, 448, 512),
+            level6_mem!(plain "+64", 24, 25, 26, 28, "zmm31"),
+            pfw1!(2624),
+            bfly_ip!(18, 19, 20, 29, 576, 640, 704),
+            level6_mem!(plain "+80", 21, 22, 23, 29, "zmm31"),
+            pfw1!(3200),
+            bfly_ip!(24, 25, 26, 28, 768, 832, 896),
+            level6_mem!(plain "+96", 9, 10, 11, 28, "zmm31"),
+            pfw1!(2240),
+            bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
+            level6_mem!(plain "+112", 15, 16, 17, 29, "zmm31"),
+            pfw1!(2816),
+            bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
+            level6_mem!(plain "+128", 12, 13, 14, 28, "zmm31"),
+            pfw1!(3392),
+            bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
+            bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
+        )
+    };
+}
+macro_rules! tail27_l56_pf14 {
+    () => {
+        concat!(
+            bar_a0!(0),
+            mont_mem!("t5", "", 3, 6, 28, "zmm31"),
+            pfw1!(1728),
+            bar_a0!(18),
+            mont_mem!("t5", "+16", 21, 24, 29, "zmm31"),
+            pfw1!(2240),
+            bfly!(0, 3, 6, 28),
+            pfw1!(2880),
+            bar_a0!(9),
+            mont_mem!("t5", "+32", 12, 15, 28, "zmm31"),
+            pfw1!(1856),
+            bfly!(18, 21, 24, 29),
+            pfw1!(2496),
+            mont_mem!("t5", "", 4, 7, 29, "zmm31"),
+            pfw1!(3008),
+            bfly!(9, 12, 15, 28),
+            pfw1!(2112),
+            mont_mem!("t5", "+16", 22, 25, 28, "zmm31"),
+            pfw1!(2624),
+            bfly!(1, 4, 7, 29),
+            pfw1!(3264),
+            mont_mem!("t5", "+32", 13, 16, 29, "zmm31"),
+            pfw1!(1984),
+            bfly!(19, 22, 25, 28),
+            pfw1!(2368),
+            mont_mem!("t5", "", 5, 8, 28, "zmm31"),
+            pfw1!(2752),
+            bfly!(10, 13, 16, 29),
+            mont_mem!("t5", "+16", 23, 26, 29, "zmm31"),
+            pfw1!(3136),
+            bfly!(2, 5, 8, 28),
+            mont_mem!("t5", "+32", 14, 17, 28, "zmm31"),
+            pfw1!(3392),
+            bfly!(20, 23, 26, 29),
+            bfly!(11, 14, 17, 28),
+            level6_mem!(plain "", 0, 1, 2, 28, "zmm31"),
+            level6_mem!(plain "+16", 6, 7, 8, 29, "zmm31"),
+            bfly_ip!(0, 1, 2, 28, 0, 64, 128),
+            level6_mem!(plain "+32", 3, 4, 5, 28, "zmm31"),
+            bfly_ip!(6, 7, 8, 29, 192, 256, 320),
+            level6_mem!(plain "+48", 18, 19, 20, 29, "zmm31"),
+            bfly_ip!(3, 4, 5, 28, 384, 448, 512),
+            level6_mem!(plain "+64", 24, 25, 26, 28, "zmm31"),
+            bfly_ip!(18, 19, 20, 29, 576, 640, 704),
+            level6_mem!(plain "+80", 21, 22, 23, 29, "zmm31"),
+            bfly_ip!(24, 25, 26, 28, 768, 832, 896),
+            level6_mem!(plain "+96", 9, 10, 11, 28, "zmm31"),
+            bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
+            level6_mem!(plain "+112", 15, 16, 17, 29, "zmm31"),
+            bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
+            level6_mem!(plain "+128", 12, 13, 14, 28, "zmm31"),
+            bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
+            bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
+        )
+    };
+}
+macro_rules! tail27_l56_pf2blk {
+    () => {
+        concat!(
+            bar_a0!(0),
+            mont_mem!("t5", "", 3, 6, 28, "zmm31"),
+            pfw1!(3456),
+            bar_a0!(18),
+            mont_mem!("t5", "+16", 21, 24, 29, "zmm31"),
+            pfw1!(4032),
+            bfly!(0, 3, 6, 28),
+            pfw1!(4608),
+            bar_a0!(9),
+            mont_mem!("t5", "+32", 12, 15, 28, "zmm31"),
+            pfw1!(3648),
+            bfly!(18, 21, 24, 29),
+            pfw1!(4224),
+            mont_mem!("t5", "", 4, 7, 29, "zmm31"),
+            pfw1!(4800),
+            bfly!(9, 12, 15, 28),
+            pfw1!(3840),
+            mont_mem!("t5", "+16", 22, 25, 28, "zmm31"),
+            pfw1!(4416),
+            bfly!(1, 4, 7, 29),
+            pfw1!(4992),
+            mont_mem!("t5", "+32", 13, 16, 29, "zmm31"),
+            pfw1!(3520),
+            bfly!(19, 22, 25, 28),
+            pfw1!(4096),
+            mont_mem!("t5", "", 5, 8, 28, "zmm31"),
+            pfw1!(4672),
+            bfly!(10, 13, 16, 29),
+            pfw1!(3712),
+            mont_mem!("t5", "+16", 23, 26, 29, "zmm31"),
+            pfw1!(4288),
+            bfly!(2, 5, 8, 28),
+            pfw1!(4864),
+            mont_mem!("t5", "+32", 14, 17, 28, "zmm31"),
+            pfw1!(3904),
+            bfly!(20, 23, 26, 29),
+            pfw1!(4480),
+            bfly!(11, 14, 17, 28),
+            pfw1!(5056),
+            level6_mem!(plain "", 0, 1, 2, 28, "zmm31"),
+            pfw1!(3584),
+            level6_mem!(plain "+16", 6, 7, 8, 29, "zmm31"),
+            pfw1!(4160),
+            bfly_ip!(0, 1, 2, 28, 0, 64, 128),
+            level6_mem!(plain "+32", 3, 4, 5, 28, "zmm31"),
+            pfw1!(4736),
+            bfly_ip!(6, 7, 8, 29, 192, 256, 320),
+            level6_mem!(plain "+48", 18, 19, 20, 29, "zmm31"),
+            pfw1!(3776),
+            bfly_ip!(3, 4, 5, 28, 384, 448, 512),
+            level6_mem!(plain "+64", 24, 25, 26, 28, "zmm31"),
+            pfw1!(4352),
+            bfly_ip!(18, 19, 20, 29, 576, 640, 704),
+            level6_mem!(plain "+80", 21, 22, 23, 29, "zmm31"),
+            pfw1!(4928),
+            bfly_ip!(24, 25, 26, 28, 768, 832, 896),
+            level6_mem!(plain "+96", 9, 10, 11, 28, "zmm31"),
+            pfw1!(3968),
+            bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
+            level6_mem!(plain "+112", 15, 16, 17, 29, "zmm31"),
+            pfw1!(4544),
+            bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
+            level6_mem!(plain "+128", 12, 13, 14, 28, "zmm31"),
+            pfw1!(5120),
+            bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
+            bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
+        )
+    };
+}
+macro_rules! def_tail27_diag_run {
+    ($name:ident, $l4s:ident, $l4b0:ident, $l4b4:ident, $l56:ident) => {
+        #[inline(never)]
+        #[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+        unsafe fn $name(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+            debug_assert!(n > 0);
+            core::arch::asm!(
+                "vmovdqa64 zmm27, [{c}]",
+                "vmovdqa64 zmm31, [{c}+128]",
+                "test {kind}, {kind}",
+                "jz 2f",
+                "cmp {kind}, 1",
+                "je 3f",
+                "jmp 4f",
+                ".p2align 6",
+                "2:",
+                $l4s!(),
+                "5:",
+                $l56!(),
+                "add {i}, 1728",
+                "dec {n}",
+                "jz 6f",
+                "test {kind}, {kind}",
+                "jz 2b",
+                "cmp {kind}, 1",
+                "je 3f",
+                "jmp 4f",
+                ".p2align 6",
+                "3:",
+                $l4b0!(),
+                "jmp 5b",
+                ".p2align 6",
+                "4:",
+                $l4b4!(),
+                "jmp 5b",
+                "6:",
+                i = inout(reg) bp => _,
+                n = inout(reg) n => _,
+                kind = in(reg) kind,
+                t4 = in(reg) t4,
+                t5 = in(reg) t5,
+                t6 = in(reg) t6,
+                c = in(reg) cv,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+                out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+                options(nostack)
+            );
+        }
+    };
+}
+def_tail27_diag_run!(tail27_sms_run_lutbar, tail27_l4_scaled_lut, tail27_l4_band0_lut, tail27_l4_band4_lut, tail27_l56_lut);
+def_tail27_diag_run!(tail27_sms_run_pf14, tail27_l4_scaled, tail27_l4_band0, tail27_l4_band4_renamed, tail27_l56_pf14);
+def_tail27_diag_run!(tail27_sms_run_pf2blk, tail27_l4_scaled, tail27_l4_band0, tail27_l4_band4_renamed, tail27_l56_pf2blk);
+
+/// Wave 6 isolated `tail27_sms_run` benchmark over full production volume (`groups * steps * 4 * 6 * 16` leaves).
+/// `VARIANT`: `0` = base, `1` = lutbar, `2` = pf14, `3` = pf2blk. Returns mod-9721 checksum across
+/// all threads so `t27-lutbar` (congruent mod 9721) and bit-exact variants can be verified identically.
+pub fn diag_tail27_bench<const VARIANT: u8>(workers: usize) -> u64 {
+    #[repr(C, align(64))]
+    #[derive(Clone, Copy)]
+    struct Vec32([i16; 32]);
+    const H: usize = 16;
+    const GROUPS: usize = 64;
+    const STEPS: usize = 128;
+    let total_steps = GROUPS * STEPS;
+    let placement = crate::par::CorePlacement::for_sibling_pairs(workers);
+    let taken: Vec<std::sync::atomic::AtomicBool> = (0..workers).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+    let checksum = std::sync::atomic::AtomicU64::new(0);
+    let per_worker = total_steps / workers;
+    crate::par::pool().run(workers, |task| unsafe {
+        let cv = tables::<9721>().cv.as_ptr() as *const i16;
+        let worker = placement.as_ref().map_or(task, |p| p.claim(&taken));
+        let _guard = placement.as_ref().and_then(|p| p.pin(worker));
+        let stride_v = r3pair_blk_vecs(H);
+        let mut buf: Vec<Vec32> = vec![Vec32([0; 32]); 6 * stride_v + 6 * 27];
+        // Initialize with valid signed-word inputs in [-12000, 12000].
+        let mut s = 0x9e37_79b9_7f4a_7c15u64 ^ ((worker as u64 + 1) * 0x517c_c1b7_2722_0a95);
+        for v in buf[..6 * stride_v].iter_mut() {
+            for x in v.0.iter_mut() {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                *x = ((s % 24_001) as i32 - 12_000) as i16;
+            }
+        }
+        // Single-pass exact mod-9721 verification on a fresh 27-vec template across all 24 kk (< 3 us).
+        let mut tmpl: Vec<Vec32> = vec![Vec32([0; 32]); 27 + 6 * 27];
+        for r in 0..27 {
+            for lane in 0..32 {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                tmpl[r].0[lane] = ((s % 12_001) as i32 - 6_000) as i16;
+            }
+        }
+        let mut acc = 0u64;
+        let mut chk: Vec<Vec32> = vec![Vec32([0; 32]); 27 + 6 * 27];
+        for k in 0..4usize {
+            for j in 0..6usize {
+                chk[..27].copy_from_slice(&tmpl[..27]);
+                let kk = 6 * k + j;
+                let t4 = SMS_BAND_T4.band_ptr(j);
+                let t5 = SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>();
+                let t6 = SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>();
+                let bp = chk.as_mut_ptr().cast::<i16>();
+                let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
+                match VARIANT {
+                    0 => tail27_sms_run(bp, 1, kind, t4, t5, t6, cv),
+                    1 => tail27_sms_run_lutbar(bp, 1, kind, t4, t5, t6, cv),
+                    2 => tail27_sms_run_pf14(bp, 1, kind, t4, t5, t6, cv),
+                    _ => tail27_sms_run_pf2blk(bp, 1, kind, t4, t5, t6, cv),
+                }
+                for v in &chk[..27] {
+                    for &x in &v.0 {
+                        let r = (x as i32).rem_euclid(9721) as u64;
+                        acc = acc.wrapping_mul(131).wrapping_add(r);
+                    }
+                }
+            }
+        }
+        // Full-volume timed loop: all 4 variants have zero data-dependent branches and exercise
+        // the exact 164 KiB `wbuf` footprint per worker.
+        let base_ptr = buf.as_mut_ptr().cast::<i16>();
+        let stride = stride_v * 32;
+        for _step in 0..per_worker {
+            for k in 0..4usize {
+                for j in 0..6usize {
+                    let kk = 6 * k + j;
+                    let t4 = SMS_BAND_T4.band_ptr(j);
+                    let t5 = SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>();
+                    let t6 = SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>();
+                    let bp = base_ptr.add(j * stride);
+                    let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
+                    match VARIANT {
+                        0 => tail27_sms_run(bp, H, kind, t4, t5, t6, cv),
+                        1 => tail27_sms_run_lutbar(bp, H, kind, t4, t5, t6, cv),
+                        2 => tail27_sms_run_pf14(bp, H, kind, t4, t5, t6, cv),
+                        _ => tail27_sms_run_pf2blk(bp, H, kind, t4, t5, t6, cv),
+                    }
+                }
+            }
+        }
+        core::hint::black_box(buf[0].0[0]);
+        checksum.fetch_xor(acc, std::sync::atomic::Ordering::Relaxed);
+    });
+    checksum.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 #[cfg(test)]

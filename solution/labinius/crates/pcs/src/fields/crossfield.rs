@@ -2370,6 +2370,89 @@ impl EqView<'_> {
     }
 }
 
+/// Append one low-order coordinate to the live prefix. The first half holds
+/// the parent weights. Walk backwards so the child writes cannot cover an unread parent.
+fn extend_prefix_weights(weights: &mut [F162], r: F162) {
+    if weights.len() == 2 {
+        weights.copy_from_slice(&[F162::ONE + r, r]);
+        return;
+    }
+    for i in (0..weights.len() / 2).rev() {
+        let parent = weights[i];
+        let high = parent * r;
+        weights[2 * i] = parent + high;
+        weights[2 * i + 1] = high;
+    }
+}
+
+#[cfg(test)]
+mod prefix_weight_tests {
+    use super::*;
+
+    fn sample(state: &mut u64) -> F162 {
+        let mut limbs = [0; 3];
+        for limb in &mut limbs {
+            *state ^= *state << 13;
+            *state ^= *state >> 7;
+            *state ^= *state << 17;
+            *limb = *state;
+        }
+        limbs[2] &= (1 << 34) - 1;
+        F162(limbs)
+    }
+
+    #[test]
+    fn every_round_matches_the_indexed_product() {
+        let mut state = 0x15ef_3c86_221b_c857;
+        for case in 0..20 {
+            let mut weights = vec![F162::ONE; 1 << MAX_PREFIX];
+            let mut coords = Vec::new();
+            for k in 1..=MAX_PREFIX {
+                let r = match case {
+                    0 => F162::ZERO,
+                    1 => F162::ONE,
+                    2 if k % 2 == 0 => F162::ONE,
+                    2 => F162::ZERO,
+                    3 => F162([u64::MAX, u64::MAX, (1 << 34) - 1]),
+                    _ => sample(&mut state),
+                };
+                coords.push(r);
+                extend_prefix_weights(&mut weights[..1 << k], r);
+                for (index, &weight) in weights[..1 << k].iter().enumerate() {
+                    let expected = coords.iter().enumerate().fold(F162::ONE, |a, (i, &x)| {
+                        a * if index & (1 << (k - 1 - i)) == 0 { F162::ONE + x } else { x }
+                    });
+                    assert_eq!(weight, expected, "case {case}, round {k}, index {index}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn materialized_dot_matches_successive_word_folds() {
+        let mut state = 0xe125_ac7b_9085_4fb3;
+        for depth in 1..=MAX_PREFIX {
+            let words: Vec<_> = (0..1 << depth).map(|_| sample(&mut state)).collect();
+            let mut folded = words.clone();
+            let mut weights = vec![F162::ONE; words.len()];
+            for k in 0..depth {
+                let r = sample(&mut state);
+                extend_prefix_weights(&mut weights[..2 << k], r);
+                if k == 0 {
+                    assert_eq!(weights[1], r); // The direct two-way fold reads this slot.
+                }
+                let half = folded.len() / 2;
+                for j in 0..half {
+                    folded[j] = folded[j] + r * (folded[j] + folded[j + half]);
+                }
+                folded.truncate(half);
+            }
+            let dot = weights.iter().zip(words).fold(F162::ZERO, |sum, (&w, x)| sum + w * x);
+            assert_eq!(dot, folded[0], "depth {depth}");
+        }
+    }
+}
+
 /// The most prefix coordinates the partial sets of a [`LeanSwitch`] may cover.
 pub const MAX_PREFIX: usize = 8;
 
@@ -2386,8 +2469,8 @@ pub struct LeanSwitch<'a> {
     lp: Vec<F162>,
     /// Materialized p after the prefix rounds, word-sliced.
     p: [HugeBuf<u64>; 3],
-    /// Challenges defining the virtual prefix folds.
-    prefix_r: [F162; MAX_PREFIX],
+    /// MSB-first equality weights for the challenges bound so far.
+    prefix_weights: Vec<F162>,
     /// Prefix-block partial sets: four, eight or sixteen blocks supply the first
     /// two, three or four messages, respectively; eq holds the first block only.
     blocks: Option<Vec<Vec<B128>>>,
@@ -2512,7 +2595,7 @@ impl<'a> LeanSwitch<'a> {
             l,
             lp,
             p: planes,
-            prefix_r: [F162::ZERO; MAX_PREFIX],
+            prefix_weights: vec![F162::ONE; blocks.as_ref().map_or(2, Vec::len)],
             blocks,
             half: n,
             round: 0,
@@ -2543,17 +2626,13 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
         let mut msg = [F162::ZERO; 2];
         let mut sums0 = [B128::ZERO; PACK];
         let mut sums1 = [B128::ZERO; PACK];
         let mut tmp = [B128::ZERO; PACK];
-        for z in 0..1usize << k {
-            let weight = (0..k).fold(F162::ONE, |a, i| {
-                a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
-            });
+        for (z, &weight) in self.prefix_weights[..1usize << k].iter().enumerate() {
             let g0 = z << (prefix - k);
             let g1 = g0 | (1 << suffix);
             sums0.copy_from_slice(&sets[g0]);
@@ -2617,7 +2696,6 @@ impl<'a> LeanSwitch<'a> {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
                 .fold(B128::ONE, |a, i| a * ratios[i])
         }).collect();
-        let rs = self.prefix_r;
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
         let base_tasks = (1usize << k) * (PACK / TILE);
@@ -2641,9 +2719,7 @@ impl<'a> LeanSwitch<'a> {
                 let s0 = sp * scales.len() / splits;
                 let s1 = (sp + 1) * scales.len() / splits;
                 if s0 >= s1 { continue; }
-                let weight = (0..k).fold(F162::ONE, |a, i| {
-                    a * if z & (1 << (k - 1 - i)) != 0 { rs[i] } else { F162::ONE + rs[i] }
-                });
+                let weight = self.prefix_weights[z];
                 let g0 = z << (prefix - k);
                 let g1 = g0 | (1 << suffix);
                 unsafe {
@@ -2706,7 +2782,7 @@ impl<'a> LeanSwitch<'a> {
             1 => Src::WordsFolded {
                 words: self.pi0.as_ptr(),
                 half: self.pi0.len() / 2,
-                r: self.prefix_r[0],
+                r: self.prefix_weights[1],
             },
             _ => Src::Planes([self.p[0].as_ptr(), self.p[1].as_ptr(), self.p[2].as_ptr()]),
         }
@@ -2778,7 +2854,7 @@ impl<'a> LeanSwitch<'a> {
             return;
         }
         if self.round == 0 {
-            self.prefix_r[0] = r;
+            extend_prefix_weights(&mut self.prefix_weights[..2], r);
             self.round = 1;
             if self.blocks.is_none() {
                 let m = self.message(self.src(), hh);
@@ -2787,13 +2863,13 @@ impl<'a> LeanSwitch<'a> {
             return;
         }
         if self.blocks.as_ref().is_some_and(|v| self.round + 1 < v.len().trailing_zeros() as usize) {
-            self.prefix_r[self.round] = r;
+            extend_prefix_weights(&mut self.prefix_weights[..2 << self.round], r);
             self.round += 1;
             return;
         }
         if self.blocks.as_ref().is_some_and(|v| self.round + 1 == v.len().trailing_zeros() as usize) {
-            self.prefix_r[self.round] = r;
-            let weights = eq_expand_f162(&self.prefix_r[..self.round + 1]);
+            extend_prefix_weights(&mut self.prefix_weights, r);
+            let weights = &self.prefix_weights;
             if half < 8 {
                 for j in 0..half {
                     let value = weights.iter().enumerate().fold(F162::ZERO, |a, (q, &w)|
@@ -2804,7 +2880,7 @@ impl<'a> LeanSwitch<'a> {
                 self.round += 1;
                 return;
             }
-            let weights: Vec<_> = weights.into_iter().map(|w| unsafe { bcast4(w) }).collect();
+            let weights: Vec<_> = weights.iter().map(|&w| unsafe { bcast4(w) }).collect();
             let words = self.pi0.as_ptr() as usize;
             let dst = dst.map(|p| p as usize);
             // Handed out in chunks from a shared counter, like the partials' rows: a runner

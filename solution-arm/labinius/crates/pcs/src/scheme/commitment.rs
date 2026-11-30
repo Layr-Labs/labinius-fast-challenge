@@ -320,6 +320,10 @@ pub trait FoldingSource {
 impl FoldingSource for RowEvaluation {
     fn absorb(&self, transcript: &mut Transcript) {
         transcript.absorb_bytes(b"labinius/row-evaluation");
+        if std::env::var("LABINIUS_DIAG_FOLD").ok().and_then(|v| v.parse::<u8>().ok()).unwrap_or(0) >= 1 {
+            transcript.absorb_f162_bytes(&self.values);
+            return;
+        }
         let mut bytes = Vec::with_capacity(24 * self.values.len());
         for x in &self.values {
             for limb in x.0 {

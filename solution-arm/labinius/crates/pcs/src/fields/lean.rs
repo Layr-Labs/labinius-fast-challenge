@@ -3,6 +3,12 @@ use super::neon::{self, ByteTables};
 use super::scalar::{B128, F162};
 use crate::par;
 
+pub static DIAG_SW_P_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+fn diag_sw_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LABINIUS_DIAG_SW").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 const PACK: usize = 128;
 const PREFIX: usize = 8;
 const PLANE_RESERVE: usize = 4 << 20;
@@ -89,7 +95,11 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
-        Self::with_prefix(words, r, PREFIX)
+        let t0 = std::time::Instant::now();
+        let pref = if diag_sw_mode() == 2 { 7 } else { PREFIX };
+        let out = Self::with_prefix(words, r, pref);
+        DIAG_SW_P_NS.store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        out
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {
@@ -459,9 +469,11 @@ impl<'a> Switch<'a> {
     }
 
     fn materialize(&mut self) {
+        let t0 = std::time::Instant::now();
+        let sw_mode = diag_sw_mode();
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
-        let reserve = len.max(PLANE_RESERVE / core::mem::size_of::<u64>());
+        let reserve = if sw_mode >= 1 { len } else { len.max(PLANE_RESERVE / core::mem::size_of::<u64>()) };
         self.planes = core::array::from_fn(|_| {
             let mut v = Vec::<u64>::with_capacity(reserve);
             unsafe { v.set_len(n) };
@@ -469,19 +481,62 @@ impl<'a> Switch<'a> {
         });
         let weights = eq_expand_f162(&self.prefix_r);
         let words = self.words;
-        let parts = par::workers(n, 1 << 12);
-        let edges: Vec<_> = (0..parts).map(|t| par::block(n, parts, t, 2)).collect();
-        let [p0, p1, p2] = &mut self.planes;
-        let chunks = par::split_mut(p0, &edges).into_iter()
-            .zip(par::split_mut(p1, &edges)).zip(par::split_mut(p2, &edges));
-        let weights = &weights;
-        par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
-            neon::materialize_prefix(words, weights, start, [a, b, c])
-        });
+        let half = n / 2;
+        let can_fuse = sw_mode >= 1 && self.prepared.prefix > 0 && half >= 64 && half % 64 == 0 && !self.tail && !(self.dense && n <= self.dense_half);
+        if can_fuse {
+            let l = &self.lt;
+            let lp = ByteTables::new(&self.lp);
+            let eq = &self.prepared.eq;
+            let parts = par::workers(half, 1 << 11);
+            let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64)).collect();
+            let [p0, p1, p2] = &mut self.planes;
+            let (lo0, hi0) = p0.split_at_mut(half);
+            let (lo1, hi1) = p1.split_at_mut(half);
+            let (lo2, hi2) = p2.split_at_mut(half);
+            let chunks = par::split_mut(lo0, &edges).into_iter()
+                .zip(par::split_mut(lo1, &edges)).zip(par::split_mut(lo2, &edges))
+                .zip(par::split_mut(hi0, &edges)).zip(par::split_mut(hi1, &edges)).zip(par::split_mut(hi2, &edges));
+            let weights = &weights;
+            let sums = par::map_each(chunks.zip(&edges), |((((((a0, b0), c0), a1), b1), c1), &(start, end))| unsafe {
+                neon::materialize_prefix_ldp12(words, weights, start, [a0, b0, c0]);
+                neon::materialize_prefix_ldp12(words, weights, half + start, [a1, b1, c1]);
+                let mut out = [F162::ZERO; 2];
+                let mut eq_tile = [B128::ZERO; 64];
+                for base in (start..end).step_by(64) {
+                    let count = (end - base).min(64);
+                    let off = base - start;
+                    eq.fill(base, &mut eq_tile[..count]);
+                    let m = neon::linear_message(
+                        &eq_tile[..count],
+                        [&a0[off..off + count], &b0[off..off + count], &c0[off..off + count]],
+                        [&a1[off..off + count], &b1[off..off + count], &c1[off..off + count]],
+                        l, &lp,
+                    );
+                    out[0] += m[0]; out[1] += m[1];
+                }
+                out
+            });
+            self.pending = Some(sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]));
+        } else {
+            let parts = par::workers(n, 1 << 12);
+            let edges: Vec<_> = (0..parts).map(|t| par::block(n, parts, t, 2)).collect();
+            let [p0, p1, p2] = &mut self.planes;
+            let chunks = par::split_mut(p0, &edges).into_iter()
+                .zip(par::split_mut(p1, &edges)).zip(par::split_mut(p2, &edges));
+            let weights = &weights;
+            par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
+                if sw_mode >= 1 {
+                    neon::materialize_prefix_ldp12(words, weights, start, [a, b, c])
+                } else {
+                    neon::materialize_prefix(words, weights, start, [a, b, c])
+                }
+            });
+        }
         if len != n {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        DIAG_SW_M_NS.store(t0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn final_eval(&self) -> F162 {

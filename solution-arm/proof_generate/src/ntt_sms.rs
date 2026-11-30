@@ -1793,6 +1793,69 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
 /// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
 /// Hoisted completely out of the generic `pass_words` path so LLVM emits zero bounds-check
 /// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
+
+pub static DIAG_W0_FWD_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_W0_SINK_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_W0_INV_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_W0_ZERO_TICKS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+pub fn diag_cntvct() -> u64 {
+    let t: u64; unsafe { core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nostack, nomem, preserves_flags)); } t
+}
+#[inline(always)]
+pub fn diag_cntfrq() -> u64 {
+    let f: u64; unsafe { core::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) f, options(nostack, nomem, preserves_flags)); } f
+}
+fn diag_cm_mode() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LABINIUS_DIAG_CM").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_full_r29<const MODE: u8>(
+    wt: &[*const u8; LANES], next_wt: &[*const u8; LANES],
+    e: usize, count: usize, next_e: usize,
+    nib: &mut [uint8x16_t; N / 4], xs: &mut [[int16x8_t; N]; SWEEP], sc: &mut [int16x8_t; N], kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 { prefetch_words_l1_s64(wt, e, 0); }
+    for i in 0..count {
+        if i + PF_L1 < count { prefetch_words_l1_s64(wt, e, i + PF_L1); }
+        let ahead = i + PF_T;
+        if ahead < count { prefetch_words_s64(wt, e, ahead); } else { prefetch_words_s64(next_wt, next_e, ahead - count); }
+        let off = (e + 4 * (i / 4)) * 64;
+        let q = 2 * (i % 4);
+        indices_contiguous_inline(wt[q].add(off), wt[q + 1].add(off), nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        let st = if MODE == 2 { pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) } else { pass_tail_guarded_diagonal_loop6_inline(sc, x, kern) };
+        if st & (1 << 27) != 0 { replay_tail_diagonal(sc, x, kern); }
+    }
+}
+
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn forward_batch_diagonal_r29<const MODE: u8>(
+    words: &[[(*const u8, usize); LANES]; K], wt: &[(*const u8, usize); LANES],
+    elements: usize, e: usize, count: usize, next_t: usize, next_e: usize,
+    nib: &mut [uint8x16_t; N / 4], xs: &mut [[int16x8_t; N]; SWEEP], sc: &mut [int16x8_t; N], kern: &Kernel,
+) {
+    core::arch::asm!("msr fpsr, xzr", options(nostack));
+    if count > 0 { prefetch_words_l1(wt, e, 0); }
+    for i in 0..count {
+        if i + PF_L1 < count { prefetch_words_l1(wt, e, i + PF_L1); }
+        let ahead = i + PF_T;
+        if ahead < count { prefetch_words(wt, e, ahead); } else { prefetch_words(&words[next_t], next_e, ahead - count); }
+        let at = pass_words(wt, elements, e, i);
+        indices_asm(&at, nib);
+        let x = &mut xs[i];
+        lut_pass_inline(nib, sc, kern);
+        let st = if MODE == 2 { pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) } else { pass_tail_guarded_diagonal_loop6_inline(sc, x, kern) };
+        if st & (1 << 27) != 0 { replay_tail_diagonal(sc, x, kern); }
+    }
+}
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
 unsafe fn forward_batch_diagonal_full(
@@ -1914,11 +1977,21 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
+            let cm = diag_cm_mode();
+            let t0 = if worker == 0 { diag_cntvct() } else { 0 };
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    match cm {
+                        1 => forward_batch_diagonal_full_r29::<1>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        2 => forward_batch_diagonal_full_r29::<2>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                        _ => forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern),
+                    }
                 } else {
-                    forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
+                    match cm {
+                        1 => forward_batch_diagonal_r29::<1>(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern),
+                        2 => forward_batch_diagonal_r29::<2>(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern),
+                        _ => forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern),
+                    }
                 }
             } else {
                 for i in 0..count {
@@ -1938,11 +2011,13 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
+            let t1 = if worker == 0 { diag_cntvct() } else { 0 };
             if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             }
+            let t2 = if worker == 0 { diag_cntvct() } else { 0 };
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
@@ -1958,6 +2033,12 @@ unsafe fn sums_k<const V: u8>(
                     inv,
                     first,
                 );
+            }
+            let t3 = if worker == 0 { diag_cntvct() } else { 0 };
+            if worker == 0 {
+                DIAG_W0_FWD_TICKS.fetch_add(t1.wrapping_sub(t0), std::sync::atomic::Ordering::Relaxed);
+                DIAG_W0_SINK_TICKS.fetch_add(t2.wrapping_sub(t1), std::sync::atomic::Ordering::Relaxed);
+                DIAG_W0_INV_TICKS.fetch_add(t3.wrapping_sub(t2), std::sync::atomic::Ordering::Relaxed);
             }
             if do_flush {
                 if skip_dev16 {

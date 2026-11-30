@@ -285,6 +285,17 @@ impl Transcript {
         self.reader(label).fill(out);
     }
 
+    pub fn absorb_f162_bytes(&mut self, xs: &[F162]) {
+        self.state.update(&((xs.len() as u64 * 24).to_le_bytes()));
+        #[cfg(target_endian = "little")]
+        {
+            const { assert!(core::mem::size_of::<F162>() == 24) };
+            let bytes = unsafe { core::slice::from_raw_parts(xs.as_ptr().cast::<u8>(), core::mem::size_of_val(xs)) };
+            self.state.update(bytes);
+        }
+        #[cfg(target_endian = "big")]
+        for x in xs { for limb in x.0 { self.state.update(&limb.to_le_bytes()); } }
+    }
     pub fn absorb_f162(&mut self, xs: &[F162]) {
         self.state.update(&(xs.len() as u64).to_le_bytes());
         for x in xs {
@@ -341,6 +352,10 @@ fn derive(state: &Stream, counter: u64, label: &[u8]) -> blake3::OutputReader {
 }
 
 /// A buffered view of one XOF derivation.
+fn diag_fold_mode_ch() -> u8 {
+    static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *M.get_or_init(|| std::env::var("LABINIUS_DIAG_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+}
 struct Xof {
     reader: blake3::OutputReader,
     buf: [u8; 256],
@@ -748,6 +763,54 @@ fn attempt(x: &mut Xof, weight: usize, perm: &mut [u8; N162]) -> ShortChallenge 
 /// derivation, so the derivations are taken here in order (one counter step each, as the loop of
 /// single calls takes them) and the rejection sampling runs on the workers: the challenges, and
 /// the transcript afterwards, are exactly those of the sequential loop.
+struct XofFast {
+    reader: blake3::OutputReader,
+    buf: [[u8; 2]; 128],
+    pos: usize,
+    first: bool,
+}
+impl XofFast {
+    #[inline] fn new(reader: blake3::OutputReader) -> Self { Self { reader, buf: [[0; 2]; 128], pos: 128, first: true } }
+    #[inline] fn u16(&mut self) -> u16 {
+        if self.pos == self.buf.len() {
+            self.pos = if self.first { self.first = false; self.buf.len() - blake3::BLOCK_LEN / 2 } else { 0 };
+            self.reader.fill(self.buf[self.pos..].as_flattened_mut());
+        }
+        let x = u16::from_le_bytes(self.buf[self.pos]);
+        self.pos += 1;
+        x
+    }
+    #[inline] fn below(&mut self, n: u16) -> u16 {
+        let (limit, magic) = DIVIDE[n as usize];
+        loop {
+            let r = self.u16() as u32;
+            if r < limit {
+                let q = ((r as u64 * magic) >> 32) as u32;
+                return (r - q * n as u32) as u16;
+            }
+        }
+    }
+}
+fn attempt_fast(x: &mut XofFast, weight: usize, perm: &mut [u8; N162]) -> ShortChallenge {
+    for (i, p) in perm.iter_mut().enumerate() { *p = i as u8; }
+    let mut out = ShortChallenge::zero();
+    out.weight = weight;
+    for i in 0..weight {
+        let j = i + x.below((N162 - i) as u16) as usize;
+        perm.swap(i, j);
+    }
+    let mut seen = [0u64; N162.div_ceil(64)];
+    for &p in &perm[..weight] { seen[p as usize >> 6] |= 1u64 << (p & 63); }
+    let mut n = 0;
+    for (w, mut b) in seen.into_iter().enumerate() {
+        while b != 0 {
+            out.positions[n] = (64 * w + b.trailing_zeros() as usize) as u8;
+            n += 1;
+            b &= b - 1;
+        }
+    }
+    out
+}
 pub fn sample_short_challenges(
     t: &mut Transcript,
     n: usize,
@@ -758,6 +821,28 @@ pub fn sample_short_challenges(
     let base = t.counter;
     let state = &t.state;
     let bound_sq = bound * bound + 1e-12;
+    if diag_fold_mode_ch() >= 1 && n > 0 {
+        let threads = crate::par::workers(n, 32);
+        let tasks = (threads * 32).min(n);
+        let mut out = vec![ShortChallenge::zero(); n];
+        let out_addr = out.as_mut_ptr() as usize;
+        crate::par::pool().run(tasks, |w| {
+            let s = w * n / tasks;
+            let e = (w + 1) * n / tasks;
+            let mut perm = [0u8; N162];
+            let ptr = out_addr as *mut ShortChallenge;
+            for i in s..e {
+                let mut x = XofFast::new(derive(state, base + i as u64, LABEL));
+                let c = loop {
+                    let c = attempt_fast(&mut x, weight, &mut perm).signed();
+                    if within(&c, bound_sq) { break c; }
+                };
+                unsafe { ptr.add(i).write(c); }
+            }
+        });
+        t.counter += n as u64;
+        return out;
+    }
     let parts = crate::par::workers(n, 32);
     let out: Vec<ShortChallenge> = crate::par::map_blocks(n, parts, 1, |_, s, e| {
         let mut perm = [0u8; N162];

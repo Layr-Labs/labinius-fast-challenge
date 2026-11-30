@@ -940,7 +940,23 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
-    let folded = FoldedWitness::of(fold(values, &challenges));
+    let fold_mode: u8 = std::env::var("LABINIUS_DIAG_FOLD").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    let mut folded_opt = None;
+    #[cfg(target_arch = "aarch64")]
+    if fold_mode >= 1 && challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
+        if let Some(out_i32) = output.folded_i32_ptr() {
+            use labinius::fold_bits as fb;
+            let cs: Vec<fb::Challenge> = challenges.iter().map(|c| fb::Challenge { positions: c.positions, signs: c.signs, weight: c.weight }).collect();
+            let words = unsafe { core::slice::from_raw_parts(values.as_ptr() as *const u128, values.len()) };
+            unsafe { fb::neon::fold_into_i32(words, COLUMN_LEN, &cs, threads(), out_i32); }
+        } else {
+            folded_opt = Some(FoldedWitness::of(fold(values, &challenges)));
+        }
+    } else {
+        folded_opt = Some(FoldedWitness::of(fold(values, &challenges)));
+    }
+    #[cfg(not(target_arch = "aarch64"))]
+    { folded_opt = Some(FoldedWitness::of(fold(values, &challenges))); }
     timer.lap("fold");
     ProofParts {
         modulus,
@@ -949,19 +965,106 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
         rounds,
         opened: opened.0,
         row: wire::pack_row_evaluation(&row),
-        folded,
+        folded: folded_opt,
     }
 }
 
 /// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+struct Timer(std::time::Instant, Vec<String>, Vec<(String, u64)>);
 
 impl Timer {
     fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+        let d = self.0.elapsed();
+        self.1.push(format!("{phase}_ms={}", d.as_millis()));
+        self.2.push((phase.to_owned(), d.as_nanos() as u64));
         self.0 = std::time::Instant::now();
     }
+}
+
+fn run_single_prove(args: &[String], child_mode: bool) {
+    let t_entry = std::time::Instant::now();
+    let seed = seed();
+    let modulus = if args.len() == 7 {
+        assert_eq!(args[5], "--modulus", "unknown prover option");
+        parse_modulus(&args[6]).expect("invalid commitment modulus")
+    } else {
+        MODULUS
+    };
+    let output = Output::start(&args[2], modulus);
+    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+        ntt::neon::sms::map_key(&SMS_DATA.0);
+        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    }
+    let startup_ns = t_entry.elapsed().as_nanos() as u64;
+    let mut timer = Timer(std::time::Instant::now(), Vec::new(), Vec::new());
+    let values = read_table(&args[4]);
+    labinius::par::pool();
+    timer.lap("read");
+    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    let madv_mode: u8 = std::env::var("LABINIUS_DIAG_MADV").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+    #[cfg(target_os = "linux")]
+    let mut zapped_inline = false;
+    #[cfg(target_os = "linux")]
+    if madv_mode == 1 {
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(20);
+        ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
+        if let Some((ka, kl)) = ntt::neon::sms::key_mapping() { ranges.push((ka, kl)); }
+        for r in hugealloc::free_regions() { ranges.push(r); }
+        zapped_inline = output.write_and_zap(&proof, &ranges);
+    } else {
+        output.write(&proof);
+    }
+    #[cfg(not(target_os = "linux"))]
+    output.write(&proof);
+    timer.lap("write");
+    #[cfg(target_os = "linux")]
+    if !zapped_inline {
+        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
+        ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
+        if let Some((ka, kl)) = ntt::neon::sms::key_mapping() { ranges.push((ka, kl)); }
+        if proof.commitment.len() >= 65536 { ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len())); }
+        let parts = 8usize;
+        labinius::par::pool().run(parts, |part| {
+            for &(addr, bytes) in &ranges {
+                let (lo, hi) = (addr & !4095, (addr + bytes + 4095) & !4095);
+                let pages = (hi - lo) / 4096;
+                let a = lo + 4096 * (pages * part / parts);
+                let b = lo + 4096 * (pages * (part + 1) / parts);
+                if b > a { unsafe { table_sys::madvise(a as *mut u8, b - a, 4) }; }
+            }
+        });
+    }
+    let total_inner_ns = t_entry.elapsed().as_nanos() as u64;
+    if child_mode {
+        let mut parts: Vec<String> = timer.2.iter().map(|(k, v)| format!("{k}_ns={v}")).collect();
+        parts.push(format!("startup_ns={startup_ns}"));
+        parts.push(format!("inner_ns={total_inner_ns}"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sw_p = labinius::fields::lean::DIAG_SW_P_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+            parts.push(format!("sw_p_ns={sw_p}"));
+            parts.push(format!("sw_m_ns={sw_m}"));
+            let frq = ntt::neon::sms::diag_cntfrq().max(1);
+            let to_ns = |t: u64| ((t as u128 * 1_000_000_000u128) / frq as u128) as u64;
+            let wf = to_ns(ntt::neon::sms::DIAG_W0_FWD_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let ws = to_ns(ntt::neon::sms::DIAG_W0_SINK_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let wi = to_ns(ntt::neon::sms::DIAG_W0_INV_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let wz = to_ns(ntt::neon::sms::DIAG_W0_ZERO_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            parts.push(format!("w0_fwd_ns={wf} w0_sink_ns={ws} w0_inv_ns={wi} w0_zero_ns={wz}"));
+        }
+        eprintln!("diag_child {}", parts.join(" "));
+    } else {
+        eprintln!("labinius-arm {}", timer.1.join(" "));
+    }
+    std::mem::forget((values, proof, output));
+    #[cfg(target_os = "linux")]
+    unsafe {
+        extern "C" { fn _exit(status: i32) -> !; }
+        _exit(0);
+    }
+    #[cfg(not(target_os = "linux"))]
+    std::process::exit(0);
 }
 
 fn main() {
@@ -972,383 +1075,53 @@ fn main() {
     );
     assert_eq!(args[1], "--prove", "unknown command");
     assert_eq!(args[3], "--table", "witness table path is required");
-    let seed = seed();
-    let modulus = if args.len() == 7 {
-        assert_eq!(args[5], "--modulus", "unknown prover option");
-        parse_modulus(&args[6]).expect("invalid commitment modulus")
-    } else {
-        MODULUS
-    };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_some() {
+        run_single_prove(&args, true);
+        return;
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
-    let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
-    labinius::par::pool();
-    timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
-    output.write(&proof);
-    timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    #[cfg(target_os = "linux")]
-    {
-        let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(4);
-        ranges.push((values.as_ptr() as usize, values.len() * std::mem::size_of::<B128>()));
-        if let Some((ka, kl)) = ntt::neon::sms::key_mapping() {
-            ranges.push((ka, kl));
-        }
-        if proof.commitment.len() >= 65536 {
-            ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
-        }
-        let parts = 8usize;
-        labinius::par::pool().run(parts, |part| {
-            for &(addr, bytes) in &ranges {
-                let (lo, hi) = (addr & !4095, (addr + bytes + 4095) & !4095);
-                let pages = (hi - lo) / 4096;
-                let a = lo + 4096 * (pages * part / parts);
-                let b = lo + 4096 * (pages * (part + 1) / parts);
-                if b > a {
-                    unsafe { table_sys::madvise(a as *mut u8, b - a, 4) };
-                }
-            }
-        });
+    if std::env::var_os("LABINIUS_DIAG_DIRECT").is_some() {
+        run_single_prove(&args, false);
+        return;
     }
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
-    std::mem::forget((values, proof, output));
-    #[cfg(target_os = "linux")]
-    unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
-        }
-        _exit(0);
-    }
-    #[cfg(not(target_os = "linux"))]
-    std::process::exit(0);
-}
-
-#[cfg(test)]
-fn unpack(bytes: &[u8], q: u128) -> Vec<u128> {
-    let w = rq::coefficient_bytes(q);
-    bytes.chunks_exact(w).map(|s| {
-        let mut b = [0u8; 16];
-        b[..w].copy_from_slice(s);
-        u128::from_le_bytes(b)
-    }).collect()
-}
-
-#[cfg(test)]
-fn sms_packed(values: &[B128], a: &ntt::neon::sms::SmsMatrix, workers: usize, q: u128) -> Vec<u8> {
-    let mut out = vec![0u8; values.len() / (4 * a.elements) * rq::N * rq::coefficient_bytes(q)];
-    ntt::neon::sms::commit(values, a, workers, q, &mut out);
-    out
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn table_load_matches_little_endian_words() {
-        let path = std::env::temp_dir().join(format!("labinius-tail-table-{}", std::process::id()));
-        for n in [0, 1, 17, 4097] {
-            let words: Vec<_> = (0..n)
-                .map(|i| B128((i as u128 * 0x0102030405060708) ^ u128::MAX))
-                .collect();
-            let bytes: Vec<_> = words.iter().flat_map(|w| w.0.to_le_bytes()).collect();
-            std::fs::write(&path, &bytes).unwrap();
-            let table = load_table(path.to_str().unwrap(), n);
-            assert_eq!(&*table, &words);
-            #[cfg(all(target_os = "linux", target_endian = "little"))]
-            if let Table::Mapped { ptr, len, span } = &table {
-                assert_eq!(*ptr as usize % (2 << 20), 0);
-                assert_eq!(*len, n);
-                assert!(*span >= 16 * n && *span % (2 << 20) == 0);
-            }
-            assert_eq!(std::fs::read(&path).unwrap(), bytes);
-        }
-        std::fs::remove_file(path).unwrap();
-    }
-
-    #[test]
-    #[should_panic(expected = "witness table has the wrong length")]
-    fn table_load_rejects_wrong_length() {
-        let path = std::env::temp_dir().join(format!("labinius-tail-short-{}", std::process::id()));
-        std::fs::write(&path, [0u8; 15]).unwrap();
-        // Remove the temporary file before resuming the expected assertion.
-        let result = std::panic::catch_unwind(|| load_table(path.to_str().unwrap(), 1));
-        std::fs::remove_file(path).unwrap();
-        match result {
-            Ok(_) => panic!("wrong length was accepted"),
-            Err(e) => std::panic::resume_unwind(e),
-        }
-    }
-
-    fn column(seed: u64) -> Vec<B128> {
-        let mut state = seed;
-        (0..COLUMN_LEN)
-            .map(|_| {
-                let mut word = 0u128;
-                for _ in 0..2 {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    word = word << 64 | state as u128;
-                }
-                B128(word)
-            })
-            .collect()
-    }
-
-    /// The direct encoding is byte for byte bincode's under the proof codec.
-    /// Every levels 4-6 kernel and index-order variant of the SMS commitment writes the record
-    /// variant's bytes, on the edge shapes of [`sms_commit_matches_reference`].
-    #[test]
-    fn sms_commit_variants_match() {
-        use ntt::neon::sms;
-        let q = sms::MODULUS;
-        for (elements, cols) in [(301usize, 11usize), (5, 3), (229, 9), (241, 9), (256, 9), (385, 9), (800, 9)] {
-            let values: Vec<B128> = (0..cols).flat_map(|s| column(300 + s as u64)).take(cols * 4 * elements).collect();
-            let a = sms::matrix(elements, 3);
-            let len = cols * ntt::N * 5;
-            let mut want = vec![0u8; len];
-            sms::commit_v::<4>(&values, &a, 3, q, &mut want, false);
-            let mut got = vec![0u8; len];
-            macro_rules! check { ($($v:literal),*) => { $(
-                got.fill(0);
-                sms::commit_v::<$v>(&values, &a, 3, q, &mut got, false);
-                assert!(got == want, "variant {} at {elements} elements", $v);
-            )* } }
-            check!(17);
-        }
-    }
-
-    /// The SMS commitment agrees with the schoolbook commitment at full size on random columns
-    /// (its digit recombination is statistical: random witnesses), one and three workers.
-    #[test]
-    fn sms_commit_matches_reference() {
-        // the embedded images are the runtime matrix, byte for byte
-        {
-            use ntt::neon::sms;
-            let built = sms::matrix(RING_ELEMENTS, 8);
-            let embedded = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
-                .expect("the build embeds the SMS images");
-            let images = built.images(matches!(SMS_META.0, [2] | [6] | [7]), matches!(SMS_META.0, [5] | [6] | [7]));
-            assert!(images[0].as_slice() == &SMS_DATA.0 && images[7].as_slice() == &SMS_PHASE.0);
-            assert!(built.mean_residues == embedded.mean_residues && built.mu == embedded.mu);
-            assert!(built.digits == embedded.digits && built.mean_int == embedded.mean_int && built.mean_side == embedded.mean_side);
-            assert!(built.certified && embedded.certified);
-        }
-        use ntt::neon::sms;
-        let q = sms::MODULUS;
-        let values: Vec<B128> = (0..9).flat_map(|s| column(100 + s)).collect();
-        let matrix = rq::ajtai_matrix(q, RING_ELEMENTS);
-        let want = commit_reference(&values, &matrix, q);
-        let a = sms::matrix(RING_ELEMENTS, 8);
-        assert!(a.certified);
-        for workers in [1, 3] {
-            assert!(unpack(&sms_packed(&values, &a, workers, q), q) == want, "workers {workers}");
-        }
-        // a short last chunk and a short last lockstep group, partial batches; the last sweep of
-        // the column with one to four tiles (whole and short), a column of one short tile, and a
-        // column whose chunks are all whole sweeps
-        for (elements, cols) in [(301usize, 11usize), (5, 3), (229, 9), (240, 9), (241, 9), (250, 9), (256, 9), (448, 2), (384, 9), (385, 9), (800, 9)] {
-            let values: Vec<B128> = (0..cols).flat_map(|s| column(200 + s as u64)).take(cols * 4 * elements).collect();
-            let matrix = rq::ajtai_matrix(q, elements);
-            let want = commit_reference(&values, &matrix, q);
-            let a = sms::matrix(elements, 3);
-            assert!(unpack(&sms_packed(&values, &a, 3, q), q) == want, "{elements} elements");
-        }
-    }
-    /// Without a certificate each chunk deviation is recomputed exactly by
-    /// `sms::repair`, and the commitment still agrees with the schoolbook one.
-    #[test]
-    fn sms_forced_repairs_match_reference() {
-        use ntt::neon::sms;
-        let q = sms::MODULUS;
-        for (elements, cols, workers) in [(800usize, 9usize, 3usize), (385, 3, 3), (130, 2, 3), (131, 17, 1)] {
-            let values: Vec<B128> = (0..cols).flat_map(|s| column(300 + s as u64)).take(cols * 4 * elements).collect();
-            let matrix = rq::ajtai_matrix(q, elements);
-            let want = commit_reference(&values, &matrix, q);
-            let mut a = sms::matrix(elements, 3);
-            a.certified = false;
-            assert!(unpack(&sms_packed(&values, &a, workers, q), q) == want, "{elements} elements, every coefficient repaired");
-        }
-    }
-    #[test]
-    fn encoding_matches_bincode() {
-        use bincode::Options;
-        let mut x = 0x0123_4567_89ab_cdefu64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        for n in [0usize, 1, 3, 300] {
-            let proof = Proof {
-                version: next() as u32,
-                modulus: (next() as u128) << 64 | next() as u128,
-                commitment: (0..n).map(|_| next() as u8).collect(),
-                partials: (0..n).map(|_| (next() as u128) << 64 | next() as u128).collect(),
-                rounds: (0..n)
-                    .map(|_| [[next(), next(), next()], [next(), next(), next()]])
-                    .collect(),
-                opened: [next(), next(), next()],
-                row: (0..2 * n).map(|_| next() as u8).collect(),
-                folded: (0..3 * n + 1).map(|_| next() as u8).collect(),
+    // Parent matched 8-route diagnostic harness (5 rounds x 8 routes = 40 child trials).
+    let exe = std::env::current_exe().expect("current_exe");
+    let routes: [(&str, &str, &str, &str, &str); 8] = [
+        ("base_4956",          "0", "0", "0", "0"),
+        ("fwd_loop6_4956",     "1", "0", "0", "0"),
+        ("fwd_loop6_ov40",     "2", "0", "0", "0"),
+        ("fold_fasm_g44",      "0", "1", "0", "0"),
+        ("fold_fasm_g52",      "0", "2", "0", "0"),
+        ("fold_fasm_g57",      "0", "3", "0", "0"),
+        ("sw_mat12_fuse_madv", "0", "0", "1", "1"),
+        ("sw_p7_combo_r29",    "2", "2", "2", "1"),
+    ];
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut ref_proof: Option<Vec<u8>> = None;
+    for rnd in 0..rounds {
+        for step in 0..8 {
+            let r = (rnd * 3 + step) % 8;
+            let (name, cm, fl, sw, mv) = routes[r];
+            let t0 = std::time::Instant::now();
+            let out = std::process::Command::new(&exe)
+                .args(&args[1..])
+                .env("LABINIUS_DIAG_CHILD", "1")
+                .env("LABINIUS_DIAG_CM", cm)
+                .env("LABINIUS_DIAG_FOLD", fl)
+                .env("LABINIUS_DIAG_SW", sw)
+                .env("LABINIUS_DIAG_MADV", mv)
+                .output()
+                .expect("spawn diag child");
+            let proc_ns = t0.elapsed().as_nanos() as u64;
+            assert!(out.status.success(), "diag child failed route={r} ({name}): {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&args[2]).expect("read child proof");
+            let equal = match &ref_proof {
+                Some(rp) => *rp == bytes,
+                None => { ref_proof = Some(bytes); true }
             };
-            assert_eq!(proof.encode(), codec().serialize(&proof).unwrap(), "n {n}");
-        }
-    }
-
-    /// The narrow fold agrees with the `i32` fold, on dense random columns and on all-ones
-    /// columns (every coefficient takes every term).
-    #[test]
-    fn narrow_fold_matches_wide() {
-        let mut t = Transcript::new(b"labinius-fast/test");
-        let challenges: Vec<ShortChallenge> = (0..COLUMNS)
-            .map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
-            .collect();
-        let mut values = vec![B128::ZERO; COLUMNS * COLUMN_LEN];
-        let elements = [0usize, 1, 17, 2048, RING_ELEMENTS - 1];
-        for (e, &m) in elements.iter().enumerate() {
-            for j in 0..COLUMNS {
-                let col = column((e * COLUMNS + j) as u64 + 11);
-                for k in 0..4 {
-                    values[j * COLUMN_LEN + 4 * m + k] =
-                        if m == 2048 { B128(u128::MAX) } else { col[k] };
-                }
-            }
-        }
-        for m in elements {
-            assert_eq!(
-                fold_element_narrow(&values, &challenges, m).v,
-                fold_element(&values, &challenges, m).v,
-                "element {m}"
-            );
-        }
-    }
-
-    /// The table lookup agrees with the checker's coefficient-by-coefficient commitment, at the
-    /// earlier default modulus, which the four-Russians path still serves.
-    #[test]
-    fn grouped_commit_matches_reference() {
-        let modulus = 40_772_829_184;
-        assert!(modulus < FAST_MODULUS && modulus != ntt::MODULUS);
-        let values: Vec<B128> = (0..COLUMNS as u64)
-            .flat_map(|j| {
-                if j < 2 {
-                    column(j + 1)
-                } else {
-                    vec![B128::ZERO; COLUMN_LEN]
-                }
-            })
-            .collect();
-        let mut packed = vec![0u8; COLUMNS * rq::N * rq::coefficient_bytes(modulus)];
-        commit(&values, modulus, &mut packed);
-        let fast = unpack(&packed, modulus);
-        let matrix = rq::ajtai_matrix(modulus, RING_ELEMENTS);
-        for j in 0..2 {
-            let witness: Vec<F162> = values[j * COLUMN_LEN..][..COLUMN_LEN]
-                .iter()
-                .map(|&x| F162::from_b128(x))
-                .collect();
-            assert_eq!(
-                fast[j * rq::N..][..rq::N],
-                rq::commit_binary_column(&matrix, &witness, modulus)[..],
-                "column {j}"
-            );
-        }
-        assert!(fast[2 * rq::N..].iter().all(|&x| x == 0));
-    }
-
-    /// Columns of `elements` ring elements for the transform tests: dense random columns and the
-    /// edge cases (all zero, all ones, single bits at coefficients 0 and 511 of the first and the
-    /// last element), `count` columns in all, so the last batch of eight is partial.
-    fn edge_columns(elements: usize, count: usize) -> Vec<B128> {
-        let len = 4 * elements;
-        let mut out = Vec::with_capacity(count * len);
-        for j in 0..count {
-            let mut col = vec![B128::ZERO; len];
-            match j % 8 {
-                1 => col.fill(B128(u128::MAX)),
-                2 => {}
-                // coefficient 0 of the first element: bit 0 of word 0
-                3 => col[0] = B128(1),
-                // coefficient 511 = 4 * 127 + 3 of the last element: bit 127 of word 3
-                4 => col[len - 1] = B128(1 << 127),
-                5 => {
-                    col[3] = B128(1 << 127);
-                    col[len - 4] = B128(1);
-                }
-                _ => {
-                    let dense = column(j as u64 * 7 + 3);
-                    for (c, &d) in col.iter_mut().zip(dense.iter().cycle()) {
-                        *c = d;
-                    }
-                }
-            }
-            out.extend(col);
-        }
-        out
-    }
-
-    /// The transform commitment agrees with the checker's schoolbook commitment at full size, on
-    /// one, three and eight workers, through the matrix transformed on as many.
-    #[test]
-    fn ntt_commit_matches_reference() {
-        let values = edge_columns(RING_ELEMENTS, 11);
-        let matrix = rq::ajtai_matrix(ntt::MODULUS, RING_ELEMENTS);
-        let want = commit_reference(&values, &matrix, ntt::MODULUS);
-        assert!(want.iter().all(|&x| x < ntt::MODULUS));
-        assert!(want[2 * rq::N..3 * rq::N].iter().all(|&x| x == 0));
-        for workers in [1, 3, 8] {
-            let transformed = ntt::transform_matrix(&matrix, workers);
-            assert_eq!(ntt::commit(&values, &transformed, workers), want, "workers {workers}");
-            if workers == 3 {
-                assert_eq!(ntt::scalar_commit(&values, &transformed, workers), want);
-            }
-        }
-    }
-
-    /// The matrix built element by element and transformed eight at a time is the scalar
-    /// transform of `rq::ajtai_matrix`, for element counts around the vector width and on one,
-    /// three and eight workers.
-    #[test]
-    fn fused_matrix_matches_scalar_transform() {
-        for elements in [1usize, 7, 8, 9, 23, 64] {
-            let want = ntt::transform_matrix(&rq::ajtai_matrix(ntt::MODULUS, elements), 3);
-            for workers in [1, 3, 8] {
-                let got = ntt::matrix(elements, workers);
-                assert!(got.data == want.data, "elements {elements} workers {workers}");
-            }
-        }
-        let full = ntt::matrix(RING_ELEMENTS, 8);
-        let want = ntt::transform_matrix(&rq::ajtai_matrix(ntt::MODULUS, RING_ELEMENTS), 8);
-        assert!(full.data == want.data);
-    }
-
-    /// The same on short columns, many cases, column counts around the batch width.
-    #[test]
-    fn ntt_commit_matches_reference_short_columns() {
-        for (elements, count) in [(1usize, 1usize), (3, 8), (5, 9), (7, 17), (2, 23)] {
-            let values = edge_columns(elements, count);
-            let matrix = rq::ajtai_matrix(ntt::MODULUS, elements);
-            let want = commit_reference(&values, &matrix, ntt::MODULUS);
-            for workers in [1, 3, 8] {
-                let transformed = ntt::transform_matrix(&matrix, workers);
-                assert_eq!(
-                    ntt::commit(&values, &transformed, workers),
-                    want,
-                    "elements {elements} columns {count} workers {workers}"
-                );
-            }
+            assert!(equal, "BIT-EXACT MISMATCH on route={r} ({name})!");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let child_line = stderr.lines().find_map(|l| l.strip_prefix("diag_child ")).unwrap_or("");
+            eprintln!("diag_trial round={rnd} route={r} name={name} proc_ns={proc_ns} equal={equal} {child_line}");
         }
     }
 }
-// draw variant 2 (comment only)

@@ -1001,6 +1001,98 @@ const MAT_GROUP: usize = 32;
 /// L2 prefetch distance, in 64-byte lines along each row of the group.
 const MAT_AHEAD: usize = 6;
 
+#[inline(always)]
+unsafe fn mat_step2_ldp_all12(a: &mut [uint64x2_t; 4], w: &[uint64x2_t; 3], x: uint64x2_t, v: &[uint64x2_t; 3], y: uint64x2_t) {
+    a[0] = veor3q_u64(a[0], pmul_lo(w[0], x), pmul_lo(v[0], y));
+    a[1] = veor3q_u64(veor3q_u64(a[1], pmul_hi(w[0], x), pmul_lo(w[1], x)), pmul_hi(v[0], y), pmul_lo(v[1], y));
+    a[2] = veor3q_u64(veor3q_u64(a[2], pmul_hi(w[1], x), pmul_lo(w[2], x)), pmul_hi(v[1], y), pmul_lo(v[2], y));
+    a[3] = veor3q_u64(a[3], pmul_hi(w[2], x), pmul_hi(v[2], y));
+}
+
+#[target_feature(enable = "aes,sha3")]
+#[inline(never)]
+pub(super) unsafe fn materialize_prefix_ldp12(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    let stride = words.len() / weights.len();
+    let row_u64 = 2 * stride;
+    let [o0, o1, o2] = out;
+    let len = o0.len();
+    assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
+    let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
+    const PAIRS: usize = 74;
+    let z = vdupq_n_u64(0);
+    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
+    for first in (0..len).step_by(2 * PAIRS) {
+        let pairs = ((len - first) / 2).min(PAIRS);
+        for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
+            for g in 0..ws.len() {
+                let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
+                prefetch_l2(row, 64 * MAT_AHEAD.min(pairs.div_ceil(2)));
+            }
+            let mut i = 0;
+            while i + 2 <= pairs {
+                let mut a = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
+                let mut b = if group == 0 { [[z; 4]; 2] } else { scratch[i + 1] };
+                let mut row = words.as_ptr().add(MAT_GROUP * group * stride + start + first + 2 * i) as *const u64;
+                let do_pf = i + 2 * MAT_AHEAD + 2 <= pairs;
+                macro_rules! two_rows_ldp {
+                    ($g:expr) => {{
+                        let g = $g;
+                        let w: [uint64x2_t; 3] = core::array::from_fn(|j| whole(*ws.get_unchecked(g).get_unchecked(j)));
+                        let v: [uint64x2_t; 3] = core::array::from_fn(|j| whole(*ws.get_unchecked(g + 1).get_unchecked(j)));
+                        let next = row.add(row_u64);
+                        if do_pf {
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (row as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                            core::arch::asm!("prfm pldl2keep, [{p}]", p = in(reg) (next as *const u8).wrapping_add(64 * MAT_AHEAD), options(nostack, preserves_flags, readonly));
+                        }
+                        let x0 = whole(vld1q_u64(row));
+                        let x1 = whole(vld1q_u64(row.add(2)));
+                        let y0 = whole(vld1q_u64(next));
+                        let y1 = whole(vld1q_u64(next.add(2)));
+                        mat_step2_ldp_all12(&mut a[0], &w, x0, &v, y0);
+                        mat_step2_ldp_all12(&mut a[1], &w, x1, &v, y1);
+                        let x2 = whole(vld1q_u64(row.add(4)));
+                        let x3 = whole(vld1q_u64(row.add(6)));
+                        let y2 = whole(vld1q_u64(next.add(4)));
+                        let y3 = whole(vld1q_u64(next.add(6)));
+                        mat_step2_ldp_all12(&mut b[0], &w, x2, &v, y2);
+                        mat_step2_ldp_all12(&mut b[1], &w, x3, &v, y3);
+                        row = next.add(row_u64);
+                    }};
+                }
+                if ws.len() == MAT_GROUP {
+                    for g in (0..MAT_GROUP).step_by(2) { two_rows_ldp!(g); }
+                } else {
+                    let even = ws.len() & !1;
+                    for g in (0..even).step_by(2) { two_rows_ldp!(g); }
+                    if even < ws.len() {
+                        mat_step1(&mut a, &ws[even], vld2q_u64(row));
+                        mat_step1(&mut b, &ws[even], vld2q_u64(row.add(4)));
+                    }
+                }
+                scratch[i] = a;
+                scratch[i + 1] = b;
+                i += 2;
+            }
+            if i < pairs {
+                let mut acc = if group == 0 { [[z; 4]; 2] } else { scratch[i] };
+                for (g, w) in ws.iter().enumerate() {
+                    let q = MAT_GROUP * group + g;
+                    mat_step1(&mut acc, w, vld2q_u64(words.as_ptr().add(q * stride + start + first + 2 * i) as *const u64));
+                }
+                scratch[i] = acc;
+            }
+        }
+        for (i, acc) in scratch[..pairs].iter().enumerate() {
+            let a = reduce(assemble_sb(acc[0].map(|v| to_u128(v))));
+            let b = reduce(assemble_sb(acc[1].map(|v| to_u128(v))));
+            let j = first + 2 * i;
+            for (dst, k) in [(&mut *o0, 0), (&mut *o1, 1), (&mut *o2, 2)] {
+                *dst.get_unchecked_mut(j) = a.0[k];
+                *dst.get_unchecked_mut(j + 1) = b.0[k];
+            }
+        }
+    }
+}
 #[target_feature(enable = "aes,sha3")]
 pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
     let stride = words.len() / weights.len();

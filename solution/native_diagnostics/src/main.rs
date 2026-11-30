@@ -2,10 +2,6 @@
 mod compare;
 
 #[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-mod commit_adapter;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
-mod ntt_shared_tail;
-#[cfg(all(target_arch = "x86_64", target_os = "linux"))]
 mod native;
 
 fn main() {

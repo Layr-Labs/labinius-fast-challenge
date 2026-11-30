@@ -176,13 +176,66 @@ unsafe fn pack_r12_pair(
     }
 }
 
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+#[inline(always)]
 pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     const Q: u16,
     const H: usize,
     const FUSED: bool,
     const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, false, false, S, F>(idx, wbuf, sink, fill);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_prepacked<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, true, false, S, F>(idx, wbuf, sink, fill);
+}
+
+#[inline(always)]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_prefix_only<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill: &mut F,
+) {
+    ntt_bin_batch32_r3pair_source_impl::<Q, H, FUSED, SPARSE512, true, true, S, F>(idx, wbuf, sink, fill);
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn ntt_bin_batch32_r3pair_source_impl<
+    const Q: u16,
+    const H: usize,
+    const FUSED: bool,
+    const SPARSE512: bool,
+    const PREPACKED: bool,
+    const SKIP_TAIL: bool,
     S: SliceSink<H>,
     F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
 >(
@@ -198,7 +251,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     if !FUSED {
         for h in 0..H {
             fill(h, idx.add(h));
-            if h & 1 == 1 {
+            if !PREPACKED && h & 1 == 1 {
                 pack_r12_pair(idx.add(h - 1), idx.add(h));
             }
         }
@@ -221,7 +274,7 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         if FUSED && k == 0 {
             for h in 0..core::hint::black_box(H) {
                 fill(h, idx.add(h));
-                if h & 1 == 1 {
+                if !PREPACKED && h & 1 == 1 {
                     pack_r12_pair(idx.add(h - 1), idx.add(h));
                 }
             }
@@ -422,6 +475,10 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             } else {
                 run_rows!(false, 0u8);
             }
+        }
+        if SKIP_TAIL {
+            core::hint::black_box(wbuf);
+            continue;
         }
         let cv = t.cv.as_ptr() as *const i16;
         let tail_blocks = core::hint::black_box(6usize);

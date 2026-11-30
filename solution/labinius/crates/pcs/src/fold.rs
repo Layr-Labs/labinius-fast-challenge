@@ -1386,6 +1386,22 @@ pub fn fold_witness_bitsliced_into(
     true
 }
 
+/// Variant of [`fold_witness_bitsliced_into`] parameterized by column group size and
+/// scale-8 (`SCALE8 = true`) vs vector-index (`SCALE8 = false`) plane addressing.
+pub fn fold_witness_bitsliced_into_group<const GROUP: usize, const SCALE8: bool>(
+    words: &[B128], columns: usize, challenges: &[ShortChallenge], bpc: usize,
+    workers: usize, dst: &mut [i32],
+) -> bool {
+    assert_eq!(challenges.len(), columns, "one challenge per column");
+    assert!(bpc > 0 && words.len() == columns * 128 * bpc, "the words are not whole columns");
+    assert_eq!(dst.len(), bpc * 32 * N, "the destination has one word per coefficient");
+    if !cfg!(target_endian = "little") || bpc % 4 != 0 || !bitsliced::fits_group::<GROUP>(challenges) {
+        return false;
+    }
+    bitsliced::fold_words_into_group::<GROUP, SCALE8>(words, challenges, 128 * bpc, workers, dst);
+    true
+}
+
 // Exact fold of the binary witness, independent of commitment-modulus arithmetic.
 mod bitsliced {
     //! Integer convolution in Z[Y]/(Y^243 + 1), followed by reduction modulo
@@ -1480,8 +1496,12 @@ mod bitsliced {
     /// Whether the counters cannot overflow: a slot's counter adds at most one entry per
     /// challenge term and the padding of every group.
     pub(super) fn fits(challenges: &[ShortChallenge]) -> bool {
+        fits_group::<COL_GROUP>(challenges)
+    }
+
+    pub(super) fn fits_group<const GROUP: usize>(challenges: &[ShortChallenge]) -> bool {
         let weight: usize = challenges.iter().map(|c| c.weight).sum();
-        weight + PAD_PER_GROUP * challenges.len().div_ceil(COL_GROUP) <= i16::MAX as usize
+        weight + PAD_PER_GROUP * challenges.len().div_ceil(GROUP) <= i16::MAX as usize
     }
 
     struct Group {
@@ -1526,7 +1546,7 @@ mod bitsliced {
 
     /// The schedule of column group `g` (columns `cs`), and per slot pair the number of its
     /// negative entries (padding included): each adds one to the bias of both slots.
-    fn plan_group<const GROUP: usize>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) { unsafe {
+    fn plan_group<const GROUP: usize, const SCALE8: bool>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) { unsafe {
         // A term's run `[m, end)` of slots meets slot pair `q` when `2q <= end - 1` and
         // `2q + 1 >= m`, i.e. `q` in `[m / 2, (end - 1) / 2]`; the wrapped run `[0, wrap)`
         // meets pairs `[0, (wrap - 1) / 2]`, with the opposite sign (`Y^243 = -1`).
@@ -1584,7 +1604,7 @@ mod bitsliced {
         // [`FILL_SLACK`] more: the pair-major fill stores whole vectors past each range's end.
         group.terms = Vec::with_capacity(cap + FILL_SLACK);
         let terms_ptr = group.terms.as_mut_ptr();
-        fill_pair_major(cs, &paired[..cs.len()], &group.offsets, &group.mid, terms_ptr);
+        fill_pair_major::<SCALE8>(cs, &paired[..cs.len()], &group.offsets, &group.mid, terms_ptr);
         core::ptr::write_bytes(terms_ptr.add(total_terms), 0, PF_AHEAD);
         group.terms.set_len(total_terms + PF_AHEAD);
         (group, negatives)
@@ -1602,13 +1622,14 @@ mod bitsliced {
     /// term-by-term fill puts there, in another order; the accumulation only counts them. (The
     /// term-by-term fill spent ~65 us per group on its scattered per-pair cursor updates.)
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
-    unsafe fn fill_pair_major(
+    unsafe fn fill_pair_major<const SCALE8: bool>(
         cs: &[ShortChallenge],
         paired: &[(u32, u32)],
         offsets: &[usize; PAIRS + 1],
         mid: &[usize; PAIRS],
         terms: *mut u16,
     ) {
+        let scale: usize = if SCALE8 { 8 } else { 1 };
         let n: usize = cs.iter().map(|c| c.weight).sum();
         let cap = (2 * n).next_multiple_of(32) + 32;
         // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
@@ -1634,18 +1655,18 @@ mod bitsliced {
                 let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
                 let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
                 let end = (m + 128).min(SLOTS);
-                // Pair `q` of the run reads plane `column + 2q - m`, offset `8 (column + 2q - m)`.
-                push(negative, m / 2, (end + 1) / 2, (8 * column).wrapping_sub(8 * m) as u16);
+                // Pair `q` of the run reads plane `column + 2q - m`, offset `scale * (column + 2q - m)`.
+                push(negative, m / 2, (end + 1) / 2, (scale * column).wrapping_sub(scale * m) as u16);
                 let wrap = (m + 128).saturating_sub(SLOTS);
                 if wrap != 0 {
-                    push(!negative, 0, (wrap + 1) / 2, (8 * (column + (end - m))) as u16);
+                    push(!negative, 0, (wrap + 1) / 2, (scale * (column + (end - m))) as u16);
                 }
             }
         }
         let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
         for q in 0..PAIRS {
             let qv = _mm512_set1_epi16(q as i16);
-            let add = _mm512_set1_epi16((16 * q) as i16);
+            let add = _mm512_set1_epi16((2 * scale * q) as i16);
             for s in 0..2 {
                 let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
                 let mut dst = terms.add(start);
@@ -1670,12 +1691,12 @@ mod bitsliced {
         }
     }
 
-    fn plan<const GROUP: usize>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
+    fn plan<const GROUP: usize, const SCALE8: bool>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
         let jobs = challenges.len().div_ceil(GROUP);
         let group = |g: usize| {
             let first = g * GROUP;
             let last = (first + GROUP).min(challenges.len());
-            plan_group::<GROUP>(g, &challenges[first..last])
+            plan_group::<GROUP, SCALE8>(g, &challenges[first..last])
         };
         // The schedule is independent for each public column group; the pool's parked
         // workers take the groups, and the merge keeps column order.
@@ -1932,8 +1953,7 @@ mod bitsliced {
     /// entries their complements (leaf full adders by [`csa_neg`]).
     #[target_feature(enable = "avx512f")]
     #[inline(never)]
-    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i) {
-        let planes = planes as *const u64;
+    unsafe fn accumulate_pair<const FIRST: bool, const SCALE8: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i) {
         let (even, odd) = (acc, acc.add(BITS));
         let zero = _mm512_setzero_si512();
         let mut s0: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(even.add(b))) };
@@ -1974,19 +1994,27 @@ mod bitsliced {
         macro_rules! two {
             ($off:expr, $leaf:ident) => {{
                 if PF_AHEAD > 0 {
-                    let fa = planes.add(*t.add($off + PF_AHEAD) as usize) as *const i8;
-                    let fb = planes.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8;
+                    let (fa, fb): (*const i8, *const i8) = if SCALE8 {
+                        let p = planes as *const u64;
+                        (p.add(*t.add($off + PF_AHEAD) as usize) as *const i8, p.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8)
+                    } else {
+                        (planes.add(*t.add($off + PF_AHEAD) as usize) as *const i8, planes.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8)
+                    };
                     _mm_prefetch::<_MM_HINT_T0>(fa);
                     _mm_prefetch::<_MM_HINT_T0>(fa.add(64));
                     _mm_prefetch::<_MM_HINT_T0>(fb);
                     _mm_prefetch::<_MM_HINT_T0>(fb.add(64));
                 }
-                let pa = planes.add(*t.add($off) as usize);
-                let pb = planes.add(*t.add($off + 1) as usize);
-                let a0 = _mm512_load_si512(pa as *const __m512i);
-                let b0 = _mm512_load_si512(pb as *const __m512i);
-                let a1 = _mm512_load_si512(pa.add(8) as *const __m512i);
-                let b1 = _mm512_load_si512(pb.add(8) as *const __m512i);
+                let (pa, pb): (*const __m512i, *const __m512i) = if SCALE8 {
+                    let p = planes as *const u64;
+                    (p.add(*t.add($off) as usize) as *const __m512i, p.add(*t.add($off + 1) as usize) as *const __m512i)
+                } else {
+                    (planes.add(*t.add($off) as usize), planes.add(*t.add($off + 1) as usize))
+                };
+                let a0 = _mm512_load_si512(pa);
+                let b0 = _mm512_load_si512(pb);
+                let a1 = _mm512_load_si512(pa.add(1));
+                let b1 = _mm512_load_si512(pb.add(1));
                 ($leaf(&mut s0[0], a0, b0), $leaf(&mut s1[0], a1, b1))
             }};
         }
@@ -2445,7 +2473,7 @@ mod bitsliced {
     }
 
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-    unsafe fn run_worker<const GROUP: usize, const FUSED: bool, const WIRE: bool>(
+    unsafe fn run_worker<const GROUP: usize, const FUSED: bool, const WIRE: bool, const SCALE8: bool>(
         worker: usize,
         words: &[B128],
         column_words: usize,
@@ -2509,7 +2537,7 @@ mod bitsliced {
                 #[cfg(test)]
                 let start = profile.then(std::time::Instant::now);
                 for q in 0..PAIRS {
-                    accumulate_pair::<false>(
+                    accumulate_pair::<false, SCALE8>(
                         planes.as_ptr(),
                         &group.terms[group.offsets[q]..group.mid[q]],
                         &group.terms[group.mid[q]..group.offsets[q + 1]],
@@ -2704,7 +2732,7 @@ mod bitsliced {
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
     /// team for a stalled sibling (the caller then runs the remaining tasks on its own).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-    unsafe fn run_team<const GROUP: usize, const WIRE: bool>(
+    unsafe fn run_team<const GROUP: usize, const WIRE: bool, const SCALE8: bool>(
         team: &Team,
         sh: &Shared,
         #[cfg(test)] worker: usize,
@@ -2816,7 +2844,7 @@ mod bitsliced {
                     }
                 } else if p == 1 {
                     for q in pairs.clone() {
-                        accumulate_pair::<true>(
+                        accumulate_pair::<true, SCALE8>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
@@ -2825,7 +2853,7 @@ mod bitsliced {
                     }
                 } else {
                     for q in pairs.clone() {
-                        accumulate_pair::<false>(
+                        accumulate_pair::<false, SCALE8>(
                             planes,
                             &group.terms[group.offsets[q]..group.mid[q]],
                             &group.terms[group.mid[q]..group.offsets[q + 1]],
@@ -2947,18 +2975,26 @@ mod bitsliced {
         column_words: usize,
         workers: usize,
     ) -> Vec<RingElement> {
-        fold_config::<COL_GROUP, true, false>(words, challenges, column_words, workers, None)
+        fold_config::<COL_GROUP, true, false, true>(words, challenges, column_words, workers, None)
     }
 
     pub(super) fn fold_words_into(
         words: &[B128], challenges: &[ShortChallenge], column_words: usize,
         workers: usize, dst: &mut [i32],
     ) {
-        let empty = fold_config::<COL_GROUP, true, true>(words, challenges, column_words, workers, Some(dst));
+        let empty = fold_config::<COL_GROUP, true, true, true>(words, challenges, column_words, workers, Some(dst));
         debug_assert!(empty.is_empty());
     }
 
-    fn fold_config<const GROUP: usize, const FUSED: bool, const WIRE: bool>(
+    pub(super) fn fold_words_into_group<const GROUP: usize, const SCALE8: bool>(
+        words: &[B128], challenges: &[ShortChallenge], column_words: usize,
+        workers: usize, dst: &mut [i32],
+    ) {
+        let empty = fold_config::<GROUP, true, true, SCALE8>(words, challenges, column_words, workers, Some(dst));
+        debug_assert!(empty.is_empty());
+    }
+
+    fn fold_config<const GROUP: usize, const FUSED: bool, const WIRE: bool, const SCALE8: bool>(
         words: &[B128],
         challenges: &[ShortChallenge],
         column_words: usize,
@@ -2967,12 +3003,12 @@ mod bitsliced {
     ) -> Vec<RingElement> {
         assert_eq!(WIRE, wire.is_some());
         assert!(!WIRE || FUSED);
-        assert!(GROUP > 0 && (GUARD + GROUP * STRIDE) * 8 <= u16::MAX as usize);
+        assert!(GROUP > 0 && if SCALE8 { (GUARD + GROUP * STRIDE) * 8 <= u16::MAX as usize } else { GUARD + GROUP * STRIDE <= u16::MAX as usize });
         #[cfg(test)]
         let profile = std::env::var_os("LABINIUS_BITFOLD_PROFILE").is_some();
         #[cfg(test)]
         let plan_start = std::time::Instant::now();
-        let (groups, bias) = plan::<GROUP>(challenges, workers);
+        let (groups, bias) = plan::<GROUP, SCALE8>(challenges, workers);
         #[cfg(test)]
         if profile {
             eprintln!("bitfold plan_us={}", plan_start.elapsed().as_micros());
@@ -3079,7 +3115,7 @@ mod bitsliced {
                         }
                     }
                 }
-                let (mut ran, detached) = run_team::<GROUP, WIRE>(
+                let (mut ran, detached) = run_team::<GROUP, WIRE, SCALE8>(
                     &team[worker / 2],
                     sh,
                     #[cfg(test)]
@@ -3096,7 +3132,7 @@ mod bitsliced {
                         acc: std::sync::atomic::AtomicUsize::new(sh.spare()),
                         src: std::sync::atomic::AtomicUsize::new(0),
                     };
-                    ran += run_team::<GROUP, WIRE>(
+                    ran += run_team::<GROUP, WIRE, SCALE8>(
                         &solo,
                         sh,
                         #[cfg(test)]
@@ -3119,7 +3155,7 @@ mod bitsliced {
         }
         let (groups, bias, cuts, pending, free, next) = (&groups, &bias, &cuts, &pending, &free, &next);
         crate::par::pool().run(workers.clamp(1, tasks), |worker| unsafe {
-            let ran = run_worker::<GROUP, FUSED, WIRE>(
+            let ran = run_worker::<GROUP, FUSED, WIRE, SCALE8>(
                 worker,
                 words,
                 column_words,
@@ -3270,7 +3306,7 @@ mod bitsliced {
                                 }
                             }
                         }
-                        accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr());
+                        accumulate_pair::<false, true>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr());
                     }
                     for slot in 0..2 {
                         let mut got = [0i16; LANES];
@@ -3480,8 +3516,8 @@ mod bitsliced {
             for (group, workers) in [(16, 4), (31, 4), (31, 2), (16, 2)] {
                 let start = std::time::Instant::now();
                 let v = match group {
-                    16 => fold_config::<16, false, false>(&words, &cs, 1 << 14, workers, None),
-                    31 => fold_config::<31, false, false>(&words, &cs, 1 << 14, workers, None),
+                    16 => fold_config::<16, false, false, true>(&words, &cs, 1 << 14, workers, None),
+                    31 => fold_config::<31, false, false, true>(&words, &cs, 1 << 14, workers, None),
                     _ => unreachable!(),
                 };
                 eprintln!("bitfold group={} workers={} exact_us={}", group, workers, start.elapsed().as_micros());

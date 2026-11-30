@@ -1835,40 +1835,80 @@ pub mod neon {
         borrow
     }
 
+    #[derive(Clone, Copy)]
+    struct CheckPair {
+        pair: u8,
+        lanes: u8,
+    }
+
     struct Buckets {
-        cuts: [u8; 33],
-        slots: [u8; SLOTS],
+        cuts: [u8; 17],
+        pairs: [CheckPair; SLOTS],
     }
 
     impl Buckets {
         fn new(lower: &[u16; SLOTS]) -> Self {
-            let mut cuts = [0u8; 33];
-            for &value in lower { cuts[((value & 31) + 1) as usize] += 1; }
-            for k in 1..33 { cuts[k] += cuts[k - 1]; }
+            let checks = lower.chunks(2).enumerate().flat_map(|(pair, limits)| {
+                let low = limits[0];
+                let low_bucket = (low & 15) as usize;
+                let low_lane = 1 + ((low & 16) != 0) as u8;
+                let Some(&high) = limits.get(1) else {
+                    return [Some((low_bucket, CheckPair { pair: pair as u8, lanes: low_lane })), None];
+                };
+                let high_bucket = (high & 15) as usize;
+                let high_lane = (1 + ((high & 16) != 0) as u8) << 2;
+                if low_bucket == high_bucket {
+                    [Some((low_bucket, CheckPair { pair: pair as u8, lanes: low_lane | high_lane })), None]
+                } else {
+                    [
+                        Some((low_bucket, CheckPair { pair: pair as u8, lanes: low_lane })),
+                        Some((high_bucket, CheckPair { pair: pair as u8, lanes: high_lane })),
+                    ]
+                }
+            }).flatten();
+            let mut cuts = [0u8; 17];
+            for (bucket, _) in checks.clone() { cuts[bucket + 1] += 1; }
+            for k in 1..17 { cuts[k] += cuts[k - 1]; }
             let mut next = cuts;
-            let mut slots = [0u8; SLOTS];
-            for (s, &value) in lower.iter().enumerate() {
-                let at = &mut next[(value & 31) as usize];
-                slots[*at as usize] = s as u8;
-                *at += 1;
+            let mut pairs = [CheckPair { pair: 0, lanes: 0 }; SLOTS];
+            for (bucket, pair) in checks {
+                pairs[next[bucket] as usize] = pair;
+                next[bucket] += 1;
             }
-            Self { cuts, slots }
+            Self { cuts, pairs }
         }
     }
 
+    // Each two-bit lane code is inactive, expects top bit zero, or expects top bit one.
+    // The first mask selects active lanes. The second mask flips their expected top bits.
+    static CHECK_MASKS: [[[u64; 2]; 2]; 16] = {
+        let mut masks = [[[0; 2]; 2]; 16];
+        let mut code = 0;
+        while code < masks.len() {
+            let mut lane = 0;
+            while lane < 2 {
+                let value = (code >> (2 * lane)) & 3;
+                if value != 0 { masks[code][0][lane] = u64::MAX; }
+                if value == 2 { masks[code][1][lane] = u64::MAX; }
+                lane += 1;
+            }
+            code += 1;
+        }
+        masks
+    };
+
     #[inline(always)]
     unsafe fn bucket<const L: u16>(hi: *const V, cp: &Buckets, mut bad: V) -> V {
-        let mask_lo = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(u64::MAX), vdup_n_u64(0)));
-        let mask_hi = vreinterpretq_u8_u64(vcombine_u64(vdup_n_u64(0), vdup_n_u64(u64::MAX)));
         let (a, b) = (cp.cuts[L as usize], cp.cuts[L as usize + 1]);
-        for &slot in &cp.slots[a as usize..b as usize] {
-            let pair = (slot as usize) >> 1;
-            let ptr = hi.add(pair * 5);
-            let borrow = less(ptr, 4, L & 15);
-            let bit = veorq_u8(*ptr.add(4), borrow);
-            let failure = if L < 16 { bit } else { vmvnq_u8(bit) };
-            let mask = if (slot & 1) == 0 { mask_lo } else { mask_hi };
-            bad = vorrq_u8(bad, vandq_u8(failure, mask));
+        for job in &cp.pairs[a as usize..b as usize] {
+            let ptr = hi.add(job.pair as usize * 5);
+            // The lower four bits determine the borrow for both slots in the pair.
+            let borrow = less(ptr, 4, L);
+            let masks = &CHECK_MASKS[job.lanes as usize];
+            let active = vreinterpretq_u8_u64(vld1q_u64(masks[0].as_ptr()));
+            let flip = vreinterpretq_u8_u64(vld1q_u64(masks[1].as_ptr()));
+            let failure = veorq_u8(veorq_u8(*ptr.add(4), borrow), flip);
+            bad = vorrq_u8(bad, vandq_u8(failure, active));
         }
         bad
     }
@@ -1880,8 +1920,7 @@ pub mod neon {
         macro_rules! buckets { ($($lo:literal),*) => {
             $(bad = bucket::<$lo>(hi, &cp.buckets, bad);)*
         }; }
-        buckets!(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,
-                 16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31);
+        buckets!(0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15);
         bad
     }
 
@@ -2674,6 +2713,32 @@ pub mod neon {
             check(40, 384, |j| [0usize, 1, 2, 28, 7, 32][j % 6], 0, 4);
             check(33, 128, |_| 28, 1, 5);
             check(50, 256, |_| 28, 2, 6);
+        }
+
+        #[test]
+        fn paired_check_matches_independent_slot_thresholds() {
+            let zero = unsafe { vdupq_n_u8(0) };
+            let mut hi = [zero; PAIRS * 5];
+            for (i, plane) in hi[..5].iter_mut().enumerate() {
+                let lo = (0..64).fold(0u64, |mask, bit| mask | (((bit >> i) & 1) << bit));
+                let high = (0..64).fold(0u64, |mask, bit| mask | ((((bit + 3) >> i) & 1) << bit));
+                *plane = unsafe { core::mem::transmute([lo, high]) };
+            }
+            // The upper half of the last pair is a padding slot and must be ignored.
+            hi[PAIRS * 5 - 1] = unsafe { core::mem::transmute([0u64, u64::MAX]) };
+            for lower0 in 0..32 {
+                for lower1 in 0..32 {
+                    let mut lower = [0; SLOTS];
+                    lower[0] = lower0;
+                    lower[1] = lower1;
+                    let cp = Checkpoint { group: 1, lower, buckets: Buckets::new(&lower) };
+                    let bad: [u64; 2] = unsafe { core::mem::transmute(super::check::<5, 16>(hi.as_ptr(), &cp)) };
+                    let expected = |start: i32, lower| (0..64).fold(0u64, |mask, bit| {
+                        mask | (u64::from(((bit + start - i32::from(lower)) & 31) >= 16) << bit)
+                    });
+                    assert_eq!(bad, [expected(0, lower0), expected(3, lower1)]);
+                }
+            }
         }
 
         #[test]

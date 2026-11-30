@@ -1417,7 +1417,7 @@ mod bitsliced {
     /// `(GUARD + COL_GROUP * STRIDE) * 8 <= 65535`.
     const COL_GROUP: usize = 32;
     /// Parts of the column groups per block in the fold's dynamic task hand-out.
-    const PARTS: usize = 2;
+    const PARTS: usize = 4;
     /// Planes per column: the 128 direct planes and a zero guard, which is also the next
     /// column's leading guard. Every term's 128-plane run is flanked by zero planes, so a window
     /// of two consecutive slots reads a zero wherever the term does not reach, with no edge

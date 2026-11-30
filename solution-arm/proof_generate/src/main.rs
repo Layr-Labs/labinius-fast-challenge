@@ -54,7 +54,11 @@ macro_rules! image {
 }
 // The SMS matrix images, built by build.rs (empty when the build host could not; the prover then
 // builds the matrix at run time).
-image!(SMS_DATA, "sms-data.bin");
+// Align the large read-only matrix to the 2 MiB boundary used by its Linux file mapping.
+#[repr(C, align(2097152))]
+struct AlignedSmsKey<T: ?Sized>(T);
+static SMS_DATA: &AlignedSmsKey<[u8]> =
+    &AlignedSmsKey(*include_bytes!(concat!(env!("OUT_DIR"), "/sms-data.bin")));
 image!(SMS_MEANS, "sms-means.bin");
 image!(SMS_MU, "sms-mu.bin");
 image!(SMS_META, "sms-meta.bin");

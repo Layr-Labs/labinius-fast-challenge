@@ -185,8 +185,12 @@ use std::time::{Duration, Instant};
 /// Spin durations inherited from the x86 pool. Tune on Graviton4, not the GB10 host.
 /// How long an idle worker spins for the next dispatch before it parks.
 const WORKER_SPIN: Duration = Duration::from_millis(1);
-/// How long the dispatching thread spins for the last tasks of its dispatch before it parks.
-const MAIN_SPIN: Duration = Duration::from_millis(1);
+/// How long the dispatching thread spins for the last tasks of its dispatch before it parks. 10 ms,
+/// not the 1 ms inherited from the x86 pool: the dispatches that outlast 1 ms are the long ones (the
+/// commitment), whose per-worker blocks end milliseconds apart; the prover pins its commit workers,
+/// the caller included, one per CPU, so spinning takes no CPU from a worker while
+/// parking adds a condvar wake-up, and the idle-state exit behind it, to the end of the commitment.
+const MAIN_SPIN: Duration = Duration::from_millis(10);
 /// Spins between two clock reads; every 16th read also yields the CPU, so that a spinning
 /// thread holds it from another runnable thread for tens of microseconds, not a time slice.
 const SPIN_CHECK: u32 = 24;

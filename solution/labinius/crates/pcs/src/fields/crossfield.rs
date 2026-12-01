@@ -6993,3 +6993,11 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
+
+/// Layout-only padding: an unused static of fixed size (no executable code path changes).
+#[used]
+static LAYOUT_PAD_1792: [u8; 1792] = [0u8; 1792];
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_1472_106: [u8; 1472] = [0u8; 1472];

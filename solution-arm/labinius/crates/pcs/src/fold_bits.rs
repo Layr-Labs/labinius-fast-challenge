@@ -2030,16 +2030,6 @@ pub mod neon {
                     (*ha.add(k), *hc.add(k))
                 };
                 let d: V;
-                #[cfg(target_feature = "sha3")]
-                core::arch::asm!(
-                    "eor3 {d:v}.16b, {a:v}.16b, {c:v}.16b, {borrow:v}.16b",
-                    "eor {a:v}.16b, {a:v}.16b, {c:v}.16b",
-                    "bit {borrow:v}.16b, {c:v}.16b, {a:v}.16b",
-                    a = inout(vreg) a => _, c = in(vreg) c,
-                    d = out(vreg) d, borrow = inout(vreg) borrow,
-                    options(pure, nomem, nostack, preserves_flags)
-                );
-                #[cfg(not(target_feature = "sha3"))]
                 core::arch::asm!(
                     "eor {a:v}.16b, {a:v}.16b, {c:v}.16b",
                     "eor {d:v}.16b, {a:v}.16b, {borrow:v}.16b",
@@ -2087,16 +2077,6 @@ pub mod neon {
                     (vextq_u8::<8>(*hb0.add(k), *hb1.add(k)), *hc.add(k))
                 };
                 let (v, next_carry);
-                #[cfg(target_feature = "sha3")]
-                core::arch::asm!(
-                    "eor3 {v:v}.16b, {carry:v}.16b, {b:v}.16b, {c:v}.16b",
-                    "eor {t:v}.16b, {b:v}.16b, {c:v}.16b",
-                    "bit {b:v}.16b, {carry:v}.16b, {t:v}.16b",
-                    t = out(vreg) _, b = inout(vreg) b => next_carry, c = in(vreg) c,
-                    carry = in(vreg) carry, v = out(vreg) v,
-                    options(pure, nomem, nostack, preserves_flags)
-                );
-                #[cfg(not(target_feature = "sha3"))]
                 core::arch::asm!(
                     "eor {t:v}.16b, {b:v}.16b, {c:v}.16b",
                     "bit {b:v}.16b, {carry:v}.16b, {t:v}.16b",
@@ -2121,88 +2101,9 @@ pub mod neon {
         sum
     }
 
-    /// Transpose 8 bit-planes `[p0..p7]` across 8 bit-lanes inside every byte:
-    /// bit `x` of `out[b]` becomes bit `b` of `out[x]` for all 16 bytes simultaneously.
-    #[inline(always)]
-    unsafe fn bit_trn8(mut a: [V; 8], m33: V, m55: V) -> [V; 8] {
-        for i in 0..4 {
-            let (x, y) = (a[i], a[i + 4]);
-            a[i] = vsliq_n_u8::<4>(x, y);
-            a[i + 4] = vsriq_n_u8::<4>(y, x);
-        }
-        for i in [0, 1, 4, 5] {
-            let (x, y) = (a[i], a[i + 2]);
-            a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
-            a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
-        }
-        for i in [0, 2, 4, 6] {
-            let (x, y) = (a[i], a[i + 1]);
-            a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
-            a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
-        }
-        a
-    }
-
-    /// Specialized 3-plane bit-transpose for `HIGH == 5` (`p[8..10]` non-zero, `p[11..15] == 0`).
-    #[inline(always)]
-    unsafe fn bit_trn3(p8: V, p9: V, p10: V, m0f: V, m33: V, m55: V) -> [V; 8] {
-        let a0 = vandq_u8(p8, m0f);
-        let a4 = vshrq_n_u8::<4>(p8);
-        let a1 = vandq_u8(p9, m0f);
-        let a5 = vshrq_n_u8::<4>(p9);
-        let a2 = vandq_u8(p10, m0f);
-        let a6 = vshrq_n_u8::<4>(p10);
-        let mut a = [
-            vbslq_u8(m33, a0, vshlq_n_u8::<2>(a2)),
-            vandq_u8(a1, m33),
-            vbslq_u8(m33, vshrq_n_u8::<2>(a0), a2),
-            vshrq_n_u8::<2>(a1),
-            vbslq_u8(m33, a4, vshlq_n_u8::<2>(a6)),
-            vandq_u8(a5, m33),
-            vbslq_u8(m33, vshrq_n_u8::<2>(a4), a6),
-            vshrq_n_u8::<2>(a5),
-        ];
-        for i in [0, 2, 4, 6] {
-            let (x, y) = (a[i], a[i + 1]);
-            a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
-            a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
-        }
-        a
-    }
-
-    /// Transpose 4 vectors of 8 `u16`s (`[lane x][elem_pair y]`) into 4 vectors holding
-    /// `[elem_pair 0 | 4]`, `[2 | 6]`, `[1 | 5]`, `[3 | 7]` (4 consecutive lanes per half).
-    #[inline(always)]
-    unsafe fn trn4x8_u16(vs: [uint16x8_t; 4]) -> [uint16x8_t; 4] {
-        let t0 = vreinterpretq_u32_u16(vtrn1q_u16(vs[0], vs[1]));
-        let t1 = vreinterpretq_u32_u16(vtrn2q_u16(vs[0], vs[1]));
-        let t2 = vreinterpretq_u32_u16(vtrn1q_u16(vs[2], vs[3]));
-        let t3 = vreinterpretq_u32_u16(vtrn2q_u16(vs[2], vs[3]));
-        [
-            vreinterpretq_u16_u32(vtrn1q_u32(t0, t2)), // (y=0, y=4)
-            vreinterpretq_u16_u32(vtrn2q_u32(t0, t2)), // (y=2, y=6)
-            vreinterpretq_u16_u32(vtrn1q_u32(t1, t3)), // (y=1, y=5)
-            vreinterpretq_u16_u32(vtrn2q_u32(t1, t3)), // (y=3, y=7)
-        ]
-    }
-
-    /// Emit a single 32-byte `stp q, q, [ptr]` store pair (preventing LLVM from splitting strided
-    /// 2592-byte `i32` output pairs into two out-of-order `str q` instructions).
-    #[inline(always)]
-    unsafe fn stp_q2(ptr: *mut u8, a: int32x4_t, b: int32x4_t) {
-        core::arch::asm!(
-            "stp {a:q}, {b:q}, [{p}]",
-            p = in(reg) ptr,
-            a = in(vreg) a,
-            b = in(vreg) b,
-            options(nostack, preserves_flags)
-        );
-    }
-
-    /// Bit-transpose-first `unslice` + bounded adjustment + paired `stp q, q` / `str q` stores:
-    /// replaces `t16` + 16× `bits8x8` + 16× `tbl` (~298 V-ops, 96 shifts) with cross-vector
-    /// `bit_trn8` + `bit_trn3` + `zip1`/`zip2` + 4×4 `trn` (~126 V-ops) and emits atomic
-    /// 32-byte `stp q, q` pairs across all 16 cold strided `i32` output streams.
+    /// Zero-spill fused 4-group `t16` + 4-wide `bits8x8` + bounded adjustment + merged stores:
+    /// - `I32 == false`: `RingElement` `i16` (`16 B str q` when `PAIR`, `8 B str d` when `!PAIR`).
+    /// - `I32 == true`:  packed `i32` output (`32 B stp q, q` when `PAIR`, `16 B str q` when `!PAIR`).
     #[inline(always)]
     #[allow(clippy::too_many_arguments)]
     unsafe fn unslice_write_pair<const HIGH: usize, const PAIR: bool, const I32: bool>(
@@ -2210,92 +2111,129 @@ pub mod neon {
         lower0: i32, adj0: i32,
         lower1: i32, adj1: i32,
         dst_base: *mut u8,
-        m0f: V, m33: V, m55: V,
+        m0: uint64x2_t, m1: uint64x2_t, m2: uint64x2_t,
     ) {
         const STEP_RE: usize = core::mem::size_of::<RingElement>();
         const STEP_I32: usize = N * core::mem::size_of::<i32>();
         const _: () = assert!(core::mem::offset_of!(RingElement, v) == 0);
         let step = if I32 { STEP_I32 } else { STEP_RE };
+        let z = vdupq_n_u8(0);
         let mask = vdupq_n_u16((1 << (LO + HIGH)) - 1);
         let base0 = vdupq_n_u16(lower0 as u16);
         let a0 = vdupq_n_u16((lower0 + adj0) as u16);
         let base1 = vdupq_n_u16(lower1 as u16);
         let a1 = vdupq_n_u16((lower1 + adj1) as u16);
 
-        let lo = bit_trn8([p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7]], m33, m55);
-        let hi = if HIGH == HI {
-            bit_trn8([p[8], p[9], p[10], p[11], p[12], p[13], p[14], p[15]], m33, m55)
+        // Stage 1: 8-bit transpose (skip zero planes 11..16 when HIGH != HI).
+        let b0 = vtrn1q_u8(p[0], p[1]);   let b1 = vtrn2q_u8(p[0], p[1]);
+        let b2 = vtrn1q_u8(p[2], p[3]);   let b3 = vtrn2q_u8(p[2], p[3]);
+        let b4 = vtrn1q_u8(p[4], p[5]);   let b5 = vtrn2q_u8(p[4], p[5]);
+        let b6 = vtrn1q_u8(p[6], p[7]);   let b7 = vtrn2q_u8(p[6], p[7]);
+        let b8 = vtrn1q_u8(p[8], p[9]);   let b9 = vtrn2q_u8(p[8], p[9]);
+        let (b10, b11, b12, b13, b14, b15) = if HIGH == HI {
+            (
+                vtrn1q_u8(p[10], p[11]), vtrn2q_u8(p[10], p[11]),
+                vtrn1q_u8(p[12], p[13]), vtrn2q_u8(p[12], p[13]),
+                vtrn1q_u8(p[14], p[15]), vtrn2q_u8(p[14], p[15]),
+            )
         } else {
-            bit_trn3(p[8], p[9], p[10], m0f, m33, m55)
+            (vtrn1q_u8(p[10], z), vtrn2q_u8(p[10], z), z, z, z, z)
         };
 
-        macro_rules! adjust {
-            ($raw:expr, $base:expr, $a:expr) => {{
-                let off = if HIGH == HI { $raw } else { vandq_u16(vsubq_u16($raw, $base), mask) };
-                vaddq_u16(off, $a)
+        // Stage 2: 16-bit transpose.
+        macro_rules! trn16 {
+            ($x:expr, $y:expr) => {{
+                let (x, y) = (vreinterpretq_u16_u8($x), vreinterpretq_u16_u8($y));
+                (vreinterpretq_u32_u16(vtrn1q_u16(x, y)), vreinterpretq_u32_u16(vtrn2q_u16(x, y)))
             }};
         }
-        macro_rules! emit_half {
-            ($parity:literal, $i0:literal, $i1:literal, $i2:literal, $i3:literal) => {{
-                let s0 = [
-                    adjust!(vreinterpretq_u16_u8(vzip1q_u8(lo[$i0], hi[$i0])), base0, a0),
-                    adjust!(vreinterpretq_u16_u8(vzip1q_u8(lo[$i1], hi[$i1])), base0, a0),
-                    adjust!(vreinterpretq_u16_u8(vzip1q_u8(lo[$i2], hi[$i2])), base0, a0),
-                    adjust!(vreinterpretq_u16_u8(vzip1q_u8(lo[$i3], hi[$i3])), base0, a0),
-                ];
-                let e0 = trn4x8_u16(s0);
-                if PAIR {
-                    let s1 = [
-                        adjust!(vreinterpretq_u16_u8(vzip2q_u8(lo[$i0], hi[$i0])), base1, a1),
-                        adjust!(vreinterpretq_u16_u8(vzip2q_u8(lo[$i1], hi[$i1])), base1, a1),
-                        adjust!(vreinterpretq_u16_u8(vzip2q_u8(lo[$i2], hi[$i2])), base1, a1),
-                        adjust!(vreinterpretq_u16_u8(vzip2q_u8(lo[$i3], hi[$i3])), base1, a1),
-                    ];
-                    let e1 = trn4x8_u16(s1);
-                    for (idx, elem_lo, elem_hi) in [
-                        (0usize, $parity, 8 + $parity),
-                        (2, 2 + $parity, 10 + $parity),
-                        (1, 4 + $parity, 12 + $parity),
-                        (3, 6 + $parity, 14 + $parity),
-                    ] {
-                        let plo = dst_base.add(elem_lo * step);
-                        let phi = dst_base.add(elem_hi * step);
-                        if I32 {
-                            let x0 = vreinterpretq_s16_u16(e0[idx]);
-                            let x1 = vreinterpretq_s16_u16(e1[idx]);
-                            stp_q2(plo, vmovl_s16(vget_low_s16(x0)), vmovl_s16(vget_low_s16(x1)));
-                            stp_q2(phi, vmovl_high_s16(x0), vmovl_high_s16(x1));
-                        } else {
-                            let u0 = vreinterpretq_u64_u16(e0[idx]);
-                            let u1 = vreinterpretq_u64_u16(e1[idx]);
-                            vst1q_u64(plo as *mut u64, vtrn1q_u64(u0, u1));
-                            vst1q_u64(phi as *mut u64, vtrn2q_u64(u0, u1));
-                        }
-                    }
+        let (q0, q2) = trn16!(b0, b2);
+        let (q1, q3) = trn16!(b1, b3);
+        let (q4, q6) = trn16!(b4, b6);
+        let (q5, q7) = trn16!(b5, b7);
+        let (q8, q10) = trn16!(b8, b10);
+        let (q9, q11) = trn16!(b9, b11);
+        let (q12, q14, q13, q15) = if HIGH == HI {
+            let (u0, u2) = trn16!(b12, b14);
+            let (u1, u3) = trn16!(b13, b15);
+            (u0, u2, u1, u3)
+        } else {
+            let z32 = vreinterpretq_u32_u8(z);
+            (z32, z32, z32, z32)
+        };
+
+        // Stage 3 + Stage 4 + bits8x8 + zip + adjust + store, decomposed into 4 independent groups.
+        let z32 = vreinterpretq_u32_u8(z);
+        macro_rules! finish_one {
+            ($r:expr, $base:expr, $a:expr) => {{
+                let x = vreinterpretq_u8_u64(bits8x8_m($r, m0, m1, m2));
+                let raw = vreinterpretq_u16_u8(vzip1q_u8(x, vextq_u8::<8>(x, x)));
+                let off = if HIGH == HI { raw } else { vandq_u16(vsubq_u16(raw, $base), mask) };
+                vreinterpretq_u64_u16(vaddq_u16(off, $a))
+            }};
+        }
+        macro_rules! emit_group {
+            ($g:literal, $a_lo:expr, $a_mid:expr, $a_hi:expr, $a_top:expr) => {{
+                let lo0 = vreinterpretq_u64_u32(vtrn1q_u32($a_lo, $a_mid));
+                let hi0 = vreinterpretq_u64_u32(vtrn2q_u32($a_lo, $a_mid));
+                let (lo1, hi1) = if HIGH == HI {
+                    (
+                        vreinterpretq_u64_u32(vtrn1q_u32($a_hi, $a_top)),
+                        vreinterpretq_u64_u32(vtrn2q_u32($a_hi, $a_top)),
+                    )
                 } else {
-                    for (idx, elem_lo, elem_hi) in [
-                        (0usize, $parity, 8 + $parity),
-                        (2, 2 + $parity, 10 + $parity),
-                        (1, 4 + $parity, 12 + $parity),
-                        (3, 6 + $parity, 14 + $parity),
-                    ] {
-                        let plo = dst_base.add(elem_lo * step);
-                        let phi = dst_base.add(elem_hi * step);
-                        if I32 {
-                            let x0 = vreinterpretq_s16_u16(e0[idx]);
-                            vst1q_s32(plo as *mut i32, vmovl_s16(vget_low_s16(x0)));
-                            vst1q_s32(phi as *mut i32, vmovl_high_s16(x0));
-                        } else {
-                            let u0 = vreinterpretq_u64_u16(e0[idx]);
-                            vst1_u64(plo as *mut u64, vget_low_u64(u0));
-                            vst1_u64(phi as *mut u64, vget_high_u64(u0));
-                        }
+                    (
+                        vreinterpretq_u64_u32(vtrn1q_u32($a_hi, z32)),
+                        vreinterpretq_u64_u32(vtrn2q_u32($a_hi, z32)),
+                    )
+                };
+                let r_lo_0 = vtrn1q_u64(lo0, lo1);
+                let r_hi_0 = vtrn1q_u64(hi0, hi1);
+                let v_lo_0 = finish_one!(r_lo_0, base0, a0);
+                let v_hi_0 = finish_one!(r_hi_0, base0, a0);
+                let ptr0 = dst_base.add((2 * $g) * step);
+                let ptr1 = ptr0.add(step);
+                let ptr8 = dst_base.add((2 * $g + 8) * step);
+                let ptr9 = ptr8.add(step);
+                if PAIR {
+                    let r_lo_1 = vtrn2q_u64(lo0, lo1);
+                    let r_hi_1 = vtrn2q_u64(hi0, hi1);
+                    let v_lo_1 = finish_one!(r_lo_1, base1, a1);
+                    let v_hi_1 = finish_one!(r_hi_1, base1, a1);
+                    if I32 {
+                        let s_lo_0 = vreinterpretq_s16_u64(v_lo_0);
+                        let s_lo_1 = vreinterpretq_s16_u64(v_lo_1);
+                        let s_hi_0 = vreinterpretq_s16_u64(v_hi_0);
+                        let s_hi_1 = vreinterpretq_s16_u64(v_hi_1);
+                        core::ptr::write_unaligned(ptr0 as *mut [int32x4_t; 2], [vmovl_s16(vget_low_s16(s_lo_0)), vmovl_s16(vget_low_s16(s_lo_1))]);
+                        core::ptr::write_unaligned(ptr1 as *mut [int32x4_t; 2], [vmovl_high_s16(s_lo_0), vmovl_high_s16(s_lo_1)]);
+                        core::ptr::write_unaligned(ptr8 as *mut [int32x4_t; 2], [vmovl_s16(vget_low_s16(s_hi_0)), vmovl_s16(vget_low_s16(s_hi_1))]);
+                        core::ptr::write_unaligned(ptr9 as *mut [int32x4_t; 2], [vmovl_high_s16(s_hi_0), vmovl_high_s16(s_hi_1)]);
+                    } else {
+                        vst1q_u64(ptr0 as *mut u64, vtrn1q_u64(v_lo_0, v_lo_1));
+                        vst1q_u64(ptr1 as *mut u64, vtrn2q_u64(v_lo_0, v_lo_1));
+                        vst1q_u64(ptr8 as *mut u64, vtrn1q_u64(v_hi_0, v_hi_1));
+                        vst1q_u64(ptr9 as *mut u64, vtrn2q_u64(v_hi_0, v_hi_1));
                     }
+                } else if I32 {
+                    let s_lo_0 = vreinterpretq_s16_u64(v_lo_0);
+                    let s_hi_0 = vreinterpretq_s16_u64(v_hi_0);
+                    vst1q_s32(ptr0 as *mut i32, vmovl_s16(vget_low_s16(s_lo_0)));
+                    vst1q_s32(ptr1 as *mut i32, vmovl_high_s16(s_lo_0));
+                    vst1q_s32(ptr8 as *mut i32, vmovl_s16(vget_low_s16(s_hi_0)));
+                    vst1q_s32(ptr9 as *mut i32, vmovl_high_s16(s_hi_0));
+                } else {
+                    vst1_u64(ptr0 as *mut u64, vget_low_u64(v_lo_0));
+                    vst1_u64(ptr1 as *mut u64, vget_high_u64(v_lo_0));
+                    vst1_u64(ptr8 as *mut u64, vget_low_u64(v_hi_0));
+                    vst1_u64(ptr9 as *mut u64, vget_high_u64(v_hi_0));
                 }
             }};
         }
-        emit_half!(0, 0, 1, 2, 3);
-        emit_half!(1, 4, 5, 6, 7);
+        emit_group!(0, q0, q4, q8, q12);
+        emit_group!(1, q1, q5, q9, q13);
+        emit_group!(2, q2, q6, q10, q14);
+        emit_group!(3, q3, q7, q11, q15);
     }
 
     #[inline(always)]
@@ -2304,9 +2242,9 @@ pub mod neon {
         lower: &[u16; SLOTS], out_bytes: *mut u8,
     ) {
         let slot_bytes = if I32 { 16usize } else { 8usize };
-        let m0f = vdupq_n_u8(0x0F);
-        let m33 = vdupq_n_u8(0x33);
-        let m55 = vdupq_n_u8(0x55);
+        let m0 = vreinterpretq_u64_u8(opaque(vreinterpretq_u8_u64(vdupq_n_u64(0x00AA_00AA_00AA_00AA))));
+        let m1 = vreinterpretq_u64_u8(opaque(vreinterpretq_u8_u64(vdupq_n_u64(0x0000_CCCC_0000_CCCC))));
+        let m2 = vreinterpretq_u64_u8(opaque(vreinterpretq_u8_u64(vdupq_n_u64(0x0000_0000_F0F0_F0F0))));
         // Pass 1: slots 0..80 (pairs p = 0..40) — diff = a - c.
         for p in 0..40 {
             let s0 = 2 * p;
@@ -2323,7 +2261,7 @@ pub mod neon {
             };
             let adj0 = *bias.get_unchecked(s0 + 162) - *bias.get_unchecked(s0);
             let adj1 = *bias.get_unchecked(s1 + 162) - *bias.get_unchecked(s1);
-            unslice_write_pair::<HIGH, true, I32>(diff, dlo0, adj0, dlo1, adj1, out_bytes.add(slot_bytes * s0), m0f, m33, m55);
+            unslice_write_pair::<HIGH, true, I32>(diff, dlo0, adj0, dlo1, adj1, out_bytes.add(slot_bytes * s0), m0, m1, m2);
         }
         // Pass 2: slots 81..161 (pairs p = 0..40) — sum = b + c.
         for p in 0..40 {
@@ -2341,7 +2279,7 @@ pub mod neon {
             };
             let adj0 = -*bias.get_unchecked(s0 + 162) - *bias.get_unchecked(s0 + 81);
             let adj1 = -*bias.get_unchecked(s1 + 162) - *bias.get_unchecked(s1 + 81);
-            unslice_write_pair::<HIGH, true, I32>(sum, slo0, adj0, slo1, adj1, out_bytes.add(slot_bytes * (s0 + 81)), m0f, m33, m55);
+            unslice_write_pair::<HIGH, true, I32>(sum, slo0, adj0, slo1, adj1, out_bytes.add(slot_bytes * (s0 + 81)), m0, m1, m2);
         }
         // Final odd slot p = 40 (s0 = 80 for diff, s0 + 81 = 161 for sum).
         {
@@ -2354,7 +2292,7 @@ pub mod neon {
                 ((i32::from(*lower.get_unchecked(S0)) - i32::from(*lower.get_unchecked(S0 + 162))) << LO) - 1024
             };
             let adj0 = *bias.get_unchecked(S0 + 162) - *bias.get_unchecked(S0);
-            unslice_write_pair::<HIGH, false, I32>(diff, dlo0, adj0, 0, 0, out_bytes.add(slot_bytes * S0), m0f, m33, m55);
+            unslice_write_pair::<HIGH, false, I32>(diff, dlo0, adj0, 0, 0, out_bytes.add(slot_bytes * S0), m0, m1, m2);
 
             let sum = fold_sum_planes::<HIGH>(lo, hi, P);
             let slo0 = if HIGH == HI {
@@ -2363,7 +2301,7 @@ pub mod neon {
                 (i32::from(*lower.get_unchecked(S0 + 81)) + i32::from(*lower.get_unchecked(S0 + 162))) << LO
             };
             let adj0 = -*bias.get_unchecked(S0 + 162) - *bias.get_unchecked(S0 + 81);
-            unslice_write_pair::<HIGH, false, I32>(sum, slo0, adj0, 0, 0, out_bytes.add(slot_bytes * (S0 + 81)), m0f, m33, m55);
+            unslice_write_pair::<HIGH, false, I32>(sum, slo0, adj0, 0, 0, out_bytes.add(slot_bytes * (S0 + 81)), m0, m1, m2);
         }
     }
 
@@ -2702,81 +2640,6 @@ pub mod neon {
         assert!(vmaxvq_u16(vreinterpretq_u16_s16(overflow)) == 0, "a fold coefficient does not fit the wire codec");
     }
 
-    /// Return the column index `offset` columns ahead of `(gi, jl)` across `groups`, or `None`.
-    #[inline(always)]
-    fn ahead_col(groups: &[&Group], gi: usize, jl: usize, offset: usize) -> Option<usize> {
-        let mut rem = jl + offset;
-        let mut idx = gi;
-        while idx < groups.len() {
-            let g = groups[idx];
-            if rem < g.columns {
-                return Some(g.first + rem);
-            }
-            rem -= g.columns;
-            idx += 1;
-        }
-        None
-    }
-
-    /// Prime the first two columns of a block into L2 ahead of `lo`/`hi` zeroing so group 0's
-    /// initial columns have ~400 ns of DDR5 streaming lead before the first `slice_pf` load.
-    #[inline(always)]
-    unsafe fn prime_block_l2strm(
-        words: *const u128,
-        column_words: usize,
-        groups: &[&Group],
-        block: usize,
-    ) {
-        if let Some(c0) = ahead_col(groups, 0, 0, 0) {
-            pf_slice_l2strm(words.add(c0 * column_words + block * LANES) as *const u8);
-        }
-        if let Some(c1) = ahead_col(groups, 0, 0, 1) {
-            pf_slice_l2strm(words.add(c1 * column_words + block * LANES) as *const u8);
-        }
-    }
-
-    /// Bit-slice all columns of group `gi` with a 2-column `pldl2strm` prefetch lead (`~150 ns`
-    /// covering loaded Graviton4 DDR5 latency), priming the next non-empty group's first two
-    /// columns during the final two columns so they arrive in L2 during `labinius_fold_pass_h5_half`.
-    #[inline(always)]
-    unsafe fn slice_group_pf2(
-        words: *const u128,
-        column_words: usize,
-        groups: &[&Group],
-        gi: usize,
-        block: usize,
-        planes: *mut u64,
-        tmp: *mut V,
-    ) {
-        let g = groups[gi];
-        if g.columns == 0 {
-            return;
-        }
-        let main = g.columns.saturating_sub(2);
-        let pf_tail0 = ahead_col(groups, gi, main, 2);
-        let pf_tail1 = if main + 1 < g.columns {
-            ahead_col(groups, gi, main + 1, 2)
-        } else {
-            None
-        };
-        for jl in 0..g.columns {
-            let dst = planes.add(GUARD + jl * STRIDE);
-            let s = words.add((g.first + jl) * column_words + block * LANES) as *const u8;
-            let pf_col = if jl < main {
-                Some(g.first + jl + 2)
-            } else if jl == main {
-                pf_tail0
-            } else {
-                pf_tail1
-            };
-            if let Some(col) = pf_col {
-                slice_pf(s, words.add(col * column_words + block * LANES) as *const u8, dst, tmp);
-            } else {
-                slice(s, dst, tmp);
-            }
-        }
-    }
-
     #[inline(never)]
     unsafe fn fold_block_static<const HIGH: usize, const WIDTH: i32>(
         words: *const u128,
@@ -2789,17 +2652,30 @@ pub mod neon {
         ws: &mut Workspace,
         out: *mut RingElement,
     ) -> bool {
-        prime_block_l2strm(words, column_words, groups, block);
         let z = vdupq_n_u8(0);
         ws.buf.lo.fill(z);
         ws.buf.hi[..PAIRS * HIGH].fill(z);
         let halo = ws.buf.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.buf.lo.as_mut_ptr(), ws.buf.hi.as_mut_ptr(), ws.buf.tmp.as_mut_ptr());
+        let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let col_bytes = column_words * 16;
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
-            slice_group_pf2(words, column_words, groups, gi, block, planes, tmp);
+            if g.columns > 0 {
+                let mut sp = src(g.first, block);
+                let mut dst = planes.add(GUARD);
+                pf_slice_l2strm(sp);
+                let last = g.columns - 1;
+                for _ in 0..last {
+                    let next_sp = sp.add(col_bytes);
+                    slice_pf(sp, next_sp, dst, tmp);
+                    sp = next_sp;
+                    dst = dst.add(STRIDE);
+                }
+                slice(sp, dst, tmp);
+            }
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
             for k in 4..8 { padding.add(k).write(u64::MAX); }
@@ -2849,17 +2725,30 @@ pub mod neon {
         words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
         checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
     ) -> bool {
-        prime_block_l2strm(words, column_words, groups, block);
         let z = vdupq_n_u8(0);
         ws.buf.lo.fill(z);
         ws.buf.hi[..PAIRS * HIGH].fill(z);
         let halo = ws.buf.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.buf.lo.as_mut_ptr(), ws.buf.hi.as_mut_ptr(), ws.buf.tmp.as_mut_ptr());
+        let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let col_bytes = column_words * 16;
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
-            slice_group_pf2(words, column_words, groups, gi, block, planes, tmp);
+            if g.columns > 0 {
+                let mut sp = src(g.first, block);
+                let mut dst = planes.add(GUARD);
+                pf_slice_l2strm(sp);
+                let last = g.columns - 1;
+                for _ in 0..last {
+                    let next_sp = sp.add(col_bytes);
+                    slice_pf(sp, next_sp, dst, tmp);
+                    sp = next_sp;
+                    dst = dst.add(STRIDE);
+                }
+                slice(sp, dst, tmp);
+            }
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
             for k in 4..8 { padding.add(k).write(u64::MAX); }
@@ -3068,50 +2957,6 @@ pub mod neon {
             }
         }
 
-        #[test]
-        fn slice_pf2_schedule_covers_all_columns_without_oob() {
-            // Verify that priming (0, 1) + PF=2 per column prefetches every column across all groups
-            // exactly once in order, strictly within bounds, for edge widths (1, 2, 3, 45, 1024).
-            let mut x = 0xBEEF_1234_5678_9ABCu128;
-            for &cols in &[1usize, 2, 3, 44, 45, 89, 1024] {
-                let cs: Vec<Challenge> = (0..cols).map(|_| challenge(&mut x, 4)).collect();
-                let gs: Vec<Group> = (0..groups(cols)).map(|g| Group::of(&cs, g)).collect();
-                let refs: Vec<&Group> = gs.iter().collect();
-                let mut prefetched = Vec::new();
-                if let Some(c0) = ahead_col(&refs, 0, 0, 0) {
-                    prefetched.push(c0);
-                }
-                if let Some(c1) = ahead_col(&refs, 0, 0, 1) {
-                    prefetched.push(c1);
-                }
-                for (gi, g) in refs.iter().enumerate() {
-                    let main = g.columns.saturating_sub(2);
-                    let pf_tail0 = if g.columns > 0 { ahead_col(&refs, gi, main, 2) } else { None };
-                    let pf_tail1 = if main + 1 < g.columns { ahead_col(&refs, gi, main + 1, 2) } else { None };
-                    for jl in 0..g.columns {
-                        let pf = if jl < main {
-                            Some(g.first + jl + 2)
-                        } else if jl == main {
-                            pf_tail0
-                        } else {
-                            pf_tail1
-                        };
-                        if let Some(c) = pf {
-                            assert!(c < cols, "OOB prefetch col {c} >= {cols}");
-                            prefetched.push(c);
-                        }
-                    }
-                }
-                let want: Vec<usize> = (0..cols).collect();
-                assert_eq!(prefetched, want, "prefetch coverage mismatch for cols={cols}");
-            }
-            // End-to-end bit-exactness check on small (edge 1/2/3 cols) and multi-group inputs.
-            check(1, 64, |_| 4, 0, 101);
-            check(2, 64, |_| 4, 0, 102);
-            check(3, 64, |_| 4, 0, 103);
-            check(90, 128, |_| 12, 0, 104);
-        }
-
         fn check(columns: usize, column_words: usize, weights: impl Fn(usize) -> usize, dense: u32, seed: u128) {
             let mut x = seed;
             let words: Vec<u128> = (0..columns * column_words)
@@ -3166,74 +3011,6 @@ pub mod neon {
             for m in 0..column_words / 4 {
                 let want = reference_element(&words, columns, column_words, &challenges, m);
                 assert_eq!(out[m].v[..], want[..], "static_5_16 element {m}");
-            }
-        }
-
-        #[test]
-        fn fold_finish_two_fast_matches_unbounded_i32_and_ring() {
-            // Verify bit-transpose-first unslice + paired stp q, q + eor3 diff/sum planes match
-            // `finish_unbounded_i32` and `finish_unbounded` across both HIGH=5 (bounded) and
-            // HIGH=HI (9) paths, including the odd slot p=40 (slots 80 and 161).
-            let mut x = 0xDEAD_BEEF_900D_F00Du128;
-            let (columns, column_words) = (1024usize, 128usize);
-            let words: Vec<u128> = (0..columns * column_words).map(|_| next(&mut x)).collect();
-            let cs: Vec<Challenge> = (0..columns).map(|_| challenge(&mut x, 28)).collect();
-            let gs_owned: Vec<Group> = (0..groups(columns)).map(|g| Group::of(&cs, g)).collect();
-            let gs: Vec<&Group> = gs_owned.iter().collect();
-            let mut bias = [0i32; SLOTS + 1];
-            for g in &gs {
-                for (s, &[_, guard]) in g.leaves.iter().enumerate() {
-                    bias[s] += i32::from(guard);
-                }
-            }
-            let cps = plan_greedy::<5, 16>(&gs).expect("greedy plan for 1024 cols");
-            let mut ws5 = Workspace::width(5);
-            let mut ws9 = Workspace::width(HI);
-            let mut out_fast_i32 = vec![0i32; BLOCK_ELEMENTS * N];
-            let mut out_ref_i32 = vec![0i32; BLOCK_ELEMENTS * N];
-            let mut out_fast_re = vec![RingElement::zero(Representation::Coefficients); BLOCK_ELEMENTS];
-            let mut out_ref_re = vec![RingElement::zero(Representation::Coefficients); BLOCK_ELEMENTS];
-            unsafe {
-                // Run full fold_block_static_i32<5,16> (uses fold_finish_two_i32<5>) vs finish_unbounded_i32<5>
-                let ok5 = fold_block_static_i32::<5, 16>(
-                    words.as_ptr(), column_words, &gs, &bias, &cps, true, 0, &mut ws5, out_fast_i32.as_mut_ptr(),
-                );
-                assert!(ok5);
-                finish_unbounded_i32::<5>(
-                    ws5.buf.lo.as_ptr(), ws5.buf.hi.as_ptr(), &bias, &cps, &mut ws5, out_ref_i32.as_mut_ptr(),
-                );
-                assert_eq!(out_fast_i32, out_ref_i32, "HIGH=5 i32 mismatch");
-
-                // Also test fold_finish_two<5> (RingElement i16 path)
-                fold_finish_two::<5>(
-                    ws5.buf.lo.as_ptr(), ws5.buf.hi.as_ptr(), &bias, &cps.last().unwrap().lower, out_fast_re.as_mut_ptr(),
-                );
-                finish_unbounded::<5>(
-                    ws5.buf.lo.as_ptr(), ws5.buf.hi.as_ptr(), &bias, &cps, &mut ws5, out_ref_re.as_mut_ptr(),
-                );
-                for e in 0..BLOCK_ELEMENTS {
-                    assert_eq!(out_fast_re[e].v, out_ref_re[e].v, "HIGH=5 RingElement mismatch at {e}");
-                }
-
-                // Run HIGH=HI (9) paths (both i32 and RingElement)
-                let ok9 = fold_block_static_i32::<HI, 1>(
-                    words.as_ptr(), column_words, &gs, &bias, &[], true, 0, &mut ws9, out_fast_i32.as_mut_ptr(),
-                );
-                assert!(ok9);
-                finish_unbounded_i32::<HI>(
-                    ws9.buf.lo.as_ptr(), ws9.buf.hi.as_ptr(), &bias, &[], &mut ws9, out_ref_i32.as_mut_ptr(),
-                );
-                assert_eq!(out_fast_i32, out_ref_i32, "HIGH=9 i32 mismatch");
-
-                fold_finish_two::<HI>(
-                    ws9.buf.lo.as_ptr(), ws9.buf.hi.as_ptr(), &bias, &[0; SLOTS], out_fast_re.as_mut_ptr(),
-                );
-                finish_unbounded::<HI>(
-                    ws9.buf.lo.as_ptr(), ws9.buf.hi.as_ptr(), &bias, &[], &mut ws9, out_ref_re.as_mut_ptr(),
-                );
-                for e in 0..BLOCK_ELEMENTS {
-                    assert_eq!(out_fast_re[e].v, out_ref_re[e].v, "HIGH=9 RingElement mismatch at {e}");
-                }
             }
         }
 

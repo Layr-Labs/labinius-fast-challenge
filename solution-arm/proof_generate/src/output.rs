@@ -38,11 +38,7 @@ impl Layout {
     }
     fn parts(p: &ProofParts) -> Self {
         Self {
-            commitment: if p.commitment.is_empty() {
-                p.published_commitment.as_ref().map_or(0, |pc| pc.len)
-            } else {
-                p.commitment.len()
-            },
+            commitment: p.commitment.len(),
             partials: p.partials.len(),
             rounds: p.rounds.len(),
             row: p.row.len(),
@@ -56,60 +52,37 @@ impl Layout {
     fn len(self) -> usize { self.folded_at() + self.folded }
 }
 
-/// Retains the identity and byte length of the file mapping that directly received every commitment byte.
-pub(super) struct PublishedCommitment {
-    state: std::sync::Weak<State>,
-    len: usize,
+/// Retains the identity of the file mapping that received every commitment byte.
+pub(super) struct PublishedCommitment(std::sync::Weak<State>);
+
+pub(super) struct CommitmentPublication<'a> {
+    state: &'a Arc<State>,
+    copied: std::sync::atomic::AtomicUsize,
 }
 
-impl PublishedCommitment {
-    fn matches(&self, state: &Arc<State>, expected_len: usize) -> bool {
-        self.len == expected_len && self.state.as_ptr() == Arc::as_ptr(state)
+impl CommitmentPublication<'_> {
+    /// The caller gives each completed, disjoint range to exactly one worker.
+    /// File setup may still be in flight. A missed range leaves the ordinary final copy active.
+    pub(super) unsafe fn copy_block(&self, start: usize, block: &[u8]) {
+        let Some(Some(map)) = self.state.map.get() else { return; };
+        let length = self.state.layout.commitment;
+        assert!(start <= length && block.len() <= length - start);
+        let dst = (map.addr as *mut u8).add(Layout::HEAD + start);
+        core::ptr::copy_nonoverlapping(block.as_ptr(), dst, block.len());
+        self.copied.fetch_add(block.len(), std::sync::atomic::Ordering::Relaxed);
     }
-}
 
-enum CommitmentDest<'a> {
-    Mapped {
-        slice: &'a mut [u8],
-        state: &'a Arc<State>,
-    },
-    Heap(Vec<u8>),
-}
-
-/// Destination slice for the commitment: either directly inside the mapped output file at
-/// `Layout::HEAD` (zero intermediate heap allocation or copy), or a fallback heap buffer.
-pub(super) struct CommitmentTarget<'a>(CommitmentDest<'a>);
-
-impl CommitmentTarget<'_> {
-    pub(super) fn as_slice(&self) -> &[u8] {
-        match &self.0 {
-            CommitmentDest::Mapped { slice, .. } => slice,
-            CommitmentDest::Heap(buf) => buf,
-        }
-    }
-    pub(super) fn as_mut_slice(&mut self) -> &mut [u8] {
-        match &mut self.0 {
-            CommitmentDest::Mapped { slice, .. } => slice,
-            CommitmentDest::Heap(buf) => buf,
-        }
-    }
-    pub(super) fn finish(self) -> (Vec<u8>, Option<PublishedCommitment>) {
-        match self.0 {
-            CommitmentDest::Mapped { slice, state } => (
-                Vec::new(),
-                Some(PublishedCommitment { state: Arc::downgrade(state), len: slice.len() }),
-            ),
-            CommitmentDest::Heap(buf) => (buf, None),
-        }
+    pub(super) fn finish(self) -> Option<PublishedCommitment> {
+        let complete = self.copied.into_inner() == self.state.layout.commitment;
+        complete.then(|| PublishedCommitment(Arc::downgrade(self.state)))
     }
 }
 
 /// # Safety
 /// `out` is writable for exactly `layout.len()` bytes and does not overlap `p`'s storage.
 /// The caller must supply Layout::parts(p). Only disjoint output ranges are sent to workers.
-unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8, commitment_present: bool) {
+unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
     assert_eq!(layout, Layout::parts(p));
-    assert!(commitment_present || p.commitment.len() == layout.commitment);
     assert!(layout.len() as u64 <= LIMIT, "proof exceeds the size limit");
     let put = |at: &mut usize, bytes: &[u8]| {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(*at), bytes.len());
@@ -118,7 +91,7 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8, commitment_p
     let mut at = 0;
     put(&mut at, &1u32.to_le_bytes());
     put(&mut at, &p.modulus.to_le_bytes());
-    put(&mut at, &(layout.commitment as u64).to_le_bytes());
+    put(&mut at, &(p.commitment.len() as u64).to_le_bytes());
     assert_eq!(at, Layout::HEAD);
     let mut at = layout.middle_at();
     put(&mut at, &(p.partials.len() as u64).to_le_bytes());
@@ -140,7 +113,7 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8, commitment_p
         }
         None => &[],
     };
-    let ctasks = if commitment_present || p.commitment.is_empty() { 0 } else { 4 };
+    let ctasks = if p.commitment.is_empty() { 0 } else { 4 };
     let ftasks = if elements.is_empty() { 0 } else { 4 * par::threads() };
     if ctasks + ftasks > 0 {
         par::pool().run(ctasks + ftasks, |i| {
@@ -165,7 +138,6 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8, commitment_p
 #[cfg(target_os = "linux")]
 unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_ranges: &[(usize, usize)], commitment_present: bool) {
     assert_eq!(layout, Layout::parts(p));
-    assert!(commitment_present || p.commitment.len() == layout.commitment);
     assert!(layout.len() as u64 <= LIMIT, "proof exceeds the size limit");
     let put = |at: &mut usize, bytes: &[u8]| {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(*at), bytes.len());
@@ -174,7 +146,7 @@ unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_
     let mut at = 0;
     put(&mut at, &1u32.to_le_bytes());
     put(&mut at, &p.modulus.to_le_bytes());
-    put(&mut at, &(layout.commitment as u64).to_le_bytes());
+    put(&mut at, &(p.commitment.len() as u64).to_le_bytes());
     let mut at = layout.middle_at();
     put(&mut at, &(p.partials.len() as u64).to_le_bytes());
     for x in &p.partials { put(&mut at, &x.to_le_bytes()); }
@@ -253,15 +225,13 @@ impl Drop for Mapped {
 const CHUNK: usize = 2 << 20;
 
 struct State {
-    /// Output mapping (or fallback commitment heap buffer) is ready for commit workers.
+    /// The commitment buffer's pages are faulted in: the commit may write it.
     buffer_ready: std::sync::atomic::AtomicBool,
     path: String,
     layout: Layout,
     map: OnceLock<Option<Mapped>>,
     /// Per 2 MiB chunk of the mapping: its pre-fault has been taken on by some thread.
     claimed: Vec<std::sync::atomic::AtomicBool>,
-    /// Allocated and prefaulted only when `map` could not be created (fallback path).
-    fallback_commitment: OnceLock<Mutex<Option<Vec<u8>>>>,
 }
 impl State {
     #[cfg(target_os = "linux")]
@@ -305,41 +275,38 @@ pub(super) struct Output {
     state: Arc<State>,
     setup: Mutex<Option<std::thread::JoinHandle<()>>>,
     populate: OnceLock<&'static par::IdleJob>,
+    commitment: Mutex<Option<Vec<u8>>>,
 }
 impl Output {
     pub fn start(path: &str, q: u128) -> Self {
         let layout = Layout::instance(q);
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        let state = Arc::new(State {
-            buffer_ready: std::sync::atomic::AtomicBool::new(false),
-            path: path.to_owned(),
-            layout,
-            map: OnceLock::new(),
-            claimed,
-            fallback_commitment: OnceLock::new(),
-        });
+        let state = Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(false), path: path.to_owned(), layout, map: OnceLock::new(), claimed });
+        let mut commitment = vec![0u8; layout.commitment];
+        let addr = commitment.as_mut_ptr() as usize;
+        let bytes = commitment.len();
         let worker = Arc::downgrade(&state);
-        // Create and map the proof file while `main` maps the key and witness table so commit
-        // workers write directly into the mapped pages at `Layout::HEAD` (eliminating the
-        // 3.32 MiB intermediate commitment heap allocation, 810-page startup fault, 3.32 MiB copy,
-        // and final commitment madvise). Only when file mapping is unavailable do we allocate and
-        // prefault a fallback heap buffer.
+        // Kernel-owned code still uses scoped threads. Starting seven spinning workers now
         let setup = std::thread::spawn(move || {
-            if let Some(state) = worker.upgrade() {
-                if state.mapped().is_none() {
-                    let bytes = state.layout.commitment;
-                    let mut commitment = vec![0u8; bytes];
-                    for offset in (0..bytes).step_by(4096) {
-                        unsafe { core::ptr::write_volatile(commitment.as_mut_ptr().add(offset), 0); }
-                    }
-                    let _ = state.fallback_commitment.set(Mutex::new(Some(commitment)));
-                }
+            // Only what the commit needs, while `main` maps the key and the table: the proof file
+            // (created, sized and mapped, not faulted) and the commitment buffer's pages. The
+            // record also built the challenge tables and faulted the whole proof mapping here,
+            // and the commit could not start until 2.5 to 3.4 ms after `main`; both now happen
+            // between the commit threads' batch pairs ([`Output::between`]).
+            // The commitment buffer first: the commit waits only for it, and the proof file is
+            // created and mapped while the commit runs.
+            let state = worker.upgrade();
+            for offset in (0..bytes).step_by(4096) {
+                unsafe { core::ptr::write_volatile((addr + offset) as *mut u8, 0); }
+            }
+            if let Some(state) = &state {
                 state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+                let _ = state.mapped();
             }
         });
-        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new() }
+        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
     }
-    /// Waits until the output file mapping (or fallback commitment buffer) is ready.
+    /// Waits until the commitment buffer is faulted in; the proof file may still be in the works.
     pub fn wait_setup(&self) {
         while !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
             if self.setup.lock().unwrap().as_ref().map_or(true, |t| t.is_finished()) { break; }
@@ -351,24 +318,12 @@ impl Output {
             thread.join().expect("output preparation thread panicked");
         }
     }
-    /// Returns the commitment destination: directly inside the output mapping at `Layout::HEAD`
-    /// when mapped, or the fallback heap buffer otherwise.
-    pub fn commitment_target(&self) -> CommitmentTarget<'_> {
+    pub fn commitment_publication(&self) -> CommitmentPublication<'_> {
+        CommitmentPublication { state: &self.state, copied: 0.into() }
+    }
+    pub fn commitment_buffer(&self) -> Vec<u8> {
         self.wait_setup();
-        if let Some(map) = self.state.mapped() {
-            let slice = unsafe {
-                core::slice::from_raw_parts_mut(
-                    (map.addr + Layout::HEAD) as *mut u8,
-                    self.state.layout.commitment,
-                )
-            };
-            CommitmentTarget(CommitmentDest::Mapped { slice, state: &self.state })
-        } else {
-            let buf = self.state.fallback_commitment.get()
-                .and_then(|m| m.lock().unwrap().take())
-                .unwrap_or_else(|| vec![0u8; self.state.layout.commitment]);
-            CommitmentTarget(CommitmentDest::Heap(buf))
-        }
+        self.commitment.lock().unwrap().take().expect("commitment buffer used once")
     }
     /// Called before transcript absorb, while the caller is about to run alone. Avoid file
     /// population chunks at commitment dispatch: they can delay a coarse commitment task.
@@ -381,15 +336,18 @@ impl Output {
         assert!(self.populate.set(job).is_ok(), "output populated once");
     }
     /// The commit threads' work between batch pairs ([`crate::ntt::neon::sms::BETWEEN`]): thread
-    /// `w` faults chunk `w` of the proof mapping after its step `w + 1`, one chunk at a time,
-    /// starting with chunks 0..1 where SMS workers write the commitment directly at `Layout::HEAD`,
-    /// followed by chunks 2..6 before `fold` writes into the tail. Thread `chunks` warms the
-    /// challenge tables after its first step.
+    /// `w` faults chunk `w` of the proof mapping after its pair `w + 1`, so one chunk at a time
+    /// (alone a 2 MiB chunk takes 0.24 ms; seven at once take 0.9 ms each, the file system
+    /// serialises them), and the next thread builds the challenge tables after its first pair.
+    /// Each thread gives up at most 0.3 ms. Chunks no thread took are faulted before the encode.
     pub fn between(&self) -> Box<dyn Fn(usize, usize) + Send + Sync> {
         let state = self.state.clone();
         Box::new(move |w, pairs| {
             let chunks = state.claimed.len();
-            if w < chunks && pairs == w + 1 { state.populate_once(w); }
+            // the last chunk first: the encode faults its own pages from the start of the mapping,
+            // so the tail of the file is the part still cold when the commit ends
+            let chunk = chunks - 1 - w.min(chunks - 1);
+            if w < chunks && pairs == w + 1 { state.populate_once(chunk); }
             if w == chunks && pairs == 1 { labinius::challenge::warm(); }
         })
     }
@@ -408,11 +366,9 @@ impl Output {
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {
                 let commitment_present = p.published_commitment.as_ref()
-                    .is_some_and(|publication| publication.matches(&self.state, layout.commitment));
-                if commitment_present || p.commitment.len() == layout.commitment {
-                    unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges, commitment_present); }
-                    return true;
-                }
+                    .is_some_and(|publication| publication.0.as_ptr() == Arc::as_ptr(&self.state));
+                unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges, commitment_present); }
+                return true;
             }
         }
         self.write(p);
@@ -424,12 +380,8 @@ impl Output {
         let layout = Layout::parts(p);
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {
-                let commitment_present = p.published_commitment.as_ref()
-                    .is_some_and(|publication| publication.matches(&self.state, layout.commitment));
-                if commitment_present || p.commitment.len() == layout.commitment {
-                    unsafe { encode_into(p, layout, map.addr as *mut u8, commitment_present); }
-                    return;
-                }
+                unsafe { encode_into(p, layout, map.addr as *mut u8); }
+                return;
             }
         }
         // A generic modulus/layout or unsupported file mapping still gets exactly the codec.
@@ -446,7 +398,7 @@ impl Drop for Output { fn drop(&mut self) { self.quiesce(); } }
 fn encode_vec(p: &ProofParts) -> Vec<u8> {
     let layout = Layout::parts(p);
     let mut bytes = vec![0; layout.len()];
-    unsafe { encode_into(p, layout, bytes.as_mut_ptr(), false); }
+    unsafe { encode_into(p, layout, bytes.as_mut_ptr()); }
     bytes
 }
 
@@ -538,7 +490,7 @@ mod tests {
             assert_eq!(layout.len(), want.len());
             assert_eq!(encode_vec(&p), want, "elements {n}");
             let mut guarded = vec![0x5a; layout.len() + 34];
-            unsafe { encode_into(&p, layout, guarded.as_mut_ptr().add(17), false); }
+            unsafe { encode_into(&p, layout, guarded.as_mut_ptr().add(17)); }
             assert_eq!(&guarded[..17], &[0x5a; 17]);
             assert_eq!(&guarded[17..17 + want.len()], &want);
             assert_eq!(&guarded[17 + want.len()..], &[0x5a; 17]);
@@ -560,57 +512,43 @@ mod tests {
         let map = OnceLock::new();
         if force_write { assert!(map.set(None).is_ok()); }
         Output {
-            state: Arc::new(State {
-                buffer_ready: std::sync::atomic::AtomicBool::new(true),
-                path: path.to_owned(),
-                claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
-                layout,
-                map,
-                fallback_commitment: OnceLock::new(),
-            }),
+            state: Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(true), path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
             setup: Mutex::new(None),
             populate: OnceLock::new(),
+            commitment: Mutex::new(None),
         }
     }
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn direct_mapped_commitment_and_fallback_match_bincode() {
+    fn early_commitment_copy_requires_full_coverage_in_the_same_mapping() {
         let (mut proof, wire) = fixture(2);
-        let raw_commitment = proof.commitment.clone();
-        let path = std::env::temp_dir().join(format!("labinius-direct-map-{}", std::process::id()));
+        let path = std::env::temp_dir().join(format!("labinius-published-{}", std::process::id()));
         let other = path.with_extension("other");
         let layout = Layout::parts(&proof);
-
-        // 1. Direct write into the output file mapping: zero heap commitment Vec, exact wire output.
         let output = test_output(path.to_str().unwrap(), layout, false);
-        let mut target = output.commitment_target();
-        assert!(matches!(target.0, CommitmentDest::Mapped { .. }));
-        target.as_mut_slice().copy_from_slice(&raw_commitment);
-        assert_eq!(target.as_slice(), &raw_commitment);
-        let (empty_buf, published) = target.finish();
-        assert!(empty_buf.is_empty());
-        assert!(published.is_some());
-        proof.commitment = empty_buf;
-        proof.published_commitment = published;
-        assert_eq!(Layout::parts(&proof), layout);
+        let map = output.state.mapped().unwrap();
+        let cut = proof.commitment.len() / 2;
+        let partial = output.commitment_publication();
+        unsafe { partial.copy_block(0, &proof.commitment[..cut]); }
+        assert!(partial.finish().is_none());
+
+        let complete = output.commitment_publication();
+        unsafe {
+            complete.copy_block(cut, &proof.commitment[cut..]);
+            complete.copy_block(0, &proof.commitment[..cut]);
+            let written = core::slice::from_raw_parts((map.addr + Layout::HEAD) as *const u8, proof.commitment.len());
+            assert_eq!(written, proof.commitment);
+        }
+        proof.published_commitment = complete.finish();
+        assert!(proof.published_commitment.is_some());
         assert!(output.write_and_zap(&proof, &[]));
         assert_eq!(std::fs::read(&path).unwrap(), wire);
 
-        // 2. Fallback heap target when mapping is disabled produces byte-identical output.
-        let fallback = test_output(other.to_str().unwrap(), layout, true);
-        let mut target = fallback.commitment_target();
-        assert!(matches!(target.0, CommitmentDest::Heap(_)));
-        target.as_mut_slice().copy_from_slice(&raw_commitment);
-        let (heap_buf, published) = target.finish();
-        assert_eq!(heap_buf, raw_commitment);
-        assert!(published.is_none());
-        proof.commitment = heap_buf;
-        proof.published_commitment = published;
-        assert!(!fallback.write_and_zap(&proof, &[]));
+        let second = test_output(other.to_str().unwrap(), layout, false);
+        assert!(second.write_and_zap(&proof, &[]));
         assert_eq!(std::fs::read(&other).unwrap(), wire);
-
-        drop((output, fallback));
+        drop((output, second));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(other).unwrap();
     }

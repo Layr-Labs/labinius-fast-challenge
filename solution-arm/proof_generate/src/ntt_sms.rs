@@ -1538,6 +1538,7 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 unsafe fn chunk_row2_fallback(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+    logs: [*mut zero::PatchLog; 2],
 ) {
     let [y0, y1] = y;
     super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
@@ -1551,7 +1552,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC, &mut *logs[h]);
     }
 }
 
@@ -1560,7 +1561,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse, mode: u8,
+    inv: &super::LazyInverse, mode: u8, logs: [*mut zero::PatchLog; 2],
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1573,10 +1574,10 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode, &mut *logs[h]);
         }
     } else {
-        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
+        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx, logs);
     }
 }
 
@@ -1973,6 +1974,7 @@ unsafe fn sums_k<const V: u8>(
     narrowed: &mut NarrowedDigits,
     devs: &mut [[int32x4_t; DIGITS * 2 * N]; K],
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
+    patches: &mut [[zero::PatchLog; DIGITS]; K],
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
@@ -2034,6 +2036,7 @@ unsafe fn sums_k<const V: u8>(
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
+            let p_ptr = patches[t].as_mut_ptr();
             let first = skip_dev16 && (c % FLUSH == 0);
             let fused_flush = skip_dev16 && a.certified && do_flush && !first;
             let mode = if first {
@@ -2053,6 +2056,7 @@ unsafe fn sums_k<const V: u8>(
                     &ctx,
                     inv,
                     mode,
+                    [p_ptr.add(d), p_ptr.add(d + 1)],
                 );
             }
             if do_flush && !fused_flush {
@@ -2060,6 +2064,9 @@ unsafe fn sums_k<const V: u8>(
                     flush16_nozero(&mut devs[t], &dev16[t]);
                 } else {
                     flush16(&mut devs[t], &mut dev16[t]);
+                }
+                for d in 0..DIGITS {
+                    (*p_ptr.add(d)).drain(dv.add(d * 2 * N).cast::<i32>());
                 }
             }
         }
@@ -2165,8 +2172,7 @@ struct Scratch {
     narrowed: NarrowedDigits,
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
-    #[allow(dead_code)]
-    tail: [[i64; LANES]; N],
+    patches: [[zero::PatchLog; DIGITS]; K],
 }
 
 const ARENA: usize = 4 << 20;
@@ -2253,6 +2259,7 @@ pub fn commit_with_transcript(
     q: u128,
     out: &mut [u8],
     t: &mut labinius::challenge::Transcript,
+    publication: &(dyn Fn(usize, &[u8]) + Sync),
 ) -> bool {
     const W: usize = 5;
     let len = 4 * a.elements;
@@ -2267,9 +2274,9 @@ pub fn commit_with_transcript(
         .collect();
     let job = t.prepare_bytes_parallel(out.len(), &edges);
     if a.gauged {
-        commit_v_with::<18>(values, a, workers, q, out, true, job.as_ref());
+        commit_v_with::<18>(values, a, workers, q, out, true, job.as_ref(), Some(publication));
     } else {
-        commit_v_with::<17>(values, a, workers, q, out, true, job.as_ref());
+        commit_v_with::<17>(values, a, workers, q, out, true, job.as_ref(), Some(publication));
     }
     if let Some(job) = job {
         t.finish_bytes_parallel(job, out);
@@ -2282,7 +2289,7 @@ pub fn commit_with_transcript(
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
-    commit_v_with::<V>(values, a, workers, q, out, hook, None)
+    commit_v_with::<V>(values, a, workers, q, out, hook, None, None)
 }
 
 fn commit_v_with<const V: u8>(
@@ -2293,6 +2300,7 @@ fn commit_v_with<const V: u8>(
     out: &mut [u8],
     hook: bool,
     prehash: Option<&labinius::challenge::ParallelAbsorb>,
+    publication: Option<&(dyn Fn(usize, &[u8]) + Sync)>,
 ) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
@@ -2321,7 +2329,7 @@ fn commit_v_with<const V: u8>(
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
         pin_worker(worker);
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, .. } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
+        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, patches } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -2342,15 +2350,18 @@ fn commit_v_with<const V: u8>(
             let k = K.min(batches - b0);
             for t in 0..k {
                 words[t] = batch_words(b0 + t);
-                // The worker slab is allocated with `alloc_zeroed`, so `devs` is zero on `b0 == 0`.
+                // The worker slab is allocated with `alloc_zeroed`, so `devs` and `patches` are zero on `b0 == 0`.
                 if b0 != 0 {
                     devs[t].fill(vdupq_n_s32(0));
+                    for p in &mut patches[t] {
+                        p.len = 0;
+                    }
                 }
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
             sums_k::<V>(
                 &words, k, a, worker, hook && b0 == 0,
-                nib, xs, sc, base_accs, narrowed, devs, dev16,
+                nib, xs, sc, base_accs, narrowed, devs, dev16, patches,
             );
             let pv = vdupq_n_s16(p);
             assert!(a.mu.len() >= N);
@@ -2457,6 +2468,10 @@ fn commit_v_with<const V: u8>(
             }
         }
         drop(targets);
+        if let Some(publication) = publication {
+            // for_blocks partitions every column exactly once. The block is now final.
+            publication(first * N * width, block);
+        }
         if let Some(job) = prehash {
             job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
         }

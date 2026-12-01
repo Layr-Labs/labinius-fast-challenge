@@ -33,6 +33,20 @@ fn main() {
     // A fixed-address executable: the loader has no relative relocations to apply before `main`
     // (the segments keep the 2 MiB alignment above).
     println!("cargo:rustc-link-arg-bins=-no-pie");
+    // The commitment's code in an output section of its own ahead of `.text`: the library's
+    // `simd::commit`, `simd::ntt` and `simd::transpose_f162` modules, their closures and generic
+    // instances included, and the copies the compiler deems cold (`.text.unlikely.*`, among them
+    // `commit_paired` and `commit_roles` themselves, which the default script puts first in
+    // `.text`), in name order, every function on a 64-byte boundary. By default these functions
+    // lay spread over ~500 KB of `.text` between the fold's and the partials' code, so an edit
+    // there moved them relative to one another (a 13.8 KB function added to the fold moved 39 of
+    // the 68, the fold steal 60): pinned, their addresses depend only on their own code.
+    std::fs::write(
+        dir.join("commit-text.ld"),
+        "SECTIONS\n{\n  .text.labinius.commit : SUBALIGN(64)\n  {\n    *(SORT_BY_NAME(.text.*8labinius4simd6commit*))\n    *(SORT_BY_NAME(.text.*8labinius4simd3ntt*))\n    *(SORT_BY_NAME(.text.*8labinius4simd14transpose_f162*))\n  }\n}\nINSERT BEFORE .text;\n",
+    )
+    .expect("write the commitment's linker script");
+    println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", dir.join("commit-text.ld").display());
     static_link(&dir);
     println!("cargo:rerun-if-changed=../native_diagnostics");
     let (image, tail, hybrid, pairs) = images();
@@ -94,6 +108,22 @@ fn static_link(out: &std::path::Path) {
     println!("cargo:warning=static link against {}", path("libc.a").display());
 }
 
+/// The E8 octet codec: report and check the build-time certificate. Every octet test's
+/// threshold T was computed from the public matrix's exact root-projection moments at the safety
+/// factor S whose per-proof wrong-accept bound equals the pair rule's (`sms_e8::safety`).
+#[cfg(target_arch = "x86_64")]
+fn sms_e8_certificate(data: &labinius::simd::commit::sms::SmsKeyData) {
+    use labinius::simd::commit::sms::{chunk_count, DIGITS, E8_CODEC, PAIR_SAFE};
+    if !E8_CODEC {
+        return;
+    }
+    let chunks = chunk_count(parameters::RING_ELEMENTS);
+    let t = &data.repair.limits[DIGITS * chunks..(2 * DIGITS) * chunks];
+    let (lo, hi) = (t.iter().min().unwrap(), t.iter().max().unwrap());
+    println!("cargo:warning=E8 octet certificate: S {:.4} (pair rule {PAIR_SAFE}), {chunks} chunks, thresholds T {lo}..{hi}", data.e8_safety);
+    assert!(data.e8_safety > PAIR_SAFE && *lo >= 1 && *hi <= 8191, "E8 octet certificate");
+}
+
 /// For the single-transform modulus: the seven streams' keys in the lockstep layout, the digit
 /// chunks' mean residues and the means' total (`labinius::simd::commit::sms::SmsKeyData`), with
 /// the reconstruction margin checked here, at build time, from the public matrix alone.
@@ -115,6 +145,7 @@ fn sms_images() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8
     // recovery interval rather than claiming the old centering bound holds.
     println!("cargo:warning=exact-repair recovery margin {:.6} sigma", data.repair.margin);
     assert!(data.repair.margin >= 7.75, "insufficient public recovery window");
+    sms_e8_certificate(&data);
     (
         data.pairs.iter().flat_map(|w| w.to_le_bytes()).collect(),
         data.mur.iter().flat_map(|w| w.to_le_bytes()).collect(),

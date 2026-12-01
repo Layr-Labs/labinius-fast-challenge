@@ -1,10 +1,33 @@
 //! The little the parallel paths share: how many threads to use and how to cut a range.
 
-/// `available_parallelism`, or 1: asked once. (Each query reads `/proc/self/cgroup` and the
-/// cgroup's `cpu.max` files up the hierarchy, a dozen syscalls, and several phases ask.)
+/// The CPUs this process may run on, by one `sched_getaffinity` (else `available_parallelism`,
+/// else 1): asked once. `available_parallelism` makes the same call and then looks for a cgroup
+/// CPU quota: it opens and reads `/proc/self/cgroup` and stats the cgroup's files, more system
+/// calls on the start-up path before the pool exists. The scoring sandbox mounts no `/sys`, so
+/// that search finds nothing there and both give the affinity count. (From kshitij-hash's
+/// 1128d4d8 on the ARM track.)
 pub fn threads() -> usize {
     static THREADS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
-    *THREADS.get_or_init(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+    *THREADS.get_or_init(|| affinity_count().unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get())))
+}
+
+#[cfg(target_os = "linux")]
+fn affinity_count() -> Option<usize> {
+    extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut usize) -> i32;
+    }
+    let mut set = [0usize; 16];
+    // SAFETY: the kernel writes at most `size_of_val(&set)` bytes of CPU mask into `set`.
+    if unsafe { sched_getaffinity(0, core::mem::size_of_val(&set), set.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let cpus: u32 = set.iter().map(|word| word.count_ones()).sum();
+    (cpus > 0).then_some(cpus as usize)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn affinity_count() -> Option<usize> {
+    None
 }
 
 /// `n` items cut into at most `parts` contiguous ranges whose starts are multiples of `align`;
@@ -51,7 +74,7 @@ mod tests {
 /// The process's pool, `threads()` wide, made on first use. Never dropped: its workers park
 /// between dispatches and go away with the process.
 pub fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool::build(threads(), core::ptr::null_mut(), true))
+    POOL.get_or_init(|| Pool::new(threads()))
 }
 
 static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
@@ -71,7 +94,7 @@ pub fn pool_with_idle<F: Fn(usize) + Send + Sync + 'static>(chunks: usize, f: F)
     let mut fresh = false;
     let pool = POOL.get_or_init(|| {
         fresh = true;
-        Pool::build(threads(), job as *const IdleJob as *mut IdleJob, true)
+        Pool::build(threads(), job as *const IdleJob as *mut IdleJob)
     });
     if !fresh {
         pool.install(job);
@@ -132,26 +155,15 @@ fn next_of(w: u64) -> usize {
 
 type Task = dyn Fn(usize) + Sync;
 
-/// Dispatch claims and completion polling have different readers. Keep their writes off
-/// each other's cache line (and off the adjacent-line prefetcher's 128-byte pair) while
-/// workers wait for the next phase.
-#[repr(align(128))]
-struct CacheLine<T>(T);
-
-impl<T> core::ops::Deref for CacheLine<T> {
-    type Target = T;
-    fn deref(&self) -> &T { &self.0 }
-}
-
 struct Shared {
-    claim: CacheLine<AtomicU64>,
+    claim: AtomicU64,
     /// The current dispatch's closure. Written by the dispatcher before it publishes the claim
     /// word, read by a runner after its `fetch_add` returned an unfinished task of that dispatch:
     /// the dispatcher does not return, and so neither replaces nor frees it, before every task
     /// is done.
     job: UnsafeCell<Option<&'static Task>>,
     /// Tasks of the current dispatch that have finished.
-    done: CacheLine<AtomicUsize>,
+    done: AtomicUsize,
     /// Workers parked on `wake`.
     sleepers: AtomicUsize,
     /// The dispatcher is parked on `finished`.
@@ -245,19 +257,18 @@ pub struct Pool {
 impl Pool {
     /// A pool of `width` runners: `width - 1` threads plus whoever calls [`run`](Self::run).
     pub fn new(width: usize) -> Pool {
-        Pool::build(width, core::ptr::null_mut(), false)
+        Pool::build(width, core::ptr::null_mut())
     }
 
-    /// [`new`](Self::new) with `idle` (or null) as the idle job the workers start with;
-    /// `process` for the process's pool, which is never dropped (its workers are never joined).
-    fn build(width: usize, idle: *mut IdleJob, process: bool) -> Pool {
+    /// [`new`](Self::new) with `idle` (or null) as the idle job the workers start with.
+    fn build(width: usize, idle: *mut IdleJob) -> Pool {
         let width = width.max(1);
         // One per pool, alive as long as any of its workers: the process's pool is never
         // dropped, and a test pool's few hundred bytes are not worth reclaiming.
         let shared: &'static Shared = Box::leak(Box::new(Shared {
-            claim: CacheLine(AtomicU64::new(0)),
+            claim: AtomicU64::new(0),
             job: UnsafeCell::new(None),
-            done: CacheLine(AtomicUsize::new(0)),
+            done: AtomicUsize::new(0),
             sleepers: AtomicUsize::new(0),
             waiting: AtomicBool::new(false),
             busy: AtomicBool::new(false),
@@ -277,16 +288,7 @@ impl Pool {
         // through it — measured as a commitment run by seven runners, 12-26 ms slower, in about
         // a third of the runs.
         let start = epoch_of(shared.claim.load(Ordering::Acquire));
-        // The process's pool starts its workers without `std::thread` ([`raw`]); any it could
-        // not start that way, and every other pool's, are started here.
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        let made = if process { raw::spawn(width - 1, shared, start) } else { 0 };
-        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
-        let made = {
-            let _ = process;
-            0
-        };
-        let handles = (1 + made..width)
+        let handles = (1..width)
             .map(|_| std::thread::spawn(move || worker(shared, start)))
             .collect();
         Pool {
@@ -514,99 +516,6 @@ fn idle_chunk(s: &Shared) -> bool {
     }
     s.idle_running.fetch_sub(1, Ordering::SeqCst);
     ran
-}
-
-/// The process pool's workers, started with `pthread_create` on stacks cut from one mapping.
-/// `std::thread::spawn` maps each thread's stack and protects its guard page on the spawning
-/// thread, and `std` maps each new thread a signal stack (and protects its guard page) before
-/// the thread runs anything: calls that take the address-space lock in write mode, beside the
-/// idle chunks and first faults of the workers already up. Here the spawning thread maps all the
-/// stacks at once, before any worker exists, and a worker makes no such call as it starts.
-///
-/// A worker's stack is `std`'s default (2 MiB), one page apart from the next (glibc's stride with
-/// its guard page). The pages between are not protected: an `mprotect` each measured 0.03-0.07 ms
-/// on the spawning thread, and made by each worker as it started, it delayed the pre-commitment
-/// queue by 0.3 ms and more. Without a signal stack a fault still ends the process. The workers
-/// are never joined: the process's pool is never dropped.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-mod raw {
-    use super::{worker, Shared};
-    use core::ffi::c_void;
-
-    const STACK: usize = 2 << 20;
-    /// The unused page below each stack.
-    const GUARD: usize = 4096;
-    const PROT_READ_WRITE: i32 = 3;
-    const MAP_PRIVATE: i32 = 0x02;
-    const MAP_ANONYMOUS: i32 = 0x20;
-    const MAP_STACK: i32 = 0x20000;
-    const MADV_NOHUGEPAGE: i32 = 15;
-
-    /// `pthread_attr_t` (56 bytes on x86-64 glibc).
-    #[repr(C, align(8))]
-    struct Attr([u8; 64]);
-
-    extern "C" {
-        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
-        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
-        fn pthread_attr_init(attr: *mut Attr) -> i32;
-        fn pthread_attr_setstack(attr: *mut Attr, stack: *mut c_void, size: usize) -> i32;
-        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
-        fn pthread_create(
-            thread: *mut u64,
-            attr: *const Attr,
-            start: extern "C" fn(*mut c_void) -> *mut c_void,
-            arg: *mut c_void,
-        ) -> i32;
-    }
-
-    struct Start {
-        shared: &'static Shared,
-        epoch: u64,
-    }
-
-    extern "C" fn run(arg: *mut c_void) -> *mut c_void {
-        let start = unsafe { Box::from_raw(arg as *mut Start) };
-        let (shared, epoch) = (start.shared, start.epoch);
-        drop(start);
-        worker(shared, epoch);
-        core::ptr::null_mut()
-    }
-
-    /// Start up to `n` workers; how many started (the caller starts the others).
-    pub(super) fn spawn(n: usize, shared: &'static Shared, epoch: u64) -> usize {
-        // `std`'s stack size is set otherwise there: its threads, then.
-        if n == 0 || std::env::var_os("RUST_MIN_STACK").is_some() {
-            return 0;
-        }
-        let slot = GUARD + STACK;
-        let base = unsafe {
-            mmap(core::ptr::null_mut(), n * slot, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0)
-        };
-        if base as isize == -1 || base.is_null() {
-            return 0;
-        }
-        unsafe { madvise(base, n * slot, MADV_NOHUGEPAGE) };
-        let mut made = 0;
-        while made < n {
-            let guard = base as usize + made * slot;
-            let arg = Box::into_raw(Box::new(Start { shared, epoch }));
-            let mut attr = Attr([0; 64]);
-            let mut thread = 0u64;
-            let started = unsafe {
-                pthread_attr_init(&mut attr) == 0
-                    && pthread_attr_setstack(&mut attr, (guard + GUARD) as *mut c_void, STACK) == 0
-                    && pthread_create(&mut thread, &attr, run, arg as *mut c_void) == 0
-            };
-            unsafe { pthread_attr_destroy(&mut attr) };
-            if !started {
-                drop(unsafe { Box::from_raw(arg) });
-                break;
-            }
-            made += 1;
-        }
-        made
-    }
 }
 
 impl Drop for Pool {

@@ -1329,6 +1329,12 @@ unsafe fn tail27_out_of_line<const Q: u16>(bp: *const i16, op: *mut i16, t4: *co
 pub trait SliceSink<const H: usize> {
     /// Rows `r0..r1` (of 27) of block `blk`, whose `H` transforms are stored at `w`.
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; H], r0: usize, r1: usize);
+    /// All 27 rows (`0..27`) of block `blk`, whose `H` contiguous 27-vector transforms start at `w0`.
+    #[inline(always)]
+    unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        let w: [*const i16; H] = core::array::from_fn(|h| w0.add(32 * 27 * h));
+        self.rows(blk, w, 0, 27);
+    }
     /// A second staging buffer for the producer's blocks, or null. With one, the producer stages
     /// quarter `k + 1` before it has quarter `k` consumed (the two buffers alternate): it
     /// announces each staged quarter with [`Self::post_tails`] and calls [`Self::await_tails`]
@@ -1343,7 +1349,7 @@ pub trait SliceSink<const H: usize> {
     #[inline(always)]
     unsafe fn post_tails(&mut self, k: usize, wbuf: *mut i16) {
         for j in 0..6 {
-            r3pair_tail_block::<H>(wbuf, k, j);
+            r3pair_tail_block_next::<H>(wbuf, k, j, j + 1 < 6);
         }
     }
     /// See [`Self::ahead`]: returns once quarter `k`'s six tail transforms are complete.

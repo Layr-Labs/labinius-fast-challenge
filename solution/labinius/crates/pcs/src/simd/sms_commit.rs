@@ -9,6 +9,11 @@ use super::*;
 use crate::simd::ntt::gen_small;
 #[path="sms_phi24_codec.rs"]mod phi24_codec;
 #[path="sms_phi24_source_bounds.rs"]pub(crate)mod source_bounds;
+#[path="sms_e8.rs"]mod e8;
+/// The E8 octet codec: E8-shaped digits, 3 chunks per half, whole-octet decisions.
+pub const E8_CODEC: bool = phi24_codec::E8_CODEC;
+/// Offline: the E8 digit image of the public matrix (see the codec's `generate_e8_asset`).
+pub fn generate_e8_asset(a: &[u128], elements: usize, width: usize, budget: usize) -> Vec<u8> { phi24_codec::generate_e8_asset(a, elements, width, budget) }
 
 pub const P: u16 = 9721;
 const RECON_BOUND:i64=P as i64/2;
@@ -38,7 +43,9 @@ const _: () = {
     }
 };
 /// Pair batches per reconstruction chunk; the build checks the public matrix's margin.
-pub const CHUNK_PAIRS: usize = 256;
+pub const CHUNK_PAIRS: usize = if E8_CODEC { 352 } else { 256 };
+/// The pair rule's chunk length, the reference of the E8 certificate's risk bound.
+const PAIR_CHUNK_PAIRS: usize = 256;
 /// Joint recovery of each Eisenstein pair `(m, m + 324)` (their digit sums correlate at about
 /// -1/2): a pair is accepted when `x^2 + xy + y^2` of its centered residues is at most the
 /// certified threshold of its digit and chunk, which keeps every other representative
@@ -219,6 +226,8 @@ pub struct SmsKeyData {
     pub margins: [(f64, usize, usize, i64); DIGITS],
     pub repair:RepairPublic,
     pub parity:crate::repair_class20_runtime::ParityData,
+    /// With [`E8_CODEC`]: the octet test's safety factor S (the thresholds are in `repair.limits`).
+    pub e8_safety: f64,
 }
 
 impl SmsKeyData {
@@ -376,13 +385,15 @@ impl SmsKeyData {
                     moment_rows(&l, &mut s1, &mut s2, &mut cross);
                 }
                 // The pair threshold of this digit and chunk: the smallest over its 324 pairs.
-                let mut t = f64::INFINITY;
-                for m in 0..N / 2 {
-                    t = t.min(pair_threshold(s2[m], s2[m + N / 2], cross[m]).expect("pair recovery window"));
+                if !E8_CODEC {
+                    let mut t = f64::INFINITY;
+                    for m in 0..N / 2 {
+                        t = t.min(pair_threshold(s2[m], s2[m + N / 2], cross[m]).expect("pair recovery window"));
+                    }
+                    let stored = ((t.floor() as i64) >> PAIR_SHIFT).min(i16::MAX as i64);
+                    assert!(stored >= 1, "pair threshold out of range");
+                    repair.limits[DIGITS * chunks + d * chunks + c] = stored as i16;
                 }
-                let stored = ((t.floor() as i64) >> PAIR_SHIFT).min(i16::MAX as i64);
-                assert!(stored >= 1, "pair threshold out of range");
-                repair.limits[DIGITS * chunks + d * chunks + c] = stored as i16;
                 for m in 0..N {
                     // mean s1 / 2, variance s2 / 4
                     let mean = s1[m].div_euclid(2);
@@ -410,9 +421,20 @@ impl SmsKeyData {
                 }
             }
         }
+        let mut e8_safety = 0.0;
+        if E8_CODEC {
+            // The octet certificate: T per digit and chunk from the exact root-projection moments,
+            // at the safety factor whose per-proof bound equals the pair rule's at its own chunks.
+            let pair_chunks = 2 * (elements / 4).div_ceil(PAIR_CHUNK_PAIRS);
+            e8_safety = e8::safety(chunks, pair_chunks);
+            let t = e8::certify(&dig, chunks, |c| { let r = chunk_range(elements / 2, c); 2 * r.start..2 * r.end }, e8_safety);
+            for (i, &t) in t.iter().enumerate() {
+                repair.limits[DIGITS * chunks + i] = t as i16;
+            }
+        }
         let mu=mu.into_iter().map(|v|v.rem_euclid(TAIL_MODULUS as i64) as u32).collect();
         let mur = initial_bias_from_means(&mean_residues, elements);
-        {let parity=crate::repair_class20_runtime::ParityData::build(&repair.digits,elements);SmsKeyData { pairs, mur, mu, elements, margin, margins, repair,parity }}
+        {let parity=crate::repair_class20_runtime::ParityData::build(&repair.digits,elements);SmsKeyData { pairs, mur, mu, elements, margin, margins, repair,parity,e8_safety }}
     }
 }
 
@@ -530,6 +552,10 @@ impl<const RED: bool, const FIRST: bool> vb::SliceSink<LOCK> for Sink<RED, FIRST
         debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
         sink_rows::<RED, FIRST>(self.k, self.acc, self.b, blk, w[0], r0, r1);
     }
+    #[inline(always)]
+    unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        sink_rows::<RED, FIRST>(self.k, self.acc, self.b, blk, w0, 0, 27);
+    }
 }
 
 /// [`Sink::rows`], one copy for every call site: the transform's hot loop and this body together
@@ -595,7 +621,7 @@ struct WideSinkDyn {
     k: *const u32,
     acc: *mut i32,
     b: *const i32,
-    f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+    f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16),
     /// The slot this unit runs in and its second staging buffer (both null: the unit has its
     /// thread to itself, the producer runs each quarter's tails before its rows).
     slot: *const Slot,
@@ -628,8 +654,13 @@ impl vb::SliceSink<16> for WideSinkDyn {
     }
     #[inline(always)]
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; 16], r0: usize, r1: usize) {
+        debug_assert!(r0 == 0 && r1 == 27);
         debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
-        (self.f)(self.k, self.acc, self.b, blk, w[0], r0, r1);
+        (self.f)(self.k, self.acc, self.b, blk, w[0]);
+    }
+    #[inline(always)]
+    unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        (self.f)(self.k, self.acc, self.b, blk, w0);
     }
 }
 
@@ -647,8 +678,18 @@ impl<const RED: bool, const FIRST: bool> vb::SliceSink<16> for WideSink<RED, FIR
     }
 }
 
+/// Full 27-row (`0..27`) [`WideSink::rows`] entry point taking 5 register arguments (no stack
+/// spill of `r1 = 27` on the 98,304 indirect calls per commit).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_blk27<const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16) {
+    let s = WideSink::<RED, FIRST> { k: kp, acc: accp, b: bias };
+    s.rows_inline(blk, w0, 0, 27);
+}
+
 /// [`WideSink::rows`], one copy for every call site: the transform's hot loop and this body together
 /// then fit the half of the decoded-uop cache a hyperthread gets.
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 unsafe fn wide_sink_rows<const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
@@ -795,9 +836,8 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
 }
 
 
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+#[inline(always)]
+unsafe fn wide_sink_rows_drain_inline(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
     let cnt = r1.saturating_sub(r0);
     if cnt == 0 {
         return;
@@ -842,6 +882,20 @@ unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32
         out("zmm24") _, out("zmm25") _, out("zmm26") _,
         out("k1") _, options(nostack)
     );
+}
+
+/// Full 27-row (`0..27`) drain entry point taking 5 register arguments.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_blk27_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16) {
+    wide_sink_rows_drain_inline(kp, accp, pendp, blk, w0, 0, 27);
+}
+
+#[allow(dead_code)]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+    wide_sink_rows_drain_inline(kp, accp, pendp, blk, w0, r0, r1);
 }
 
 const PAIR_PACK_PERM: [i64; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
@@ -915,7 +969,7 @@ unsafe fn record_repair_flags_vec(vx: __m512i, vy: __m512i, m: usize, mut mx: u3
             let bank = bit & 1;
             let col = bit / 2;
             if col < g {
-                flags.push(RepairFlag { d: d0 + bank, m: coefficient, col, residue: arr[bit] });
+                flags.push(RepairFlag { d: d0 + bank, m: coefficient, col, residue: arr[bit], delta: 0 });
                 #[cfg(test)]
                 crate::repair176_runtime::FLAGS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             }
@@ -937,8 +991,8 @@ unsafe fn record_pair_flags(vx: __m512i, vy: __m512i, m: usize, t0: i32, t1: i32
         let (x, y) = (ax[lane] as i64, ay[lane] as i64);
         let t = if bank == 0 { t0 } else { t1 } as i64;
         if col < g && x * (x + y) + y * y > t {
-            flags.push(RepairFlag { d: d0 + bank, m, col, residue: ax[lane] });
-            flags.push(RepairFlag { d: d0 + bank, m: m + N / 2, col, residue: ay[lane] });
+            flags.push(RepairFlag { d: d0 + bank, m, col, residue: ax[lane], delta: 0 });
+            flags.push(RepairFlag { d: d0 + bank, m: m + N / 2, col, residue: ay[lane], delta: 0 });
             #[cfg(test)]
             crate::repair176_runtime::FLAGS.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
         }
@@ -974,8 +1028,12 @@ unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
     // Pair thresholds of the two banks: lane parity is the bank, in the i16 lanes and, after the
     // in-block unpacks below, in the i32 lanes alike.
     let pair_row = DIGITS * nc;
-    let t0 = (data.limits[pair_row + d0 * nc + chunk] as i32) << PAIR_SHIFT;
-    let t1 = (data.limits[pair_row + d1 * nc + chunk] as i32) << PAIR_SHIFT;
+    // E8: the certified octet thresholds T themselves (<= e8::T_MAX); else pair thresholds >> PAIR_SHIFT.
+    let shift = if E8_CODEC { 0 } else { PAIR_SHIFT };
+    let t0 = (data.limits[pair_row + d0 * nc + chunk] as i32) << shift;
+    let t1 = (data.limits[pair_row + d1 * nc + chunk] as i32) << shift;
+    let tv = _mm512_set1_epi32((t0 as u16 as u32 | ((t1 as u16 as u32) << 16)) as i32);
+    let t4v = _mm512_set1_epi32(((4 * t0) as u16 as u32 | (((4 * t1) as u16 as u32) << 16)) as i32);
     let threshold = _mm512_set_epi32(t1, t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, t0);
     for m in 0..81 {
         let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, m, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
@@ -994,10 +1052,18 @@ unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
                 }
             }};
         }
-        flag!(x0, x4, 0);
-        flag!(x1, x5, 1);
-        flag!(x2, x6, 2);
-        flag!(x3, x7, 3);
+        if E8_CODEC {
+            let x = [x0, x1, x2, x3, x4, x5, x6, x7];
+            let fail = e8::fail_mask(&x, tv, t4v);
+            if fail != 0 {
+                e8::cold(&x, fail, tv, t4v, t0, t1, m, d0, g, flags);
+            }
+        } else {
+            flag!(x0, x4, 0);
+            flag!(x1, x5, 1);
+            flag!(x2, x6, 2);
+            flag!(x3, x7, 3);
+        }
         macro_rules! emit {
             ($k:expr, $a:expr, $b:expr, $op:ident, $wvb:expr) => {{
                 let j = m + 81 * $k;
@@ -1076,19 +1142,21 @@ let x0=load(m+0);let x1=load(m+81);let x2=load(m+162);let x3=load(m+243);let x4=
 
 
 
-#[derive(Clone,Copy)]struct RepairFlag{d:usize,m:usize,col:usize,residue:i16}
+#[derive(Clone,Copy)]struct RepairFlag{d:usize,m:usize,col:usize,residue:i16,
+/// Nonzero: the exact correction (a multiple of P) the E8 decoder determined; zero: ask the exact dot.
+delta:i32}
 #[cold]#[inline(never)]
 fn record_repair_flags(b:&Batch32,m:usize,mut mx:u32,mut my:u32,d0:usize,g:usize,flags:&mut Vec<RepairFlag>){
- for (coefficient,mask)in[(m,&mut mx),(m+N/2,&mut my)]{while *mask!=0{let bit=mask.trailing_zeros()as usize;*mask&=*mask-1;let bank=bit&1;let col=bit/2;if col<g{flags.push(RepairFlag{d:d0+bank,m:coefficient,col,residue:b.v[coefficient][col+16*bank]});#[cfg(test)]crate::repair176_runtime::FLAGS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}}}
+ for (coefficient,mask)in[(m,&mut mx),(m+N/2,&mut my)]{while *mask!=0{let bit=mask.trailing_zeros()as usize;*mask&=*mask-1;let bank=bit&1;let col=bit/2;if col<g{flags.push(RepairFlag{d:d0+bank,m:coefficient,col,residue:b.v[coefficient][col+16*bank],delta:0});#[cfg(test)]crate::repair176_runtime::FLAGS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);}}}
 }
 #[cold]#[inline(never)]
 unsafe fn apply_repair_flags(flags:&mut Vec<RepairFlag>,keys:&SmsKeys,cols:&[&[B128]],chunk:usize,total:&mut Total){
  if flags.is_empty(){return;}let data=keys.repair.expect("repair public data required");let nc=chunk_count(keys.elements);let r=chunk_range(keys.elements/2,chunk);let(first,last)=(2*r.start,2*r.end);
- for flag in flags.drain(..){let mean=data.means[(flag.d*nc+chunk)*N+flag.m]as i64;let centered=flag.residue as i64;
+ for flag in flags.drain(..){let delta=if flag.delta!=0{debug_assert_eq!(flag.delta%P as i32,0);flag.delta as i64}else{let mean=data.means[(flag.d*nc+chunk)*N+flag.m]as i64;let centered=flag.residue as i64;
   // Inside certified B<P, odd P makes matching parity a zero correction.
   // Low cuts, noncentered values, missing parity and mismatches retain exact dot.
   if data.limits[flag.d*nc+chunk]>=crate::repair_class20_runtime::MIN_CUT&&centered.abs()<=P as i64/2{if let Some(parity)=keys.parity{let odd=parity.odd(flag.d,flag.m,first,last,cols[flag.col].as_ptr().cast::<u64>());if odd==((mean^centered)&1)as u8{continue;}}}
-let actual=crate::repair176_runtime::dot(data.digits,keys.elements,flag.d,flag.m,first,last,cols[flag.col].as_ptr().cast::<u64>())-mean;let delta=actual-flag.residue as i64;assert_eq!(delta%P as i64,0,"repair residue mismatch");if delta==0{continue;}#[cfg(test)]crate::repair176_runtime::DELTAS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);
+let actual=crate::repair176_runtime::dot(data.digits,keys.elements,flag.d,flag.m,first,last,cols[flag.col].as_ptr().cast::<u64>())-mean;let delta=actual-flag.residue as i64;assert_eq!(delta%P as i64,0,"repair residue mismatch");if delta==0{continue;}#[cfg(test)]crate::repair176_runtime::DELTAS.fetch_add(1,std::sync::atomic::Ordering::Relaxed);delta};if delta==0{continue;}
   let(u,v)=digit_weight(flag.d);let mut add=|m:usize,weight:i64|{let old=total.t[m][flag.col]as i64+65536*total.hi[m][flag.col]as i64;let value=(old+(delta*weight).rem_euclid(TAIL_MODULUS as i64)).rem_euclid(TAIL_MODULUS as i64);total.t[m][flag.col]=(value&65535)as i32;total.hi[m][flag.col]=(value>>16)as i32;};
   add(flag.m,u as i64);let shifted=flag.m+81;if shifted<N{add(shifted,v as i64);}else{add(shifted-324,v as i64);add(shifted-648,-(v as i64));}
  }
@@ -1313,6 +1381,106 @@ enum RowsOut<'a> {
     Part(&'a std::sync::Mutex<usize>),
 }
 
+/// Specialized full-group (`g == 16`, `step == 16`) batch slicer for [`group`]: runs all 8 pairs
+/// in one AVX-512 call with zero per-batch closure overhead, zero `vzeroupper`s, and zero `g`
+/// branch ladders.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn slice_step_r3pair_full16(
+    cols16: &mut [*const B128; 16],
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    prefetch_next: bool,
+) {
+    for l in 0..16 {
+        let p = cols16[l].wrapping_add(8).cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T1>(p);
+        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+    }
+    for m in 0..8usize {
+        if m < 7 {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        let o0 = idx.add(2 * m);
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+        if m < 7 {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        } else if prefetch_next {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(8).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+    }
+}
+
+/// Partial-group (`g < 16`, `step == 16`) batch slicer kept cold out of [`slice_step_r3pair_full16`].
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn slice_step_r3pair_partial16(
+    cols16: &mut [*const B128; 16],
+    g: usize,
+    zero_ptr: *const B128,
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    prefetch_next: bool,
+) {
+    for p in &mut cols16[g..] {
+        *p = zero_ptr;
+    }
+    for l in 0..g {
+        let p = cols16[l].wrapping_add(8).cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T1>(p);
+        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+    }
+    for m in 0..8usize {
+        if m < 7 {
+            for l in 0..g {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        let o0 = idx.add(2 * m);
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+        if m < 7 {
+            for l in 0..g {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        } else if prefetch_next {
+            for l in 0..g {
+                let p = cols16[l].wrapping_add(8).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+    }
+}
+
 /// Commits a group of up to 16 columns across the pair batches `range` and writes its `2 g` rows
 /// to `dst`. `sync(b_done)` is called at every [`PP`] boundary so hyperthread siblings can share
 /// the key stream in L2. `claim(b)` is called at every chunk boundary `b` inside the range before
@@ -1374,47 +1542,16 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         // A step whose first quarter was staged during the step before it has been sliced: its
         // source only slices the step after it.
         let b_src = if primed { b + step } else { b };
-        let mut cols16: [*const B128; 16] = core::array::from_fn(|l| {
-            if l < g { cols[l].as_ptr().add(8 * b_src) } else { ZERO64.as_ptr() }
-        });
-        // The producer requests each h once, in order. Partial groups use
-        // enough zero words for all LOCK pointer advances.
-        let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-            if _h == 0 {
-                // A source that slices two steps starts the zero words of a partial group over.
-                for p in &mut cols16[g..] {
-                    *p = ZERO64.as_ptr();
-                }
+        let mut cols16 = [ZERO64.as_ptr(); 16];
+        if g == 16 {
+            for l in 0..16 {
+                cols16[l] = cols.get_unchecked(l).as_ptr().add(8 * b_src);
             }
-            // Two-batch L2 lookahead before slicing overlaps DRAM fetch with ~800 cycles of
-            // AVX-512 transpose compute and primes the next step's first batch on `_h == step - 1`.
-            if _h == 0 && 1 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
+        } else {
+            for l in 0..g {
+                cols16[l] = cols.get_unchecked(l).as_ptr().add(8 * b_src);
             }
-            if _h + 2 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(16).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            } else if _h + 1 == step && b_src + step < end {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            }
-            if _h & 1 == 1 {
-                crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
-            } else {
-                crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
-            }
-            for p in &mut cols16 { *p = p.add(8); }
-        };
+        }
         let k = kbase.add((b / LOCK) * LOCK_WORDS);
         // A chunk's first step cancels its public mean in the NTT domain.
         // The FIRST sink overwrites the auxiliary accumulators from that image.
@@ -1422,18 +1559,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         // Fold every64 pairs within a chunk, and at every chunk/half end.
         let fold_now = {let local=b+step-(b/hl)*hl;let in_chunk=(b-(b/hl)*hl)%CHUNK_PAIRS+step;in_chunk%FOLD_PAIRS==0||local%CHUNK_PAIRS==0||local==hl};
         let mode = bench_mode();
-        if mode == 2 || mode == 4 {
-            for h in 0..LOCK { source(h, idx.add(h)); }
-        }
-        if mode == 4 { b+=step; continue; }
-        if mode == 1 {
-            struct Nop;
-            impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
-        } else if mode == 2 {
-            let mut sk = Sink::<false> { k, acc, b: bias };
-            for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
-        } else if step==16 {
+        if (mode == 0 || mode == 3) && step == 16 {
             // A chunk's last step drains its MAC sums straight into the three packed rows of
             // its digit pairs (dadon f6db96fd), instead of storing the streams and finishing them.
             let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
@@ -1444,14 +1570,14 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                     s.f_settle();
                 }
             }
-            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize), *const i32) = if drain_step {
-                (wide_sink_rows_drain, ws.pend.as_mut_ptr() as *const i32)
+            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16), *const i32) = if drain_step {
+                (wide_sink_blk27_drain, ws.pend.as_mut_ptr() as *const i32)
             } else {
                 let ff = match (fold_now, first) {
-                    (true, true) => wide_sink_rows::<true, true>,
-                    (false, true) => wide_sink_rows::<false, true>,
-                    (true, false) => wide_sink_rows::<true, false>,
-                    (false, false) => wide_sink_rows::<false, false>,
+                    (true, true) => wide_sink_blk27::<true, true>,
+                    (false, true) => wide_sink_blk27::<false, true>,
+                    (true, false) => wide_sink_blk27::<true, false>,
+                    (false, false) => wide_sink_blk27::<false, false>,
                 };
                 (ff, bias)
             };
@@ -1459,16 +1585,79 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             // step, unless the step ends its chunk (the reconstruction and the claim of the next
             // chunk come first) or its range.
             let prime = !w2.is_null() && b + 16 < end && { let l = (b + 16) - (b + 15) / hl * hl; l % CHUNK_PAIRS != 0 && l != hl };
-            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime }, &mut source);
+            let mut b_cur = b_src;
+            let mut fill_all = |dst_idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+                let pf_next = b_cur + 16 < end;
+                if g == 16 {
+                    slice_step_r3pair_full16(&mut cols16, dst_idx, pf_next);
+                } else {
+                    slice_step_r3pair_partial16(&mut cols16, g, ZERO64.as_ptr(), dst_idx, pf_next);
+                }
+                b_cur += 16;
+            };
+            vb::ntt_bin_batch32_r3pair_source_batch::<P, 16, true, true, _, _>(
+                idx,
+                w,
+                &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime },
+                &mut fill_all,
+            );
             primed = prime;
-        } else if first && fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
-        } else if first {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
-        } else if fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
         } else {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            // The producer requests each h once, in order. Partial groups use
+            // enough zero words for all LOCK pointer advances.
+            let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+                if _h == 0 {
+                    for p in &mut cols16[g..] {
+                        *p = ZERO64.as_ptr();
+                    }
+                }
+                if _h == 0 && 1 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if _h + 2 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(16).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                } else if _h + 1 == step && b_src + step < end {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if _h & 1 == 1 {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
+                } else {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+                }
+                for p in &mut cols16 { *p = p.add(8); }
+            };
+            if mode == 2 || mode == 4 {
+                for h in 0..LOCK { source(h, idx.add(h)); }
+            }
+            if mode == 4 { b+=step; continue; }
+            if mode == 1 {
+                struct Nop;
+                impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
+            } else if mode == 2 {
+                let mut sk = Sink::<false> { k, acc, b: bias };
+                for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
+            } else if first && fold_now {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
+            } else if first {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
+            } else if fold_now {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
+            } else {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            }
         }
         sync(b + step);
         // Chunk ends: every CHUNK_PAIRS pair batches into a half, and the half's end.
@@ -2270,7 +2459,7 @@ impl TailJob {
         // Written before `next` went to zero for this posting, so read after the claim.
         let (wbuf, k) = (self.blocks.load(Relaxed), self.quarter.load(Relaxed));
         for j in n..end {
-            vb::r3pair_tail_block::<16>(wbuf, k, j as usize);
+            vb::r3pair_tail_block_next::<16>(wbuf, k, j as usize, j + 1 < end);
         }
         self.done[me].store(self.done[me].load(Relaxed) + (end - n), Release);
         events.count(me);
@@ -3030,7 +3219,9 @@ mod tests {
             assert!(ps.iter().all(|r| cuts.contains(&r.start)), "{np}: {ps:?}");
             assert_eq!(ps.iter().map(|r| folds_in_range(np, r.clone())).sum::<usize>(), folds_in_range(np, 0..np));
         }
-        assert_eq!(parts(2048, END_PARTS), vec![0..1024, 1024..1536, 1536..2048]);
+        if !E8_CODEC {
+            assert_eq!(parts(2048, END_PARTS), vec![0..1024, 1024..1536, 1536..2048]);
+        }
         assert_eq!(parts(2048, &[]), vec![0..1024, 1024..2048]);
     }
 
@@ -3060,6 +3251,34 @@ mod tests {
                 let got = column_coefficients(&rows[2 * c], &rows[2 * c + 1]);
                 let want = reference(&a, cols[c]);
                 assert!(got == want, "column {c} with {workers} workers differs");
+            }
+        }
+    }
+    /// E8: every octet flagged (T = 1), or a mix of accepted, decoded and flagged octets
+    /// (T = 1500): the exact dot and the decoder's corrections still give the reference rows.
+    #[test]
+    fn e8_forced_flags_match_reference() {
+        if !E8_CODEC { return; }
+        let (elements, ncols) = (2048usize, 5usize);
+        let mut s = 0x5eed_e8e8u64;
+        let a: Vec<u128> = (0..elements * N).map(|_| ((xorshift(&mut s) as u128) << 64 | xorshift(&mut s) as u128) % MODULUS).collect();
+        let data = SmsKeyData::build(&a, elements);
+        let len = 4 * elements;
+        let words: Vec<B128> = (0..len * ncols).map(|_| B128(((xorshift(&mut s) as u128) << 64) | xorshift(&mut s) as u128)).collect();
+        let cols: Vec<&[B128]> = words.chunks_exact(len).collect();
+        let nc = chunk_count(elements);
+        for cut in [1i16, 1500] {
+            let mut limits = data.repair.limits.clone();
+            for v in &mut limits[DIGITS * nc..] { *v = cut; }
+            let mut keys = data.keys();
+            keys.repair = Some(RepairKeys { digits: &data.repair.digits, means: &data.repair.means, limits: &limits });
+            crate::repair176_runtime::reset();
+            let rows = commit_columns_rows(&keys, &cols, 4);
+            let (flags, deltas) = crate::repair176_runtime::counts();
+            eprintln!("cut {cut}: flags {flags}, nonzero exact corrections {deltas}");
+            assert!(flags > 0);
+            for c in 0..ncols {
+                assert!(column_coefficients(&rows[2 * c], &rows[2 * c + 1]) == reference(&a, cols[c]), "cut {cut} column {c}");
             }
         }
     }
@@ -3106,9 +3325,7 @@ mod tests {
     #[test]
     fn stalled_runners_chunks_are_taken_over_with_identical_rows() {
         use std::sync::atomic::Ordering::Relaxed;
-        // Keep three chunks in each half so a first-unit stall leaves work to take over.
-        let elements = 12 * CHUNK_PAIRS;
-        assert_eq!(chunks_per_half(elements / 2), 3);
+        let elements = 12 * CHUNK_PAIRS; assert_eq!(chunks_per_half(elements / 2), 3); // three chunks per half: a first-unit stall leaves one to take over
         let ncols = 80usize;
         let mut s = 0x57ea1u64;
         let a: Vec<u128> = (0..elements * N).map(|_| ((xorshift(&mut s) as u128) << 64 | xorshift(&mut s) as u128) % MODULUS).collect();
@@ -3163,6 +3380,39 @@ mod tests {
 
 
     #[test]fn nested_dispatch_matches_independent_groups(){let elements=32;let mut state=0x248648u64;let a:Vec<u128>=(0..elements*N).map(|_|((xorshift(&mut state)as u128)<<64|xorshift(&mut state)as u128)%MODULUS).collect();let data=SmsKeyData::build(&a,elements);let keys=data.keys();let words:Vec<B128>=(0..4*elements*33).map(|_|B128((xorshift(&mut state)as u128)<<64|xorshift(&mut state)as u128)).collect();for n in[1usize,17,33]{let cols:Vec<&[B128]>=words[..4*elements*n].chunks_exact(4*elements).collect();let expected=commit_columns_rows(&keys,&cols,1);for col in[0usize,n-1]{assert_eq!(column_coefficients(&expected[2*col],&expected[2*col+1]),reference(&a,cols[col]));}for workers in[1usize,8]{crate::par::pool().run(2,|outer|if outer==0{assert_eq!(commit_columns_rows(&keys,&cols,workers),expected,"nested workers={workers} ncols={n}");});}}}
+
+    #[test]
+    fn r3pair_source_glue_full_and_partial_groups_match_reference() {
+        // Exercise `ntt_bin_batch32_r3pair_source_batch`, rolled `BAND0_ROW0_BARRETT`, 5-arg
+        // `wide_sink_blk27` / `wide_sink_blk27_drain`, `slice_step_r3pair_full16`, and
+        // `slice_step_r3pair_partial16` across full (`g = 16`) and partial (`g = 1, 7, 15`)
+        // groups, multi-step priming + chunk-end drain (`elements = 256`, `np = 128`), and both
+        // `ahead` (`commit_roles` with 8 workers) and synchronous (`workers = 1`) paths.
+        let mut state = 0x1122_3344_5566_7788u64;
+        let elements = 256usize;
+        let a: Vec<u128> = (0..elements * N)
+            .map(|_| (((xorshift(&mut state) as u128) << 64) | xorshift(&mut state) as u128) % MODULUS)
+            .collect();
+        let data = SmsKeyData::build(&a, elements);
+        let keys = data.keys();
+        let max_cols = 31usize;
+        let words: Vec<B128> = (0..4 * elements * max_cols)
+            .map(|_| B128(((xorshift(&mut state) as u128) << 64) | xorshift(&mut state) as u128))
+            .collect();
+        for ncols in [1usize, 7, 15, 16, 17, 31] {
+            let cols: Vec<&[B128]> = words[..4 * elements * ncols].chunks_exact(4 * elements).collect();
+            let single = commit_columns_rows(&keys, &cols, 1);
+            let par = commit_columns_rows(&keys, &cols, 8);
+            assert_eq!(par, single, "r3pair glue mismatch ncols={ncols}");
+            for col in [0usize, ncols / 2, ncols - 1] {
+                assert_eq!(
+                    column_coefficients(&single[2 * col], &single[2 * col + 1]),
+                    reference(&a, cols[col]),
+                    "reference mismatch ncols={ncols} col={col}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3334,7 +3584,7 @@ pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,
 
 #[cfg(test)]mod parity_prefilter_guards{
  use super::*;
- fn exercise(cut:Option<i16>){let elements=32;let a=vec![0u128;elements*N];let data=SmsKeyData::build(&a,elements);let mut limits=data.repair.limits.clone();if let Some(cut)=cut{limits.fill(cut);}let mut keys=data.keys();keys.repair=Some(RepairKeys{digits:&[],means:&data.repair.means,limits:&limits});let input=vec![B128(0);4*elements];let columns=[input.as_slice()];let mut total=zeroed_slice::<Total>(1);let mut flags=vec![RepairFlag{d:0,m:0,col:0,residue:0}];unsafe{apply_repair_flags(&mut flags,&keys,&columns,0,&mut total[0]);}assert!(flags.is_empty());assert!(total[0].t.iter().flatten().all(|&x|x==0));assert!(total[0].hi.iter().flatten().all(|&x|x==0));}
+ fn exercise(cut:Option<i16>){let elements=32;let a=vec![0u128;elements*N];let data=SmsKeyData::build(&a,elements);let mut limits=data.repair.limits.clone();if let Some(cut)=cut{limits.fill(cut);}let mut keys=data.keys();keys.repair=Some(RepairKeys{digits:&[],means:&data.repair.means,limits:&limits});let input=vec![B128(0);4*elements];let columns=[input.as_slice()];let mut total=zeroed_slice::<Total>(1);let mut flags=vec![RepairFlag{d:0,m:0,col:0,residue:0,delta:0}];unsafe{apply_repair_flags(&mut flags,&keys,&columns,0,&mut total[0]);}assert!(flags.is_empty());assert!(total[0].t.iter().flatten().all(|&x|x==0));assert!(total[0].hi.iter().flatten().all(|&x|x==0));}
  #[test]fn matching_parity_skips_full_image(){exercise(None);}
  #[test]#[should_panic(expected="left: 0")]fn zero_cut_keeps_full_exact_fallback(){exercise(Some(0));}
  #[test]#[should_panic(expected="left: 0")]fn low_cut_keeps_full_exact_fallback(){exercise(Some(1023));}
@@ -3342,5 +3592,5 @@ pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,
  #[test]fn absent_parity_keeps_full_exact_fallback(){fallback(0);}
  #[test]fn noncentered_residue_keeps_full_exact_fallback(){fallback(1);}
  #[test]fn mismatching_parity_keeps_full_exact_fallback(){fallback(2);}
- fn fallback(mode:usize){let elements=32;let data=SmsKeyData::build(&vec![0u128;elements*N],elements);let mut parity=crate::repair_class20_runtime::ParityData::build(&data.repair.digits,elements);let mut input=vec![B128(0);4*elements];if mode==2{parity.words[4*((323/4)/64)+323%4]^=1u64<<((323/4)%64);input[0].0=1;assert_eq!(unsafe{parity.key().odd(0,0,0,16,input.as_ptr().cast())},1);}let mut keys=data.keys();keys.parity=if mode==0{None}else{Some(parity.key())};keys.repair=Some(RepairKeys{digits:&[],means:&data.repair.means,limits:&data.repair.limits});let columns=[input.as_slice()];let mut total=zeroed_slice::<Total>(1);let mut flags=vec![RepairFlag{d:0,m:0,col:0,residue:if mode==1{4861}else{0}}];let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||unsafe{apply_repair_flags(&mut flags,&keys,&columns,0,&mut total[0]);}));assert!(result.is_err(),"guard must enter unchanged exact dot on absent/noncentered/mismatch, which rejects deliberately empty raw image");}
+ fn fallback(mode:usize){let elements=32;let data=SmsKeyData::build(&vec![0u128;elements*N],elements);let mut parity=crate::repair_class20_runtime::ParityData::build(&data.repair.digits,elements);let mut input=vec![B128(0);4*elements];if mode==2{parity.words[4*((323/4)/64)+323%4]^=1u64<<((323/4)%64);input[0].0=1;assert_eq!(unsafe{parity.key().odd(0,0,0,16,input.as_ptr().cast())},1);}let mut keys=data.keys();keys.parity=if mode==0{None}else{Some(parity.key())};keys.repair=Some(RepairKeys{digits:&[],means:&data.repair.means,limits:&data.repair.limits});let columns=[input.as_slice()];let mut total=zeroed_slice::<Total>(1);let mut flags=vec![RepairFlag{d:0,m:0,col:0,residue:if mode==1{4861}else{0},delta:0}];let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||unsafe{apply_repair_flags(&mut flags,&keys,&columns,0,&mut total[0]);}));assert!(result.is_err(),"guard must enter unchanged exact dot on absent/noncentered/mismatch, which rejects deliberately empty raw image");}
 }

@@ -307,7 +307,10 @@ pub(super) struct Output {
     populate: OnceLock<&'static par::IdleJob>,
 }
 impl Output {
-    pub fn start(path: &str, q: u128) -> Self {
+    /// `extra` runs on the set-up thread once the proof file is mapped (or the fallback buffer is
+    /// ready): work the caller needs before the commitment but need not do itself. The caller
+    /// arranges to learn that it has finished.
+    pub fn start(path: &str, q: u128, extra: impl FnOnce() + Send + 'static) -> Self {
         let layout = Layout::instance(q);
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let state = Arc::new(State {
@@ -336,6 +339,7 @@ impl Output {
                 }
                 state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
             }
+            extra();
         });
         Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new() }
     }

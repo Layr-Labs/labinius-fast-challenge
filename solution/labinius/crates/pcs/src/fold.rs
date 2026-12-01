@@ -2433,9 +2433,14 @@ mod bitsliced {
     /// `div_ceil(pos, 64) + div_ceil(neg, 64) <= 7` (all normal `COL_GROUP = 16` groups), no
     /// mid-call flush or sub-8 remainder tree is ever needed, keeping the entire kernel compact and
     /// spill-free in the DSB while requesting `stream` lines via a 4-instruction prefetch loop.
-    #[target_feature(enable = "avx512f")]
-    #[inline(never)]
-    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
+    #[inline(always)]
+    unsafe fn accumulate_pair_inner<const FIRST: bool>(
+        planes: *const __m512i,
+        pos: &[u16],
+        neg: &[u16],
+        acc: *mut __m512i,
+        stream: &mut Stream,
+    ) {
         if ((pos.len() | neg.len()) & 7) != 0 || pos.len().div_ceil(64) + neg.len().div_ceil(64) > 7 {
             return accumulate_pair_general::<FIRST>(planes, pos, neg, acc, stream);
         }
@@ -2630,6 +2635,20 @@ mod bitsliced {
             _mm512_store_si512(even.add(b), s0[b]);
             _mm512_store_si512(odd.add(b), s1[b]);
         }
+    }
+
+    /// Out-of-line entry for fallback paths. The fixed-shape paired team loop inlines the same
+    /// body once around all of its slot pairs, avoiding a call prologue/epilogue for every pair.
+    #[target_feature(enable = "avx512f")]
+    #[inline(never)]
+    unsafe fn accumulate_pair<const FIRST: bool>(
+        planes: *const __m512i,
+        pos: &[u16],
+        neg: &[u16],
+        acc: *mut __m512i,
+        stream: &mut Stream,
+    ) {
+        accumulate_pair_inner::<FIRST>(planes, pos, neg, acc, stream)
     }
 
     /// Inverse bit transpose to 512 ordinary 16-bit lane counts.
@@ -3236,6 +3255,64 @@ mod bitsliced {
         sliced
     }
 
+    /// Fixed full-group phase used by the paired team path. One out-of-line invocation owns all
+    /// 61 slot pairs for this member, with [`accumulate_pair_inner`] in its loop. This keeps the
+    /// large carry-save body single-copy while removing 60 repeated call boundaries per phase.
+    #[inline(never)]
+    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn run_team_phase_fixed<const FIRST: bool>(
+        words: &[B128],
+        column_words: usize,
+        group: &Group,
+        cur: *const __m512i,
+        next: *mut __m512i,
+        acc: *mut __m512i,
+        h: usize,
+        next_block: usize,
+        first: usize,
+        c0: usize,
+        columns: usize,
+    ) -> usize {
+        let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
+        let (mut sliced, mut requested) = (0usize, 0usize);
+        let mut stream = Stream::none();
+        let terms_ptr = group.terms.as_ptr();
+        for q in (h..PAIRS).step_by(2) {
+            // Request and slice the next group's columns at the same points as the original
+            // online loop; only the pair-kernel call boundary moves inside this function.
+            let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
+            if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
+                while sliced < requested {
+                    let src = column(c0 + sliced);
+                    slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
+                    sliced += 1;
+                }
+            }
+            if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
+                let at = column(c0 + requested) as *const i8;
+                stream.at = at;
+                stream.end = at.add(LANES * core::mem::size_of::<B128>());
+                requested += 1;
+            }
+            stream.per = *group.stream_per.get_unchecked(q) as usize;
+            let off0 = *group.offsets.get_unchecked(q) as usize;
+            let mid0 = *group.mid.get_unchecked(q) as usize;
+            let off1 = *group.offsets.get_unchecked(q + 1) as usize;
+            debug_assert!(off0 <= mid0 && mid0 <= off1 && off1 <= group.terms.len());
+            let pos = core::slice::from_raw_parts(terms_ptr.add(off0), mid0 - off0);
+            let neg = core::slice::from_raw_parts(terms_ptr.add(mid0), off1 - mid0);
+            accumulate_pair_inner::<FIRST>(
+                cur,
+                pos,
+                neg,
+                acc.add(2 * q * BITS),
+                &mut stream,
+            );
+        }
+        sliced
+    }
+
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
     /// team for a stalled sibling (the caller then runs the remaining tasks on its own).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
@@ -3343,8 +3420,6 @@ mod bitsliced {
                 let group = &groups[gi];
                 let cur = team.planes[(base + gi) & 1].load(Relaxed) as *const __m512i;
                 let next = team.planes[(base + gi + 1) & 1].load(Relaxed) as *mut __m512i;
-                // Every other slot pair (see [`Team`]).
-                let pairs = (h..PAIRS).step_by(2);
                 // What this member slices meanwhile: its half of the next group's columns, in
                 // the last phase those of group 0 of the team's next task (written when this
                 // phase was opened).
@@ -3364,42 +3439,11 @@ mod bitsliced {
                 let columns = c1 - c0;
                 let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
                 let mut sliced = if columns == GROUP / 2 || columns == 0 {
-                    let (mut sliced, mut requested) = (0usize, 0usize);
-                    let mut stream = Stream::none();
-                    let terms_ptr = group.terms.as_ptr();
-                    for q in pairs {
-                        // The requested columns are sliced, together, once the stream has gone
-                        // through `STREAM_AHEAD` of them (or through the last): for the second
-                        // member the first time through one, which keeps its slices between its
-                        // sibling's.
-                        let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                        if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                            while sliced < requested {
-                                let src = column(c0 + sliced);
-                                slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                                sliced += 1;
-                            }
-                        }
-                        if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                            let at = column(c0 + requested) as *const i8;
-                            stream.at = at;
-                            stream.end = at.add(LANES * core::mem::size_of::<B128>());
-                            requested += 1;
-                        }
-                        stream.per = *group.stream_per.get_unchecked(q) as usize;
-                        let off0 = *group.offsets.get_unchecked(q) as usize;
-                        let mid0 = *group.mid.get_unchecked(q) as usize;
-                        let off1 = *group.offsets.get_unchecked(q + 1) as usize;
-                        debug_assert!(off0 <= mid0 && mid0 <= off1 && off1 <= group.terms.len());
-                        let pos = core::slice::from_raw_parts(terms_ptr.add(off0), mid0 - off0);
-                        let neg = core::slice::from_raw_parts(terms_ptr.add(mid0), off1 - mid0);
-                        if p == 1 {
-                            accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-                        } else {
-                            accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-                        }
+                    if p == 1 {
+                        run_team_phase_fixed::<true>(words, column_words, group, cur, next, acc, h, next_block, first, c0, columns)
+                    } else {
+                        run_team_phase_fixed::<false>(words, column_words, group, cur, next, acc, h, next_block, first, c0, columns)
                     }
-                    sliced
                 } else {
                     run_team_phase_dynamic(
                         words, column_words, group, cur, next, acc, p == 1, h, next_block, first, c0, columns,
@@ -4193,6 +4237,24 @@ mod bitsliced {
                     }
                 }
             }
+        }
+
+        /// A full-group team run takes the fixed fused phase helper for every ordinary phase.
+        /// Compare it with the independent-worker path, including the final zero-column drain.
+        #[test]
+        fn fixed_team_phase_fusion_matches_independent_workers() {
+            use std::sync::atomic::Ordering::Relaxed;
+            if crate::par::CorePlacement::for_sibling_pairs(8).is_none() {
+                eprintln!("no 4-core x 2-thread placement here: fixed team phase not exercised");
+                return;
+            }
+            let (columns, blocks) = (3 * COL_GROUP, 8);
+            let words = table(columns * blocks * LANES);
+            let cs = challenges(columns);
+            let independent = fold_words(&words, &cs, blocks * LANES, 2);
+            let fused = fold_words(&words, &cs, blocks * LANES, 8);
+            assert_eq!(fused, independent);
+            assert_eq!(super::super::FOLD_TEAMS.load(Relaxed), 4);
         }
 
         #[test]

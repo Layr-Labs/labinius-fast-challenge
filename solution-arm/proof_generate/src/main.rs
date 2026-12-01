@@ -8,6 +8,8 @@
 //! ring element makes `A_m W_{j,m}` a sum of shifted copies of `A_m`, eight coefficients per lookup
 //! of a 256-entry table of partial sums (the "four Russians" trick); above it the schoolbook
 //! product. The field switch, row evaluation, and fold follow the checker's reference prover.
+// On Linux glibc's start-up calls the C `main` below directly: see [`main`].
+#![cfg_attr(all(target_os = "linux", not(test)), no_main)]
 mod hugealloc;
 mod output;
 use output::{Output, ProofParts};
@@ -996,14 +998,32 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     }
 }
 
-/// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+/// Phase times on stderr, diagnostic only: each lap in microseconds.
+struct Timer(std::time::Instant, Vec<(&'static str, u64)>);
 
 impl Timer {
-    fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
-        self.0 = std::time::Instant::now();
+    fn lap(&mut self, phase: &'static str) {
+        let now = std::time::Instant::now();
+        self.1.push((phase, (now - self.0).as_micros() as u64));
+        self.0 = now;
+    }
+
+    /// The record's line (whole milliseconds per phase, `read` being the table and the pool
+    /// together), then the same laps in microseconds with the start-up split out.
+    fn report(&self) -> String {
+        let us = |name: &str| self.1.iter().filter(|(n, _)| *n == name).map(|&(_, t)| t).sum::<u64>();
+        let mut line = String::with_capacity(256);
+        line.push_str("labinius-arm");
+        for phase in ["read", "commit", "switch", "row", "fold", "write"] {
+            let t = if phase == "read" { us("table") + us("pool") } else { us(phase) };
+            line.push_str(&format!(" {phase}_ms={}", t / 1000));
+        }
+        line.push_str("\nlabinius-arm-us");
+        for &(phase, t) in &self.1 {
+            line.push_str(&format!(" {phase}={t}"));
+        }
+        line.push('\n');
+        line
     }
 }
 
@@ -1026,14 +1046,47 @@ fn select_batch_scheduler() -> bool {
     unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) == 0 }
 }
 
+/// The process entry on Linux. With `#![no_main]` glibc's start-up calls this C `main` directly
+/// instead of the Rust runtime's `lang_start` wrapper, whose set-up the prover does not use and
+/// which sits between `execve` and the first phase: a `ppoll` of the standard descriptors, a
+/// read and parse of `/proc/self/maps` for the main thread's stack bounds, an alternate signal
+/// stack (mapping, guard page, two `sigaltstack`) and the `SIGSEGV`/`SIGBUS` stack-overflow
+/// handlers. Without those handlers the standard library also gives no later thread an alternate
+/// stack, which was a mapping, a guard page and two `sigaltstack` calls at each thread's start and
+/// two more calls at its end. `SIGPIPE` stays ignored, as the wrapper leaves it. The release
+/// profile aborts on panic, so nothing unwinds into the C caller.
+#[cfg(all(target_os = "linux", not(test)))]
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_IGN: usize = 1;
+    // SAFETY: `argv` holds `argc` NUL-terminated strings for the life of the process.
+    let args: Vec<String> = unsafe {
+        signal(SIGPIPE, SIG_IGN);
+        (0..argc.max(0) as usize)
+            .map(|i| std::ffi::CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned())
+            .collect()
+    };
+    run(args);
+    0
+}
+
+#[cfg(not(all(target_os = "linux", not(test))))]
 fn main() {
+    run(std::env::args().collect());
+}
+
+fn run(args: Vec<String>) {
+    let entered = std::time::Instant::now();
     // Select the policy before `Output::start` and the worker pool create threads: Linux threads
     // inherit their creator's scheduling policy. The escape hatch also makes A/B runs direct.
     #[cfg(target_os = "linux")]
     if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
         let _ = select_batch_scheduler();
     }
-    let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
         "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
@@ -1053,11 +1106,13 @@ fn main() {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
+    let mut timer = Timer(entered, Vec::with_capacity(12));
+    timer.lap("startup");
     let values = read_table(&args[4]);
+    timer.lap("table");
     // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
-    timer.lap("read");
+    timer.lap("pool");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]
     {
@@ -1090,7 +1145,11 @@ fn main() {
     #[cfg(not(target_os = "linux"))]
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
+    // One write for both lines.
+    {
+        use std::io::Write;
+        let _ = std::io::stderr().write_all(timer.report().as_bytes());
+    }
     // The proof file is complete. Let process teardown release the large allocations and
     // mappings together, instead of walking their Rust destructors first.
     std::mem::forget((values, proof, output));

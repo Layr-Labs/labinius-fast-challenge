@@ -17,8 +17,35 @@ pub fn threads() -> usize {
             .ok()
             .and_then(|s| s.trim().parse::<usize>().ok())
             .filter(|&n| n > 0)
-            .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            .unwrap_or_else(|| {
+                affinity_count().unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+            })
     })
+}
+
+/// The CPUs this thread may run on, by one `sched_getaffinity`. `available_parallelism` makes the
+/// same call and then looks for a cgroup CPU quota: it opens and reads `/proc/self/cgroup` and
+/// stats the cgroup's files, seven more system calls on the start-up path before the pool exists.
+/// The scoring sandbox mounts no `/sys`, so that search finds nothing there and both give the
+/// affinity count; under a real quota this one does not lower the count, and `LABINIUS_THREADS`
+/// sets it.
+#[cfg(target_os = "linux")]
+fn affinity_count() -> Option<usize> {
+    extern "C" {
+        fn sched_getaffinity(pid: i32, size: usize, mask: *mut u64) -> i32;
+    }
+    let mut set = [0u64; 16];
+    // SAFETY: the kernel writes at most `size_of_val(&set)` bytes of CPU mask into `set`.
+    if unsafe { sched_getaffinity(0, core::mem::size_of_val(&set), set.as_mut_ptr()) } != 0 {
+        return None;
+    }
+    let cpus: u32 = set.iter().map(|word| word.count_ones()).sum();
+    (cpus > 0).then_some(cpus as usize)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn affinity_count() -> Option<usize> {
+    None
 }
 
 /// `[start, end)` of block `t` of `parts` over `n` items, block edges on multiples of `align`.

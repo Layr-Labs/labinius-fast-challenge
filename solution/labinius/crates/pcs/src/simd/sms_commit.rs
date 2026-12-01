@@ -469,6 +469,10 @@ impl<const RED: bool, const FIRST: bool> vb::SliceSink<LOCK> for Sink<RED, FIRST
         debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
         sink_rows::<RED, FIRST>(self.k, self.acc, self.b, blk, w[0], r0, r1);
     }
+    #[inline(always)]
+    unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        sink_rows::<RED, FIRST>(self.k, self.acc, self.b, blk, w0, 0, 27);
+    }
 }
 
 /// [`Sink::rows`], one copy for every call site: the transform's hot loop and this body together
@@ -534,7 +538,7 @@ struct WideSinkDyn {
     k: *const u32,
     acc: *mut i32,
     b: *const i32,
-    f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+    f: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16),
     /// The slot this unit runs in and its second staging buffer (both null: the unit has its
     /// thread to itself, the producer runs each quarter's tails before its rows).
     slot: *const Slot,
@@ -567,8 +571,13 @@ impl vb::SliceSink<16> for WideSinkDyn {
     }
     #[inline(always)]
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; 16], r0: usize, r1: usize) {
+        debug_assert!(r0 == 0 && r1 == 27);
         debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
-        (self.f)(self.k, self.acc, self.b, blk, w[0], r0, r1);
+        (self.f)(self.k, self.acc, self.b, blk, w[0]);
+    }
+    #[inline(always)]
+    unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        (self.f)(self.k, self.acc, self.b, blk, w0);
     }
 }
 
@@ -586,8 +595,18 @@ impl<const RED: bool, const FIRST: bool> vb::SliceSink<16> for WideSink<RED, FIR
     }
 }
 
+/// Full 27-row (`0..27`) [`WideSink::rows`] entry point taking 5 register arguments (no stack
+/// spill of `r1 = 27` on the 98,304 indirect calls per commit).
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_blk27<const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16) {
+    let s = WideSink::<RED, FIRST> { k: kp, acc: accp, b: bias };
+    s.rows_inline(blk, w0, 0, 27);
+}
+
 /// [`WideSink::rows`], one copy for every call site: the transform's hot loop and this body together
 /// then fit the half of the decoded-uop cache a hyperthread gets.
+#[allow(dead_code)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
 unsafe fn wide_sink_rows<const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
@@ -734,9 +753,8 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
 }
 
 
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
-unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+#[inline(always)]
+unsafe fn wide_sink_rows_drain_inline(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
     let cnt = r1.saturating_sub(r0);
     if cnt == 0 {
         return;
@@ -781,6 +799,20 @@ unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32
         out("zmm24") _, out("zmm25") _, out("zmm26") _,
         out("k1") _, options(nostack)
     );
+}
+
+/// Full 27-row (`0..27`) drain entry point taking 5 register arguments.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_blk27_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16) {
+    wide_sink_rows_drain_inline(kp, accp, pendp, blk, w0, 0, 27);
+}
+
+#[allow(dead_code)]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
+    wide_sink_rows_drain_inline(kp, accp, pendp, blk, w0, r0, r1);
 }
 
 const PAIR_PACK_PERM: [i64; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
@@ -1221,6 +1253,106 @@ enum RowsOut<'a> {
     Part(&'a std::sync::Mutex<usize>),
 }
 
+/// Specialized full-group (`g == 16`, `step == 16`) batch slicer for [`group`]: runs all 8 pairs
+/// in one AVX-512 call with zero per-batch closure overhead, zero `vzeroupper`s, and zero `g`
+/// branch ladders.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn slice_step_r3pair_full16(
+    cols16: &mut [*const B128; 16],
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    prefetch_next: bool,
+) {
+    for l in 0..16 {
+        let p = cols16[l].wrapping_add(8).cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T1>(p);
+        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+    }
+    for m in 0..8usize {
+        if m < 7 {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        let o0 = idx.add(2 * m);
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+        if m < 7 {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        } else if prefetch_next {
+            for l in 0..16 {
+                let p = cols16[l].wrapping_add(8).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+    }
+}
+
+/// Partial-group (`g < 16`, `step == 16`) batch slicer kept cold out of [`slice_step_r3pair_full16`].
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn slice_step_r3pair_partial16(
+    cols16: &mut [*const B128; 16],
+    g: usize,
+    zero_ptr: *const B128,
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    prefetch_next: bool,
+) {
+    for p in &mut cols16[g..] {
+        *p = zero_ptr;
+    }
+    for l in 0..g {
+        let p = cols16[l].wrapping_add(8).cast::<i8>();
+        _mm_prefetch::<_MM_HINT_T1>(p);
+        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+    }
+    for m in 0..8usize {
+        if m < 7 {
+            for l in 0..g {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        let o0 = idx.add(2 * m);
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+        if m < 7 {
+            for l in 0..g {
+                let p = cols16[l].wrapping_add(16).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        } else if prefetch_next {
+            for l in 0..g {
+                let p = cols16[l].wrapping_add(8).cast::<i8>();
+                _mm_prefetch::<_MM_HINT_T1>(p);
+                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+            }
+        }
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+    }
+}
+
 /// Commits a group of up to 16 columns across the pair batches `range` and writes its `2 g` rows
 /// to `dst`. `sync(b_done)` is called at every [`PP`] boundary so hyperthread siblings can share
 /// the key stream in L2. `claim(b)` is called at every chunk boundary `b` inside the range before
@@ -1282,47 +1414,16 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         // A step whose first quarter was staged during the step before it has been sliced: its
         // source only slices the step after it.
         let b_src = if primed { b + step } else { b };
-        let mut cols16: [*const B128; 16] = core::array::from_fn(|l| {
-            if l < g { cols[l].as_ptr().add(8 * b_src) } else { ZERO64.as_ptr() }
-        });
-        // The producer requests each h once, in order. Partial groups use
-        // enough zero words for all LOCK pointer advances.
-        let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-            if _h == 0 {
-                // A source that slices two steps starts the zero words of a partial group over.
-                for p in &mut cols16[g..] {
-                    *p = ZERO64.as_ptr();
-                }
+        let mut cols16 = [ZERO64.as_ptr(); 16];
+        if g == 16 {
+            for l in 0..16 {
+                cols16[l] = cols.get_unchecked(l).as_ptr().add(8 * b_src);
             }
-            // Two-batch L2 lookahead before slicing overlaps DRAM fetch with ~800 cycles of
-            // AVX-512 transpose compute and primes the next step's first batch on `_h == step - 1`.
-            if _h == 0 && 1 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
+        } else {
+            for l in 0..g {
+                cols16[l] = cols.get_unchecked(l).as_ptr().add(8 * b_src);
             }
-            if _h + 2 < step {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(16).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            } else if _h + 1 == step && b_src + step < end {
-                for l in 0..g {
-                    let p = cols16[l].wrapping_add(8).cast::<i8>();
-                    _mm_prefetch::<_MM_HINT_T1>(p);
-                    _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-                }
-            }
-            if _h & 1 == 1 {
-                crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
-            } else {
-                crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
-            }
-            for p in &mut cols16 { *p = p.add(8); }
-        };
+        }
         let k = kbase.add((b / LOCK) * LOCK_WORDS);
         // A chunk's first step cancels its public mean in the NTT domain.
         // The FIRST sink overwrites the auxiliary accumulators from that image.
@@ -1330,30 +1431,19 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         // Fold every64 pairs within a chunk, and at every chunk/half end.
         let fold_now = {let local=b+step-(b/hl)*hl;let in_chunk=(b-(b/hl)*hl)%CHUNK_PAIRS+step;in_chunk%FOLD_PAIRS==0||local%CHUNK_PAIRS==0||local==hl};
         let mode = bench_mode();
-        if mode == 2 || mode == 4 {
-            for h in 0..LOCK { source(h, idx.add(h)); }
-        }
-        if mode == 4 { b+=step; continue; }
-        if mode == 1 {
-            struct Nop;
-            impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
-        } else if mode == 2 {
-            let mut sk = Sink::<false> { k, acc, b: bias };
-            for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
-        } else if step==16 {
+        if (mode == 0 || mode == 3) && step == 16 {
             // A chunk's last step drains its MAC sums straight into the three packed rows of
             // its digit pairs (dadon f6db96fd), instead of storing the streams and finishing them.
             let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
             let drain_step = !first && mode != 3 && (local_chk % CHUNK_PAIRS == 0 || local_chk == hl);
-            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize), *const i32) = if drain_step {
-                (wide_sink_rows_drain, ws.pend.as_mut_ptr() as *const i32)
+            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16), *const i32) = if drain_step {
+                (wide_sink_blk27_drain, ws.pend.as_mut_ptr() as *const i32)
             } else {
                 let ff = match (fold_now, first) {
-                    (true, true) => wide_sink_rows::<true, true>,
-                    (false, true) => wide_sink_rows::<false, true>,
-                    (true, false) => wide_sink_rows::<true, false>,
-                    (false, false) => wide_sink_rows::<false, false>,
+                    (true, true) => wide_sink_blk27::<true, true>,
+                    (false, true) => wide_sink_blk27::<false, true>,
+                    (true, false) => wide_sink_blk27::<true, false>,
+                    (false, false) => wide_sink_blk27::<false, false>,
                 };
                 (ff, bias)
             };
@@ -1361,16 +1451,79 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             // step, unless the step ends its chunk (the reconstruction and the claim of the next
             // chunk come first) or its range.
             let prime = !w2.is_null() && b + 16 < end && { let l = (b + 16) - (b + 15) / hl * hl; l % CHUNK_PAIRS != 0 && l != hl };
-            vb::ntt_bin_batch32_r3pair_source::<P, 16, true, true, _, _>(idx, w, &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime }, &mut source);
+            let mut b_cur = b_src;
+            let mut fill_all = |dst_idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+                let pf_next = b_cur + 16 < end;
+                if g == 16 {
+                    slice_step_r3pair_full16(&mut cols16, dst_idx, pf_next);
+                } else {
+                    slice_step_r3pair_partial16(&mut cols16, g, ZERO64.as_ptr(), dst_idx, pf_next);
+                }
+                b_cur += 16;
+            };
+            vb::ntt_bin_batch32_r3pair_source_batch::<P, 16, true, true, _, _>(
+                idx,
+                w,
+                &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime },
+                &mut fill_all,
+            );
             primed = prime;
-        } else if first && fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
-        } else if first {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
-        } else if fold_now {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
         } else {
-            vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            // The producer requests each h once, in order. Partial groups use
+            // enough zero words for all LOCK pointer advances.
+            let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+                if _h == 0 {
+                    for p in &mut cols16[g..] {
+                        *p = ZERO64.as_ptr();
+                    }
+                }
+                if _h == 0 && 1 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if _h + 2 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(16).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                } else if _h + 1 == step && b_src + step < end {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if _h & 1 == 1 {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
+                } else {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+                }
+                for p in &mut cols16 { *p = p.add(8); }
+            };
+            if mode == 2 || mode == 4 {
+                for h in 0..LOCK { source(h, idx.add(h)); }
+            }
+            if mode == 4 { b+=step; continue; }
+            if mode == 1 {
+                struct Nop;
+                impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
+            } else if mode == 2 {
+                let mut sk = Sink::<false> { k, acc, b: bias };
+                for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
+            } else if first && fold_now {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
+            } else if first {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
+            } else if fold_now {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
+            } else {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            }
         }
         sync(b + step);
         // Chunk ends: every CHUNK_PAIRS pair batches into a half, and the half's end.
@@ -2908,6 +3061,39 @@ mod tests {
 
 
     #[test]fn nested_dispatch_matches_independent_groups(){let elements=32;let mut state=0x248648u64;let a:Vec<u128>=(0..elements*N).map(|_|((xorshift(&mut state)as u128)<<64|xorshift(&mut state)as u128)%MODULUS).collect();let data=SmsKeyData::build(&a,elements);let keys=data.keys();let words:Vec<B128>=(0..4*elements*33).map(|_|B128((xorshift(&mut state)as u128)<<64|xorshift(&mut state)as u128)).collect();for n in[1usize,17,33]{let cols:Vec<&[B128]>=words[..4*elements*n].chunks_exact(4*elements).collect();let expected=commit_columns_rows(&keys,&cols,1);for col in[0usize,n-1]{assert_eq!(column_coefficients(&expected[2*col],&expected[2*col+1]),reference(&a,cols[col]));}for workers in[1usize,8]{crate::par::pool().run(2,|outer|if outer==0{assert_eq!(commit_columns_rows(&keys,&cols,workers),expected,"nested workers={workers} ncols={n}");});}}}
+
+    #[test]
+    fn r3pair_source_glue_full_and_partial_groups_match_reference() {
+        // Exercise `ntt_bin_batch32_r3pair_source_batch`, rolled `BAND0_ROW0_BARRETT`, 5-arg
+        // `wide_sink_blk27` / `wide_sink_blk27_drain`, `slice_step_r3pair_full16`, and
+        // `slice_step_r3pair_partial16` across full (`g = 16`) and partial (`g = 1, 7, 15`)
+        // groups, multi-step priming + chunk-end drain (`elements = 256`, `np = 128`), and both
+        // `ahead` (`commit_roles` with 8 workers) and synchronous (`workers = 1`) paths.
+        let mut state = 0x1122_3344_5566_7788u64;
+        let elements = 256usize;
+        let a: Vec<u128> = (0..elements * N)
+            .map(|_| (((xorshift(&mut state) as u128) << 64) | xorshift(&mut state) as u128) % MODULUS)
+            .collect();
+        let data = SmsKeyData::build(&a, elements);
+        let keys = data.keys();
+        let max_cols = 31usize;
+        let words: Vec<B128> = (0..4 * elements * max_cols)
+            .map(|_| B128(((xorshift(&mut state) as u128) << 64) | xorshift(&mut state) as u128))
+            .collect();
+        for ncols in [1usize, 7, 15, 16, 17, 31] {
+            let cols: Vec<&[B128]> = words[..4 * elements * ncols].chunks_exact(4 * elements).collect();
+            let single = commit_columns_rows(&keys, &cols, 1);
+            let par = commit_columns_rows(&keys, &cols, 8);
+            assert_eq!(par, single, "r3pair glue mismatch ncols={ncols}");
+            for col in [0usize, ncols / 2, ncols - 1] {
+                assert_eq!(
+                    column_coefficients(&single[2 * col], &single[2 * col + 1]),
+                    reference(&a, cols[col]),
+                    "reference mismatch ncols={ncols} col={col}"
+                );
+            }
+        }
+    }
 }
 
 #[cfg(test)]

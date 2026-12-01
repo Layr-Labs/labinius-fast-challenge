@@ -106,7 +106,7 @@ fn solve(s: i32, t: i32) -> Option<([Move; 2], usize)> {
     if s == 0 || t == 0 {
         return (s == 0 && t == 0).then_some(([NONE; 2], 0));
     }
-    if s * t % Q == 1 {
+    if FIELD.1[s as usize] == t {
         return Some(([INDEX[s as usize], NONE], 1));
     }
     let delta = (s * s - 4 * s * FIELD.1[t as usize]).rem_euclid(Q);
@@ -381,16 +381,138 @@ pub(super) const ROW_FIRST: u8 = 0;
 pub(super) const ROW_ACC: u8 = 1;
 pub(super) const ROW_FLUSH: u8 = 2;
 
+const SIDE_LUT_BIAS: i32 = 256;
+const fn side_lut() -> [u16; 512] {
+    let mut lut = [0u16; 512];
+    let mut i = 0;
+    while i < 512 {
+        let s = i as i32 - SIDE_LUT_BIAS;
+        lut[i] = ((-s * INV_P).rem_euclid(Q)) as u16;
+        i += 1;
+    }
+    lut
+}
+static SIDE_LUT: [u16; 512] = side_lut();
+
+#[inline(always)]
+fn norm_side(s: i16) -> i32 {
+    let idx = (i32::from(s) + SIDE_LUT_BIAS) as usize;
+    if idx < 512 {
+        i32::from(SIDE_LUT[idx])
+    } else {
+        (-i32::from(s) * INV_P).rem_euclid(Q)
+    }
+}
+
+/// Exact scalar equivalent of one `(class, lane, site)` entry from `materialize_phase_class`,
+/// avoiding materializing all 81 sites x 8 lanes when the fast guarded check passes (~98% of dirty lanes).
+#[inline(always)]
+unsafe fn pair_phase_scalar(
+    raw_ptr: *const int16x8_t, phase_ptr: *const i16, class: usize, lane: usize, site: usize,
+) -> (i32, i32) {
+    let k = 4 * site + class;
+    let raw_i16 = raw_ptr as *const i16;
+    let pk = super::PHASE_EXACT_K as i16;
+    let r_lo = *raw_i16.add(8 * k + lane);
+    let r_hi = *raw_i16.add(8 * (k + MATE) + lane);
+    let a_raw = (*phase_ptr.add(k)).wrapping_add(r_lo.wrapping_mul(pk));
+    let b_raw = (*phase_ptr.add(k + MATE)).wrapping_add(r_hi.wrapping_mul(pk));
+    let a = (i32::from(a_raw) * -P) >> 16;
+    let b = (i32::from(b_raw) * -P) >> 16;
+    let ab = a + b;
+    let sum = ab.abs();
+    let diff = (a - b).abs();
+    let score = sum + ((sum + diff) >> 1);
+    if score <= P {
+        (a, b)
+    } else {
+        let dir = if ab >= 0 { P } else { -P };
+        if a.abs() >= b.abs() {
+            (a - dir, b)
+        } else {
+            (a, b - dir)
+        }
+    }
+}
+
 #[cold]
 #[inline(never)]
-unsafe fn recover_phase_class(
+unsafe fn recover_phase_class_slow(
     raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
-    side0: int16x8_t, side1: int16x8_t, mass: uint16x8_t, demand: uint16x8_t,
+    left: &[i16; 8], right: &[i16; 8], mass_arr: &[u16; 8], mut slow_mask: u64,
     row: usize, ctx: &Repair, wide: *mut i32,
 ) {
     materialize_phase_class(raw_ptr, phase_ptr, class);
     let r = &*raw_ptr.cast::<[[i16; 8]; N]>();
-    recover(r, class, [side0, side1], mass, demand, row, ctx, wide);
+    while slow_mask != 0 {
+        let lane = (slow_mask.trailing_zeros() >> 3) as usize;
+        slow_mask ^= 0xffu64 << (8 * lane);
+        let sides = [norm_side(left[lane]), norm_side(right[lane])];
+        recover_lane::<0>(r, class, lane, sides, i32::from(mass_arr[lane]), row, ctx, wide);
+    }
+}
+
+/// Hot lazy recovery path: ~35% of phase classes have a dirty lane, and ~98% of those resolve
+/// immediately with 1 (or 2) scalar `pair_phase_scalar` evaluations and zero `materialize_phase_class`.
+#[inline(never)]
+unsafe fn recover_phase_class_lazy(
+    raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
+    side0: int16x8_t, side1: int16x8_t, mass: uint16x8_t, mut rem: u64,
+    row: usize, ctx: &Repair, wide: *mut i32,
+) {
+    let left: [i16; 8] = core::mem::transmute(side0);
+    let right: [i16; 8] = core::mem::transmute(side1);
+    let mass_arr: [u16; 8] = core::mem::transmute(mass);
+    let mut slow_mask = 0u64;
+    while rem != 0 {
+        let lane = (rem.trailing_zeros() >> 3) as usize;
+        rem ^= 0xffu64 << (8 * lane);
+        if ctx.words[lane].1 == 0 {
+            continue;
+        }
+        let s0 = norm_side(left[lane]);
+        let s1 = norm_side(right[lane]);
+        let m_lane = i32::from(mass_arr[lane]);
+        if let Some((moves, weight)) = solve(s0, s1) {
+            let mut cost = 0i64;
+            if moves[0].site != SITES {
+                let m0 = moves[0];
+                let (a0, b0) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, m0.site);
+                let metric0 = m0.a * m0.a + m0.a * m0.b + m0.b * m0.b;
+                cost += P_SQUARE * i64::from(metric0)
+                    + i64::from(P * ((2 * a0 + b0) * m0.a + (a0 + 2 * b0) * m0.b));
+                if moves[1].site != SITES {
+                    let m1 = moves[1];
+                    let (a1, b1) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, m1.site);
+                    let metric1 = m1.a * m1.a + m1.a * m1.b + m1.b * m1.b;
+                    cost += P_SQUARE * i64::from(metric1)
+                        + i64::from(P * ((2 * a1 + b1) * m1.a + (a1 + 2 * b1) * m1.b));
+                }
+            }
+            let count = (5 - weight) as i64;
+            let facets = count as i32 * i32::from(PIVOT) + 4 * m_lane;
+            let lower = count * P_SQUARE - i64::from(P) * i64::from(facets);
+            if 32 * (lower - cost) > MARGIN {
+                if moves[0].site != SITES {
+                    let m0 = moves[0];
+                    let k0 = 4 * m0.site + class;
+                    *wide.add(8 * k0 + lane) += P * m0.a;
+                    *wide.add(8 * (k0 + MATE) + lane) += P * m0.b;
+                    if moves[1].site != SITES {
+                        let m1 = moves[1];
+                        let k1 = 4 * m1.site + class;
+                        *wide.add(8 * k1 + lane) += P * m1.a;
+                        *wide.add(8 * (k1 + MATE) + lane) += P * m1.b;
+                    }
+                }
+                continue;
+            }
+        }
+        slow_mask |= 0xffu64 << (8 * lane);
+    }
+    if slow_mask != 0 {
+        recover_phase_class_slow(raw_ptr, phase_ptr, class, &left, &right, &mass_arr, slow_mask, row, ctx, wide);
+    }
 }
 
 #[inline(never)]
@@ -421,8 +543,9 @@ unsafe fn linear_row_phase<const MODE: u8>(
             let either = vreinterpretq_u16_s16(vorrq_s16(side[0], side[1]));
             let dirty = vtstq_u16(either, either);
             let demand = vorrq_u16(dirty, vcgtq_u16(mass, vdupq_n_u16(MASS_LIMIT as u16)));
-            if vmaxvq_u16(demand) != 0 {
-                recover_phase_class(raw_ptr, phase_ptr, class, side[0], side[1], mass, demand, row, ctx, wide);
+            let dirty_lanes = vget_lane_u64::<0>(vreinterpret_u64_u8(vshrn_n_u16::<8>(demand)));
+            if dirty_lanes != 0 {
+                recover_phase_class_lazy(raw_ptr, phase_ptr, class, side[0], side[1], mass, dirty_lanes, row, ctx, wide);
             }
         }
         check_class(raw_ptr, phase_ptr, c0, side0, mass0, row, ctx, wide);
@@ -1350,18 +1473,18 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         ".if {sve}",
         "ptrue p0.h, vl8",
         ".endif",
-        "prfm pstl1keep, [{dev_lo}, #0]",
-        "prfm pstl1keep, [{dev_lo}, #128]",
-        "prfm pstl1keep, [{dev_lo}, #256]",
-        "prfm pstl1keep, [{dev_lo}, #384]",
-        "prfm pstl1keep, [{dev_lo}, #512]",
-        "prfm pstl1keep, [{dev_lo}, #640]",
-        "prfm pstl1keep, [{dev_hi}, #0]",
-        "prfm pstl1keep, [{dev_hi}, #128]",
-        "prfm pstl1keep, [{dev_hi}, #256]",
-        "prfm pstl1keep, [{dev_hi}, #384]",
-        "prfm pstl1keep, [{dev_hi}, #512]",
-        "prfm pstl1keep, [{dev_hi}, #640]",
+        "prfm pstl2keep, [{dev_lo}, #0]",
+        "prfm pstl2keep, [{dev_lo}, #128]",
+        "prfm pstl2keep, [{dev_lo}, #256]",
+        "prfm pstl2keep, [{dev_lo}, #384]",
+        "prfm pstl2keep, [{dev_lo}, #512]",
+        "prfm pstl2keep, [{dev_lo}, #640]",
+        "prfm pstl2keep, [{dev_hi}, #0]",
+        "prfm pstl2keep, [{dev_hi}, #128]",
+        "prfm pstl2keep, [{dev_hi}, #256]",
+        "prfm pstl2keep, [{dev_hi}, #384]",
+        "prfm pstl2keep, [{dev_hi}, #512]",
+        "prfm pstl2keep, [{dev_hi}, #640]",
         "2:",
         "ldr q24, [{phase_lo}], #16",
         "ldr q23, [{phase_hi}], #16",
@@ -1548,10 +1671,10 @@ unsafe fn predicate_exact_pair_flush<const SVE: bool>(
         "saddw2 v30.4s, v30.4s, v11.8h",
         "stp q20, q13, [{dev_hi}, #-128]",
         "stp q29, q30, [{dev_hi}, #-96]",
-        "prfm pstl1keep, [{dev_lo}, #512]",
-        "prfm pstl1keep, [{dev_lo}, #640]",
-        "prfm pstl1keep, [{dev_hi}, #512]",
-        "prfm pstl1keep, [{dev_hi}, #640]",
+        "prfm pstl2keep, [{dev_lo}, #512]",
+        "prfm pstl2keep, [{dev_lo}, #640]",
+        "prfm pstl2keep, [{dev_hi}, #512]",
+        "prfm pstl2keep, [{dev_hi}, #640]",
         "subs {left}, {left}, #1",
         "b.ne 2b",
         // Final site (site = 80)
@@ -2324,6 +2447,52 @@ fn predicate_class_matches_facet_for_every_centered_pair() {
                         == core::mem::transmute::<_, [i16; 8]>(reference[j]));
                     assert!(core::mem::transmute::<_, [i16; 8]>(carry[j])
                         == core::mem::transmute::<_, [i16; 8]>(reference_carry[j]));
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn lazy_phase_pairs_match_full_class() {
+    // The lookup agrees with the direct modulus calculation.
+    for s in -512..=512i16 {
+        assert_eq!(norm_side(s), (-i32::from(s) * INV_P).rem_euclid(Q), "norm_side({s})");
+    }
+    for s in 0..Q {
+        for t in 0..Q {
+            if s != 0 && t != 0 { assert_eq!(s * t % Q == 1, FIELD.1[s as usize] == t); }
+        }
+    }
+    // Scalar decoding covers every site and lane, including signed endpoints.
+    unsafe {
+        let mut raw = [vdupq_n_s16(0); N];
+        let mut phase = [0i16; N];
+        let mut state = 0xabcdef0123456789u64;
+        for case in 0..16 {
+            for i in 0..N {
+                let a: [i16; 8] = core::array::from_fn(|l| match (case, l) {
+                    (0, 0) => i16::MIN,
+                    (0, 1) => i16::MAX,
+                    (0, 2) => -16384,
+                    (0, 3) => 16384,
+                    (0, 4) => 0,
+                    _ => ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16,
+                });
+                raw[i] = vld1q_s16(a.as_ptr());
+                phase[i] = ((crate::ntt::tests::xorshift(&mut state) % 65536) as u16) as i16;
+            }
+            for class in 0..4 {
+                let mut mat = raw;
+                materialize_phase_class(mat.as_mut_ptr(), phase.as_ptr(), class);
+                let r = &*mat.as_ptr().cast::<[[i16; 8]; N]>();
+                for site in 0..SITES {
+                    for lane in 0..8 {
+                        let got = pair_phase_scalar(raw.as_ptr(), phase.as_ptr(), class, lane, site);
+                        let want = pair(r, class, lane, site);
+                        assert_eq!(got, want, "case={case} class={class} site={site} lane={lane}");
+                    }
                 }
             }
         }

@@ -2253,6 +2253,7 @@ pub fn commit_with_transcript(
     q: u128,
     out: &mut [u8],
     t: &mut labinius::challenge::Transcript,
+    publication: &(dyn Fn(usize, &[u8]) + Sync),
 ) -> bool {
     const W: usize = 5;
     let len = 4 * a.elements;
@@ -2267,9 +2268,9 @@ pub fn commit_with_transcript(
         .collect();
     let job = t.prepare_bytes_parallel(out.len(), &edges);
     if a.gauged {
-        commit_v_with::<18>(values, a, workers, q, out, true, job.as_ref());
+        commit_v_with::<18>(values, a, workers, q, out, true, job.as_ref(), Some(publication));
     } else {
-        commit_v_with::<17>(values, a, workers, q, out, true, job.as_ref());
+        commit_v_with::<17>(values, a, workers, q, out, true, job.as_ref(), Some(publication));
     }
     if let Some(job) = job {
         t.finish_bytes_parallel(job, out);
@@ -2282,7 +2283,7 @@ pub fn commit_with_transcript(
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
-    commit_v_with::<V>(values, a, workers, q, out, hook, None)
+    commit_v_with::<V>(values, a, workers, q, out, hook, None, None)
 }
 
 fn commit_v_with<const V: u8>(
@@ -2293,6 +2294,7 @@ fn commit_v_with<const V: u8>(
     out: &mut [u8],
     hook: bool,
     prehash: Option<&labinius::challenge::ParallelAbsorb>,
+    publication: Option<&(dyn Fn(usize, &[u8]) + Sync)>,
 ) {
     assert_eq!(a.gauged, V == 18, "key image and forward tail must have the same scale");
     let len = 4 * a.elements;
@@ -2457,6 +2459,10 @@ fn commit_v_with<const V: u8>(
             }
         }
         drop(targets);
+        if let Some(publication) = publication {
+            // for_blocks partitions every column exactly once. The block is now final.
+            publication(first * N * width, block);
+        }
         if let Some(job) = prehash {
             job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
         }

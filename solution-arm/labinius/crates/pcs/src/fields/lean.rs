@@ -122,6 +122,10 @@ impl EqFactors {
     fn len(&self) -> usize { self.high.len() * self.low.len() }
 
     fn fill(&self, start: usize, out: &mut [B128]) {
+        if neon::pmull() {
+            unsafe { neon::eq_fill(&self.high, &self.low, start, out) };
+            return;
+        }
         let mask = self.low.len() - 1;
         let shift = self.low.len().trailing_zeros();
         for (i, e) in out.iter_mut().enumerate() {

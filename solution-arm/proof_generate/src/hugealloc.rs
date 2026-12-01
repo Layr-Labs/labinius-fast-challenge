@@ -11,7 +11,7 @@ mod imp {
     use core::sync::atomic::{AtomicBool, Ordering};
 
     pub const HUGE: usize = 2 << 20;
-    pub const THRESHOLD: usize = 400 << 10;
+    pub const THRESHOLD: usize = 300 << 10;
     const PROT_READ_WRITE: i32 = 0x1 | 0x2;
     const MAP_PRIVATE_ANONYMOUS: i32 = 0x02 | 0x20;
     const MADV_HUGEPAGE: i32 = 14;

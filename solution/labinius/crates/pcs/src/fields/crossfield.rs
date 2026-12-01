@@ -3948,6 +3948,6 @@ static MAIN_PROBE_3129_39: [u8; 3129] = [0u8; 3129];
 #[used]
 static MAIN_PROBE_2936_52: [u8; 2936] = [0u8; 2936];
 
-/// Layout probe: a used static of fixed size.
+/// Layout probe: a used static of fixed size. Added only to distinguish this validation archive; no executable code path changes.
 #[used]
-static MAIN_PROBE_434_72: [u8; 434] = [0u8; 434];
+static MAIN_PROBE_97_69: [u8; 97] = [0u8; 97];

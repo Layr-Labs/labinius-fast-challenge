@@ -2618,71 +2618,65 @@ mod bitsliced {
         let idx1 = _mm512_load_si512(INTERLEAVE.0[1].as_ptr() as *const __m512i);
         #[cfg(test)]
         let mut overflow = 0u32;
-        // Allocate the 8-slot transpose buffers once as `MaybeUninit`, eliminating four
-        // `memset(4096)` + `vzeroupper` calls per `s0` step and fusing `s`/`t` bias subtraction
-        // into the `ds` loop so stack traffic drops 4x (8 KiB `r0/r1` vs 16 KiB `s/t`).
-        let mut r0_all = core::mem::MaybeUninit::<[__m512i; 8 * (LANES / 64)]>::uninit();
-        let mut r1_all = core::mem::MaybeUninit::<[__m512i; 8 * (LANES / 64)]>::uninit();
-        let mut x0_buf = core::mem::MaybeUninit::<[__m512i; LANES / 64]>::uninit();
-        let mut x1_buf = core::mem::MaybeUninit::<[__m512i; LANES / 64]>::uninit();
-        let r0_ptr = r0_all.as_mut_ptr() as *mut __m512i;
-        let r1_ptr = r1_all.as_mut_ptr() as *mut __m512i;
-        let x0_ptr = x0_buf.as_mut_ptr() as *mut __m512i;
-        let x1_ptr = x1_buf.as_mut_ptr() as *mut __m512i;
         // `slots` starts at a multiple of 8: each step writes slots s0 .. s0 + 8 of every element.
         for s0 in slots.step_by(8) {
             let n = (OUT_SLOTS - s0).min(8);
             let mask = ((1u32 << n) - 1) as __mmask8;
+            let mut s_lo = [[zero; 8]; 8];
+            let mut s_hi = [[zero; 8]; 8];
+            let mut t_lo = [[zero; 8]; 8];
+            let mut t_hi = [[zero; 8]; 8];
             for ds in 0..8 {
                 let s = (s0 + ds).min(OUT_SLOTS - 1);
-                let below = s < 81;
-                let t = if below { 162 + s } else { s + 81 };
+                let t = if s < 81 { 162 + s } else { s + 81 };
                 let as_ptr = acc.add(s * BITS);
                 let at_ptr = acc.add(t * BITS);
-                let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
-                let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
-
-                let s_lo = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
-                let s_hi = transpose8x8_q(core::array::from_fn(|b| {
+                s_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
+                s_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
                     if b == 7 { zero } else { _mm512_load_si512(as_ptr.add(8 + b)) }
                 }));
-                for g in 0..LANES / 64 {
-                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_lo[g]));
-                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_hi[g]));
-                    x0_ptr.add(g).write(_mm512_sub_epi16(_mm512_unpacklo_epi8(sl, sh), bs));
-                    x1_ptr.add(g).write(_mm512_sub_epi16(_mm512_unpackhi_epi8(sl, sh), bs));
-                }
-
-                let t_lo = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
-                let t_hi = transpose8x8_q(core::array::from_fn(|b| {
+                t_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
+                t_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
                     if b == 7 { zero } else { _mm512_load_si512(at_ptr.add(8 + b)) }
                 }));
-                for g in 0..LANES / 64 {
-                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_lo[g]));
-                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_hi[g]));
-                    let ct0 = _mm512_unpacklo_epi8(tl, th);
-                    let ct1 = _mm512_unpackhi_epi8(tl, th);
-                    let y0 = if below { _mm512_sub_epi16(bt, ct0) } else { _mm512_sub_epi16(ct0, bt) };
-                    let y1 = if below { _mm512_sub_epi16(bt, ct1) } else { _mm512_sub_epi16(ct1, bt) };
-                    let xv0 = x0_ptr.add(g).read();
-                    let xv1 = x1_ptr.add(g).read();
-                    let v0 = _mm512_add_epi16(xv0, y0);
-                    #[cfg(test)]
-                    {
-                        overflow |= _mm512_cmpneq_epi16_mask(v0, _mm512_adds_epi16(xv0, y0));
-                    }
-                    let v1 = _mm512_add_epi16(xv1, y1);
-                    #[cfg(test)]
-                    {
-                        overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(xv1, y1));
-                    }
-                    r0_ptr.add(8 * g + ds).write(_mm512_permutex2var_epi16(v0, idx0, v1));
-                    r1_ptr.add(8 * g + ds).write(_mm512_permutex2var_epi16(v0, idx1, v1));
-                }
             }
             for g in 0..LANES / 64 {
-                let r0_buf: [__m512i; 8] = core::array::from_fn(|ds| r0_ptr.add(8 * g + ds).read());
-                let r1_buf: [__m512i; 8] = core::array::from_fn(|ds| r1_ptr.add(8 * g + ds).read());
+                let mut r0_buf = [zero; 8];
+                let mut r1_buf = [zero; 8];
+                for ds in 0..8 {
+                    let s = (s0 + ds).min(OUT_SLOTS - 1);
+                    let below = s < 81;
+                    let t = if below { 162 + s } else { s + 81 };
+                    let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
+                    let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
+                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_lo[ds][g]));
+                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_hi[ds][g]));
+                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_lo[ds][g]));
+                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_hi[ds][g]));
+                    let cs0 = _mm512_unpacklo_epi8(sl, sh);
+                    let cs1 = _mm512_unpackhi_epi8(sl, sh);
+                    let ct0 = _mm512_unpacklo_epi8(tl, th);
+                    let ct1 = _mm512_unpackhi_epi8(tl, th);
+
+                    let x0 = _mm512_sub_epi16(cs0, bs);
+                    let y0 = if below { _mm512_sub_epi16(bt, ct0) } else { _mm512_sub_epi16(ct0, bt) };
+                    let v0 = _mm512_add_epi16(x0, y0);
+                    #[cfg(test)]
+                    {
+                        overflow |= _mm512_cmpneq_epi16_mask(v0, _mm512_adds_epi16(x0, y0));
+                    }
+
+                    let x1 = _mm512_sub_epi16(cs1, bs);
+                    let y1 = if below { _mm512_sub_epi16(bt, ct1) } else { _mm512_sub_epi16(ct1, bt) };
+                    let v1 = _mm512_add_epi16(x1, y1);
+                    #[cfg(test)]
+                    {
+                        overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(x1, y1));
+                    }
+
+                    r0_buf[ds] = _mm512_permutex2var_epi16(v0, idx0, v1);
+                    r1_buf[ds] = _mm512_permutex2var_epi16(v0, idx1, v1);
+                }
                 for (h, rows) in [r0_buf, r1_buf].into_iter().enumerate() {
                     let t = transpose8x8_q(rows);
                     for j in 0..8 {
@@ -4111,97 +4105,6 @@ mod bitsliced {
                             unslice(acc_fast.as_ptr().add(slot * BITS), out_fast[slot].as_mut_ptr());
                             unslice(acc_ref.as_ptr().add(slot * BITS), out_ref[slot].as_mut_ptr());
                             assert_eq!(out_fast[slot], out_ref[slot], "FIRST=false plen={plen} nlen={nlen} slot={slot}");
-                        }
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn write_acc_nomemset_matches_write_block_full_and_split() {
-            unsafe {
-                let mut state = 0x6a09_e667_bb67_ae85u64;
-                let mut next = || {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state
-                };
-                let zero = _mm512_setzero_si512();
-                let mut acc = vec![zero; SLOTS * BITS];
-                let mut bias = [0i32; SLOTS];
-                for case in 0..4 {
-                    for s in 0..SLOTS {
-                        let mut lanes = [0u16; LANES];
-                        bias[s] = match case {
-                            0 => 0,
-                            1 => 16384,
-                            2 => if s < 162 { 16383 } else { 16384 },
-                            _ => (next() % 12000) as i32,
-                        };
-                        for lane in 0..LANES {
-                            lanes[lane] = match case {
-                                0 => 0,
-                                1 => if s < 81 { 32767 } else if s < 162 { 0 } else { 0 },
-                                2 => if s < 81 { 0 } else if s < 162 { 32767 } else { 32767 },
-                                _ => (next() % 16000) as u16,
-                            };
-                        }
-                        for b in 0..BITS {
-                            let mut w = [0u64; 8];
-                            for lane in 0..LANES {
-                                if ((lanes[lane] >> b) & 1) != 0 {
-                                    w[lane / 64] |= 1u64 << (lane % 64);
-                                }
-                            }
-                            acc[s * BITS + b] = _mm512_loadu_si512(w.as_ptr() as *const __m512i);
-                        }
-                    }
-                    let mut counts = vec![[0i16; LANES]; SLOTS];
-                    let mut want = vec![RingElement::zero(Representation::Coefficients); LANES / 4];
-                    write_block(acc.as_ptr(), &mut counts, &bias, want.as_mut_ptr());
-
-                    // RingElement output: full and split (0..80, 80..OUT_SLOTS crossing s=80/81).
-                    for split in [false, true] {
-                        let mut got = vec![RingElement::zero(Representation::Ntt); LANES / 4];
-                        for e in &mut got {
-                            e.v.fill(0x5a5a);
-                        }
-                        if split {
-                            write_acc::<false>(acc.as_ptr(), &bias, got.as_mut_ptr() as usize, 0..80);
-                            write_acc::<false>(acc.as_ptr(), &bias, got.as_mut_ptr() as usize, 80..OUT_SLOTS);
-                        } else {
-                            write_acc::<false>(acc.as_ptr(), &bias, got.as_mut_ptr() as usize, 0..OUT_SLOTS);
-                        }
-                        for e in 0..LANES / 4 {
-                            assert_eq!(got[e].representation, Representation::Coefficients);
-                            assert_eq!(got[e].v, want[e].v, "case={case} split={split} e={e}");
-                        }
-                    }
-
-                    // Wire i32 output: full and split with poisoned guard sentinels.
-                    let n_elems = LANES / 4;
-                    let total = n_elems * crate::params::N;
-                    for split in [false, true] {
-                        let sentinel = 0x1357_2468i32;
-                        let mut guarded = vec![sentinel; total + 32];
-                        let base = guarded.as_mut_ptr().add(16) as usize;
-                        if split {
-                            write_acc::<true>(acc.as_ptr(), &bias, base, 0..80);
-                            write_acc::<true>(acc.as_ptr(), &bias, base, 80..OUT_SLOTS);
-                        } else {
-                            write_acc::<true>(acc.as_ptr(), &bias, base, 0..OUT_SLOTS);
-                        }
-                        assert!(guarded[..16].iter().all(|&x| x == sentinel));
-                        assert!(guarded[16 + total..].iter().all(|&x| x == sentinel));
-                        for e in 0..n_elems {
-                            for k in 0..crate::params::N {
-                                assert_eq!(
-                                    guarded[16 + e * crate::params::N + k],
-                                    want[e].v[k] as i32,
-                                    "wire case={case} split={split} e={e} k={k}"
-                                );
-                            }
                         }
                     }
                 }

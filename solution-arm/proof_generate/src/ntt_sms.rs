@@ -2459,12 +2459,16 @@ fn commit_v_with<const V: u8>(
             }
         }
         drop(targets);
-        if let Some(publication) = publication {
-            // for_blocks partitions every column exactly once. The block is now final.
+        // for_blocks partitions every column exactly once. The block is now final: publish it to
+        // the transcript job first, so idle workers hash its pieces while this worker copies it
+        // into the proof file, instead of after the copy.
+        let publish = || if let Some(publication) = publication {
             publication(first * N * width, block);
-        }
+        };
         if let Some(job) = prehash {
-            job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
+            job.worker_done_then_help(first * N * width, out_addr as *const u8, out_len, publish);
+        } else {
+            publish();
         }
     });
 }

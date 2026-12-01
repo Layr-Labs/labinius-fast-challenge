@@ -1418,13 +1418,26 @@ impl ParallelAbsorb {
     /// of this call, and every worker owning `[edges[w].0, edges[w].1)` must have completed all
     /// writes to its slice and ceased mutating it before calling this method.
     pub unsafe fn worker_done_and_help(&self, byte_start: usize, out_ptr: *const u8, out_len: usize) {
+        self.worker_done_then_help(byte_start, out_ptr, out_len, || {});
+    }
+
+    /// [`Self::worker_done_and_help`], running `between` after this worker's slice is published as
+    /// done and before it starts hashing. Idle workers can claim this worker's pieces while
+    /// `between` runs (the last producer's own pieces no longer wait for its `between`).
+    ///
+    /// # Safety
+    /// As [`Self::worker_done_and_help`]; `between` must not write the slice.
+    pub unsafe fn worker_done_then_help(&self, byte_start: usize, out_ptr: *const u8, out_len: usize, between: impl FnOnce()) {
         use core::sync::atomic::Ordering;
         debug_assert_eq!(out_len, self.total_len);
         let Some(w) = self.worker_starts.iter().position(|&s| s == byte_start) else {
+            between();
             return;
         };
         let own = 1u64 << w;
-        let mut done = self.done_mask.fetch_or(own, Ordering::AcqRel) | own;
+        self.done_mask.fetch_or(own, Ordering::AcqRel);
+        between();
+        let mut done = self.done_mask.load(Ordering::Acquire) | own;
         let n_pieces = self.pieces.len();
         let hint = self.worker_hints[w];
 

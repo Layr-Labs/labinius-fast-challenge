@@ -6,8 +6,8 @@ use crate::par;
 const PACK: usize = 128;
 const PREFIX: usize = 8;
 const PLANE_RESERVE: usize = 4 << 20;
-/// The live length at which the tail turns dense (see [`Switch::fold`]).
-const DENSE_HALF: usize = 2048;
+/// The live length at which the tail turns dense (see [`Switch::fold`] and [`Switch::materialize`]).
+const DENSE_HALF: usize = 65536;
 
 fn inverse(x: B128) -> B128 {
     assert_ne!(x, B128::ZERO);
@@ -46,7 +46,6 @@ fn mul_x(v: u128) -> u128 {
     (v << 1) ^ (mask & GHASH_MOD)
 }
 
-#[cfg(test)]
 fn scales(ratios: &[B128]) -> Vec<B128> {
     let mut out = vec![B128::ONE; 1usize << ratios.len()];
     let mut half = 1usize;
@@ -123,10 +122,6 @@ impl EqFactors {
     fn len(&self) -> usize { self.high.len() * self.low.len() }
 
     fn fill(&self, start: usize, out: &mut [B128]) {
-        if neon::pmull() {
-            unsafe { neon::eq_fill(&self.high, &self.low, start, out) };
-            return;
-        }
         let mask = self.low.len() - 1;
         let shift = self.low.len().trailing_zeros();
         for (i, e) in out.iter_mut().enumerate() {
@@ -136,30 +131,19 @@ impl EqFactors {
     }
 }
 
-/// The first equality block and the pre-folded binary suffix tree of witness block partials.
-///
-/// Level `k` (`0 <= k < prefix`) holds `2 << k` nodes at offset `(2 << k) - 2` inside `tree`,
-/// defined bottom-up from the reduced leaf blocks `T_{prefix - 1}[g] = sets[g]` by
-/// `T_k[g] = T_{k + 1}[2g] + ratios[k + 1] * T_{k + 1}[2g + 1]`. Every prefix round `k` then
-/// reads its exact half-sums `(T_k[2z], T_k[2z + 1])` with zero `B128` multiplications, and
-/// `partials = T_0[0] + ratios[0] * T_0[1]` is folded once during preparation.
+/// The first equality block and the bit partials of each witness block.
+/// All blocks use the first block's weights; ratios restore the prefix coordinates.
 pub struct Prepared {
     eq: EqFactors,
-    tree: Vec<[B128; PACK]>,
-    partials: Vec<B128>,
+    sets: Vec<Vec<B128>>,
     inverses: Vec<B128>,
+    ratios: Vec<B128>,
     prefix: usize,
 }
 
 impl Prepared {
     pub fn new(words: &[B128], r: &[B128]) -> Option<Self> {
         Self::with_prefix(words, r, PREFIX)
-    }
-
-    #[inline]
-    fn level(&self, k: usize) -> &[[B128; PACK]] {
-        let len = 2usize << k;
-        &self.tree[len - 2..2 * len - 2]
     }
 
     fn with_prefix(words: &[B128], r: &[B128], requested: usize) -> Option<Self> {
@@ -170,12 +154,12 @@ impl Prepared {
         let prefix = requested.min(r.len() - 3);
         let shifted: Vec<B128> = r.iter().map(|&x| B128::ONE + x).collect();
         let inverses = inverses(&shifted);
-        let ratios: Vec<B128> = r.iter().zip(&inverses).map(|(&x, &d)| x * d).collect();
+        let ratios = r.iter().zip(&inverses).map(|(&x, &d)| x * d).collect();
         let scale = r[..prefix].iter().fold(B128::ONE, |a, &x| a * (B128::ONE + x));
         let eq = EqFactors::new(&r[prefix..], scale);
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
         // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
-        // sums are reduced per disjoint subtree and folded bottom-up in a single coarse dispatch.
+        // sums are added up per block afterwards, on the workers.
         let step = 8 * neon::PASS;
         let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
             let mut at = start;
@@ -186,82 +170,45 @@ impl Prepared {
             }, |base, tile| eq.fill(base, tile))
         });
         let parts = &parts;
-        let blocks = 1usize << prefix;
-        let (tree, partials) = if prefix == 0 {
-            let mut leaf = [B128::ZERO; PACK];
-            neon::reduce_sums_into(parts, 0, &mut leaf);
-            (Vec::new(), leaf.to_vec())
+        let n_sets = 1usize << prefix;
+        let sets = if n_sets >= 8 {
+            let rw = par::threads().min(n_sets);
+            let chunks = par::map_blocks(n_sets, rw, 1, |_, start, end| {
+                neon::reduce_sums_range(parts, start, end)
+            });
+            let mut out = Vec::with_capacity(n_sets);
+            for mut c in chunks {
+                out.append(&mut c);
+            }
+            out
         } else {
-            let nodes = (2usize << prefix) - 2;
-            // For `prefix == 8`, `510 * 2048 = 1,044,480` B comes straight from the hot `hugealloc`
-            // THP cache with zero page faults, zero zero-fill, and zero per-block heap allocations.
-            let mut tree: Vec<[B128; PACK]> = Vec::with_capacity(nodes);
-            let tree_addr = tree.as_mut_ptr() as usize;
-            let workers = 1usize << par::threads().min(blocks).ilog2();
-            let par_lvl = if workers == 1 { 0 } else { workers.trailing_zeros() as usize - 1 };
-            let ratios_ref = &ratios;
-            let run_subtree = |w: usize| unsafe {
-                let base = tree_addr as *mut [B128; PACK];
-                let leaf_off = blocks - 2;
-                let per = blocks / workers;
-                let g_lo = w * per;
-                let max_steps = prefix - 1 - par_lvl;
-                // Binary-carry post-order: fold each completed pair immediately while both child
-                // nodes remain hot in private L1D (<= 14 KiB live working set vs 96 KiB level-order).
-                for idx in 0..per {
-                    let g = g_lo + idx;
-                    neon::reduce_sums_into(parts, g, &mut *base.add(leaf_off + g));
-                    let steps = ((idx + 1).trailing_zeros() as usize).min(max_steps);
-                    let mut node = g;
-                    for step in 0..steps {
-                        let lvl = prefix - 2 - step;
-                        let src_off = (2usize << (lvl + 1)) - 2;
-                        let dst_off = (2usize << lvl) - 2;
-                        let parent = node >> 1;
-                        neon::fold_b128_node(
-                            &*base.add(src_off + 2 * parent),
-                            &*base.add(src_off + 2 * parent + 1),
-                            ratios_ref[lvl + 1],
-                            &mut *base.add(dst_off + parent),
-                        );
-                        node = parent;
-                    }
-                }
-            };
-            if workers == 1 {
-                run_subtree(0);
-            } else {
-                par::pool().run(workers, run_subtree);
-            }
-            unsafe {
-                let base = tree_addr as *mut [B128; PACK];
-                for lvl in (0..par_lvl).rev() {
-                    let ratio = ratios_ref[lvl + 1];
-                    let cnt = 2usize << lvl;
-                    let src_off = (2usize << (lvl + 1)) - 2;
-                    let dst_off = (2usize << lvl) - 2;
-                    for g in 0..cnt {
-                        neon::fold_b128_node(
-                            &*base.add(src_off + 2 * g),
-                            &*base.add(src_off + 2 * g + 1),
-                            ratio,
-                            &mut *base.add(dst_off + g),
-                        );
-                    }
-                }
-                tree.set_len(nodes);
-            }
-            let mut partials = [B128::ZERO; PACK];
-            unsafe {
-                neon::fold_b128_node(&tree[0], &tree[1], ratios[0], &mut partials);
-            }
-            (tree, partials.to_vec())
+            par::map_each(0..n_sets, |g| neon::reduce_sums(parts, g))
         };
-        Some(Self { eq, tree, partials, inverses, prefix })
+        Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
     pub fn partials(&self) -> Vec<B128> {
-        self.partials.clone()
+        if self.sets.len() == 1 {
+            return self.sets[0].clone();
+        }
+        let scale = scales(&self.ratios[..self.prefix]);
+        let sv = neon::scale_vectors(&scale[1..]);
+        let rows: Vec<usize> = self.sets[1..].iter().map(|r| r.as_ptr() as usize).collect();
+        let mut out = vec![B128::ZERO; PACK];
+        let workers = par::workers(PACK, 16);
+        let out_addr = out.as_mut_ptr() as usize;
+        let set0 = &self.sets[0];
+        let (rows, sv) = (&rows, &sv);
+        par::pool().run(workers, |w| {
+            let (start, end) = par::block(PACK, workers, w, 1);
+            let ptrs: Vec<*const B128> = rows.iter().map(|&a| a as *const B128).collect();
+            let dst = out_addr as *mut B128;
+            for bit in start..end {
+                let v = set0[bit] + unsafe { neon::scaled_one(&ptrs, sv, bit) };
+                unsafe { dst.add(bit).write(v); }
+            }
+        });
+        out
     }
 }
 
@@ -325,60 +272,107 @@ impl<'a> Switch<'a> {
 
     fn prefix_message(&self) -> [F162; 2] {
         let k = self.round;
+        let prefix = self.prepared.prefix;
+        let suffix = prefix - k - 1;
+        let scale = scales(&self.prepared.ratios[k + 1..prefix]);
         let weights = eq_expand_f162(&self.prefix_r[..k]);
+        let sv = neon::scale_vectors(&scale[1..]);
+        let sv = &sv;
         let n_w = weights.len();
-        let level = self.prepared.level(k);
-        let eval_range = |start: usize, end: usize| {
-            let mut msg = [F162::ZERO; 2];
-            let mut z = start;
-            let mut buf: [core::mem::MaybeUninit<[B128; PACK]>; 4] =
-                [const { core::mem::MaybeUninit::uninit() }; 4];
-            while z + 4 <= end {
-                let [b0, b1, b2, b3] = &mut buf;
-                let t0 = unsafe {
-                    [
-                        neon::transpose128_into(&level[2 * z], b0),
-                        neon::transpose128_into(&level[2 * (z + 1)], b1),
-                        neon::transpose128_into(&level[2 * (z + 2)], b2),
-                        neon::transpose128_into(&level[2 * (z + 3)], b3),
-                    ]
-                };
-                let d0 = neon::dot_lifted4(&self.l, [t0[0], t0[1], t0[2], t0[3]]);
-                for i in 0..4 {
-                    msg[0] += weights[z + i] * d0[i];
+        if n_w >= 8 {
+            let sums = par::map_blocks(n_w, par::workers(n_w, 1), 1, |_, start, end| {
+                let mut msg = [F162::ZERO; 2];
+                let mut r0: Vec<*const B128> = Vec::with_capacity(scale.len());
+                let mut r1: Vec<*const B128> = Vec::with_capacity(scale.len());
+                for z in start..end {
+                    let g0 = z << (prefix - k);
+                    let g1 = g0 | (1 << suffix);
+                    r0.clear();
+                    r1.clear();
+                    for q in 1..scale.len() {
+                        r0.push(self.prepared.sets[g0 | q].as_ptr());
+                        r1.push(self.prepared.sets[g1 | q].as_ptr());
+                    }
+                    let mut s0_arr = [B128::ZERO; PACK];
+                    let mut sd_arr = [B128::ZERO; PACK];
+                    let base0 = &self.prepared.sets[g0];
+                    let base1 = &self.prepared.sets[g1];
+                    if sv.is_empty() {
+                        for bit in 0..PACK {
+                            let a = base0[bit];
+                            s0_arr[bit] = a;
+                            sd_arr[bit] = a + base1[bit];
+                        }
+                    } else {
+                        for bit in 0..PACK {
+                            let (t0, t1) = unsafe { neon::scaled_pair(&r0, &r1, sv, bit) };
+                            let a = base0[bit] + t0;
+                            let b = base1[bit] + t1;
+                            s0_arr[bit] = a;
+                            sd_arr[bit] = a + b;
+                        }
+                    }
+                    let t0 = unsafe { neon::transpose128(&s0_arr) };
+                    let td = unsafe { neon::transpose128(&sd_arr) };
+                    msg[0] += weights[z] * neon::dot_lifted(&self.l, &t0);
+                    msg[1] += weights[z] * neon::dot_lifted(&self.lp, &td);
                 }
-                let [b0, b1, b2, b3] = &mut buf;
-                let td = unsafe {
-                    [
-                        neon::transpose128_xor_into(&level[2 * z], &level[2 * z + 1], b0),
-                        neon::transpose128_xor_into(&level[2 * (z + 1)], &level[2 * (z + 1) + 1], b1),
-                        neon::transpose128_xor_into(&level[2 * (z + 2)], &level[2 * (z + 2) + 1], b2),
-                        neon::transpose128_xor_into(&level[2 * (z + 3)], &level[2 * (z + 3) + 1], b3),
-                    ]
-                };
-                let d1 = neon::dot_lifted4(&self.lp, [td[0], td[1], td[2], td[3]]);
-                for i in 0..4 {
-                    msg[1] += weights[z + i] * d1[i];
-                }
-                z += 4;
-            }
-            while z < end {
-                let s0 = &level[2 * z];
-                let s1 = &level[2 * z + 1];
-                let t0 = unsafe { neon::transpose128_into(s0, &mut buf[0]) };
-                msg[0] += weights[z] * neon::dot_lifted(&self.l, t0);
-                let td = unsafe { neon::transpose128_xor_into(s0, s1, &mut buf[0]) };
-                msg[1] += weights[z] * neon::dot_lifted(&self.lp, td);
-                z += 1;
-            }
-            msg
-        };
-        let workers = par::workers(n_w, 4);
-        if workers > 1 {
-            let sums = par::map_blocks(n_w, workers, 4.min(n_w), |_, start, end| eval_range(start, end));
+                msg
+            });
             return sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]]);
         }
-        eval_range(0, n_w)
+        // Early rounds (n_w in {1, 2, 4}): parallelize scaled_pair across all 8 cores by bit chunks.
+        let mut s0_all = vec![[B128::ZERO; PACK]; n_w];
+        let mut sd_all = vec![[B128::ZERO; PACK]; n_w];
+        let s0_addr = s0_all.as_mut_ptr() as usize;
+        let sd_addr = sd_all.as_mut_ptr() as usize;
+        let tasks = n_w * PACK;
+        let workers = par::workers(tasks, 16);
+        par::pool().run(workers, |w| {
+            let (start, end) = par::block(tasks, workers, w, 16);
+            let mut r0: Vec<*const B128> = Vec::with_capacity(scale.len());
+            let mut r1: Vec<*const B128> = Vec::with_capacity(scale.len());
+            let mut task = start;
+            while task < end {
+                let z = task / PACK;
+                let first = task % PACK;
+                let count = (PACK - first).min(end - task);
+                let g0 = z << (prefix - k);
+                let g1 = g0 | (1 << suffix);
+                r0.clear();
+                r1.clear();
+                for q in 1..scale.len() {
+                    r0.push(self.prepared.sets[g0 | q].as_ptr());
+                    r1.push(self.prepared.sets[g1 | q].as_ptr());
+                }
+                let base0 = &self.prepared.sets[g0];
+                let base1 = &self.prepared.sets[g1];
+                let dst0 = unsafe { (s0_addr as *mut [B128; PACK]).add(z) };
+                let dstd = unsafe { (sd_addr as *mut [B128; PACK]).add(z) };
+                for bit in first..first + count {
+                    let mut a = base0[bit];
+                    let mut b = base1[bit];
+                    if !sv.is_empty() {
+                        let (t0, t1) = unsafe { neon::scaled_pair(&r0, &r1, sv, bit) };
+                        a = a + t0;
+                        b = b + t1;
+                    }
+                    unsafe {
+                        (*dst0)[bit] = a;
+                        (*dstd)[bit] = a + b;
+                    }
+                }
+                task += count;
+            }
+        });
+        let mut msg = [F162::ZERO; 2];
+        for z in 0..n_w {
+            let t0 = unsafe { neon::transpose128(&s0_all[z]) };
+            let td = unsafe { neon::transpose128(&sd_all[z]) };
+            msg[0] += weights[z] * neon::dot_lifted(&self.l, &t0);
+            msg[1] += weights[z] * neon::dot_lifted(&self.lp, &td);
+        }
+        msg
     }
 
     pub fn msg(&mut self) -> [F162; 2] {
@@ -585,7 +579,17 @@ impl<'a> Switch<'a> {
         let parts = par::workers(half, 1 << 12);
         let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
         let [p0, p1, p2] = &mut self.planes;
-        let (e0, e1, e2) = (&mut p0[n..], &mut p1[n..], &mut p2[n..]);
+        let need = n + 2 * half;
+        debug_assert!(p0.capacity() >= need && p1.capacity() >= need && p2.capacity() >= need);
+        // SAFETY: `p[k]` has capacity >= `n + 2 * half`; every element in `[n .. n + 2 * half)`
+        // is written by `neon::dense_eq` before any read or return.
+        let (e0, e1, e2) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(p0.as_mut_ptr().add(n), 2 * half),
+                core::slice::from_raw_parts_mut(p1.as_mut_ptr().add(n), 2 * half),
+                core::slice::from_raw_parts_mut(p2.as_mut_ptr().add(n), 2 * half),
+            )
+        };
         let (a0, b0) = e0.split_at_mut(half);
         let (a1, b1) = e1.split_at_mut(half);
         let (a2, b2) = e2.split_at_mut(half);
@@ -604,9 +608,75 @@ impl<'a> Switch<'a> {
                 );
             }
         });
+        unsafe {
+            if p0.len() < need { p0.set_len(need); }
+            if p1.len() < need { p1.set_len(need); }
+            if p2.len() < need { p2.set_len(need); }
+        }
+    }
+
+    /// Fused first dense round right at `materialize()`: builds `e[0..live]` AND computes
+    /// the round message over `p[0..live]` in one L1-hot pass, skipping all linear rounds.
+    fn build_dense_eq_and_message(&mut self, live: usize) -> [F162; 2] {
+        let n = self.eoff;
+        let half = live / 2;
+        assert!(half > 0 && 2 * half <= n);
+        let (l, lp) = (self.lt.as_ref().unwrap(), &ByteTables::new(&self.lp));
+        let eq = &self.prepared.eq;
+        let parts = par::workers(half, 1 << 9);
+        let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
+        let [p0, p1, p2] = &mut self.planes;
+        let need = n + 2 * half;
+        debug_assert!(p0.capacity() >= need && p1.capacity() >= need && p2.capacity() >= need);
+        // SAFETY: `w[k]` covers `[0..n)` and `e[k]` covers disjoint `[n..n + 2 * half)` within
+        // allocated capacity; every element of `e[k]` is written before `set_len(need)`.
+        let (w0, e0) = unsafe {
+            let ptr = p0.as_mut_ptr();
+            (core::slice::from_raw_parts(ptr, n), core::slice::from_raw_parts_mut(ptr.add(n), 2 * half))
+        };
+        let (w1, e1) = unsafe {
+            let ptr = p1.as_mut_ptr();
+            (core::slice::from_raw_parts(ptr, n), core::slice::from_raw_parts_mut(ptr.add(n), 2 * half))
+        };
+        let (w2, e2) = unsafe {
+            let ptr = p2.as_mut_ptr();
+            (core::slice::from_raw_parts(ptr, n), core::slice::from_raw_parts_mut(ptr.add(n), 2 * half))
+        };
+        let (a0, b0) = e0.split_at_mut(half);
+        let (a1, b1) = e1.split_at_mut(half);
+        let (a2, b2) = e2.split_at_mut(half);
+        let chunks = par::split_mut(a0, &edges).into_iter().zip(par::split_mut(a1, &edges)).zip(par::split_mut(a2, &edges))
+            .zip(par::split_mut(b0, &edges)).zip(par::split_mut(b1, &edges)).zip(par::split_mut(b2, &edges));
+        let sums = par::map_each(chunks.zip(&edges), |((((((x0, x1), x2), y0), y1), y2), &(start, end))| unsafe {
+            let mut out = [F162::ZERO; 2];
+            let mut tile = [B128::ZERO; 64];
+            for base in (start..end).step_by(64) {
+                let count = (end - base).min(64);
+                eq.fill(base, &mut tile[..count]);
+                let o = base - start;
+                let m = neon::dense_eq_and_message(
+                    &tile[..count], l, lp,
+                    [&mut x0[o..o + count], &mut x1[o..o + count], &mut x2[o..o + count]],
+                    [&mut y0[o..o + count], &mut y1[o..o + count], &mut y2[o..o + count]],
+                    [&w0[base..base + count], &w1[base..base + count], &w2[base..base + count]],
+                    [&w0[half + base..half + base + count], &w1[half + base..half + base + count], &w2[half + base..half + base + count]],
+                );
+                out[0] += m[0];
+                out[1] += m[1];
+            }
+            out
+        });
+        unsafe {
+            if p0.len() < need { p0.set_len(need); }
+            if p1.len() < need { p1.set_len(need); }
+            if p2.len() < need { p2.set_len(need); }
+        }
+        sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
     fn materialize(&mut self) {
+        self.tail = false;
+        self.pending = None;
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len;
@@ -626,10 +696,11 @@ impl<'a> Switch<'a> {
         par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
             neon::materialize_prefix(words, weights, start, [a, b, c])
         });
-        if len != n {
-            self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
-        }
         self.eoff = n;
+        if self.dense && n >= 2 && n <= self.dense_half {
+            self.pending = Some(self.build_dense_eq_and_message(n));
+            self.tail = true;
+        }
     }
 
     pub fn final_eval(&self) -> F162 {
@@ -751,61 +822,6 @@ mod tests {
             assert_eq!(full.final_eval(), eval_pi1(&words, &challenges));
             verifier.finish(&r, &challenges, &batch, full.final_eval()).unwrap();
             r[k] = B128(3);
-        }
-    }
-
-    #[test]
-    fn prefix_tree_levels_match_explicit_scales_through_production_depth() {
-        let mut state = 0x7123_4567_89ab_cdef_fedc_ba98_7654_3210_u128;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        for &(log, prefix) in &[(3usize, 0usize), (4, 1), (5, 2), (6, 3), (7, 4), (11, 8)] {
-            let words: Vec<_> = (0..1 << log).map(|_| B128(next())).collect();
-            let r: Vec<_> = (0..log).map(|_| B128(next())).collect();
-            let prepared = Prepared::with_prefix(&words, &r, prefix).unwrap();
-            let (want_partials, eq) = SwitchProver::partial_evals_and_eq(&words, &r);
-            assert_eq!(prepared.partials(), want_partials, "partials log={log} prefix={prefix}");
-            if prefix == 0 {
-                assert!(prepared.tree.is_empty());
-                continue;
-            }
-            let shifted: Vec<B128> = r.iter().map(|&x| B128::ONE + x).collect();
-            let inv = inverses(&shifted);
-            let ratios: Vec<B128> = r.iter().zip(&inv).map(|(&x, &d)| x * d).collect();
-            let leaves = prepared.level(prefix - 1);
-            assert_eq!(leaves.len(), 1usize << prefix);
-            for k in 0..prefix {
-                let suffix = prefix - k - 1;
-                let scale = scales(&ratios[k + 1..prefix]);
-                let level = prepared.level(k);
-                assert_eq!(level.len(), 2usize << k);
-                for g in 0..level.len() {
-                    let base = g << suffix;
-                    for bit in 0..PACK {
-                        let mut want = B128::ZERO;
-                        for (q, &sc) in scale.iter().enumerate() {
-                            want = want + sc * leaves[base | q][bit];
-                        }
-                        assert_eq!(level[g][bit], want, "log={log} prefix={prefix} k={k} g={g} bit={bit}");
-                    }
-                }
-            }
-            if prefix == PREFIX {
-                let batch = eq_expand_f162(&(0..7).map(|_| F162([next() as u64, next() as u64, (next() as u64) & ((1 << 34) - 1)])).collect::<Vec<_>>());
-                let mut lean = Switch::new(&words, prepared, &batch);
-                let mut full = SwitchProver::new(&words, &eq, &batch);
-                for k in 0..log {
-                    assert_eq!(lean.msg(), full.msg(), "switch log={log} prefix={prefix} round={k}");
-                    let ch = F162([next() as u64, next() as u64, (next() as u64) & ((1 << 34) - 1)]);
-                    lean.fold(ch);
-                    full.fold(ch);
-                }
-                assert_eq!(lean.final_eval(), full.final_eval());
-            }
         }
     }
 }

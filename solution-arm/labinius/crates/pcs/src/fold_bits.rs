@@ -1422,13 +1422,16 @@ pub mod neon {
                 *tmp.add(8 * i + g) = x;
             }
         }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
+        for p in 0..4 {
+            let i0 = 2 * p;
+            let i1 = i0 + 1;
+            let c0 = t8(core::array::from_fn(|g| *tmp.add(8 * i0 + g)));
+            let c1 = t8(core::array::from_fn(|g| *tmp.add(8 * i1 + g)));
+            for k in 0..8 {
+                let u0 = vreinterpretq_u64_u8(c0[k]);
+                let u1 = vreinterpretq_u64_u8(c1[k]);
+                vst1q_u64(dst.add(8 * k + i0), vtrn1q_u64(u0, u1));
+                vst1q_u64(dst.add(8 * (k + 8) + i0), vtrn2q_u64(u0, u1));
             }
         }
     }
@@ -1459,13 +1462,16 @@ pub mod neon {
                 *tmp.add(8 * i + g) = x;
             }
         }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
+        for p in 0..4 {
+            let i0 = 2 * p;
+            let i1 = i0 + 1;
+            let c0 = t8(core::array::from_fn(|g| *tmp.add(8 * i0 + g)));
+            let c1 = t8(core::array::from_fn(|g| *tmp.add(8 * i1 + g)));
+            for k in 0..8 {
+                let u0 = vreinterpretq_u64_u8(c0[k]);
+                let u1 = vreinterpretq_u64_u8(c1[k]);
+                vst1q_u64(dst.add(8 * k + i0), vtrn1q_u64(u0, u1));
+                vst1q_u64(dst.add(8 * (k + 8) + i0), vtrn2q_u64(u0, u1));
             }
         }
     }
@@ -2573,25 +2579,28 @@ pub mod neon {
     ) -> bool {
         let z = vdupq_n_u8(0);
         ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
+        if HIGH == HI && ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
         ws.hi[..PAIRS * HIGH].fill(z);
         let halo = ws.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let col_bytes = column_words * 16;
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
-                for jl in 0..g.columns {
-                    let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
-                    } else {
-                        slice(src(g.first + jl, block), dst, tmp);
-                    }
+                let mut sp = src(g.first, block);
+                let mut dst = planes.add(GUARD);
+                pf_slice_l2strm(sp);
+                let last = g.columns - 1;
+                for _ in 0..last {
+                    let next_sp = sp.add(col_bytes);
+                    slice_pf(sp, next_sp, dst, tmp);
+                    sp = next_sp;
+                    dst = dst.add(STRIDE);
                 }
+                slice(sp, dst, tmp);
             }
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
@@ -2644,25 +2653,28 @@ pub mod neon {
     ) -> bool {
         let z = vdupq_n_u8(0);
         ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
+        if HIGH == HI && ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
         ws.hi[..PAIRS * HIGH].fill(z);
         let halo = ws.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let col_bytes = column_words * 16;
         let mut failed = z;
         let mut check_at = 0;
         for (gi, g) in groups.iter().enumerate() {
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
-                for jl in 0..g.columns {
-                    let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
-                    } else {
-                        slice(src(g.first + jl, block), dst, tmp);
-                    }
+                let mut sp = src(g.first, block);
+                let mut dst = planes.add(GUARD);
+                pf_slice_l2strm(sp);
+                let last = g.columns - 1;
+                for _ in 0..last {
+                    let next_sp = sp.add(col_bytes);
+                    slice_pf(sp, next_sp, dst, tmp);
+                    sp = next_sp;
+                    dst = dst.add(STRIDE);
                 }
+                slice(sp, dst, tmp);
             }
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }

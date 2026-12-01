@@ -1316,6 +1316,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                     _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
                 }
             }
+            if _h + 1 < step {
+                // The next batch of this burst into L1 (it is in L2 by now): its 32 loads then
+                // hit L1 instead of queueing for fill buffers behind the sibling's streams (o1).
+                for l in 0..g {
+                    let p = cols16[l].wrapping_add(8).cast::<i8>();
+                    _mm_prefetch::<_MM_HINT_T0>(p);
+                    _mm_prefetch::<_MM_HINT_T0>(p.wrapping_add(64));
+                }
+            }
             if _h & 1 == 1 {
                 crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
             } else {

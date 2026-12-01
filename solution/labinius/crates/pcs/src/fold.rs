@@ -1622,19 +1622,41 @@ mod bitsliced {
         mid: &[usize; PAIRS],
         terms: *mut u16,
     ) {
+        // Each challenge term pushes at most one run per sign (the main run has sign `negative`,
+        // any wrap run has `!negative`), so `len[s] <= n`. `STACK_CAP = 1088` covers every
+        // `GROUP <= 32, weight <= 32` without heap allocation (`32 * 32 = 1024`, `cap <= 1056`).
+        const STACK_CAP: usize = 1088;
+        const _: () = assert!(PAD_TO <= 8 && FILL_SLACK >= 8);
         let n: usize = cs.iter().map(|c| c.weight).sum();
-        let cap = (2 * n).next_multiple_of(32) + 32;
-        // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
-        let mut qa = [vec![0u16; cap], vec![0u16; cap]];
-        let mut qb = [vec![0u16; cap], vec![0u16; cap]];
-        let mut cc = [vec![0u16; cap], vec![0u16; cap]];
+        let cap = n.next_multiple_of(32) + 32;
+        let mut stack_qa = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
+        let mut stack_qb = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
+        let mut stack_cc = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
+        let (mut heap_qa, mut heap_qb, mut heap_cc);
+        let (qa_ptr, qb_ptr, cc_ptr): ([*mut u16; 2], [*mut u16; 2], [*mut u16; 2]) = if cap <= STACK_CAP {
+            let qa0 = stack_qa.as_mut_ptr() as *mut u16;
+            let qb0 = stack_qb.as_mut_ptr() as *mut u16;
+            let cc0 = stack_cc.as_mut_ptr() as *mut u16;
+            ([qa0, qa0.add(STACK_CAP)], [qb0, qb0.add(STACK_CAP)], [cc0, cc0.add(STACK_CAP)])
+        } else {
+            heap_qa = [vec![0u16; cap], vec![0u16; cap]];
+            heap_qb = [vec![0u16; cap], vec![0u16; cap]];
+            heap_cc = [vec![0u16; cap], vec![0u16; cap]];
+            (
+                [heap_qa[0].as_mut_ptr(), heap_qa[1].as_mut_ptr()],
+                [heap_qb[0].as_mut_ptr(), heap_qb[1].as_mut_ptr()],
+                [heap_cc[0].as_mut_ptr(), heap_cc[1].as_mut_ptr()],
+            )
+        };
         let mut len = [0usize; 2];
         let mut push = |sign: bool, a: usize, b: usize, c: u16| {
             let s = sign as usize;
-            qa[s][len[s]] = a as u16;
-            qb[s][len[s]] = b as u16;
-            cc[s][len[s]] = c;
-            len[s] += 1;
+            let i = len[s];
+            debug_assert!(i < cap - 32);
+            *qa_ptr[s].add(i) = a as u16;
+            *qb_ptr[s].add(i) = b as u16;
+            *cc_ptr[s].add(i) = c;
+            len[s] = i + 1;
         };
         for (j, c) in cs.iter().enumerate() {
             let column = GUARD + j * STRIDE;
@@ -1655,14 +1677,23 @@ mod bitsliced {
                 }
             }
         }
+        // Zero only the trailing lanes past `len[s]` (`<= 32` u16s) so inactive padding has
+        // `qa == qb == 0` (always fails `a <= q && q < b`).
+        let zero512 = _mm512_setzero_si512();
+        for s in 0..2 {
+            _mm512_storeu_si512(qa_ptr[s].add(len[s]) as *mut __m512i, zero512);
+            _mm512_storeu_si512(qb_ptr[s].add(len[s]) as *mut __m512i, zero512);
+            _mm512_storeu_si512(cc_ptr[s].add(len[s]) as *mut __m512i, zero512);
+        }
         let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
+        let zero128 = _mm_setzero_si128();
         for q in 0..PAIRS {
             let qv = _mm512_set1_epi16(q as i16);
             let add = _mm512_set1_epi16((16 * q) as i16);
             for s in 0..2 {
                 let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
                 let mut dst = terms.add(start);
-                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
+                let (pa, pb, pc) = (qa_ptr[s] as *const u16, qb_ptr[s] as *const u16, cc_ptr[s] as *const u16);
                 for k in 0..vecs[s] {
                     let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
                     let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
@@ -1676,9 +1707,9 @@ mod bitsliced {
                 }
                 let filled = dst.offset_from(terms.add(start)) as usize;
                 assert!(filled <= limit - start && filled + PAD_TO > limit - start, "the schedule's counts disagree");
-                for k in filled..limit - start {
-                    *terms.add(start + k) = 0;
-                }
+                // Zero the `0..PAD_TO-1` (<= 7) trailing padding entries in one 128-bit store;
+                // excess zero bytes past `limit` are overwritten by the next range or live in `FILL_SLACK`.
+                _mm_storeu_si128(dst as *mut __m128i, zero128);
             }
         }
     }
@@ -1936,16 +1967,13 @@ mod bitsliced {
     /// per chunk 0.5 ms more than 4.
     const STREAM_MAX: usize = 16;
 
-    /// Two consecutive slots at once: every scheduled offset is the plane of the even slot, and
-    /// the odd slot's plane is the next one, so one scalar offset serves two vector loads. Each
-    /// slot keeps the six low counter bits of a 64-input tree in registers, plus a three-bit
-    /// counter of the trees' weight-64 carries; every seventh chunk that counter is added into
-    /// the nine upper counter bits in memory. The `pos` entries add their planes, the `neg`
-    /// entries their complements (leaf full adders by [`csa_neg`]). Every whole chunk also
-    /// requests the next lines of `stream`.
-    #[target_feature(enable = "avx512f")]
+    /// General fallback for [`accumulate_pair`]: handles unaligned lengths (`len % 8 != 0`) or
+    /// oversized schedules requiring mid-call weight-64 flushes (`div_ceil(pos, 64) + div_ceil(neg, 64) > 7`).
+    /// Tail-called before any vector registers are loaded so the common path stays spill-free and compact.
+    #[cold]
     #[inline(never)]
-    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
+    #[target_feature(enable = "avx512f")]
+    unsafe fn accumulate_pair_general<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
         let planes = planes as *const u64;
         let (even, odd) = (acc, acc.add(BITS));
         let zero = _mm512_setzero_si512();
@@ -2014,7 +2042,6 @@ mod bitsliced {
         macro_rules! eight { ($off:expr, $leaf:ident) => { level!(2, four, $off, $leaf) }; }
         macro_rules! sixteen { ($off:expr, $leaf:ident) => { level!(3, eight, $off, $leaf) }; }
         macro_rules! thirty_two { ($off:expr, $leaf:ident) => { level!(4, sixteen, $off, $leaf) }; }
-        // Three-bit register counters of the weight-64 carries: seven fit before a flush.
         macro_rules! add_carry64 {
             ($c0:expr, $c1:expr) => {{
                 let (c0, c1) = ($c0, $c1);
@@ -2052,23 +2079,6 @@ mod bitsliced {
                     h1 = [zero; 3];
                     pending = 0;
                 }
-            }};
-        }
-        // A carry of weight `2^$bit` from a partial tree, through half adders at that level and
-        // above: what leaves level 5 is a weight-64 carry like a whole chunk's. Because the
-        // partial trees of a remainder total at most 62 < 64 inputs and `s0[0..6] <= 63`,
-        // `63 + 62 = 125 < 128`, so across the entire remainder `s0[0..6]` wraps modulo 64 at
-        // most once per lane (`pending` advances by 1 for the whole non-empty remainder).
-        macro_rules! half_adders {
-            ($c0:expr, $c1:expr, $($bit:literal),+) => {{
-                let (mut c0, mut c1) = ($c0, $c1);
-                $(
-                    let (u0, u1) = (_mm512_and_si512(s0[$bit], c0), _mm512_and_si512(s1[$bit], c1));
-                    s0[$bit] = _mm512_xor_si512(s0[$bit], c0);
-                    s1[$bit] = _mm512_xor_si512(s1[$bit], c1);
-                    (c0, c1) = (u0, u1);
-                )+
-                add_carry64!(c0, c1);
             }};
         }
         macro_rules! entries {
@@ -2161,6 +2171,205 @@ mod bitsliced {
                 _mm512_store_si512(odd.add(b), zero);
             }
         } else if pending != 0 {
+            flush!(even, h0);
+            flush!(odd, h1);
+        }
+        for b in 0..6 {
+            _mm512_store_si512(even.add(b), s0[b]);
+            _mm512_store_si512(odd.add(b), s1[b]);
+        }
+    }
+
+    /// Two consecutive slots at once: every scheduled offset is the plane of the even slot, and
+    /// the odd slot's plane is the next one, so one scalar offset serves two vector loads. Each
+    /// slot keeps the six low counter bits of a 64-input tree in registers, plus a three-bit
+    /// counter of the trees' weight-64 carries (`0..=7`); for every `PAD_TO = 8` group where
+    /// `div_ceil(pos, 64) + div_ceil(neg, 64) <= 7` (all normal `COL_GROUP = 16` groups), no
+    /// mid-call flush or sub-8 remainder tree is ever needed, keeping the entire kernel compact and
+    /// spill-free in the DSB while requesting `stream` lines via a 4-instruction prefetch loop.
+    #[target_feature(enable = "avx512f")]
+    #[inline(never)]
+    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
+        if ((pos.len() | neg.len()) & 7) != 0 || pos.len().div_ceil(64) + neg.len().div_ceil(64) > 7 {
+            return accumulate_pair_general::<FIRST>(planes, pos, neg, acc, stream);
+        }
+        let planes = planes as *const u64;
+        let (even, odd) = (acc, acc.add(BITS));
+        let zero = _mm512_setzero_si512();
+        let mut s0: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(even.add(b))) };
+        let mut s1: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(odd.add(b))) };
+        let (mut h0, mut h1) = ([zero; 3], [zero; 3]);
+        let mut t: *const u16;
+        macro_rules! two {
+            ($off:expr, $leaf:ident) => {{
+                if PF_AHEAD > 0 {
+                    let fa = planes.add(*t.add($off + PF_AHEAD) as usize) as *const i8;
+                    let fb = planes.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8;
+                    _mm_prefetch::<_MM_HINT_T0>(fa);
+                    _mm_prefetch::<_MM_HINT_T0>(fa.add(64));
+                    _mm_prefetch::<_MM_HINT_T0>(fb);
+                    _mm_prefetch::<_MM_HINT_T0>(fb.add(64));
+                }
+                let pa = planes.add(*t.add($off) as usize);
+                let pb = planes.add(*t.add($off + 1) as usize);
+                let a0 = _mm512_load_si512(pa as *const __m512i);
+                let b0 = _mm512_load_si512(pb as *const __m512i);
+                let a1 = _mm512_load_si512(pa.add(8) as *const __m512i);
+                let b1 = _mm512_load_si512(pb.add(8) as *const __m512i);
+                ($leaf(&mut s0[0], a0, b0), $leaf(&mut s1[0], a1, b1))
+            }};
+        }
+        macro_rules! level {
+            ($bit:literal, $lower:ident, $off:expr, $leaf:ident) => {{
+                let (x0, x1) = $lower!($off, $leaf);
+                let (y0, y1) = $lower!($off + (1 << $bit), $leaf);
+                (csa(&mut s0[$bit], x0, y0), csa(&mut s1[$bit], x1, y1))
+            }};
+        }
+        macro_rules! four { ($off:expr, $leaf:ident) => { level!(1, two, $off, $leaf) }; }
+        macro_rules! eight { ($off:expr, $leaf:ident) => { level!(2, four, $off, $leaf) }; }
+        macro_rules! sixteen { ($off:expr, $leaf:ident) => { level!(3, eight, $off, $leaf) }; }
+        macro_rules! thirty_two { ($off:expr, $leaf:ident) => { level!(4, sixteen, $off, $leaf) }; }
+        macro_rules! add_carry64 {
+            ($c0:expr, $c1:expr) => {{
+                let (c0, c1) = ($c0, $c1);
+                let u0 = _mm512_and_si512(h0[0], c0);
+                let v0 = _mm512_and_si512(h0[1], u0);
+                h0[0] = _mm512_xor_si512(h0[0], c0);
+                h0[1] = _mm512_xor_si512(h0[1], u0);
+                h0[2] = _mm512_xor_si512(h0[2], v0);
+                let u1 = _mm512_and_si512(h1[0], c1);
+                let v1 = _mm512_and_si512(h1[1], u1);
+                h1[0] = _mm512_xor_si512(h1[0], c1);
+                h1[1] = _mm512_xor_si512(h1[1], u1);
+                h1[2] = _mm512_xor_si512(h1[2], v1);
+            }};
+        }
+        macro_rules! entries {
+            ($terms:expr, $leaf:ident) => {{
+                let terms: &[u16] = $terms;
+                let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
+                for input in terms.chunks_exact(32) {
+                    t = input.as_ptr();
+                    if stream.at < stream.end {
+                        let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
+                        if n != 0 {
+                            let mut p = stream.at;
+                            core::arch::asm!(
+                                "2:",
+                                "prefetcht1 [{p}]",
+                                "add {p}, 64",
+                                "dec {rem}",
+                                "jnz 2b",
+                                p = inout(reg) p,
+                                rem = inout(reg) n => _,
+                                options(nostack, readonly),
+                            );
+                            stream.at = p;
+                        }
+                    }
+                    let (y0, y1) = thirty_two!(0, $leaf);
+                    if !has32 {
+                        p32_0 = y0;
+                        p32_1 = y1;
+                        has32 = true;
+                    } else {
+                        let (c0, c1) = (csa(&mut s0[5], p32_0, y0), csa(&mut s1[5], p32_1, y1));
+                        has32 = false;
+                        add_carry64!(c0, c1);
+                    }
+                }
+                let rest = terms.chunks_exact(32).remainder();
+                if !rest.is_empty() || has32 {
+                    t = rest.as_ptr();
+                    let n = rest.len();
+                    let (mut c0, mut c1, mut has) = (zero, zero, false);
+                    if n & 8 != 0 {
+                        let (x0, x1) = eight!(0, $leaf);
+                        t = t.add(8);
+                        let (u0, u1) = (_mm512_and_si512(s0[3], x0), _mm512_and_si512(s1[3], x1));
+                        s0[3] = _mm512_xor_si512(s0[3], x0);
+                        s1[3] = _mm512_xor_si512(s1[3], x1);
+                        (c0, c1, has) = (u0, u1, true);
+                    }
+                    if n & 16 != 0 {
+                        let (x0, x1) = sixteen!(0, $leaf);
+                        if has {
+                            c0 = csa(&mut s0[4], c0, x0);
+                            c1 = csa(&mut s1[4], c1, x1);
+                        } else {
+                            let (u0, u1) = (_mm512_and_si512(s0[4], x0), _mm512_and_si512(s1[4], x1));
+                            s0[4] = _mm512_xor_si512(s0[4], x0);
+                            s1[4] = _mm512_xor_si512(s1[4], x1);
+                            (c0, c1, has) = (u0, u1, true);
+                        }
+                    } else if has {
+                        let (u0, u1) = (_mm512_and_si512(s0[4], c0), _mm512_and_si512(s1[4], c1));
+                        s0[4] = _mm512_xor_si512(s0[4], c0);
+                        s1[4] = _mm512_xor_si512(s1[4], c1);
+                        (c0, c1) = (u0, u1);
+                    }
+                    if has32 {
+                        if has {
+                            c0 = csa(&mut s0[5], c0, p32_0);
+                            c1 = csa(&mut s1[5], c1, p32_1);
+                        } else {
+                            let (u0, u1) = (_mm512_and_si512(s0[5], p32_0), _mm512_and_si512(s1[5], p32_1));
+                            s0[5] = _mm512_xor_si512(s0[5], p32_0);
+                            s1[5] = _mm512_xor_si512(s1[5], p32_1);
+                            (c0, c1) = (u0, u1);
+                        }
+                    } else if has {
+                        let (u0, u1) = (_mm512_and_si512(s0[5], c0), _mm512_and_si512(s1[5], c1));
+                        s0[5] = _mm512_xor_si512(s0[5], c0);
+                        s1[5] = _mm512_xor_si512(s1[5], c1);
+                        (c0, c1) = (u0, u1);
+                    }
+                    add_carry64!(c0, c1);
+                }
+            }};
+        }
+        entries!(pos, csa);
+        entries!(neg, csa_neg);
+        if FIRST {
+            for b in 0..3 {
+                _mm512_store_si512(even.add(6 + b), h0[b]);
+                _mm512_store_si512(odd.add(6 + b), h1[b]);
+            }
+            for b in 9..BITS {
+                _mm512_store_si512(even.add(b), zero);
+                _mm512_store_si512(odd.add(b), zero);
+            }
+        } else if !pos.is_empty() || !neg.is_empty() {
+            macro_rules! flush {
+                ($slot:ident, $h:ident) => {{
+                    let p = $slot.add(6);
+                    let m6 = _mm512_load_si512(p);
+                    _mm512_store_si512(p, _mm512_xor_si512(m6, $h[0]));
+                    let mut carry = _mm512_and_si512(m6, $h[0]);
+                    let p = $slot.add(7);
+                    let m7 = _mm512_load_si512(p);
+                    let x = _mm512_ternarylogic_epi64::<0x96>(m7, $h[1], carry);
+                    _mm512_store_si512(p, x);
+                    carry = _mm512_ternarylogic_epi64::<0xb2>($h[1], x, carry);
+                    let p = $slot.add(8);
+                    let m8 = _mm512_load_si512(p);
+                    let x = _mm512_ternarylogic_epi64::<0x96>(m8, $h[2], carry);
+                    _mm512_store_si512(p, x);
+                    carry = _mm512_ternarylogic_epi64::<0xb2>($h[2], x, carry);
+                    for b in 9..BITS - 1 {
+                        if _mm512_test_epi64_mask(carry, carry) == 0 { break; }
+                        let p = $slot.add(b);
+                        let old = _mm512_load_si512(p);
+                        _mm512_store_si512(p, _mm512_xor_si512(old, carry));
+                        carry = _mm512_and_si512(old, carry);
+                    }
+                    if _mm512_test_epi64_mask(carry, carry) != 0 {
+                        let p = $slot.add(BITS - 1);
+                        _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
+                    }
+                }};
+            }
             flush!(even, h0);
             flush!(odd, h1);
         }
@@ -3263,6 +3472,104 @@ mod bitsliced {
             }
         }
 
+        #[test]
+        fn accumulate_pair_fast_boundary_and_general_exact() {
+            unsafe {
+                let mut x = 0x3b7a_9125_c8f4_1107u64;
+                let mut next = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
+                let zero = _mm512_setzero_si512();
+                let mut planes = vec![zero; 66];
+                // Plane 2..4 = all-ones so `pos` hits maximum 7 weight-64 carries (`h = 7`) simultaneously!
+                planes[2] = _mm512_set1_epi64(-1);
+                planes[3] = _mm512_set1_epi64(-1);
+                for p in 4..66 {
+                    let words: [u64; 8] = core::array::from_fn(|_| next());
+                    planes[p] = core::mem::transmute(words);
+                }
+                let bit = |p: usize, l: usize| -> usize {
+                    let words: [u64; 8] = core::mem::transmute(planes[p]);
+                    ((words[l / 64] >> (l % 64)) & 1) as usize
+                };
+                let buf = vec![0u8; 4096];
+                for &first in &[true, false] {
+                    // Covers: empty (0,0), exact h=7 saturation (256+192, 448+0, 200+136),
+                    // normal PAD_TO=8 remainders (8,16,24,40,48,56), oversized (>7 -> general),
+                    // and unaligned (len%8!=0 -> general).
+                    for &(n_pos, n_neg, per, all_ones) in &[
+                        (0usize, 0usize, 3usize, false),
+                        (448, 0, 4, true),
+                        (192, 256, 3, true),
+                        (200, 136, 5, false),
+                        (8, 24, 2, false),
+                        (40, 56, 7, false),
+                        (120, 112, 3, false),
+                        (520, 520, 3, false),
+                        (14, 22, 16, false),
+                    ] {
+                        let mut acc = vec![zero; 2 * BITS];
+                        let mut want = [[0usize; LANES]; 2];
+                        if !first {
+                            let init: Vec<u16> = (0..24).map(|_| if all_ones { 16 } else { (8 * (2 + next() % 63)) as u16 }).collect();
+                            for &o in &init {
+                                let p = o as usize / 8;
+                                for l in 0..LANES {
+                                    want[0][l] += bit(p, l);
+                                    want[1][l] += bit(p + 1, l);
+                                }
+                            }
+                            accumulate_pair::<true>(planes.as_ptr(), &init, &[], acc.as_mut_ptr(), &mut Stream::none());
+                        }
+                        let mut mk = |n: usize, neg: bool| -> Vec<u16> {
+                            (0..n).map(|_| {
+                                if all_ones {
+                                    if neg { 0 } else { 16 }
+                                } else {
+                                    (8 * (2 + next() % 63)) as u16
+                                }
+                            }).collect()
+                        };
+                        let (pos, neg) = (mk(n_pos, false), mk(n_neg, true));
+                        for (list, comp) in [(&pos, 0usize), (&neg, 1usize)] {
+                            for &o in list {
+                                let p = o as usize / 8;
+                                for l in 0..LANES {
+                                    want[0][l] += bit(p, l) ^ comp;
+                                    want[1][l] += bit(p + 1, l) ^ comp;
+                                }
+                            }
+                        }
+                        let mut stream = Stream {
+                            at: buf.as_ptr() as *const i8,
+                            end: buf.as_ptr().add(buf.len()) as *const i8,
+                            per,
+                        };
+                        let expect_lines = ((n_pos / 32 + n_neg / 32) * per).min(buf.len() / 64);
+                        if first {
+                            accumulate_pair::<true>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr(), &mut stream);
+                        } else {
+                            accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr(), &mut stream);
+                        }
+                        assert_eq!(
+                            (stream.at as usize - buf.as_ptr() as usize) / 64,
+                            expect_lines,
+                            "stream first={first} pos={n_pos} neg={n_neg} per={per}"
+                        );
+                        for slot in 0..2 {
+                            let mut got = [0i16; LANES];
+                            unslice(acc.as_ptr().add(slot * BITS), got.as_mut_ptr());
+                            for l in 0..LANES {
+                                assert_eq!(
+                                    got[l] as usize,
+                                    want[slot][l] & 0x7fff,
+                                    "first={first} pos={n_pos} neg={n_neg} ones={all_ones} slot={slot} lane={l}"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         /// The vector output stage against the scalar reduction it replaced, on random
         /// counters (the full 15-bit range) and biases chosen so that every value fits, and its
         /// overflow report.
@@ -3475,6 +3782,88 @@ mod bitsliced {
             let old = super::super::fold_witness_streaming(&words, 1024, &cs, 128, 3889, 4);
             eprintln!("bitfold ntt_us={}", start.elapsed().as_micros());
             assert_eq!(exact.unwrap(), old);
+        }
+
+        #[test]
+        fn fill_pair_major_stack_and_heap_match_reference() {
+            let mut t = Transcript::new(b"fill-pair-major-stack-heap");
+            // Cover empty, stack path (GROUP = 16, 32 -> n = 448, 896 <= 1056), and heap fallback (48 -> n = 1344 > 1088).
+            for ncols in [0usize, 1, 16, 32, 48] {
+                let cs: Vec<_> = (0..ncols)
+                    .map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
+                    .collect();
+                let mut paired = Vec::with_capacity(ncols);
+                let mut count_diff = [[0i32; PAIRS + 1]; 2];
+                for c in &cs {
+                    let (moved, removed) = lag81_pairs(c);
+                    paired.push((moved, removed));
+                    for idx in 0..c.weight {
+                        if (removed >> idx) & 1 != 0 { continue; }
+                        let is_moved = (moved >> idx) & 1 != 0;
+                        let m = c.positions[idx] as usize + if is_moved { 162 } else { 0 };
+                        let negative = ((c.signs >> idx) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                        let end = (m + 128).min(SLOTS);
+                        count_diff[negative as usize][m / 2] += 1;
+                        count_diff[negative as usize][(end + 1) / 2] -= 1;
+                        let wrap = (m + 128).saturating_sub(SLOTS);
+                        if wrap != 0 {
+                            count_diff[(!negative) as usize][0] += 1;
+                            count_diff[(!negative) as usize][(wrap + 1) / 2] -= 1;
+                        }
+                    }
+                }
+                let mut offsets = [0usize; PAIRS + 1];
+                let mut mid = [0usize; PAIRS];
+                let mut count = [0i32; 2];
+                for q in 0..PAIRS {
+                    for (c, diff) in count.iter_mut().zip(&count_diff) { *c += diff[q]; }
+                    let pos = (count[0] as usize).next_multiple_of(PAD_TO);
+                    let neg = (count[1] as usize).next_multiple_of(PAD_TO);
+                    mid[q] = offsets[q] + pos;
+                    offsets[q + 1] = mid[q] + neg;
+                }
+                let total = offsets[PAIRS];
+                let canary = 0xCAFEu16;
+                let mut got = vec![canary; total + FILL_SLACK + 16];
+                unsafe { fill_pair_major(&cs, &paired, &offsets, &mid, got.as_mut_ptr()) };
+                // Canary past `total + FILL_SLACK` untouched.
+                assert!(got[total + FILL_SLACK..].iter().all(|&x| x == canary));
+                // Build exact term-by-term reference for every (q, sign).
+                let mut want = [vec![Vec::<u16>::new(); PAIRS], vec![Vec::<u16>::new(); PAIRS]];
+                for (j, c) in cs.iter().enumerate() {
+                    let column = GUARD + j * STRIDE;
+                    let (moved, removed) = paired[j];
+                    for idx in 0..c.weight {
+                        if (removed >> idx) & 1 != 0 { continue; }
+                        let is_moved = (moved >> idx) & 1 != 0;
+                        let m = c.positions[idx] as usize + if is_moved { 162 } else { 0 };
+                        let negative = ((c.signs >> idx) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                        let end = (m + 128).min(SLOTS);
+                        let base = (8 * column).wrapping_sub(8 * m) as u16;
+                        for q in m / 2..(end + 1) / 2 {
+                            want[negative as usize][q].push(base.wrapping_add((16 * q) as u16));
+                        }
+                        let wrap = (m + 128).saturating_sub(SLOTS);
+                        if wrap != 0 {
+                            let wbase = (8 * (column + (end - m))) as u16;
+                            for q in 0..(wrap + 1) / 2 {
+                                want[(!negative) as usize][q].push(wbase.wrapping_add((16 * q) as u16));
+                            }
+                        }
+                    }
+                }
+                for q in 0..PAIRS {
+                    for s in 0..2 {
+                        let (a, b) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
+                        let mut g = got[a..b].to_vec();
+                        let mut w = want[s][q].clone();
+                        w.resize(b - a, 0);
+                        g.sort_unstable();
+                        w.sort_unstable();
+                        assert_eq!(g, w, "ncols={ncols} q={q} s={s}");
+                    }
+                }
+            }
         }
     }
 

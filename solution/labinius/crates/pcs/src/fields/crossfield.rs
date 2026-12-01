@@ -6993,3 +6993,7 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
+
+/// Layout-only padding: an unused static of fixed size (no executable code path changes).
+#[used]
+static LAYOUT_PAD_896: [u8; 896] = [0u8; 896];

@@ -1384,7 +1384,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 17;
+const PF_T: usize = 20;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -1414,7 +1414,7 @@ const PF_L1: usize = 1;
 /// quoted at [`prefetch_words_l1`] put the commit lap at 234-235 ms with them and 233-234 ms
 /// without, and the words already arrive in L2 [`PF_T`] transforms ahead; the L1D's own prefetcher
 /// covers the last level. Eight fewer `prfm` per transform in the commit's hottest loops.
-const PF_L1_ON: bool = false;
+const PF_L1_ON: bool = true;
 
 #[inline(always)]
 unsafe fn prefetch_words(words: &[(*const u8, usize); LANES], e: usize, t: usize) {
@@ -1538,6 +1538,7 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 unsafe fn chunk_row2_fallback(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+    logs: [*mut zero::PatchLog; 2],
 ) {
     let [y0, y1] = y;
     super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
@@ -1551,7 +1552,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC, &mut *logs[h]);
     }
 }
 
@@ -1560,7 +1561,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse, mode: u8,
+    inv: &super::LazyInverse, mode: u8, logs: [*mut zero::PatchLog; 2],
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1573,10 +1574,10 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode, &mut *logs[h]);
         }
     } else {
-        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
+        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx, logs);
     }
 }
 
@@ -1878,9 +1879,6 @@ unsafe fn forward_batch_diagonal_full(
         prefetch_words_l1_s64(wt, e, 0);
     }
     for i in 0..count {
-        if PF_L1_ON && i + PF_L1 < count {
-            prefetch_words_l1_s64(wt, e, i + PF_L1);
-        }
         let ahead = i + PF_T;
         if ahead < count {
             prefetch_words_s64(wt, e, ahead);
@@ -1904,6 +1902,12 @@ unsafe fn forward_batch_diagonal_full(
         }
         let x = xs.get_unchecked_mut(i);
         lut_pass_packed_inline(nib, sc, kern);
+        // Stage next transform's witness lines from L2 into L1D AFTER lut_pass (which streams
+        // ~28 KiB of LUT tables) so pass_tail (~1500 cyc) hides the ~11-cycle L2->L1 latency
+        // without LUT traffic evicting the prefetched lines.
+        if PF_L1_ON && i + PF_L1 < count {
+            prefetch_words_l1_s64(wt, e, i + PF_L1);
+        }
         pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
     }
     if count > 0 {
@@ -1973,6 +1977,7 @@ unsafe fn sums_k<const V: u8>(
     narrowed: &mut NarrowedDigits,
     devs: &mut [[int32x4_t; DIGITS * 2 * N]; K],
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
+    patches: &mut [[zero::PatchLog; DIGITS]; K],
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
@@ -2034,6 +2039,7 @@ unsafe fn sums_k<const V: u8>(
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
+            let p_ptr = patches[t].as_mut_ptr();
             let first = skip_dev16 && (c % FLUSH == 0);
             let fused_flush = skip_dev16 && a.certified && do_flush && !first;
             let mode = if first {
@@ -2053,6 +2059,7 @@ unsafe fn sums_k<const V: u8>(
                     &ctx,
                     inv,
                     mode,
+                    [p_ptr.add(d), p_ptr.add(d + 1)],
                 );
             }
             if do_flush && !fused_flush {
@@ -2060,6 +2067,9 @@ unsafe fn sums_k<const V: u8>(
                     flush16_nozero(&mut devs[t], &dev16[t]);
                 } else {
                     flush16(&mut devs[t], &mut dev16[t]);
+                }
+                for d in 0..DIGITS {
+                    (*p_ptr.add(d)).drain(dv.add(d * 2 * N).cast::<i32>());
                 }
             }
         }
@@ -2165,8 +2175,7 @@ struct Scratch {
     narrowed: NarrowedDigits,
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
-    #[allow(dead_code)]
-    tail: [[i64; LANES]; N],
+    patches: [[zero::PatchLog; DIGITS]; K],
 }
 
 const ARENA: usize = 4 << 20;
@@ -2321,7 +2330,7 @@ fn commit_v_with<const V: u8>(
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
         pin_worker(worker);
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, .. } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
+        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, patches } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -2345,12 +2354,15 @@ fn commit_v_with<const V: u8>(
                 // The worker slab is allocated with `alloc_zeroed`, so `devs` is zero on `b0 == 0`.
                 if b0 != 0 {
                     devs[t].fill(vdupq_n_s32(0));
+                    for p in &mut patches[t] {
+                        p.len = 0;
+                    }
                 }
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
             sums_k::<V>(
                 &words, k, a, worker, hook && b0 == 0,
-                nib, xs, sc, base_accs, narrowed, devs, dev16,
+                nib, xs, sc, base_accs, narrowed, devs, dev16, patches,
             );
             let pv = vdupq_n_s16(p);
             assert!(a.mu.len() >= N);

@@ -138,6 +138,10 @@ fn threads() -> usize {
 }
 
 /// The read-only file mapping avoids a 256 MiB copy. Other platforms retain the owned path.
+// SAFETY: the mapping is read-only and owned by the value; the set-up thread hands it to `main`.
+#[cfg(all(target_os = "linux", target_endian = "little"))]
+unsafe impl Send for Table {}
+
 enum Table {
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     Mapped { ptr: *mut u8, len: usize, span: usize },
@@ -1034,7 +1038,7 @@ impl Timer {
 /// worker becoming runnable does not needlessly displace another useful runnable task. Linux
 /// permits an unprivileged process to select this policy; failure is only a performance hint.
 #[cfg(target_os = "linux")]
-fn select_batch_scheduler() -> bool {
+fn yield_to_everything_else() {
     #[repr(C)]
     struct SchedParam {
         priority: i32,
@@ -1042,8 +1046,20 @@ fn select_batch_scheduler() -> bool {
     extern "C" {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     }
-    const SCHED_BATCH: i32 = 3;
-    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) == 0 }
+    const SCHED_IDLE: i32 = 5;
+    let idle = |tid: i32| unsafe { sched_setscheduler(tid, SCHED_IDLE, &SchedParam { priority: 0 }) };
+    match std::fs::read_dir("/proc/self/task") {
+        Ok(tasks) => {
+            for task in tasks.flatten() {
+                if let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
+                    idle(tid);
+                }
+            }
+        }
+        Err(_) => {
+            idle(0);
+        }
+    }
 }
 
 /// The process entry on Linux. With `#![no_main]` glibc's start-up calls this C `main` directly
@@ -1060,6 +1076,7 @@ fn select_batch_scheduler() -> bool {
 pub extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
+        fn _exit(status: i32) -> !;
     }
     const SIGPIPE: i32 = 13;
     const SIG_IGN: usize = 1;
@@ -1071,7 +1088,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 
             .collect()
     };
     run(args);
-    0
+    unsafe { _exit(0) }
 }
 
 #[cfg(not(all(target_os = "linux", not(test))))]
@@ -1081,12 +1098,7 @@ fn main() {
 
 fn run(args: Vec<String>) {
     let entered = std::time::Instant::now();
-    // Select the policy before `Output::start` and the worker pool create threads: Linux threads
-    // inherit their creator's scheduling policy. The escape hatch also makes A/B runs direct.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        let _ = select_batch_scheduler();
-    }
+
     assert!(
         args.len() == 5 || args.len() == 7,
         "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
@@ -1100,19 +1112,45 @@ fn run(args: Vec<String>) {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
+    // The set-up thread first: it creates and maps the proof file, then maps the key and the
+    // witness table, while this thread starts the worker pool. Starting the seven workers is the
+    // longest serial step before the commitment, and the mappings do not depend on it.
+    static EARLY: std::sync::Mutex<Option<Table>> = std::sync::Mutex::new(None);
+    static EARLY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let table_path = args[4].clone();
+    let certified = cfg!(target_arch = "aarch64") && modulus == MODULUS;
+    let output = Output::start(&args[2], modulus, move || {
+        #[cfg(target_arch = "aarch64")]
+        if certified {
+            ntt::neon::sms::map_key(&SMS_DATA.0);
+        }
+        *EARLY.lock().unwrap() = Some(read_table(&table_path));
+        EARLY_READY.store(true, std::sync::atomic::Ordering::Release);
+    });
+    #[cfg(target_arch = "aarch64")]
+    if certified {
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(entered, Vec::with_capacity(12));
     timer.lap("startup");
-    let values = read_table(&args[4]);
-    timer.lap("table");
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
+    // The worker pool: the commit runs on it.
     labinius::par::pool();
+    // Apply SCHED_IDLE to all threads AFTER pool workers are created so worker creation uses
+    // normal placement (avoiding SCHED_IDLE placement onto busy CPUs) while letting any kernel
+    // wakeup or runner task run immediately without preempting a pool barrier.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        yield_to_everything_else();
+    }
     timer.lap("pool");
+    // What is left of the set-up thread's work, if anything: the commit reads the key mapping
+    // and the table from its first instruction. A spin on the flag, not a join: the thread's own
+    // exit (its stack released, the wake-up of a joiner) is not something to wait for here.
+    while !EARLY_READY.load(std::sync::atomic::Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let values = EARLY.lock().unwrap().take().expect("the set-up thread maps the table");
+    timer.lap("table");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]
     {
@@ -1187,18 +1225,18 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn batch_scheduler_is_selected_for_a_new_thread() {
-        const SCHED_BATCH: i32 = 3;
+    fn idle_scheduler_is_selected_for_process_threads() {
+        const SCHED_IDLE: i32 = 5;
         let policy = std::thread::spawn(|| {
             extern "C" {
                 fn sched_getscheduler(pid: i32) -> i32;
             }
-            assert!(select_batch_scheduler(), "the unprivileged SCHED_BATCH hint was refused");
+            yield_to_everything_else();
             unsafe { sched_getscheduler(0) }
         })
         .join()
         .expect("scheduler test thread");
-        assert_eq!(policy, SCHED_BATCH);
+        assert_eq!(policy, SCHED_IDLE);
     }
 
     #[test]

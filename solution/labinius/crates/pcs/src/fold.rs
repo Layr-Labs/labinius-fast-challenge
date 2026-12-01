@@ -1412,15 +1412,10 @@ mod bitsliced {
     /// (264 KB per worker) live in L2, and each entry's two vectors are otherwise demand misses.
     const PF_AHEAD: usize = 0;
     const BITS: usize = 15;
-    /// Columns per group: 16 * 129 planes, about 129 KiB per plane buffer. Larger groups
-    /// amortize the schedule and partial carry-save trees; smaller ones keep more of the
-    /// planes' lines in L1 from one slot pair to the next, which reads them again two lines on
-    /// (a team's two members share the 48 KiB L1, and a pair of a 16-column group reads 472
-    /// lines per member). Of the accumulation's plane reads, 11 % hit L1 with 32 columns, 25 %
-    /// with 16 and 50 % with 8, where twice the pair calls cost what the hits save: 16 measured
-    /// 0.3 ms per fold faster than 32, and 8 like 16. The qword offsets remain in u16:
+    /// Columns per group: 32 * 129 planes, about 258 KiB per worker. Larger groups
+    /// amortize the schedule and partial carry-save trees. The qword offsets remain in u16:
     /// `(GUARD + COL_GROUP * STRIDE) * 8 <= 65535`.
-    const COL_GROUP: usize = 16;
+    const COL_GROUP: usize = 32;
     /// Parts of the column groups per block in the fold's dynamic task hand-out.
     const PARTS: usize = 2;
     /// Planes per column: the 128 direct planes and a zero guard, which is also the next
@@ -1433,25 +1428,18 @@ mod bitsliced {
     const GUARD: usize = 2;
     /// Slot pairs `(2q, 2q + 1)`; the odd slot of the last pair (243) is a dummy.
     const PAIRS: usize = SLOTS.div_ceil(2);
-    /// Entries of one sign of a slot pair are padded to a multiple of this, with offset 0 (a
-    /// zero plane): the tail of a list then has four shapes instead of sixteen, and the
-    /// branches on the other twelve cost more than the full adders of three or four zero
-    /// entries (8 measured 0.1 to 0.2 ms per fold faster than 2, and 16 slower than 8).
-    const PAD_TO: usize = 8;
     /// Entries a group's schedule may add to a slot pair beyond one per term: padding of its
-    /// positive and of its negative entries to multiples of [`PAD_TO`].
-    const PAD_PER_GROUP: usize = 2 * (PAD_TO - 1);
+    /// positive and of its negative entries to multiples of 2.
+    const PAD_PER_GROUP: usize = 2;
     // The offsets use x86's scale-8 addressing directly, avoiding a shift per input.
     const _: () = assert!((GUARD + COL_GROUP * STRIDE) * 8 <= u16::MAX as usize);
 
     /// Entries a group's schedule may hold at most: a term's run of 128 slots meets at most 65
     /// slot pairs (its wrap is part of the same 128), plus the padding of both signs of every
     /// pair. Allocating every group's schedule at this capacity puts them all in one size class
-    /// of the prover's allocator, where [`prewarm`] leaves faulted blocks; with the fill's slack
-    /// at least 64 KB, the smallest of those classes (a smaller block comes from the system
-    /// allocator, trimmed and faulted again for every fold).
+    /// of the prover's allocator, where [`prewarm`] leaves faulted blocks.
     fn terms_capacity(columns: usize, weight: usize) -> usize {
-        (columns * weight * 65 + PAD_PER_GROUP * PAIRS + PF_AHEAD).max((1 << 15) - FILL_SLACK)
+        columns * weight * 65 + PAD_PER_GROUP * PAIRS + PF_AHEAD
     }
 
     pub(super) fn prewarm(columns: usize, workers: usize) {
@@ -1501,9 +1489,9 @@ mod bitsliced {
         first: usize,
         columns: usize,
         /// `terms[offsets[q] .. mid[q]]` and `terms[mid[q] .. offsets[q + 1]]` are the
-        /// positive and the negative entries of slot pair `q`, each padded to a multiple of
-        /// [`PAD_TO`] with offset 0 (planes 0 and 1 are zero): whole 64-input chunks, then
-        /// binary tail trees of sizes 32, 16, 8.
+        /// positive and the negative entries of slot pair `q`, each padded to a multiple of 2
+        /// with offset 0 (planes 0 and 1 are zero): whole 64-input chunks, then binary tail
+        /// trees of sizes 32, 16, 8, 4, 2.
         offsets: [usize; PAIRS + 1],
         mid: [usize; PAIRS],
         terms: Vec<u16>,
@@ -1581,14 +1569,14 @@ mod bitsliced {
                 *c += diff[q];
                 debug_assert!(*c >= 0);
             }
-            let (pos, neg) = ((count[0] as usize).next_multiple_of(PAD_TO), (count[1] as usize).next_multiple_of(PAD_TO));
+            let (pos, neg) = ((count[0] as usize + 1) & !1, (count[1] as usize + 1) & !1);
             group.mid[q] = group.offsets[q] + pos;
             group.offsets[q + 1] = group.mid[q] + neg;
             negatives[q] = neg as i32;
         }
-        // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane. Only
-        // the last entries of a sign range can be padding (fewer than `PAD_TO`): the fill
-        // zeroes those, not the whole schedule vector.
+        // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane.
+        // Only the last entry of a non-empty sign range can be padding (at most 1 entry for
+        // even alignment); presetting that slot to 0 avoids zeroing the whole schedule vector.
         let total_terms = group.offsets[PAIRS];
         // [`PF_AHEAD`] trailing zero offsets: the accumulation's look-ahead reads them.
         // The capacity is the class [`prewarm`] stocked when the group's weights allow it.
@@ -1611,7 +1599,7 @@ mod bitsliced {
     /// per pair and sign, the runs meeting it are selected by two compares, packed by a compress
     /// and stored as a whole vector at the range's next free entry. A store's tail past the
     /// range lands where a later range (written later, in address order) or the slack goes, and
-    /// a range's padding entries are written after it. Each range holds exactly the entries the
+    /// the odd range's padding entry is written last. Each range holds exactly the entries the
     /// term-by-term fill puts there, in another order; the accumulation only counts them. (The
     /// term-by-term fill spent ~65 us per group on its scattered per-pair cursor updates.)
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
@@ -1675,9 +1663,9 @@ mod bitsliced {
                     dst = dst.add(hit.count_ones() as usize);
                 }
                 let filled = dst.offset_from(terms.add(start)) as usize;
-                assert!(filled <= limit - start && filled + PAD_TO > limit - start, "the schedule's counts disagree");
-                for k in filled..limit - start {
-                    *terms.add(start + k) = 0;
+                assert!(filled == limit - start || filled + 1 == limit - start, "the schedule's counts disagree");
+                if filled < limit - start {
+                    *dst = 0;
                 }
             }
         }
@@ -1710,42 +1698,76 @@ mod bitsliced {
     #[repr(C, align(64))]
     struct Aligned<T>(T);
 
-    /// The planes of 64 words (a tile, 16 vectors of four words): vector `y` of the result holds
-    /// in qword `k` the tile's 64 lanes of the plane of bit `k` of byte `y`.
-    ///
-    /// Four rounds of byte interleaves bring byte `y` of the 64 words into vector `y`. Round `r`
-    /// pairs the vectors whose slot numbers differ in bit `3 - r`: the low interleave takes the
-    /// low eight bytes of every word of both, the high one the high eight, so the top bit of a
-    /// byte's position within its word becomes the slot bit, and the position turns from
-    /// `(p3 p2 p1 p0)` into `(p2 p1 p0 v)` with `v` the old slot bit. After the four rounds the
-    /// position is the old slot number and the slot is the byte position: exactly what
-    /// exchanging the position bits 3, 2, 1, 0 with the slot bits one at a time gives (a qword
-    /// interleave, then a shift and a blend each of dwords, words and bytes: seven operations
-    /// per vector where this takes four, 384 fewer per 8 KB slice). The interleaves all want
-    /// the shuffle port; the sibling's counters, which the slicing runs beside, take the other.
-    /// Then the bit transpose of every qword (GFNI) and the byte transpose of the vector
-    /// ([`PERM`]).
+    /// Exactly bitmat's byte transpose, specialized to four fixed rounds: round r exchanges
+    /// the vector-slot bit 3-r with the byte-position bit 3-r. Constant pair indices let the
+    /// compiler keep all sixteen vectors in registers instead of indexing a stack array.
     #[inline(always)]
-    unsafe fn tile_planes(src: *const B128, perm: __m512i, ident: __m512i) -> [__m512i; 16] {
+    unsafe fn transpose_tile(
+        src: *const B128,
+        tiles_ptr: *mut __m512i,
+        t: usize,
+        perm: __m512i,
+        ident: __m512i,
+    ) {
         let mut z: [__m512i; 16] = core::array::from_fn(|i| {
             _mm512_loadu_si512((src as *const u8).add(64 * i) as *const __m512i)
         });
-        macro_rules! weave {
-            ($a:literal, $b:literal) => {{
-                let (a, b) = (z[$a], z[$b]);
-                z[$a] = _mm512_unpacklo_epi8(a, b);
-                z[$b] = _mm512_unpackhi_epi8(a, b);
-            }};
+        {
+            // The same four exchanges without byte permutes: exchanging byte-position bit
+            // 3 / 2 / 1 / 0 with the slot bit is a qword unpack, then a shift by 32 / 16 / 8
+            // bits plus a blend of the odd dwords / words / bytes (shifts on port 0, blends on
+            // ports 0 or 5, where the two-source byte permute costs several port-5 cycles).
+            macro_rules! unpack {
+                ($a:literal, $b:literal) => {{
+                    let (a, b) = (z[$a], z[$b]);
+                    z[$a] = _mm512_unpacklo_epi64(a, b);
+                    z[$b] = _mm512_unpackhi_epi64(a, b);
+                }};
+            }
+            macro_rules! shift {
+                ($a:literal, $b:literal, $sl:ident, $sr:ident, $blend:ident, $k:expr, $n:literal) => {{
+                    let (a, b) = (z[$a], z[$b]);
+                    z[$a] = $blend($k, a, $sl::<$n>(b));
+                    z[$b] = $blend($k, $sr::<$n>(a), b);
+                }};
+            }
+            unpack!(0, 8); unpack!(1, 9); unpack!(2, 10); unpack!(3, 11);
+            unpack!(4, 12); unpack!(5, 13); unpack!(6, 14); unpack!(7, 15);
+            let k = 0xAAAAu16;
+            shift!(0, 4, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(1, 5, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(2, 6, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(3, 7, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(8, 12, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(9, 13, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(10, 14, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(11, 15, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            let k = 0xAAAA_AAAAu32;
+            shift!(0, 2, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(1, 3, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(4, 6, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(5, 7, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(8, 10, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(9, 11, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(12, 14, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(13, 15, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            let k = 0xAAAA_AAAA_AAAA_AAAAu64;
+            shift!(0, 1, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(2, 3, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(4, 5, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(6, 7, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(8, 9, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(10, 11, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(12, 13, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(14, 15, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
         }
-        weave!(0, 8); weave!(1, 9); weave!(2, 10); weave!(3, 11);
-        weave!(4, 12); weave!(5, 13); weave!(6, 14); weave!(7, 15);
-        weave!(0, 4); weave!(1, 5); weave!(2, 6); weave!(3, 7);
-        weave!(8, 12); weave!(9, 13); weave!(10, 14); weave!(11, 15);
-        weave!(0, 2); weave!(1, 3); weave!(4, 6); weave!(5, 7);
-        weave!(8, 10); weave!(9, 11); weave!(12, 14); weave!(13, 15);
-        weave!(0, 1); weave!(2, 3); weave!(4, 5); weave!(6, 7);
-        weave!(8, 9); weave!(10, 11); weave!(12, 13); weave!(14, 15);
-        core::array::from_fn(|i| _mm512_permutexvar_epi8(perm, _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i])))
+        for i in 0..16 {
+            let v = _mm512_permutexvar_epi8(
+                perm,
+                _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i]),
+            );
+            _mm512_store_si512(tiles_ptr.add(8 * i + t), v);
+        }
     }
 
     // Byte transpose inside each vector, and its inverse with reversed GFNI matrix rows and
@@ -1786,18 +1808,14 @@ mod bitsliced {
     /// The 128 planes of a block of 512 words to `out`; the guard planes around them are the
     /// caller's.
     ///
-    /// The tiles' vectors ([`tile_planes`]) wait for the transpose across the eight tiles in the
-    /// planes' own lines: plane `8y + t` first holds tile `t`'s vector of byte `y`. A buffer of
-    /// their own was another 8 KB through L1 for every slice, on top of the 8 KB read and the
-    /// 8 KB written, and L1 is where the accumulation finds a quarter of its lines again
-    /// ([`COL_GROUP`]): the fold measured 0.5 ms slower with it.
-    ///
     /// With `AHEAD`, the 8 KB the next call slices (`next`, any readable address) are prefetched
     /// a tile at a time: the blocks of a group are 256 KB apart, two fresh pages each, which the
     /// hardware prefetchers only start on after the first misses, and the table comes from DRAM.
     /// Without, the caller has requested this call's lines itself ([`Stream`]).
     #[inline(always)]
     unsafe fn slice<const AHEAD: bool>(words: *const B128, out: *mut __m512i, next: *const B128) {
+        let mut tiles = core::mem::MaybeUninit::<[[__m512i; 8]; 16]>::uninit();
+        let tiles_ptr = tiles.as_mut_ptr() as *mut __m512i;
         let perm = _mm512_load_si512(PERM.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
@@ -1806,16 +1824,13 @@ mod bitsliced {
                     _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
                 }
             }
-            let z = tile_planes(words.add(64 * t), perm, ident);
-            for y in 0..16 {
-                _mm512_store_si512(out.add(8 * y + t), z[y]);
-            }
+            transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
         }
-        for y in 0..16 {
-            let rows = core::array::from_fn(|t| _mm512_load_si512(out.add(8 * y + t)));
+        for b in 0..16 {
+            let rows = core::array::from_fn(|t| _mm512_load_si512(tiles_ptr.add(8 * b + t)));
             let planes = transpose8x8_q(rows);
-            for x in 0..8 {
-                _mm512_store_si512(out.add(8 * y + x), planes[x]);
+            for p in 0..8 {
+                _mm512_store_si512(out.add(8 * b + p), planes[p]);
             }
         }
     }
@@ -1913,28 +1928,26 @@ mod bitsliced {
         _mm512_store_si512(acc.add(14), b14);
     }
 
-    /// Table lines a team member requests while it accumulates: the lines `at .. end` of a
-    /// column it slices later, `per` of them per 32-entry chunk of the accumulation.
+    /// Table lines a team member requests while it accumulates: the lines `at .. end` of the
+    /// column it slices next, [`STREAM_LINES`] of them per 32-entry chunk of the accumulation.
     struct Stream {
         at: *const i8,
         end: *const i8,
-        /// Lines requested per chunk, at most [`STREAM_MAX`]: the member sets it before every
-        /// slot pair so that the requests keep pace with its chunks (see [`run_team`]).
-        per: usize,
     }
 
     impl Stream {
         const fn none() -> Stream {
-            Stream { at: core::ptr::null(), end: core::ptr::null(), per: 0 }
+            Stream { at: core::ptr::null(), end: core::ptr::null() }
         }
     }
 
-    /// Most lines of the [`Stream`] requested per 32-entry chunk; a member's columns spread
-    /// over its chunks come to two or three. They go to L2 and come from DRAM; each occupies a
-    /// line fill buffer for the round trip, and the accumulation's own L2 reads need those too.
-    /// A slot pair's share requested in one burst cost the accumulation 3.4 ms, and a steady 8
-    /// per chunk 0.5 ms more than 4.
-    const STREAM_MAX: usize = 16;
+    /// Lines of the [`Stream`] requested per 32-entry chunk: a column's 128 lines over 32
+    /// chunks, about two of the four slot pairs between two columns. They go to L2 and come
+    /// from DRAM; each occupies a line fill buffer for the round trip, and the accumulation's
+    /// own L2 reads need those too. A slot pair's share requested in one burst cost the
+    /// accumulation 3.4 ms; 8 per chunk cost it 0.5 ms more than 4, 5 and 6 measured like 4,
+    /// and 2 or 3 left the slicing waiting for its lines.
+    const STREAM_LINES: usize = 4;
 
     /// Two consecutive slots at once: every scheduled offset is the plane of the even slot, and
     /// the odd slot's plane is the next one, so one scalar offset serves two vector loads. Each
@@ -2078,11 +2091,10 @@ mod bitsliced {
                 for input in terms.chunks_exact(32) {
                     t = input.as_ptr();
                     if stream.at < stream.end {
-                        let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                        for k in 0..n {
+                        for k in 0..STREAM_LINES {
                             _mm_prefetch::<_MM_HINT_T1>(stream.at.add(64 * k));
                         }
-                        stream.at = stream.at.add(64 * n);
+                        stream.at = stream.at.add(64 * STREAM_LINES);
                     }
                     let (y0, y1) = thirty_two!(0, $leaf);
                     if !has32 {
@@ -2582,35 +2594,22 @@ mod bitsliced {
     /// byte), and at the end the block's output write. With independent workers the two
     /// hyperthreads of a core each hold their own planes and counters; a team shares the plane
     /// buffers and one counter set, and every phase of its task has two halves (half the
-    /// columns, every other slot pair, the output slots on either side of row 80), one per
-    /// member, so the core's L2 holds one working set instead of two.
+    /// columns, the slot pairs on either side of [`pair_split`], the output slots on either
+    /// side of row 80), one per member, so the core's L2 holds one working set instead of two.
     ///
     /// The table comes from DRAM, and a core takes it in at its peak streaming rate only while
     /// it slices: a phase that only slices waits for memory (5.3 of the fold's 18 ms on the
     /// scored CPU, at the 50 GB/s the four cores read at best), and a phase that only
     /// accumulates leaves the memory idle for twice as long. So a team has two plane buffers,
     /// used in turn, and a member slices its half of the *next* group's columns between the
-    /// slot pairs of the group it accumulates, a column's lines requested through the
-    /// accumulation before ([`Stream`]) so that they are in L2 when it is sliced. A member
-    /// requests at most [`STREAM_AHEAD`] columns beyond the ones it has sliced: a block's
-    /// slices of the columns are 256 KB apart, the same 128 sets of the L2 (its ways are 128 KB)
-    /// under the 2 MB pages the table is mapped with, and a whole group's slices evict each
-    /// other there (requested a group ahead, the table's lines entered the L2 twice, 4.3 M more
-    /// fills per fold, and the slicing still waited for most of them).
-    ///
-    /// What the accumulation waits for is its plane lines coming from L2 into the L1 the two
-    /// members share, and how the halves are cut and when the slices run follows from that:
-    /// - A slot pair reads, two lines on, what the pair before it read, so the members take the
-    ///   pairs alternately: what one member reads the other reads next, still in L1, and so
-    ///   does the first again for its own next pair (6 M fewer L1 fills per fold than with the
-    ///   pairs cut in two ranges, and equal halves, a third of the waiting for the sibling).
-    /// - A slice passes 16 KB through L1, a third of it, and evicts the lines the next pairs
-    ///   would have found: a member slices the columns it has requested together, two at a
-    ///   time, half as many such passes.
-    /// - The slicing wants the shuffle port for nearly all it does ([`tile_planes`]) and the
-    ///   counters take either port: the second member's first column goes alone, so that its
-    ///   slices fall between the first member's instead of on them (at the same time they
-    ///   took a third longer, 0.5 ms per fold).
+    /// slot pairs of the group it accumulates: column `i` of its `c` columns after `(i + 1) /
+    /// (c + 1)` of its pairs, the column's lines requested through the accumulation before
+    /// ([`Stream`]) so that they are in L2 when it is sliced. A member requests at most
+    /// [`STREAM_AHEAD`] columns beyond the ones it has sliced: a block's slices of the columns
+    /// are 256 KB apart, the same 128 sets of the L2 (its ways are 128 KB) under the 2 MB
+    /// pages the table is mapped with, and a whole group's 32 slices evict each other there
+    /// (requested a group ahead, the table's lines entered the L2 twice, 4.3 M more fills per
+    /// fold, and the slicing still waited for most of them).
     ///
     /// The phases of a task (a block) of `n` column groups: phase 0 slices group 0, for a
     /// team's first task only; phase `p` in `1 ..= n` accumulates group `p - 1` and slices
@@ -2665,6 +2664,7 @@ mod bitsliced {
         column_words: usize,
         groups: &'a [Group],
         bias: &'a [i32; SLOTS],
+        pair_split: usize,
         /// Tasks of the fold, one per block: task `t` is block `blocks - 1 - t`.
         blocks: usize,
         /// Task counter.
@@ -2803,8 +2803,7 @@ mod bitsliced {
                 let group = &groups[gi];
                 let cur = team.planes[(base + gi) & 1] as *const __m512i;
                 let next = team.planes[(base + gi + 1) & 1] as *mut __m512i;
-                // Every other slot pair (see [`Team`]).
-                let pairs = (h..PAIRS).step_by(2);
+                let pairs = if h == 0 { 0..sh.pair_split } else { sh.pair_split..PAIRS };
                 // What this member slices meanwhile: its half of the next group's columns, in
                 // the last phase those of group 0 of the team's next task (written when this
                 // phase was opened).
@@ -2821,43 +2820,21 @@ mod bitsliced {
                     }
                     None => (0, 0, 0),
                 };
-                let columns = c1 - c0;
+                let (columns, npairs) = (c1 - c0, pairs.len());
                 let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
                 let (mut sliced, mut requested) = (0usize, 0usize);
                 let mut stream = Stream::none();
-                // The stream is spread evenly over the member's chunks: before every pair, the
-                // lines per chunk that keep its total at the pairs' share of the chunks so far,
-                // and an eighth more, so that it is through before the last pairs.
-                let chunks_of = |q: usize| (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32;
-                let chunks: usize = pairs.clone().map(chunks_of).sum();
-                let lines = (LANES / 4) * columns;
-                let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-                for q in pairs {
-                    // The requested columns are sliced, together, once the stream has gone
-                    // through `STREAM_AHEAD` of them (or through the last): for the second
-                    // member the first time through one, which keeps its slices between its
-                    // sibling's.
-                    let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                    if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                        while sliced < requested {
-                            let src = column(c0 + sliced);
-                            slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                            sliced += 1;
-                        }
+                for (k, q) in pairs.clone().enumerate() {
+                    while sliced < columns && (sliced + 1) * npairs <= k * (columns + 1) {
+                        let src = column(c0 + sliced);
+                        slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
+                        sliced += 1;
                     }
                     if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
                         let at = column(c0 + requested) as *const i8;
-                        stream.at = at;
-                        stream.end = at.add(LANES * core::mem::size_of::<B128>());
+                        stream = Stream { at, end: at.add(LANES * core::mem::size_of::<B128>()) };
                         requested += 1;
                     }
-                    let here = chunks_of(q);
-                    if here != 0 {
-                        let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                        stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                        chunks_done += here;
-                    }
-                    let before = stream.at as usize;
                     let pos = &group.terms[group.offsets[q]..group.mid[q]];
                     let neg = &group.terms[group.mid[q]..group.offsets[q + 1]];
                     if p == 1 {
@@ -2865,9 +2842,8 @@ mod bitsliced {
                     } else {
                         accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
                     }
-                    lines_done += (stream.at as usize - before) / 64;
                 }
-                // The columns the pairs did not reach.
+                // The columns the pairs did not reach (a half without pairs slices here).
                 while sliced < columns {
                     let src = column(c0 + sliced);
                     let next_src = if sliced + 1 < columns { src.add(column_words) } else { src };
@@ -2933,6 +2909,22 @@ mod bitsliced {
                 }
             }
         }
+    }
+
+    /// The slot pair splitting the groups' schedule entries (plus a fixed cost per pair call)
+    /// into two halves of about equal work.
+    fn pair_split(groups: &[Group]) -> usize {
+        const PER_CALL: usize = 24;
+        let cost = |q: usize| -> usize { groups.iter().map(|g| g.offsets[q + 1] - g.offsets[q] + PER_CALL).sum() };
+        let total: usize = (0..PAIRS).map(cost).sum();
+        let mut at = 0;
+        for q in 0..PAIRS {
+            at += cost(q);
+            if 2 * at >= total {
+                return q + 1;
+            }
+        }
+        PAIRS
     }
 
     /// A team member (by its slot) that sleeps once inside a claimed half, for the tests of
@@ -3043,6 +3035,7 @@ mod bitsliced {
                 column_words,
                 groups: &groups,
                 bias: &bias,
+                pair_split: pair_split(&groups),
                 blocks: tasks,
                 next: &next,
                 out_addr,

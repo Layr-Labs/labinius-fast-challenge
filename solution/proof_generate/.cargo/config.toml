@@ -1,2 +1,2 @@
 [build]
-rustflags = ["-C", "target-cpu=native", "-C", "llvm-args=-x86-branches-within-32B-boundaries"]
+rustflags = ["-C", "target-cpu=native"]

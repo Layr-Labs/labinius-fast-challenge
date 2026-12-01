@@ -187,8 +187,22 @@ mod tests {
 /// The process's pool, `threads()` wide, made on first use. Never dropped: its workers park
 /// between dispatches and go away with the process.
 pub fn pool() -> &'static Pool {
-    static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| Pool::new(threads()))
+    POOL.get_or_init(|| Pool::build(threads(), true, None))
+}
+static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
+
+/// [`pool`], with `prelude` run exactly once before this returns or beside it: if this call makes
+/// the pool, the first worker it starts runs `prelude` before it serves the pool, while the
+/// caller is still starting the other workers; otherwise (the pool exists, has no workers, or
+/// could not hand the closure over) the caller runs it here. For set-up work the first dispatch
+/// needs and the caller need not do itself: the caller arranges to learn that it has finished.
+pub fn pool_with_prelude(prelude: Box<dyn FnOnce() + Send>) -> &'static Pool {
+    let mut prelude = Some(prelude);
+    let pool = POOL.get_or_init(|| Pool::build(threads(), true, prelude.take()));
+    if let Some(run) = prelude {
+        run();
+    }
+    pool
 }
 //
 // `std::thread::scope` spawns a thread per task: a `clone`, a 2 MB stack mapping and its first
@@ -352,6 +366,13 @@ pub struct Pool {
 impl Pool {
     /// A pool of `width` runners: `width - 1` threads plus whoever calls [`run`](Self::run).
     pub fn new(width: usize) -> Pool {
+        Pool::build(width, false, None)
+    }
+
+    /// [`new`](Self::new); `process` for the process's pool, which is never dropped (its workers
+    /// are never joined). `prelude` runs once: on the first worker started without `std::thread`,
+    /// before that worker serves the pool, or else on the caller before this returns.
+    fn build(width: usize, process: bool, mut prelude: Option<Box<dyn FnOnce() + Send>>) -> Pool {
         let width = width.max(1);
         // One per pool, alive as long as any of its workers: the process's pool is never
         // dropped, and a test pool's few hundred bytes are not worth reclaiming.
@@ -378,9 +399,21 @@ impl Pool {
         // through it — measured as a commitment run by seven runners, 12-26 ms slower, in about
         // a third of the runs.
         let start = epoch_of(shared.claim.load(Ordering::Acquire));
-        let handles = (1..width)
+        // The process's pool starts its workers without `std::thread` ([`raw`]); any it could
+        // not start that way, and every other pool's, are started here.
+        #[cfg(target_os = "linux")]
+        let made = if process { raw::spawn(width - 1, shared, start, &mut prelude) } else { 0 };
+        #[cfg(not(target_os = "linux"))]
+        let made = {
+            let _ = process;
+            0
+        };
+        let handles = (1 + made..width)
             .map(|_| std::thread::spawn(move || worker(shared, start)))
             .collect();
+        if let Some(run) = prelude.take() {
+            run();
+        }
         Pool {
             shared,
             width,
@@ -588,6 +621,120 @@ fn idle_chunk(s: &Shared) -> bool {
     }
     s.idle_running.fetch_sub(1, Ordering::SeqCst);
     ran
+}
+
+/// The process pool's workers, started with `pthread_create` on stacks cut from one mapping (the
+/// x86 track's `raw` module). `std::thread::spawn` maps each thread's stack and protects its
+/// guard page on the spawning thread, one after the other, before each `clone`: two calls per
+/// worker that take the address-space lock in write mode on the serial path before the first
+/// dispatch, beside the first faults of the workers already up, and around them the allocations
+/// of a `Thread` handle and a result packet nobody reads. Here the spawning thread maps all the
+/// stacks at once, before any worker exists, and each worker costs one `pthread_create`.
+///
+/// A worker's stack is `std`'s default (2 MiB), one page apart from the next. The page between
+/// two stacks is mapped but never touched by a worker that stays within its stack; the pool's
+/// workers run the prover's fixed-depth kernels, and the process aborts on panic.
+#[cfg(target_os = "linux")]
+mod raw {
+    use super::{worker, Shared};
+    use core::ffi::c_void;
+
+    const STACK: usize = 2 << 20;
+    /// The unused page below each stack.
+    const GUARD: usize = 4096;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_STACK: i32 = 0x20000;
+    const MADV_NOHUGEPAGE: i32 = 15;
+
+    /// `pthread_attr_t`: 56 bytes on x86-64 glibc, 64 on AArch64 glibc and musl; twice that here.
+    #[repr(C, align(16))]
+    struct Attr([u8; 128]);
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        fn pthread_attr_init(attr: *mut Attr) -> i32;
+        fn pthread_attr_setstack(attr: *mut Attr, stack: *mut c_void, size: usize) -> i32;
+        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+        fn pthread_create(
+            thread: *mut usize,
+            attr: *const Attr,
+            start: extern "C" fn(*mut c_void) -> *mut c_void,
+            arg: *mut c_void,
+        ) -> i32;
+    }
+
+    struct Start {
+        shared: &'static Shared,
+        epoch: u64,
+        /// The pool's prelude, for the first worker only.
+        prelude: Option<Box<dyn FnOnce() + Send>>,
+    }
+
+    extern "C" fn run(arg: *mut c_void) -> *mut c_void {
+        // SAFETY: `arg` is the box `spawn` leaked for this thread alone.
+        let start = unsafe { Box::from_raw(arg as *mut Start) };
+        let Start { shared, epoch, prelude } = *start;
+        if let Some(run) = prelude {
+            run();
+        }
+        // The C library gives a thread its allocation arena at its first allocation (a 128 MiB
+        // reservation, trimmed and partly unprotected: three address-space calls). Take it now,
+        // while the spawning thread is still starting the others, as a `std` thread does in its
+        // start-up, and not at this worker's first allocation inside the first dispatch.
+        drop(std::hint::black_box(Vec::<u8>::with_capacity(64)));
+        worker(shared, epoch);
+        core::ptr::null_mut()
+    }
+
+    /// Start up to `n` workers; how many started (the caller starts the others).
+    pub(super) fn spawn(
+        n: usize,
+        shared: &'static Shared,
+        epoch: u64,
+        prelude: &mut Option<Box<dyn FnOnce() + Send>>,
+    ) -> usize {
+        // `std`'s stack size is set otherwise there: its threads, then.
+        if n == 0 || std::env::var_os("RUST_MIN_STACK").is_some() {
+            return 0;
+        }
+        let slot = GUARD + STACK;
+        // SAFETY: a fresh anonymous mapping; nothing else refers to it.
+        let base = unsafe {
+            mmap(core::ptr::null_mut(), n * slot, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0)
+        };
+        if base as isize == -1 || base.is_null() {
+            return 0;
+        }
+        // SAFETY: the mapping made above.
+        unsafe { madvise(base, n * slot, MADV_NOHUGEPAGE) };
+        let mut made = 0;
+        while made < n {
+            let guard = base as usize + made * slot;
+            let arg = Box::into_raw(Box::new(Start { shared, epoch, prelude: prelude.take() }));
+            let mut attr = Attr([0; 128]);
+            let mut thread = 0usize;
+            // SAFETY: `attr` is larger than the C library's attribute object and aligned for it;
+            // the stack is `STACK` writable bytes that only this thread will use; `run` takes
+            // ownership of `arg`.
+            let started = unsafe {
+                pthread_attr_init(&mut attr) == 0
+                    && pthread_attr_setstack(&mut attr, (guard + GUARD) as *mut c_void, STACK) == 0
+                    && pthread_create(&mut thread, &attr, run, arg as *mut c_void) == 0
+            };
+            // SAFETY: initialised above (or zeroed, which `pthread_attr_destroy` accepts on glibc).
+            unsafe { pthread_attr_destroy(&mut attr) };
+            if !started {
+                // SAFETY: no thread took the box; its prelude goes back to the caller.
+                *prelude = unsafe { Box::from_raw(arg) }.prelude;
+                break;
+            }
+            made += 1;
+        }
+        made
+    }
 }
 
 impl Drop for Pool {

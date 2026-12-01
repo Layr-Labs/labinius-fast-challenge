@@ -2457,10 +2457,37 @@ fn commit_v_with<const V: u8>(
             }
         }
         drop(targets);
+        note_wait();
         if let Some(job) = prehash {
             job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
         }
     });
+}
+
+/// Diagnostic only: over the commit's runners, the longest and the summed time (nanoseconds) a
+/// runner has spent runnable but not running since its thread started.
+pub static WAITED: [core::sync::atomic::AtomicU64; 2] =
+    [core::sync::atomic::AtomicU64::new(0), core::sync::atomic::AtomicU64::new(0)];
+
+/// Adds the calling thread's run-queue wait (the second field of its `schedstat`) to [`WAITED`]:
+/// one open, one read and one close at the end of the thread's commit block. The commit keeps
+/// every CPU busy with a pinned runner, so whatever else the host runs meanwhile takes its time
+/// from one of them, and the commit ends with its slowest runner.
+fn note_wait() {
+    #[cfg(target_os = "linux")]
+    {
+        use std::io::Read;
+        let mut text = [0u8; 96];
+        let Ok(mut file) = std::fs::File::open("/proc/thread-self/schedstat") else { return };
+        let Ok(n) = file.read(&mut text) else { return };
+        let wait = core::str::from_utf8(&text[..n]).ok()
+            .and_then(|s| s.split_ascii_whitespace().nth(1))
+            .and_then(|w| w.parse::<u64>().ok());
+        if let Some(wait) = wait {
+            WAITED[0].fetch_max(wait, core::sync::atomic::Ordering::Relaxed);
+            WAITED[1].fetch_add(wait, core::sync::atomic::Ordering::Relaxed);
+        }
+    }
 }
 
 #[cfg(test)]

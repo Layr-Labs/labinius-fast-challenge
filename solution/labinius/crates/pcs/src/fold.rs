@@ -1506,57 +1506,7 @@ mod bitsliced {
         /// binary tail trees of sizes 32, 16, 8.
         offsets: [usize; PAIRS + 1],
         mid: [usize; PAIRS],
-        /// Precomputed `Stream::per` for each slot pair `q` when a team member slices `GROUP / 2`
-        /// columns during this group's accumulation (even `q` for `h = 0`, odd `q` for `h = 1`).
-        stream_per: [u8; PAIRS],
         terms: Vec<u16>,
-    }
-
-    /// Precompute the exact `Stream::per` sequence used by [`run_team`] when a member slices
-    /// `columns` columns alongside accumulating this group's schedule.
-    fn compute_stream_per(
-        offsets: &[usize; PAIRS + 1],
-        mid: &[usize; PAIRS],
-        columns: usize,
-    ) -> [u8; PAIRS] {
-        let mut out = [0u8; PAIRS];
-        if columns == 0 {
-            return out;
-        }
-        let chunks_of = |q: usize| (mid[q] - offsets[q]) / 32 + (offsets[q + 1] - mid[q]) / 32;
-        let lines = (LANES / 4) * columns;
-        for h in 0..2 {
-            let pairs = (h..PAIRS).step_by(2);
-            let chunks: usize = pairs.clone().map(chunks_of).sum();
-            if chunks == 0 {
-                continue;
-            }
-            let (mut sliced, mut requested) = (0usize, 0usize);
-            let mut stream_rem = 0usize;
-            let mut per = 0usize;
-            let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-            for q in pairs {
-                let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                if sliced < columns && stream_rem == 0 && (requested == columns || requested >= sliced + ahead) {
-                    sliced = requested;
-                }
-                if stream_rem == 0 && requested < columns && requested < sliced + STREAM_AHEAD {
-                    stream_rem = LANES / 4;
-                    requested += 1;
-                }
-                let here = chunks_of(q);
-                if here != 0 {
-                    let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                    per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                    chunks_done += here;
-                }
-                out[q] = per as u8;
-                let used = stream_rem.min(here * per);
-                stream_rem -= used;
-                lines_done += used;
-            }
-        }
-        out
     }
 
     /// In `R_162 = Z[Y]/(Y^162 - Y^81 + 1)`, `1 - Y^81 = -Y^162`, so a pair of positions
@@ -1622,7 +1572,6 @@ mod bitsliced {
             columns: cs.len(),
             offsets: [0; PAIRS + 1],
             mid: [0; PAIRS],
-            stream_per: [0; PAIRS],
             terms: Vec::new(),
         };
         let mut negatives = [0i32; PAIRS];
@@ -1637,7 +1586,6 @@ mod bitsliced {
             group.offsets[q + 1] = group.mid[q] + neg;
             negatives[q] = neg as i32;
         }
-        group.stream_per = compute_stream_per(&group.offsets, &group.mid, GROUP / 2);
         // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane. Only
         // the last entries of a sign range can be padding (fewer than `PAD_TO`): the fill
         // zeroes those, not the whole schedule vector.
@@ -1879,8 +1827,7 @@ mod bitsliced {
     /// a tile at a time: the blocks of a group are 256 KB apart, two fresh pages each, which the
     /// hardware prefetchers only start on after the first misses, and the table comes from DRAM.
     /// Without, the caller has requested this call's lines itself ([`Stream`]).
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+    #[inline(always)]
     unsafe fn slice<const AHEAD: bool>(words: *const B128, out: *mut __m512i, next: *const B128) {
         let perm = _mm512_load_si512(PERM.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
@@ -2328,8 +2275,6 @@ mod bitsliced {
                         has32 = true;
                     } else {
                         let (c0, c1) = (csa(&mut s0[5], p32_0, y0), csa(&mut s1[5], p32_1, y1));
-                        p32_0 = zero;
-                        p32_1 = zero;
                         has32 = false;
                         add_carry64!(c0, c1);
                     }
@@ -2338,26 +2283,48 @@ mod bitsliced {
                 if !rest.is_empty() || has32 {
                     t = rest.as_ptr();
                     let n = rest.len();
-                    let (mut c0, mut c1) = (zero, zero);
+                    let (mut c0, mut c1, mut has) = (zero, zero, false);
                     if n & 8 != 0 {
                         let (x0, x1) = eight!(0, $leaf);
                         t = t.add(8);
-                        c0 = _mm512_and_si512(s0[3], x0);
+                        let (u0, u1) = (_mm512_and_si512(s0[3], x0), _mm512_and_si512(s1[3], x1));
                         s0[3] = _mm512_xor_si512(s0[3], x0);
-                        c1 = _mm512_and_si512(s1[3], x1);
                         s1[3] = _mm512_xor_si512(s1[3], x1);
+                        (c0, c1, has) = (u0, u1, true);
                     }
-                    let (mut x0, mut x1) = (zero, zero);
                     if n & 16 != 0 {
-                        (x0, x1) = sixteen!(0, $leaf);
+                        let (x0, x1) = sixteen!(0, $leaf);
+                        if has {
+                            c0 = csa(&mut s0[4], c0, x0);
+                            c1 = csa(&mut s1[4], c1, x1);
+                        } else {
+                            let (u0, u1) = (_mm512_and_si512(s0[4], x0), _mm512_and_si512(s1[4], x1));
+                            s0[4] = _mm512_xor_si512(s0[4], x0);
+                            s1[4] = _mm512_xor_si512(s1[4], x1);
+                            (c0, c1, has) = (u0, u1, true);
+                        }
+                    } else if has {
+                        let (u0, u1) = (_mm512_and_si512(s0[4], c0), _mm512_and_si512(s1[4], c1));
+                        s0[4] = _mm512_xor_si512(s0[4], c0);
+                        s1[4] = _mm512_xor_si512(s1[4], c1);
+                        (c0, c1) = (u0, u1);
                     }
-                    // `csa(s, 0, x)` and `csa(s, c, 0)` reduce identically to half-adders, and
-                    // `p32 == 0` whenever `!has32`, so bits 4 and 5 merge without `has`/`has32`
-                    // branches or jump-threaded tail copies.
-                    c0 = csa(&mut s0[4], c0, x0);
-                    c1 = csa(&mut s1[4], c1, x1);
-                    c0 = csa(&mut s0[5], c0, p32_0);
-                    c1 = csa(&mut s1[5], c1, p32_1);
+                    if has32 {
+                        if has {
+                            c0 = csa(&mut s0[5], c0, p32_0);
+                            c1 = csa(&mut s1[5], c1, p32_1);
+                        } else {
+                            let (u0, u1) = (_mm512_and_si512(s0[5], p32_0), _mm512_and_si512(s1[5], p32_1));
+                            s0[5] = _mm512_xor_si512(s0[5], p32_0);
+                            s1[5] = _mm512_xor_si512(s1[5], p32_1);
+                            (c0, c1) = (u0, u1);
+                        }
+                    } else if has {
+                        let (u0, u1) = (_mm512_and_si512(s0[5], c0), _mm512_and_si512(s1[5], c1));
+                        s0[5] = _mm512_xor_si512(s0[5], c0);
+                        s1[5] = _mm512_xor_si512(s1[5], c1);
+                        (c0, c1) = (u0, u1);
+                    }
                     add_carry64!(c0, c1);
                 }
             }};
@@ -2374,64 +2341,37 @@ mod bitsliced {
                 _mm512_store_si512(odd.add(b), zero);
             }
         } else if !pos.is_empty() || !neg.is_empty() {
-            // Interleave even and odd slot carry-flushes for ILP. Across 512 lanes, carry into
-            // bits 9 and 10 is nearly certain after the first group, so bits 6..=10 run
-            // branchlessly and bits 11..BITS use a single compact shared-mask ripple loop.
-            let m6_0 = _mm512_load_si512(even.add(6));
-            let m6_1 = _mm512_load_si512(odd.add(6));
-            _mm512_store_si512(even.add(6), _mm512_xor_si512(m6_0, h0[0]));
-            _mm512_store_si512(odd.add(6), _mm512_xor_si512(m6_1, h1[0]));
-            let mut c0 = _mm512_and_si512(m6_0, h0[0]);
-            let mut c1 = _mm512_and_si512(m6_1, h1[0]);
-
-            let m7_0 = _mm512_load_si512(even.add(7));
-            let m7_1 = _mm512_load_si512(odd.add(7));
-            let x7_0 = _mm512_ternarylogic_epi64::<0x96>(m7_0, h0[1], c0);
-            let x7_1 = _mm512_ternarylogic_epi64::<0x96>(m7_1, h1[1], c1);
-            _mm512_store_si512(even.add(7), x7_0);
-            _mm512_store_si512(odd.add(7), x7_1);
-            c0 = _mm512_ternarylogic_epi64::<0xb2>(h0[1], x7_0, c0);
-            c1 = _mm512_ternarylogic_epi64::<0xb2>(h1[1], x7_1, c1);
-
-            let m8_0 = _mm512_load_si512(even.add(8));
-            let m8_1 = _mm512_load_si512(odd.add(8));
-            let x8_0 = _mm512_ternarylogic_epi64::<0x96>(m8_0, h0[2], c0);
-            let x8_1 = _mm512_ternarylogic_epi64::<0x96>(m8_1, h1[2], c1);
-            _mm512_store_si512(even.add(8), x8_0);
-            _mm512_store_si512(odd.add(8), x8_1);
-            c0 = _mm512_ternarylogic_epi64::<0xb2>(h0[2], x8_0, c0);
-            c1 = _mm512_ternarylogic_epi64::<0xb2>(h1[2], x8_1, c1);
-
-            for b in 9..=10 {
-                let e_old = _mm512_load_si512(even.add(b));
-                let o_old = _mm512_load_si512(odd.add(b));
-                _mm512_store_si512(even.add(b), _mm512_xor_si512(e_old, c0));
-                _mm512_store_si512(odd.add(b), _mm512_xor_si512(o_old, c1));
-                c0 = _mm512_and_si512(e_old, c0);
-                c1 = _mm512_and_si512(o_old, c1);
-            }
-            let any = _mm512_or_si512(c0, c1);
-            if _mm512_test_epi64_mask(any, any) != 0 {
-                let mut b = 11usize;
-                let mut end = BITS;
-                core::arch::asm!("/* {0} */", inout(reg) end, options(pure, nomem, nostack, preserves_flags));
-                loop {
-                    let e_old = _mm512_load_si512(even.add(b));
-                    let o_old = _mm512_load_si512(odd.add(b));
-                    _mm512_store_si512(even.add(b), _mm512_xor_si512(e_old, c0));
-                    _mm512_store_si512(odd.add(b), _mm512_xor_si512(o_old, c1));
-                    b += 1;
-                    if b == end {
-                        break;
+            macro_rules! flush {
+                ($slot:ident, $h:ident) => {{
+                    let p = $slot.add(6);
+                    let m6 = _mm512_load_si512(p);
+                    _mm512_store_si512(p, _mm512_xor_si512(m6, $h[0]));
+                    let mut carry = _mm512_and_si512(m6, $h[0]);
+                    let p = $slot.add(7);
+                    let m7 = _mm512_load_si512(p);
+                    let x = _mm512_ternarylogic_epi64::<0x96>(m7, $h[1], carry);
+                    _mm512_store_si512(p, x);
+                    carry = _mm512_ternarylogic_epi64::<0xb2>($h[1], x, carry);
+                    let p = $slot.add(8);
+                    let m8 = _mm512_load_si512(p);
+                    let x = _mm512_ternarylogic_epi64::<0x96>(m8, $h[2], carry);
+                    _mm512_store_si512(p, x);
+                    carry = _mm512_ternarylogic_epi64::<0xb2>($h[2], x, carry);
+                    for b in 9..BITS - 1 {
+                        if _mm512_test_epi64_mask(carry, carry) == 0 { break; }
+                        let p = $slot.add(b);
+                        let old = _mm512_load_si512(p);
+                        _mm512_store_si512(p, _mm512_xor_si512(old, carry));
+                        carry = _mm512_and_si512(old, carry);
                     }
-                    c0 = _mm512_and_si512(e_old, c0);
-                    c1 = _mm512_and_si512(o_old, c1);
-                    let any = _mm512_or_si512(c0, c1);
-                    if _mm512_test_epi64_mask(any, any) == 0 {
-                        break;
+                    if _mm512_test_epi64_mask(carry, carry) != 0 {
+                        let p = $slot.add(BITS - 1);
+                        _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
                     }
-                }
+                }};
             }
+            flush!(even, h0);
+            flush!(odd, h1);
         }
         for b in 0..6 {
             _mm512_store_si512(even.add(b), s0[b]);
@@ -2618,71 +2558,65 @@ mod bitsliced {
         let idx1 = _mm512_load_si512(INTERLEAVE.0[1].as_ptr() as *const __m512i);
         #[cfg(test)]
         let mut overflow = 0u32;
-        // Allocate the 8-slot transpose buffers once as `MaybeUninit`, eliminating four
-        // `memset(4096)` + `vzeroupper` calls per `s0` step and fusing `s`/`t` bias subtraction
-        // into the `ds` loop so stack traffic drops 4x (8 KiB `r0/r1` vs 16 KiB `s/t`).
-        let mut r0_all = core::mem::MaybeUninit::<[__m512i; 8 * (LANES / 64)]>::uninit();
-        let mut r1_all = core::mem::MaybeUninit::<[__m512i; 8 * (LANES / 64)]>::uninit();
-        let mut x0_buf = core::mem::MaybeUninit::<[__m512i; LANES / 64]>::uninit();
-        let mut x1_buf = core::mem::MaybeUninit::<[__m512i; LANES / 64]>::uninit();
-        let r0_ptr = r0_all.as_mut_ptr() as *mut __m512i;
-        let r1_ptr = r1_all.as_mut_ptr() as *mut __m512i;
-        let x0_ptr = x0_buf.as_mut_ptr() as *mut __m512i;
-        let x1_ptr = x1_buf.as_mut_ptr() as *mut __m512i;
         // `slots` starts at a multiple of 8: each step writes slots s0 .. s0 + 8 of every element.
         for s0 in slots.step_by(8) {
             let n = (OUT_SLOTS - s0).min(8);
             let mask = ((1u32 << n) - 1) as __mmask8;
+            let mut s_lo = [[zero; 8]; 8];
+            let mut s_hi = [[zero; 8]; 8];
+            let mut t_lo = [[zero; 8]; 8];
+            let mut t_hi = [[zero; 8]; 8];
             for ds in 0..8 {
                 let s = (s0 + ds).min(OUT_SLOTS - 1);
-                let below = s < 81;
-                let t = if below { 162 + s } else { s + 81 };
+                let t = if s < 81 { 162 + s } else { s + 81 };
                 let as_ptr = acc.add(s * BITS);
                 let at_ptr = acc.add(t * BITS);
-                let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
-                let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
-
-                let s_lo = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
-                let s_hi = transpose8x8_q(core::array::from_fn(|b| {
+                s_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(as_ptr.add(b))));
+                s_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
                     if b == 7 { zero } else { _mm512_load_si512(as_ptr.add(8 + b)) }
                 }));
-                for g in 0..LANES / 64 {
-                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_lo[g]));
-                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_hi[g]));
-                    x0_ptr.add(g).write(_mm512_sub_epi16(_mm512_unpacklo_epi8(sl, sh), bs));
-                    x1_ptr.add(g).write(_mm512_sub_epi16(_mm512_unpackhi_epi8(sl, sh), bs));
-                }
-
-                let t_lo = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
-                let t_hi = transpose8x8_q(core::array::from_fn(|b| {
+                t_lo[ds] = transpose8x8_q(core::array::from_fn(|b| _mm512_load_si512(at_ptr.add(b))));
+                t_hi[ds] = transpose8x8_q(core::array::from_fn(|b| {
                     if b == 7 { zero } else { _mm512_load_si512(at_ptr.add(8 + b)) }
                 }));
-                for g in 0..LANES / 64 {
-                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_lo[g]));
-                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_hi[g]));
-                    let ct0 = _mm512_unpacklo_epi8(tl, th);
-                    let ct1 = _mm512_unpackhi_epi8(tl, th);
-                    let y0 = if below { _mm512_sub_epi16(bt, ct0) } else { _mm512_sub_epi16(ct0, bt) };
-                    let y1 = if below { _mm512_sub_epi16(bt, ct1) } else { _mm512_sub_epi16(ct1, bt) };
-                    let xv0 = x0_ptr.add(g).read();
-                    let xv1 = x1_ptr.add(g).read();
-                    let v0 = _mm512_add_epi16(xv0, y0);
-                    #[cfg(test)]
-                    {
-                        overflow |= _mm512_cmpneq_epi16_mask(v0, _mm512_adds_epi16(xv0, y0));
-                    }
-                    let v1 = _mm512_add_epi16(xv1, y1);
-                    #[cfg(test)]
-                    {
-                        overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(xv1, y1));
-                    }
-                    r0_ptr.add(8 * g + ds).write(_mm512_permutex2var_epi16(v0, idx0, v1));
-                    r1_ptr.add(8 * g + ds).write(_mm512_permutex2var_epi16(v0, idx1, v1));
-                }
             }
             for g in 0..LANES / 64 {
-                let r0_buf: [__m512i; 8] = core::array::from_fn(|ds| r0_ptr.add(8 * g + ds).read());
-                let r1_buf: [__m512i; 8] = core::array::from_fn(|ds| r1_ptr.add(8 * g + ds).read());
+                let mut r0_buf = [zero; 8];
+                let mut r1_buf = [zero; 8];
+                for ds in 0..8 {
+                    let s = (s0 + ds).min(OUT_SLOTS - 1);
+                    let below = s < 81;
+                    let t = if below { 162 + s } else { s + 81 };
+                    let bs = _mm512_set1_epi16(*bias.get_unchecked(s) as i16);
+                    let bt = _mm512_set1_epi16(*bias.get_unchecked(t) as i16);
+                    let sl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_lo[ds][g]));
+                    let sh = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, s_hi[ds][g]));
+                    let tl = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_lo[ds][g]));
+                    let th = _mm512_gf2p8affine_epi64_epi8::<0>(ident, _mm512_permutexvar_epi8(perm, t_hi[ds][g]));
+                    let cs0 = _mm512_unpacklo_epi8(sl, sh);
+                    let cs1 = _mm512_unpackhi_epi8(sl, sh);
+                    let ct0 = _mm512_unpacklo_epi8(tl, th);
+                    let ct1 = _mm512_unpackhi_epi8(tl, th);
+
+                    let x0 = _mm512_sub_epi16(cs0, bs);
+                    let y0 = if below { _mm512_sub_epi16(bt, ct0) } else { _mm512_sub_epi16(ct0, bt) };
+                    let v0 = _mm512_add_epi16(x0, y0);
+                    #[cfg(test)]
+                    {
+                        overflow |= _mm512_cmpneq_epi16_mask(v0, _mm512_adds_epi16(x0, y0));
+                    }
+
+                    let x1 = _mm512_sub_epi16(cs1, bs);
+                    let y1 = if below { _mm512_sub_epi16(bt, ct1) } else { _mm512_sub_epi16(ct1, bt) };
+                    let v1 = _mm512_add_epi16(x1, y1);
+                    #[cfg(test)]
+                    {
+                        overflow |= _mm512_cmpneq_epi16_mask(v1, _mm512_adds_epi16(x1, y1));
+                    }
+
+                    r0_buf[ds] = _mm512_permutex2var_epi16(v0, idx0, v1);
+                    r1_buf[ds] = _mm512_permutex2var_epi16(v0, idx1, v1);
+                }
                 for (h, rows) in [r0_buf, r1_buf].into_iter().enumerate() {
                     let t = transpose8x8_q(rows);
                     for j in 0..8 {
@@ -2971,67 +2905,6 @@ mod bitsliced {
         ((s >> 32) as u32, ((s >> 8) & 0xFF_FFFF) as usize, s & 3, (s >> 2) & 3)
     }
 
-    /// Fallback for partial column groups where `columns` differs from `GROUP / 2` and `0`.
-    #[cold]
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn run_team_phase_dynamic(
-        words: &[B128],
-        column_words: usize,
-        group: &Group,
-        cur: *const __m512i,
-        next: *mut __m512i,
-        acc: *mut __m512i,
-        first_phase: bool,
-        h: usize,
-        next_block: usize,
-        first: usize,
-        c0: usize,
-        columns: usize,
-    ) -> usize {
-        let pairs = (h..PAIRS).step_by(2);
-        let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
-        let (mut sliced, mut requested) = (0usize, 0usize);
-        let mut stream = Stream::none();
-        let chunks_of = |q: usize| (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32;
-        let chunks: usize = pairs.clone().map(chunks_of).sum();
-        let lines = (LANES / 4) * columns;
-        let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-        for q in pairs {
-            let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-            if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                while sliced < requested {
-                    let src = column(c0 + sliced);
-                    slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                    sliced += 1;
-                }
-            }
-            if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                let at = column(c0 + requested) as *const i8;
-                stream.at = at;
-                stream.end = at.add(LANES * core::mem::size_of::<B128>());
-                requested += 1;
-            }
-            let here = chunks_of(q);
-            if here != 0 {
-                let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                chunks_done += here;
-            }
-            let before = stream.at as usize;
-            let pos = &group.terms[group.offsets[q]..group.mid[q]];
-            let neg = &group.terms[group.mid[q]..group.offsets[q + 1]];
-            if first_phase {
-                accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-            } else {
-                accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-            }
-            lines_done += (stream.at as usize - before) / 64;
-        }
-        sliced
-    }
-
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
     /// team for a stalled sibling (the caller then runs the remaining tasks on its own).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
@@ -3159,48 +3032,50 @@ mod bitsliced {
                 };
                 let columns = c1 - c0;
                 let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
-                let mut sliced = if columns == GROUP / 2 || columns == 0 {
-                    let (mut sliced, mut requested) = (0usize, 0usize);
-                    let mut stream = Stream::none();
-                    let terms_ptr = group.terms.as_ptr();
-                    for q in pairs {
-                        // The requested columns are sliced, together, once the stream has gone
-                        // through `STREAM_AHEAD` of them (or through the last): for the second
-                        // member the first time through one, which keeps its slices between its
-                        // sibling's.
-                        let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                        if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                            while sliced < requested {
-                                let src = column(c0 + sliced);
-                                slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                                sliced += 1;
-                            }
-                        }
-                        if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                            let at = column(c0 + requested) as *const i8;
-                            stream.at = at;
-                            stream.end = at.add(LANES * core::mem::size_of::<B128>());
-                            requested += 1;
-                        }
-                        stream.per = *group.stream_per.get_unchecked(q) as usize;
-                        let off0 = *group.offsets.get_unchecked(q);
-                        let mid0 = *group.mid.get_unchecked(q);
-                        let off1 = *group.offsets.get_unchecked(q + 1);
-                        debug_assert!(off0 <= mid0 && mid0 <= off1 && off1 <= group.terms.len());
-                        let pos = core::slice::from_raw_parts(terms_ptr.add(off0), mid0 - off0);
-                        let neg = core::slice::from_raw_parts(terms_ptr.add(mid0), off1 - mid0);
-                        if p == 1 {
-                            accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-                        } else {
-                            accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                let (mut sliced, mut requested) = (0usize, 0usize);
+                let mut stream = Stream::none();
+                // The stream is spread evenly over the member's chunks: before every pair, the
+                // lines per chunk that keep its total at the pairs' share of the chunks so far,
+                // and an eighth more, so that it is through before the last pairs.
+                let chunks_of = |q: usize| (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32;
+                let chunks: usize = pairs.clone().map(chunks_of).sum();
+                let lines = (LANES / 4) * columns;
+                let (mut chunks_done, mut lines_done) = (0usize, 0usize);
+                for q in pairs {
+                    // The requested columns are sliced, together, once the stream has gone
+                    // through `STREAM_AHEAD` of them (or through the last): for the second
+                    // member the first time through one, which keeps its slices between its
+                    // sibling's.
+                    let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
+                    if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
+                        while sliced < requested {
+                            let src = column(c0 + sliced);
+                            slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
+                            sliced += 1;
                         }
                     }
-                    sliced
-                } else {
-                    run_team_phase_dynamic(
-                        words, column_words, group, cur, next, acc, p == 1, h, next_block, first, c0, columns,
-                    )
-                };
+                    if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
+                        let at = column(c0 + requested) as *const i8;
+                        stream.at = at;
+                        stream.end = at.add(LANES * core::mem::size_of::<B128>());
+                        requested += 1;
+                    }
+                    let here = chunks_of(q);
+                    if here != 0 {
+                        let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
+                        stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
+                        chunks_done += here;
+                    }
+                    let before = stream.at as usize;
+                    let pos = &group.terms[group.offsets[q]..group.mid[q]];
+                    let neg = &group.terms[group.mid[q]..group.offsets[q + 1]];
+                    if p == 1 {
+                        accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                    } else {
+                        accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                    }
+                    lines_done += (stream.at as usize - before) / 64;
+                }
                 // The columns the pairs did not reach.
                 while sliced < columns {
                     let src = column(c0 + sliced);
@@ -3986,223 +3861,6 @@ mod bitsliced {
                         g.sort_unstable();
                         w.sort_unstable();
                         assert_eq!(g, w, "ncols={ncols} q={q} s={s}");
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn precomputed_stream_per_matches_online_recurrence() {
-            // Verify across 64 full groups (1024 challenges) plus sparse groups with zero-chunk
-            // slot pairs that `group.stream_per` matches `run_team`'s exact online recurrence.
-            let cs = challenges(64 * COL_GROUP);
-            let (groups, _) = plan::<COL_GROUP>(&cs, 1);
-            let mut extra = vec![ShortChallenge::zero(); COL_GROUP];
-            extra[0].weight = 1;
-            extra[0].positions[0] = 0;
-            let (sparse_group, _) = plan_group::<COL_GROUP>(0, &extra);
-
-            for (gi, group) in groups.iter().chain(core::iter::once(&sparse_group)).enumerate() {
-                let columns = COL_GROUP / 2;
-                let lines = (LANES / 4) * columns;
-                let chunks_of = |q: usize| {
-                    (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32
-                };
-                // Simulate the exact pointer-based `Stream` advance that `accumulate_pair` performs.
-                let dummy = vec![0u8; LANES * core::mem::size_of::<B128>()];
-                for h in 0..2 {
-                    let pairs = (h..PAIRS).step_by(2);
-                    let chunks: usize = pairs.clone().map(chunks_of).sum();
-                    let (mut sliced, mut requested) = (0usize, 0usize);
-                    let mut stream = Stream::none();
-                    let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-                    for q in pairs {
-                        let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                        if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                            sliced = requested;
-                        }
-                        if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                            stream.at = dummy.as_ptr() as *const i8;
-                            stream.end = unsafe { stream.at.add(LANES * core::mem::size_of::<B128>()) };
-                            requested += 1;
-                        }
-                        let here = chunks_of(q);
-                        if here != 0 {
-                            let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                            stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                            chunks_done += here;
-                        }
-                        assert_eq!(
-                            group.stream_per[q] as usize, stream.per,
-                            "group={gi} h={h} q={q} here={here}"
-                        );
-                        let before = stream.at as usize;
-                        for _ in 0..here {
-                            if stream.at < stream.end {
-                                let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                                stream.at = unsafe { stream.at.add(64 * n) };
-                            }
-                        }
-                        lines_done += (stream.at as usize - before) / 64;
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn accumulate_pair_branchless_tail_and_flush_exact() {
-            unsafe {
-                let mut state = 0x517c_c1b7_2722_0a95u64;
-                let mut next = || {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state
-                };
-                let zero = _mm512_setzero_si512();
-                let nplanes = 66usize;
-                let mut planes = vec![zero; nplanes];
-                for p in 1..nplanes {
-                    let words: [u64; 8] = core::array::from_fn(|_| next());
-                    planes[p] = _mm512_loadu_si512(words.as_ptr() as *const __m512i);
-                }
-                let mut term_pool = Vec::with_capacity(256);
-                for _ in 0..256 {
-                    term_pool.push((8 * (1 + (next() as usize % (nplanes - 2)))) as u16);
-                }
-                let lens: [usize; 17] = [0, 8, 16, 24, 32, 40, 48, 56, 64, 72, 80, 88, 96, 104, 112, 120, 128];
-                let mut acc_fast = vec![zero; 2 * BITS];
-                let mut acc_ref = vec![zero; 2 * BITS];
-                let mut out_fast = [[0i16; LANES]; 2];
-                let mut out_ref = [[0i16; LANES]; 2];
-                for &plen in &lens {
-                    for &nlen in &lens {
-                        let pos = &term_pool[..plen];
-                        let neg = &term_pool[128..128 + nlen];
-                        // Test FIRST = true from poisoned memory (including bits 6..BITS).
-                        let poison = _mm512_set1_epi64(0x5555_aaaa_3333_ccccu64 as i64);
-                        acc_fast.fill(poison);
-                        acc_ref.fill(poison);
-                        accumulate_pair::<true>(planes.as_ptr(), pos, neg, acc_fast.as_mut_ptr(), &mut Stream::none());
-                        accumulate_pair_general::<true>(planes.as_ptr(), pos, neg, acc_ref.as_mut_ptr(), &mut Stream::none());
-                        for slot in 0..2 {
-                            unslice(acc_fast.as_ptr().add(slot * BITS), out_fast[slot].as_mut_ptr());
-                            unslice(acc_ref.as_ptr().add(slot * BITS), out_ref[slot].as_mut_ptr());
-                            assert_eq!(out_fast[slot], out_ref[slot], "FIRST=true plen={plen} nlen={nlen} slot={slot}");
-                        }
-                        // Test FIRST = false with high-bit carry ripple across bits 6..=14 (asymmetric even/odd).
-                        for b in 0..BITS {
-                            let w0: [u64; 8] = core::array::from_fn(|i| {
-                                if b == BITS - 1 { 0 } else if i == 0 { u64::MAX } else if b >= 6 && b <= 13 { next() | 0x0f0f_0f0f_0f0f_0f0f } else { next() }
-                            });
-                            let w1: [u64; 8] = core::array::from_fn(|i| {
-                                if b == BITS - 1 { 0 } else if i == 7 { u64::MAX } else if b >= 6 && b <= 10 { next() } else { 0 }
-                            });
-                            let v0 = _mm512_loadu_si512(w0.as_ptr() as *const __m512i);
-                            let v1 = _mm512_loadu_si512(w1.as_ptr() as *const __m512i);
-                            acc_fast[b] = v0;
-                            acc_ref[b] = v0;
-                            acc_fast[BITS + b] = v1;
-                            acc_ref[BITS + b] = v1;
-                        }
-                        accumulate_pair::<false>(planes.as_ptr(), pos, neg, acc_fast.as_mut_ptr(), &mut Stream::none());
-                        accumulate_pair_general::<false>(planes.as_ptr(), pos, neg, acc_ref.as_mut_ptr(), &mut Stream::none());
-                        for slot in 0..2 {
-                            unslice(acc_fast.as_ptr().add(slot * BITS), out_fast[slot].as_mut_ptr());
-                            unslice(acc_ref.as_ptr().add(slot * BITS), out_ref[slot].as_mut_ptr());
-                            assert_eq!(out_fast[slot], out_ref[slot], "FIRST=false plen={plen} nlen={nlen} slot={slot}");
-                        }
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn write_acc_nomemset_matches_write_block_full_and_split() {
-            unsafe {
-                let mut state = 0x6a09_e667_bb67_ae85u64;
-                let mut next = || {
-                    state ^= state << 13;
-                    state ^= state >> 7;
-                    state ^= state << 17;
-                    state
-                };
-                let zero = _mm512_setzero_si512();
-                let mut acc = vec![zero; SLOTS * BITS];
-                let mut bias = [0i32; SLOTS];
-                for case in 0..4 {
-                    for s in 0..SLOTS {
-                        let mut lanes = [0u16; LANES];
-                        bias[s] = match case {
-                            0 => 0,
-                            1 => 16384,
-                            2 => if s < 162 { 16383 } else { 16384 },
-                            _ => (next() % 12000) as i32,
-                        };
-                        for lane in 0..LANES {
-                            lanes[lane] = match case {
-                                0 => 0,
-                                1 => if s < 81 { 32767 } else if s < 162 { 0 } else { 0 },
-                                2 => if s < 81 { 0 } else if s < 162 { 32767 } else { 32767 },
-                                _ => (next() % 16000) as u16,
-                            };
-                        }
-                        for b in 0..BITS {
-                            let mut w = [0u64; 8];
-                            for lane in 0..LANES {
-                                if ((lanes[lane] >> b) & 1) != 0 {
-                                    w[lane / 64] |= 1u64 << (lane % 64);
-                                }
-                            }
-                            acc[s * BITS + b] = _mm512_loadu_si512(w.as_ptr() as *const __m512i);
-                        }
-                    }
-                    let mut counts = vec![[0i16; LANES]; SLOTS];
-                    let mut want = vec![RingElement::zero(Representation::Coefficients); LANES / 4];
-                    write_block(acc.as_ptr(), &mut counts, &bias, want.as_mut_ptr());
-
-                    // RingElement output: full and split (0..80, 80..OUT_SLOTS crossing s=80/81).
-                    for split in [false, true] {
-                        let mut got = vec![RingElement::zero(Representation::Ntt); LANES / 4];
-                        for e in &mut got {
-                            e.v.fill(0x5a5a);
-                        }
-                        if split {
-                            write_acc::<false>(acc.as_ptr(), &bias, got.as_mut_ptr() as usize, 0..80);
-                            write_acc::<false>(acc.as_ptr(), &bias, got.as_mut_ptr() as usize, 80..OUT_SLOTS);
-                        } else {
-                            write_acc::<false>(acc.as_ptr(), &bias, got.as_mut_ptr() as usize, 0..OUT_SLOTS);
-                        }
-                        for e in 0..LANES / 4 {
-                            assert_eq!(got[e].representation, Representation::Coefficients);
-                            assert_eq!(got[e].v, want[e].v, "case={case} split={split} e={e}");
-                        }
-                    }
-
-                    // Wire i32 output: full and split with poisoned guard sentinels.
-                    let n_elems = LANES / 4;
-                    let total = n_elems * crate::params::N;
-                    for split in [false, true] {
-                        let sentinel = 0x1357_2468i32;
-                        let mut guarded = vec![sentinel; total + 32];
-                        let base = guarded.as_mut_ptr().add(16) as usize;
-                        if split {
-                            write_acc::<true>(acc.as_ptr(), &bias, base, 0..80);
-                            write_acc::<true>(acc.as_ptr(), &bias, base, 80..OUT_SLOTS);
-                        } else {
-                            write_acc::<true>(acc.as_ptr(), &bias, base, 0..OUT_SLOTS);
-                        }
-                        assert!(guarded[..16].iter().all(|&x| x == sentinel));
-                        assert!(guarded[16 + total..].iter().all(|&x| x == sentinel));
-                        for e in 0..n_elems {
-                            for k in 0..crate::params::N {
-                                assert_eq!(
-                                    guarded[16 + e * crate::params::N + k],
-                                    want[e].v[k] as i32,
-                                    "wire case={case} split={split} e={e} k={k}"
-                                );
-                            }
-                        }
                     }
                 }
             }

@@ -118,6 +118,68 @@ pub fn map_key(image: &'static [u8]) {
     }
 }
 
+/// Zero-syscall ELF program-header lookup for the file offset of `at..at+len` inside the
+/// running executable. Falls back to `/proc/self/maps` if auxiliary vectors are unavailable.
+#[cfg(target_os = "linux")]
+fn phdr_file_offset(at: usize, len: usize) -> Option<usize> {
+    #[repr(C)]
+    struct Elf64Phdr {
+        p_type: u32,
+        p_flags: u32,
+        p_offset: u64,
+        p_vaddr: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+        p_align: u64,
+    }
+    extern "C" {
+        fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
+    }
+    const AT_PHDR: core::ffi::c_ulong = 3;
+    const AT_PHENT: core::ffi::c_ulong = 4;
+    const AT_PHNUM: core::ffi::c_ulong = 5;
+    const PT_LOAD: u32 = 1;
+    const PT_PHDR: u32 = 6;
+
+    let phdr_addr = unsafe { getauxval(AT_PHDR) } as usize;
+    let phent = unsafe { getauxval(AT_PHENT) } as usize;
+    let phnum = unsafe { getauxval(AT_PHNUM) } as usize;
+    if phdr_addr == 0 || phnum == 0 || phent != core::mem::size_of::<Elf64Phdr>() {
+        return None;
+    }
+    let phdrs = unsafe { core::slice::from_raw_parts(phdr_addr as *const Elf64Phdr, phnum) };
+    let load_bias = phdrs.iter().find(|p| p.p_type == PT_PHDR)
+        .map(|p| phdr_addr.wrapping_sub(p.p_vaddr as usize))
+        .or_else(|| {
+            phdrs.iter().find(|p| p.p_type == PT_LOAD && p.p_offset == 0)
+                .map(|p| (phdr_addr & !4095).wrapping_sub(p.p_vaddr as usize))
+        })?;
+    let end = at.checked_add(len)?;
+    for p in phdrs {
+        if p.p_type != PT_LOAD { continue; }
+        let seg_start = load_bias.wrapping_add(p.p_vaddr as usize);
+        let seg_end = seg_start.checked_add(p.p_filesz as usize)?;
+        if at >= seg_start && end <= seg_end {
+            return (p.p_offset as usize).checked_add(at - seg_start);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn maps_file_offset(at: usize, len: usize) -> Option<usize> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
+        let _perms = fields.next()?;
+        let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
+        (start <= at && at + len <= end).then(|| offset + (at - start))
+    })
+}
+
 /// `image` (bytes of this executable's file) mapped from `/proc/self/exe` at an address congruent
 /// to its file offset modulo 2 MiB, with `MADV_HUGEPAGE`; `None` if anything is not as expected.
 #[cfg(target_os = "linux")]
@@ -130,16 +192,7 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
     }
     const HUGE: usize = 2 << 20;
     let (at, len) = (image.as_ptr() as usize, image.len());
-    // the image's file offset, from the line of /proc/self/maps that holds it
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let offset = maps.lines().find_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        let (start, end) = fields.next()?.split_once('-')?;
-        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
-        let _perms = fields.next()?;
-        let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
-        (start <= at && at + len <= end).then(|| offset + (at - start))
-    })?;
+    let offset = phdr_file_offset(at, len).or_else(|| maps_file_offset(at, len))?;
     let file = std::fs::File::open("/proc/self/exe").ok()?;
     let size = file.metadata().ok()?.len() as usize;
     if offset + len > size {
@@ -163,7 +216,7 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
         madvise(map, span, 14);
         let mapped = core::slice::from_raw_parts((base + offset - lo) as *const u8, len);
         // the same bytes at both ends, and the same alignment as the loader's mapping
-        let edge = len.min(4096);
+        let edge = len.min(64);
         if mapped[..edge] != image[..edge] || mapped[len - edge..] != image[len - edge..] || (base + offset - lo) % 4096 != at % 4096 {
             munmap(reserve, span + HUGE);
             return None;
@@ -2213,13 +2266,26 @@ fn pin_worker(w: usize) {
         if sched_getaffinity(0, core::mem::size_of_val(&set), set.as_mut_ptr()) != 0 {
             return;
         }
-        let cpus: Vec<usize> = (0..1024).filter(|&c| set[c / 64] >> (c % 64) & 1 == 1).collect();
-        if cpus.is_empty() {
+        let total: usize = set.iter().map(|word| word.count_ones() as usize).sum();
+        if total == 0 {
             return;
         }
-        let c = cpus[w % cpus.len()];
+        let mut target = w % total;
+        let mut cpu = 0usize;
+        for (idx, &word) in set.iter().enumerate() {
+            let bits = word.count_ones() as usize;
+            if target < bits {
+                let mut m = word;
+                for _ in 0..target {
+                    m &= m - 1;
+                }
+                cpu = idx * 64 + m.trailing_zeros() as usize;
+                break;
+            }
+            target -= bits;
+        }
         let mut one = [0u64; 16];
-        one[c / 64] = 1 << (c % 64);
+        one[cpu / 64] = 1 << (cpu % 64);
         let _ = sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr());
     }
     #[cfg(not(target_os = "linux"))]

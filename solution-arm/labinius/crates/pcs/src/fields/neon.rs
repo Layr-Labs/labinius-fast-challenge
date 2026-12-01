@@ -1222,18 +1222,22 @@ unsafe fn mat_step2_ldp_all12(a: &mut [uint64x2_t; 4], w: &[uint64x2_t; 3], x: u
 }
 
 #[target_feature(enable = "aes,sha3")]
-pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
-    let stride = words.len() / weights.len();
+unsafe fn materialize_prefix_chunk(
+    words: &[B128],
+    wk: &[[uint64x2_t; 3]],
+    scratch: &mut [[[uint64x2_t; 4]; 2]],
+    start: usize,
+    out: [&mut [u64]; 3],
+) {
+    let stride = words.len() / wk.len();
     let row_u64 = 2 * stride;
     let [o0, o1, o2] = out;
     let len = o0.len();
     assert!(o1.len() == len && o2.len() == len && start + len <= stride && len % 2 == 0);
-    let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
-    const PAIRS: usize = 128;
+    let max_pairs = scratch.len();
     let z = vdupq_n_u64(0);
-    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
-    for first in (0..len).step_by(2 * PAIRS) {
-        let pairs = ((len - first) / 2).min(PAIRS);
+    for first in (0..len).step_by(2 * max_pairs) {
+        let pairs = ((len - first) / 2).min(max_pairs);
         for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {
             for g in 0..ws.len() {
                 let row = words.as_ptr().add((MAT_GROUP * group + g) * stride + start + first) as *const u8;
@@ -1303,6 +1307,71 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
             }
         }
     }
+}
+
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start: usize, out: [&mut [u64]; 3]) {
+    let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
+    const PAIRS: usize = 128;
+    let z = vdupq_n_u64(0);
+    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
+    materialize_prefix_chunk(words, &wk, &mut scratch, start, out);
+}
+
+/// Fused prefix materialization + first dense round equality expansion and message accumulation.
+/// Materializes `p0[base..base+count]` and `p1[base..base+count]` in L1D-hot 256-element tiles
+/// (12 KiB total across all 3 planes for both halves), then immediately expands `e0`/`e1` and
+/// accumulates the round message before moving to the next tile.
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn materialize_and_dense_eq_message(
+    words: &[B128],
+    weights: &[F162],
+    paired: &PairedByteTables,
+    half: usize,
+    start: usize,
+    end: usize,
+    p0_base: [*mut u64; 3],
+    p1_base: [*mut u64; 3],
+    e0_base: [*mut u64; 3],
+    e1_base: [*mut u64; 3],
+    fill_eq: impl Fn(usize, &mut [B128]),
+) -> [F162; 2] {
+    let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
+    const PAIRS: usize = 128;
+    const TILE: usize = 2 * PAIRS;
+    let z = vdupq_n_u64(0);
+    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
+    let mut eq = [B128::ZERO; TILE];
+    let mut out = [F162::ZERO; 2];
+    for base in (start..end).step_by(TILE) {
+        let count = (end - base).min(TILE);
+        materialize_prefix_chunk(
+            words,
+            &wk,
+            &mut scratch,
+            base,
+            core::array::from_fn(|k| core::slice::from_raw_parts_mut(p0_base[k].add(base), count)),
+        );
+        materialize_prefix_chunk(
+            words,
+            &wk,
+            &mut scratch,
+            half + base,
+            core::array::from_fn(|k| core::slice::from_raw_parts_mut(p1_base[k].add(base), count)),
+        );
+        fill_eq(base, &mut eq[..count]);
+        let m = dense_eq_and_message(
+            &eq[..count],
+            core::array::from_fn(|k| core::slice::from_raw_parts(p0_base[k].add(base) as *const u64, count)),
+            core::array::from_fn(|k| core::slice::from_raw_parts(p1_base[k].add(base) as *const u64, count)),
+            core::array::from_fn(|k| e0_base[k].add(base)),
+            core::array::from_fn(|k| e1_base[k].add(base)),
+            paired,
+        );
+        out[0] += m[0];
+        out[1] += m[1];
+    }
+    out
 }
 
 

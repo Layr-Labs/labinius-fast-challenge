@@ -451,7 +451,12 @@ impl<'a> Switch<'a> {
         if self.round < self.prepared.prefix {
             self.prefix_r[self.round] = r;
             if self.round + 1 == self.prepared.prefix {
-                self.materialize();
+                let n = self.words.len() >> self.prepared.prefix;
+                if self.dense && n <= self.dense_half && n >= 4 && self.round + 1 < self.prepared.inverses.len() {
+                    self.pending = Some(self.materialize_and_dense_eq_message());
+                } else {
+                    self.materialize();
+                }
             }
         } else if self.half == 1 {
             let [p0, p1, p2] = &mut self.planes;
@@ -693,6 +698,48 @@ impl<'a> Switch<'a> {
                 }
             }
         });
+    }
+
+    fn materialize_and_dense_eq_message(&mut self) -> [F162; 2] {
+        let n = self.words.len() >> self.prepared.prefix;
+        let half = n / 2;
+        debug_assert!(half >= 2 && 2 * half == n);
+        let reserve = 2 * n;
+        self.planes = core::array::from_fn(|_| {
+            let mut v = Vec::<u64>::with_capacity(reserve);
+            unsafe { v.set_len(reserve) };
+            v
+        });
+        let weights = eq_expand_f162(&self.prefix_r);
+        let paired = PairedByteTables::new_par(&self.l, &self.lp);
+        let p_addrs: [usize; 3] = core::array::from_fn(|k| self.planes[k].as_mut_ptr() as usize);
+        let words = self.words;
+        let eq_factors = &self.prepared.eq;
+        let weights = &weights;
+        let paired = &paired;
+        let parts = par::workers(half, 1 << 9);
+        let sums = par::map_blocks(half, parts, 64.min(half), |_, start, end| unsafe {
+            let p0_base: [*mut u64; 3] = core::array::from_fn(|k| p_addrs[k] as *mut u64);
+            let p1_base: [*mut u64; 3] = core::array::from_fn(|k| (p_addrs[k] as *mut u64).add(half));
+            let e0_base: [*mut u64; 3] = core::array::from_fn(|k| (p_addrs[k] as *mut u64).add(n));
+            let e1_base: [*mut u64; 3] = core::array::from_fn(|k| (p_addrs[k] as *mut u64).add(n + half));
+            neon::materialize_and_dense_eq_message(
+                words,
+                weights,
+                paired,
+                half,
+                start,
+                end,
+                p0_base,
+                p1_base,
+                e0_base,
+                e1_base,
+                |base, dst| eq_factors.fill(base, dst),
+            )
+        });
+        self.eoff = n;
+        self.tail = true;
+        sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
     fn materialize(&mut self) {

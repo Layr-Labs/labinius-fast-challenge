@@ -167,45 +167,6 @@ const fn expanded<const Q:u16>()->ExpandedTwiddles{
  i=0;while i<864{t.t6[i]=[old.tw6[i/4][i%4]as i16;32];i+=1;}t
 }
 static SMS_TWIDDLES:ExpandedTwiddles=expanded::<9721>();
-
-/// Contiguous per-block Level-5 + Level-6 expanded twiddles for `tail27_sms_run`:
-/// block `kk` (`0..24`) holds `[t5 (12 vecs, +0..+704), t6 (36 vecs, +768..+3008)]` = 48
-/// consecutive cache lines (3,072 B), addressed via one base register `t56` with 1-byte EVEX
-/// `disp8*64` offsets throughout (zero L1D self-conflict between `t5` and `t6`, one DTLB stream,
-/// continuous L2 hardware streamer from L5 into L6, and one GPR freed).
-#[repr(C, align(64))]
-struct SmsTw56([[[i16; 32]; 48]; 24]);
-
-const fn sms_tw56() -> SmsTw56 {
-    let old = build_tables::<9721>();
-    let mut out = [[[0i16; 32]; 48]; 24];
-    let mut kk = 0;
-    while kk < 24 {
-        let mut i = 0;
-        while i < 12 {
-            let src = 12 * kk + i;
-            out[kk][i] = [old.tw5[src / 4][src % 4] as i16; 32];
-            i += 1;
-        }
-        let mut j = 0;
-        while j < 36 {
-            let src = 36 * kk + j;
-            out[kk][12 + j] = [old.tw6[src / 4][src % 4] as i16; 32];
-            j += 1;
-        }
-        kk += 1;
-    }
-    SmsTw56(out)
-}
-
-static SMS_TW56: SmsTw56 = sms_tw56();
-
-impl SmsTw56 {
-    #[inline(always)]
-    fn block_ptr(&self, kk: usize) -> *const u32 {
-        self.0.as_ptr().wrapping_add(kk).cast()
-    }
-}
 #[inline(never)]
 #[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
 unsafe fn tail27_mem_b(

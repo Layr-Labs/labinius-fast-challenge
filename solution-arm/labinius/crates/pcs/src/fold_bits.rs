@@ -1370,9 +1370,14 @@ pub mod neon {
 
         fn width(_h: usize) -> Workspace {
             let layout = std::alloc::Layout::new::<WsBuf>();
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut WsBuf };
+            let ptr = unsafe { std::alloc::alloc(layout) as *mut WsBuf };
             if ptr.is_null() {
                 std::alloc::handle_alloc_error(layout);
+            }
+            unsafe {
+                // Only `planes` relies on zero-initialized halo/guard words; `lo`/`hi` are
+                // zeroed per block and `tmp` is written before read.
+                core::ptr::write_bytes((*ptr).planes.as_mut_ptr(), 0, (*ptr).planes.len());
             }
             Workspace {
                 buf: unsafe { Box::from_raw(ptr) },

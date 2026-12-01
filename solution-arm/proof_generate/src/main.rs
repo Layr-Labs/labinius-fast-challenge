@@ -1046,6 +1046,33 @@ fn select_batch_scheduler() -> bool {
     unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) == 0 }
 }
 
+/// Grow the main thread's stack mapping by 1 MiB once while single-threaded, avoiding ~100
+/// stack-extension `mmap_lock` write faults during `prove`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn extend_stack() {
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    extern "C" {
+        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+    }
+    const RLIMIT_STACK: i32 = 3;
+    let mut limit = Rlimit { cur: 0, max: 0 };
+    if unsafe { getrlimit(RLIMIT_STACK, &mut limit) } != 0 || limit.cur < (4 << 20) {
+        return;
+    }
+    unsafe {
+        core::arch::asm!(
+            "sub sp, sp, #256, lsl #12",
+            "strb wzr, [sp]",
+            "add sp, sp, #256, lsl #12",
+            options(preserves_flags)
+        );
+    }
+}
+
 /// The process entry on Linux. With `#![no_main]` glibc's start-up calls this C `main` directly
 /// instead of the Rust runtime's `lang_start` wrapper, whose set-up the prover does not use and
 /// which sits between `execve` and the first phase: a `ppoll` of the standard descriptors, a
@@ -1081,12 +1108,8 @@ fn main() {
 
 fn run(args: Vec<String>) {
     let entered = std::time::Instant::now();
-    // Select the policy before `Output::start` and the worker pool create threads: Linux threads
-    // inherit their creator's scheduling policy. The escape hatch also makes A/B runs direct.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        let _ = select_batch_scheduler();
-    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    extend_stack();
     assert!(
         args.len() == 5 || args.len() == 7,
         "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
@@ -1100,9 +1123,11 @@ fn run(args: Vec<String>) {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
+    // Start output file creation/fallocate on its background thread while this thread maps the
+    // key (zero-syscall AT_PHDR) and witness table, then spawns the raw pthread worker pool.
     let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+    #[cfg(target_arch = "aarch64")]
+    if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
@@ -1110,8 +1135,13 @@ fn run(args: Vec<String>) {
     timer.lap("startup");
     let values = read_table(&args[4]);
     timer.lap("table");
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
+    // Apply `SCHED_BATCH` to the main thread after pool creation so workers are placed on idle
+    // CPUs under the default policy first; each raw pool worker sets `SCHED_BATCH` on itself.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        let _ = select_batch_scheduler();
+    }
     timer.lap("pool");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]

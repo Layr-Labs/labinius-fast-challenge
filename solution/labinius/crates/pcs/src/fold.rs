@@ -1622,19 +1622,41 @@ mod bitsliced {
         mid: &[usize; PAIRS],
         terms: *mut u16,
     ) {
+        // Each challenge term pushes at most one run per sign (the main run has sign `negative`,
+        // any wrap run has `!negative`), so `len[s] <= n`. `STACK_CAP = 1088` covers every
+        // `GROUP <= 32, weight <= 32` without heap allocation (`32 * 32 = 1024`, `cap <= 1056`).
+        const STACK_CAP: usize = 1088;
+        const _: () = assert!(PAD_TO <= 8 && FILL_SLACK >= 8);
         let n: usize = cs.iter().map(|c| c.weight).sum();
-        let cap = (2 * n).next_multiple_of(32) + 32;
-        // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
-        let mut qa = [vec![0u16; cap], vec![0u16; cap]];
-        let mut qb = [vec![0u16; cap], vec![0u16; cap]];
-        let mut cc = [vec![0u16; cap], vec![0u16; cap]];
+        let cap = n.next_multiple_of(32) + 32;
+        let mut stack_qa = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
+        let mut stack_qb = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
+        let mut stack_cc = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
+        let (mut heap_qa, mut heap_qb, mut heap_cc);
+        let (qa_ptr, qb_ptr, cc_ptr): ([*mut u16; 2], [*mut u16; 2], [*mut u16; 2]) = if cap <= STACK_CAP {
+            let qa0 = stack_qa.as_mut_ptr() as *mut u16;
+            let qb0 = stack_qb.as_mut_ptr() as *mut u16;
+            let cc0 = stack_cc.as_mut_ptr() as *mut u16;
+            ([qa0, qa0.add(STACK_CAP)], [qb0, qb0.add(STACK_CAP)], [cc0, cc0.add(STACK_CAP)])
+        } else {
+            heap_qa = [vec![0u16; cap], vec![0u16; cap]];
+            heap_qb = [vec![0u16; cap], vec![0u16; cap]];
+            heap_cc = [vec![0u16; cap], vec![0u16; cap]];
+            (
+                [heap_qa[0].as_mut_ptr(), heap_qa[1].as_mut_ptr()],
+                [heap_qb[0].as_mut_ptr(), heap_qb[1].as_mut_ptr()],
+                [heap_cc[0].as_mut_ptr(), heap_cc[1].as_mut_ptr()],
+            )
+        };
         let mut len = [0usize; 2];
         let mut push = |sign: bool, a: usize, b: usize, c: u16| {
             let s = sign as usize;
-            qa[s][len[s]] = a as u16;
-            qb[s][len[s]] = b as u16;
-            cc[s][len[s]] = c;
-            len[s] += 1;
+            let i = len[s];
+            debug_assert!(i < cap - 32);
+            *qa_ptr[s].add(i) = a as u16;
+            *qb_ptr[s].add(i) = b as u16;
+            *cc_ptr[s].add(i) = c;
+            len[s] = i + 1;
         };
         for (j, c) in cs.iter().enumerate() {
             let column = GUARD + j * STRIDE;
@@ -1655,14 +1677,23 @@ mod bitsliced {
                 }
             }
         }
+        // Zero only the trailing lanes past `len[s]` (`<= 32` u16s) so inactive padding has
+        // `qa == qb == 0` (always fails `a <= q && q < b`).
+        let zero512 = _mm512_setzero_si512();
+        for s in 0..2 {
+            _mm512_storeu_si512(qa_ptr[s].add(len[s]) as *mut __m512i, zero512);
+            _mm512_storeu_si512(qb_ptr[s].add(len[s]) as *mut __m512i, zero512);
+            _mm512_storeu_si512(cc_ptr[s].add(len[s]) as *mut __m512i, zero512);
+        }
         let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
+        let zero128 = _mm_setzero_si128();
         for q in 0..PAIRS {
             let qv = _mm512_set1_epi16(q as i16);
             let add = _mm512_set1_epi16((16 * q) as i16);
             for s in 0..2 {
                 let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
                 let mut dst = terms.add(start);
-                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
+                let (pa, pb, pc) = (qa_ptr[s] as *const u16, qb_ptr[s] as *const u16, cc_ptr[s] as *const u16);
                 for k in 0..vecs[s] {
                     let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
                     let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
@@ -1676,9 +1707,9 @@ mod bitsliced {
                 }
                 let filled = dst.offset_from(terms.add(start)) as usize;
                 assert!(filled <= limit - start && filled + PAD_TO > limit - start, "the schedule's counts disagree");
-                for k in filled..limit - start {
-                    *terms.add(start + k) = 0;
-                }
+                // Zero the `0..PAD_TO-1` (<= 7) trailing padding entries in one 128-bit store;
+                // excess zero bytes past `limit` are overwritten by the next range or live in `FILL_SLACK`.
+                _mm_storeu_si128(dst as *mut __m128i, zero128);
             }
         }
     }
@@ -3475,6 +3506,88 @@ mod bitsliced {
             let old = super::super::fold_witness_streaming(&words, 1024, &cs, 128, 3889, 4);
             eprintln!("bitfold ntt_us={}", start.elapsed().as_micros());
             assert_eq!(exact.unwrap(), old);
+        }
+
+        #[test]
+        fn fill_pair_major_stack_and_heap_match_reference() {
+            let mut t = Transcript::new(b"fill-pair-major-stack-heap");
+            // Cover empty, stack path (GROUP = 16, 32 -> n = 448, 896 <= 1056), and heap fallback (48 -> n = 1344 > 1088).
+            for ncols in [0usize, 1, 16, 32, 48] {
+                let cs: Vec<_> = (0..ncols)
+                    .map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
+                    .collect();
+                let mut paired = Vec::with_capacity(ncols);
+                let mut count_diff = [[0i32; PAIRS + 1]; 2];
+                for c in &cs {
+                    let (moved, removed) = lag81_pairs(c);
+                    paired.push((moved, removed));
+                    for idx in 0..c.weight {
+                        if (removed >> idx) & 1 != 0 { continue; }
+                        let is_moved = (moved >> idx) & 1 != 0;
+                        let m = c.positions[idx] as usize + if is_moved { 162 } else { 0 };
+                        let negative = ((c.signs >> idx) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                        let end = (m + 128).min(SLOTS);
+                        count_diff[negative as usize][m / 2] += 1;
+                        count_diff[negative as usize][(end + 1) / 2] -= 1;
+                        let wrap = (m + 128).saturating_sub(SLOTS);
+                        if wrap != 0 {
+                            count_diff[(!negative) as usize][0] += 1;
+                            count_diff[(!negative) as usize][(wrap + 1) / 2] -= 1;
+                        }
+                    }
+                }
+                let mut offsets = [0usize; PAIRS + 1];
+                let mut mid = [0usize; PAIRS];
+                let mut count = [0i32; 2];
+                for q in 0..PAIRS {
+                    for (c, diff) in count.iter_mut().zip(&count_diff) { *c += diff[q]; }
+                    let pos = (count[0] as usize).next_multiple_of(PAD_TO);
+                    let neg = (count[1] as usize).next_multiple_of(PAD_TO);
+                    mid[q] = offsets[q] + pos;
+                    offsets[q + 1] = mid[q] + neg;
+                }
+                let total = offsets[PAIRS];
+                let canary = 0xCAFEu16;
+                let mut got = vec![canary; total + FILL_SLACK + 16];
+                unsafe { fill_pair_major(&cs, &paired, &offsets, &mid, got.as_mut_ptr()) };
+                // Canary past `total + FILL_SLACK` untouched.
+                assert!(got[total + FILL_SLACK..].iter().all(|&x| x == canary));
+                // Build exact term-by-term reference for every (q, sign).
+                let mut want = [vec![Vec::<u16>::new(); PAIRS], vec![Vec::<u16>::new(); PAIRS]];
+                for (j, c) in cs.iter().enumerate() {
+                    let column = GUARD + j * STRIDE;
+                    let (moved, removed) = paired[j];
+                    for idx in 0..c.weight {
+                        if (removed >> idx) & 1 != 0 { continue; }
+                        let is_moved = (moved >> idx) & 1 != 0;
+                        let m = c.positions[idx] as usize + if is_moved { 162 } else { 0 };
+                        let negative = ((c.signs >> idx) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                        let end = (m + 128).min(SLOTS);
+                        let base = (8 * column).wrapping_sub(8 * m) as u16;
+                        for q in m / 2..(end + 1) / 2 {
+                            want[negative as usize][q].push(base.wrapping_add((16 * q) as u16));
+                        }
+                        let wrap = (m + 128).saturating_sub(SLOTS);
+                        if wrap != 0 {
+                            let wbase = (8 * (column + (end - m))) as u16;
+                            for q in 0..(wrap + 1) / 2 {
+                                want[(!negative) as usize][q].push(wbase.wrapping_add((16 * q) as u16));
+                            }
+                        }
+                    }
+                }
+                for q in 0..PAIRS {
+                    for s in 0..2 {
+                        let (a, b) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
+                        let mut g = got[a..b].to_vec();
+                        let mut w = want[s][q].clone();
+                        w.resize(b - a, 0);
+                        g.sort_unstable();
+                        w.sort_unstable();
+                        assert_eq!(g, w, "ncols={ncols} q={q} s={s}");
+                    }
+                }
+            }
         }
     }
 

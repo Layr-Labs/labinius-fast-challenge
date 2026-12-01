@@ -424,174 +424,130 @@ fn eq_poly(p0: &[F162], workers: usize) -> Poly {
     Poly { w, n }
 }
 
-/// Packed 8-element `eq` blocks in AOS-4-lane layout: `[e01_a, e01_b, e2_ab]` (192 bytes/8 elems).
-/// Enables zero-shuffle `vpclmulqdq` directly on raw `&[B128]` with 4 ZMM accumulators per column.
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct EqBlock8([__m512i; 3]);
-
-fn eq_packed2(p0: &[F162], workers: usize) -> Vec<EqBlock8> {
-    let n = 1usize << p0.len();
-    assert!(n >= 8 && n % 8 == 0);
-    let low_bits = p0.len() / 2;
-    if low_bits < 3 {
-        let eq = Poly::from_scalars(&eq_table(p0));
-        let blocks = n / 8;
-        let mut out: Vec<EqBlock8> = Vec::with_capacity(blocks);
-        unsafe {
-            let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-            let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-            let idx_e2 = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-            for t in 0..blocks {
-                let w0 = _mm512_loadu_si512(eq.w[0].as_ptr().add(8 * t) as *const __m512i);
-                let w1 = _mm512_loadu_si512(eq.w[1].as_ptr().add(8 * t) as *const __m512i);
-                let w2 = _mm512_loadu_si512(eq.w[2].as_ptr().add(8 * t) as *const __m512i);
-                out.as_mut_ptr().add(t).write(EqBlock8([
-                    _mm512_permutex2var_epi64(w0, idx_lo, w1),
-                    _mm512_permutex2var_epi64(w0, idx_hi, w1),
-                    _mm512_permutexvar_epi64(idx_e2, w2),
-                ]));
-            }
-            out.set_len(blocks);
+unsafe fn dot_words_factored_1col(
+    eq_lo: &Poly,
+    eq_hi: &[F162],
+    b: *const F162Word,
+    wdim: usize,
+) -> F162 {
+    let lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    let hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    let lo_len = eq_lo.n;
+    let blocks = lo_len / 8;
+    let last_word = wdim.saturating_sub(8);
+    let mut out = F162::ZERO;
+    for (ih, &eh) in eq_hi.iter().enumerate() {
+        let base_off = ih * lo_len;
+        let mut acc = [_mm512_setzero_si512(); 10];
+        for t in 0..blocks {
+            let off = base_off + 8 * t;
+            let ahead = b.wrapping_add((off + 32).min(last_word)) as *const i8;
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead);
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T0 }>(ahead.wrapping_add(64));
+            let x = [
+                _mm512_loadu_si512(eq_lo.w[0].as_ptr().add(8 * t) as *const __m512i),
+                _mm512_loadu_si512(eq_lo.w[1].as_ptr().add(8 * t) as *const __m512i),
+                _mm512_loadu_si512(eq_lo.w[2].as_ptr().add(8 * t) as *const __m512i),
+            ];
+            let sa = _mm512_xor_si512(x[0], x[1]);
+            mac_word10(&mut acc, x, sa, load_words2(b.add(off), lo, hi));
         }
-        return out;
+        out += eh * horizontal_word10(acc);
     }
-    let (low_coords, high_coords) = p0.split_at(low_bits);
-    let low = eq_table(low_coords);
-    let high = eq_table(high_coords);
-    let indices = unsafe { idx() };
-    let low_blocks: Vec<_> = low.chunks_exact(8).map(|group| unsafe {
-        load_soa8(&indices, group.as_ptr().cast())
-    }).collect();
-    let total_blocks = n / 8;
-    let mut out: Vec<EqBlock8> = Vec::with_capacity(total_blocks);
-    let out_addr = out.as_mut_ptr() as usize;
-    let row_blocks = 1usize << (low_bits - 3);
-    let runs = crate::par::ranges(high.len(), workers, 1);
-    crate::par::pool().run(runs.len(), |r| unsafe {
-        let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-        let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-        let idx_e2 = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-        let base = out_addr as *mut EqBlock8;
-        for ih in runs[r].clone() {
-            let h = high[ih].0.map(|limb| _mm512_set1_epi64(limb as i64));
-            let row = ih * row_blocks;
-            for (block, &l) in low_blocks.iter().enumerate() {
-                let p = bf::mul_soa8(l, h);
-                base.add(row + block).write(EqBlock8([
-                    _mm512_permutex2var_epi64(p[0], idx_lo, p[1]),
-                    _mm512_permutex2var_epi64(p[0], idx_hi, p[1]),
-                    _mm512_permutexvar_epi64(idx_e2, p[2]),
-                ]));
-            }
-        }
-    });
-    unsafe { out.set_len(total_blocks) };
     out
 }
 
-#[inline(always)]
-unsafe fn hxor128(v: __m512i) -> (u64, u64) {
-    let lo = _mm512_castsi512_si256(v);
-    let hi = _mm512_extracti64x4_epi64::<1>(v);
-    let x256 = _mm256_xor_si256(lo, hi);
-    let x128 = _mm_xor_si128(_mm256_castsi256_si128(x256), _mm256_extracti128_si256::<1>(x256));
-    (_mm_cvtsi128_si64(x128) as u64, _mm_extract_epi64::<1>(x128) as u64)
-}
-
-#[inline(always)]
-unsafe fn finish_acc4(acc: [__m512i; 4]) -> F162 {
-    let (p0l, p0h) = hxor128(acc[0]);
-    let (p1l, p1h) = hxor128(acc[1]);
-    let (p2l, p2h) = hxor128(acc[2]);
-    let (p3l, p3h) = hxor128(acc[3]);
-    let d0 = p0l;
-    let d1 = p0h ^ p1l;
-    let d2 = p1h ^ p2l;
-    let d3 = p2h ^ p3l;
-    let d4 = p3h;
-    let mask34: u64 = (1u64 << 34) - 1;
-    let h0 = (d2 >> 34) | (d3 << 30);
-    let h1 = (d3 >> 34) | (d4 << 30);
-    let mut r0 = d0 ^ h0;
-    let mut r1 = d1 ^ h1 ^ (h0 << 17);
-    let r2_full = (d2 & mask34) ^ (h0 >> 47) ^ (h1 << 17);
-    let ov = (r2_full >> 34) | ((h1 >> 47) << 30);
-    r0 ^= ov;
-    r1 ^= ov << 17;
-    let r2 = r2_full & mask34;
-    F162([r0, r1, r2])
-}
-
-#[inline(always)]
-unsafe fn mac4_col(
-    acc: &mut [__m512i; 4],
-    e01_a: __m512i,
-    e01_b: __m512i,
-    e2_ab: __m512i,
-    b: *const F162Word,
-) {
-    let wa = _mm512_loadu_si512(b as *const __m512i);
-    let wb = _mm512_loadu_si512(b.add(4) as *const __m512i);
-    acc[0] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[0],
-        _mm512_clmulepi64_epi128::<0x00>(e01_a, wa),
-        _mm512_clmulepi64_epi128::<0x00>(e01_b, wb),
-    );
-    let t1a = _mm512_xor_si512(
-        _mm512_clmulepi64_epi128::<0x10>(e01_a, wa),
-        _mm512_clmulepi64_epi128::<0x01>(e01_a, wa),
-    );
-    let t1b = _mm512_xor_si512(
-        _mm512_clmulepi64_epi128::<0x10>(e01_b, wb),
-        _mm512_clmulepi64_epi128::<0x01>(e01_b, wb),
-    );
-    acc[1] = _mm512_ternarylogic_epi64::<0x96>(acc[1], t1a, t1b);
-    let t2a = _mm512_xor_si512(
-        _mm512_clmulepi64_epi128::<0x11>(e01_a, wa),
-        _mm512_clmulepi64_epi128::<0x00>(e2_ab, wa),
-    );
-    let t2b = _mm512_xor_si512(
-        _mm512_clmulepi64_epi128::<0x11>(e01_b, wb),
-        _mm512_clmulepi64_epi128::<0x01>(e2_ab, wb),
-    );
-    acc[2] = _mm512_ternarylogic_epi64::<0x96>(acc[2], t2a, t2b);
-    acc[3] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[3],
-        _mm512_clmulepi64_epi128::<0x10>(e2_ab, wa),
-        _mm512_clmulepi64_epi128::<0x11>(e2_ab, wb),
-    );
-}
-
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn dot_words2_packed(
-    eq: &[EqBlock8],
+unsafe fn dot_words_factored_2col(
+    eq_lo: &Poly,
+    eq_hi: &[F162],
     b0: *const F162Word,
     b1: *const F162Word,
+    wdim: usize,
 ) -> [F162; 2] {
-    let z = _mm512_setzero_si512();
-    let mut a0 = [z; 4];
-    let mut a1 = [z; 4];
-    let blocks = eq.len();
-    let last = blocks.saturating_sub(1);
-    let ep = eq.as_ptr();
-    for t in 0..blocks {
-        let at = 8 * (t + 4).min(last);
-        let p0 = b0.wrapping_add(at) as *const i8;
-        let p1 = b1.wrapping_add(at) as *const i8;
-        _mm_prefetch::<_MM_HINT_T0>(p0);
-        _mm_prefetch::<_MM_HINT_T0>(p0.wrapping_add(64));
-        _mm_prefetch::<_MM_HINT_T0>(p1);
-        _mm_prefetch::<_MM_HINT_T0>(p1.wrapping_add(64));
-        let blk = *ep.add(t);
-        let e01_a = blk.0[0];
-        let e01_b = blk.0[1];
-        let e2_ab = blk.0[2];
-        let off = 8 * t;
-        mac4_col(&mut a0, e01_a, e01_b, e2_ab, b0.add(off));
-        mac4_col(&mut a1, e01_a, e01_b, e2_ab, b1.add(off));
+    let lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
+    let hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
+    let lo_len = eq_lo.n;
+    let blocks = lo_len / 8;
+    let last_word = wdim.saturating_sub(8);
+    let mut out0 = F162::ZERO;
+    let mut out1 = F162::ZERO;
+    for (ih, &eh) in eq_hi.iter().enumerate() {
+        let base_off = ih * lo_len;
+        let mut acc0 = [_mm512_setzero_si512(); 10];
+        let mut acc1 = [_mm512_setzero_si512(); 10];
+        for t in 0..blocks {
+            let off = base_off + 8 * t;
+            let at = (off + 96).min(last_word);
+            let ahead0 = b0.wrapping_add(at) as *const i8;
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T1 }>(ahead0);
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T1 }>(ahead0.wrapping_add(64));
+            let ahead1 = b1.wrapping_add(at) as *const i8;
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T1 }>(ahead1);
+            core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_T1 }>(ahead1.wrapping_add(64));
+            let x = [
+                _mm512_loadu_si512(eq_lo.w[0].as_ptr().add(8 * t) as *const __m512i),
+                _mm512_loadu_si512(eq_lo.w[1].as_ptr().add(8 * t) as *const __m512i),
+                _mm512_loadu_si512(eq_lo.w[2].as_ptr().add(8 * t) as *const __m512i),
+            ];
+            let sa = _mm512_xor_si512(x[0], x[1]);
+            mac_word10(&mut acc0, x, sa, load_words2(b0.add(off), lo, hi));
+            mac_word10(&mut acc1, x, sa, load_words2(b1.add(off), lo, hi));
+        }
+        out0 += eh * horizontal_word10(acc0);
+        out1 += eh * horizontal_word10(acc1);
     }
-    [finish_acc4(a0), finish_acc4(a1)]
+    [out0, out1]
+}
+
+/// Factored row evaluation: keeps `eq_lo` (`2^LO_BITS` elements = 12 KiB at `LO_BITS = 9`)
+/// L1D-resident and avoids allocating or streaming the 384 KiB expanded `eq_poly` from L2.
+fn row_evaluate_words_factored<const LO_BITS: usize>(
+    words: &[F162Word],
+    p0: &[F162],
+    workers: usize,
+) -> Vec<F162> {
+    let wdim = 1usize << p0.len();
+    let columns = words.len() / wdim;
+    let mut out = vec![F162::ZERO; columns];
+    if columns == 0 {
+        return out;
+    }
+    let eq_lo = Poly::from_scalars(&eq_table(&p0[..LO_BITS]));
+    let eq_hi = eq_table(&p0[LO_BITS..]);
+    let chunk = 4usize;
+    let chunks = columns.div_ceil(chunk);
+    let out_addr = out.as_mut_ptr() as usize;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let put = |j: usize, v: F162| unsafe {
+        (out_addr as *mut F162).add(j).write(v);
+    };
+    crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
+        let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if k >= chunks {
+            break;
+        }
+        let end = ((k + 1) * chunk).min(columns);
+        let mut j = k * chunk;
+        while j + 1 < end {
+            let [v0, v1] = unsafe {
+                dot_words_factored_2col(
+                    &eq_lo,
+                    &eq_hi,
+                    words.as_ptr().add(j * wdim),
+                    words.as_ptr().add((j + 1) * wdim),
+                    wdim,
+                )
+            };
+            put(j, v0);
+            put(j + 1, v1);
+            j += 2;
+        }
+        if j < end {
+            put(j, unsafe { dot_words_factored_1col(&eq_lo, &eq_hi, words.as_ptr().add(j * wdim), wdim) });
+        }
+    });
+    out
 }
 
 pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Vec<F162> {
@@ -601,37 +557,10 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
         0,
         "the words are not a whole number of columns of {wdim}"
     );
-    let columns = words.len() / wdim;
-    if columns >= 4 && columns % 4 == 0 && wdim >= 8 && wdim % 8 == 0 {
-        let eq = eq_packed2(p0, workers);
-        let mut out = vec![F162::ZERO; columns];
-        let chunk = 4usize;
-        let chunks = columns / chunk;
-        let out_addr = out.as_mut_ptr() as usize;
-        let next = std::sync::atomic::AtomicUsize::new(0);
-        crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
-            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k >= chunks {
-                break;
-            }
-            let base = words.as_ptr();
-            let mut j = k * chunk;
-            let end = j + chunk;
-            while j + 1 < end {
-                let [v0, v1] = unsafe { dot_words2_packed(&eq, base.add(j * wdim), base.add((j + 1) * wdim)) };
-                unsafe {
-                    (out_addr as *mut F162).add(j).write(v0);
-                    (out_addr as *mut F162).add(j + 1).write(v1);
-                }
-                j += 2;
-            }
-        });
-        #[cfg(not(test))]
-        if eq.len() == 2048 {
-            core::mem::forget(eq);
-        }
-        return out;
+    if p0.len() > 9 {
+        return row_evaluate_words_factored::<9>(words, p0, workers);
     }
+    let columns = words.len() / wdim;
     let eq = eq_poly(p0, workers);
     let mut out = vec![F162::ZERO; columns];
     if columns == 0 {

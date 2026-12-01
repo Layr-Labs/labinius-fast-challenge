@@ -136,241 +136,6 @@ const fn prefix_reduces(block: usize, band: usize, k: usize, row: usize) -> bool
         _ => band == 0 && row == 0 && (BAND0_ROW0_BARRETT[k] >> block) & 1 == 1,
     }
 }
-
-/// Software-pipelined, port-0/5-balanced prefix pass for `band == 0` (even `H > 0`).
-/// Uses six base output pointers (`o0..o5`) so all 12 stores per row are compact non-SIB `disp8`
-/// encodings (`[o_j]` and `[o_j + 0x6c0]`), and overlaps row `i`'s `b1/b2` (8 p5) + row `i+1`'s
-/// `r0/a1/a2` (12 p5) shuffles with row `i`'s 24 p015 adds/subs, 12 stores, 4 spread prefetches,
-/// and 4 pipelined input loads (0 register copies, 0 SIB/`disp32` stores, 0 spills).
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-unsafe fn r3pair_band0_run(
-    idx: *const crate::simd::transpose_f162::SmsR3PairIndex32,
-    wbuf: *mut i16,
-    lut_r0: *const u8,
-    lut_r12: *const u8,
-    pairs: usize,
-    bs_bytes: usize,
-) {
-    const _: () = assert!(
-        core::mem::size_of::<crate::simd::transpose_f162::SmsR3PairIndex32>() == 3456
-    );
-    debug_assert!(pairs > 0);
-    let inp = core::ptr::addr_of!((*idx).r0).cast::<u8>();
-    let pf_last = inp.add(64 * 9);
-    let o0 = wbuf as *mut u8;
-    let o1 = o0.add(bs_bytes);
-    let o2 = o1.add(bs_bytes);
-    let o3 = o2.add(bs_bytes);
-    let o4 = o3.add(bs_bytes);
-    let o5 = o4.add(bs_bytes);
-
-    core::arch::asm!(
-        // Load all 10 constant LUTs once across all `pairs` x 9 rows
-        "vmovdqa64 zmm0, zmmword ptr [{pf}]",
-        "vmovdqa64 zmm1, zmmword ptr [{pf} + 64]",
-        "vmovdqa64 zmm2, zmmword ptr [{rcnt}]",
-        "vmovdqa64 zmm3, zmmword ptr [{rcnt} + 64]",
-        "vmovdqa64 zmm4, zmmword ptr [{rcnt} + 128]",
-        "vmovdqa64 zmm5, zmmword ptr [{rcnt} + 192]",
-        "vmovdqa64 zmm6, zmmword ptr [{rcnt} + 256]",
-        "vmovdqa64 zmm7, zmmword ptr [{rcnt} + 320]",
-        "vmovdqa64 zmm8, zmmword ptr [{rcnt} + 384]",
-        "vmovdqa64 zmm9, zmmword ptr [{rcnt} + 448]",
-        ".p2align 4",
-        "3:",
-        "lea {pf}, [{inp} + 6912]",
-        "cmp {pcnt}, 1",
-        "cmove {pf}, {pf_last}",
-        "mov {rcnt}, 8",
-        // Prologue: row 0 loads + r0/a1/a2 -> zmm12..zmm21
-        "vmovdqa64 zmm22, zmmword ptr [{inp}]",
-        "vmovdqa64 zmm23, zmmword ptr [{inp} + 3456]",
-        "vmovdqa64 zmm20, zmmword ptr [{inp} + 1728]",
-        "vmovdqa64 zmm21, zmmword ptr [{inp} + 5184]",
-        "add {inp}, 64",
-        "vpsrlw zmm24, zmm22, 4",
-        "vpermb zmm22, zmm22, zmm0",
-        "vpsrlw zmm25, zmm23, 4",
-        "vpermb zmm23, zmm23, zmm0",
-        "vpermb zmm24, zmm24, zmm1",
-        "vpermb zmm25, zmm25, zmm1",
-        "vpermb zmm26, zmm20, zmm2",
-        "vpermb zmm27, zmm20, zmm3",
-        "vpaddw zmm12, zmm22, zmm24",
-        "vpsubw zmm13, zmm22, zmm24",
-        "vpunpcklbw zmm22, zmm26, zmm27",
-        "vpaddw zmm14, zmm23, zmm25",
-        "vpunpckhbw zmm24, zmm26, zmm27",
-        "vpsubw zmm15, zmm23, zmm25",
-        "vpermb zmm26, zmm21, zmm6",
-        "vpermb zmm27, zmm21, zmm7",
-        "vpunpcklbw zmm23, zmm26, zmm27",
-        "vpunpckhbw zmm25, zmm26, zmm27",
-        "vpaddw zmm16, zmm22, zmm23",
-        "vpsubw zmm17, zmm22, zmm23",
-        "vpaddw zmm18, zmm24, zmm25",
-        "vpsubw zmm19, zmm24, zmm25",
-        // Steady state: rows i = 0..7 (interleaves row i finish + row i+1 prologue)
-        ".p2align 6",
-        "2:",
-        "vpaddw zmm22, zmm12, zmm16",
-        "vpermb zmm26, zmm20, zmm4",
-        "vpaddw zmm23, zmm13, zmm17",
-        "vpermb zmm20, zmm20, zmm5",
-        "vmovdqa64 zmmword ptr [{o0}], zmm22",
-        "vpaddw zmm24, zmm14, zmm18",
-        "vpermb zmm27, zmm21, zmm8",
-        "vmovdqa64 zmmword ptr [{o4}], zmm23",
-        "vpaddw zmm25, zmm15, zmm19",
-        "vpermb zmm21, zmm21, zmm9",
-        "prefetcht0 [{pf}]",
-        "vmovdqa64 zmmword ptr [{o0} + 1728], zmm24",
-        "vpunpcklbw zmm30, zmm26, zmm20",
-        "vmovdqa64 zmmword ptr [{o4} + 1728], zmm25",
-        "vpunpckhbw zmm10, zmm26, zmm20",
-        "vmovdqa64 zmm20, zmmword ptr [{inp} + 1728]",
-        "vpunpcklbw zmm26, zmm27, zmm21",
-        "vpunpckhbw zmm11, zmm27, zmm21",
-        "vmovdqa64 zmm21, zmmword ptr [{inp} + 5184]",
-        "vmovdqa64 zmm22, zmmword ptr [{inp}]",
-        "vpaddw zmm27, zmm30, zmm26",
-        "vpsubw zmm26, zmm30, zmm26",
-        "vmovdqa64 zmm23, zmmword ptr [{inp} + 3456]",
-        "add {inp}, 64",
-        "prefetcht0 [{pf} + 1728]",
-        "vpsrlw zmm24, zmm22, 4",
-        "vpermb zmm22, zmm22, zmm0",
-        "vpaddw zmm16, zmm16, zmm27",
-        "vpaddw zmm27, zmm12, zmm27",
-        "vpermb zmm24, zmm24, zmm1",
-        "vmovdqa64 zmmword ptr [{o1}], zmm27",
-        "vpsubw zmm12, zmm12, zmm16",
-        "vpermb zmm28, zmm20, zmm2",
-        "vmovdqa64 zmmword ptr [{o2}], zmm12",
-        "vpaddw zmm17, zmm17, zmm26",
-        "vpaddw zmm26, zmm13, zmm26",
-        "vpermb zmm29, zmm20, zmm3",
-        "vmovdqa64 zmmword ptr [{o5}], zmm26",
-        "vpsubw zmm13, zmm13, zmm17",
-        "vpsrlw zmm25, zmm23, 4",
-        "vpermb zmm23, zmm23, zmm0",
-        "vmovdqa64 zmmword ptr [{o3}], zmm13",
-        "prefetcht0 [{pf} + 3456]",
-        "vpaddw zmm26, zmm10, zmm11",
-        "vpsubw zmm27, zmm10, zmm11",
-        "vpermb zmm25, zmm25, zmm1",
-        "vpaddw zmm12, zmm22, zmm24",
-        "vpsubw zmm13, zmm22, zmm24",
-        "vpermb zmm30, zmm21, zmm6",
-        "vpaddw zmm18, zmm18, zmm26",
-        "vpaddw zmm26, zmm14, zmm26",
-        "vpermb zmm31, zmm21, zmm7",
-        "vmovdqa64 zmmword ptr [{o1} + 1728], zmm26",
-        "vpsubw zmm14, zmm14, zmm18",
-        "vpunpcklbw zmm22, zmm28, zmm29",
-        "vmovdqa64 zmmword ptr [{o2} + 1728], zmm14",
-        "vpaddw zmm19, zmm19, zmm27",
-        "vpaddw zmm27, zmm15, zmm27",
-        "vpunpckhbw zmm24, zmm28, zmm29",
-        "vmovdqa64 zmmword ptr [{o5} + 1728], zmm27",
-        "vpsubw zmm15, zmm15, zmm19",
-        "vpunpcklbw zmm26, zmm30, zmm31",
-        "vmovdqa64 zmmword ptr [{o3} + 1728], zmm15",
-        "vpunpckhbw zmm27, zmm30, zmm31",
-        "prefetcht0 [{pf} + 5184]",
-        "vpaddw zmm14, zmm23, zmm25",
-        "vpsubw zmm15, zmm23, zmm25",
-        "vpaddw zmm16, zmm22, zmm26",
-        "vpsubw zmm17, zmm22, zmm26",
-        "vpaddw zmm18, zmm24, zmm27",
-        "vpsubw zmm19, zmm24, zmm27",
-        "add {pf}, 64",
-        "add {o0}, 64",
-        "add {o1}, 64",
-        "add {o2}, 64",
-        "add {o3}, 64",
-        "add {o4}, 64",
-        "add {o5}, 64",
-        "dec {rcnt}",
-        "jnz 2b",
-        // Epilogue: row 8
-        "vpaddw zmm22, zmm12, zmm16",
-        "vpermb zmm26, zmm20, zmm4",
-        "vpaddw zmm23, zmm13, zmm17",
-        "vpermb zmm20, zmm20, zmm5",
-        "vmovdqa64 zmmword ptr [{o0}], zmm22",
-        "vpaddw zmm24, zmm14, zmm18",
-        "vpermb zmm27, zmm21, zmm8",
-        "vmovdqa64 zmmword ptr [{o4}], zmm23",
-        "vpaddw zmm25, zmm15, zmm19",
-        "vpermb zmm21, zmm21, zmm9",
-        "prefetcht0 [{pf}]",
-        "vmovdqa64 zmmword ptr [{o0} + 1728], zmm24",
-        "vpunpcklbw zmm30, zmm26, zmm20",
-        "vmovdqa64 zmmword ptr [{o4} + 1728], zmm25",
-        "vpunpckhbw zmm10, zmm26, zmm20",
-        "vpunpcklbw zmm26, zmm27, zmm21",
-        "vpunpckhbw zmm11, zmm27, zmm21",
-        "vpaddw zmm27, zmm30, zmm26",
-        "vpsubw zmm26, zmm30, zmm26",
-        "prefetcht0 [{pf} + 1728]",
-        "vpaddw zmm16, zmm16, zmm27",
-        "vpaddw zmm27, zmm12, zmm27",
-        "vmovdqa64 zmmword ptr [{o1}], zmm27",
-        "vpsubw zmm12, zmm12, zmm16",
-        "vmovdqa64 zmmword ptr [{o2}], zmm12",
-        "vpaddw zmm17, zmm17, zmm26",
-        "vpaddw zmm26, zmm13, zmm26",
-        "vmovdqa64 zmmword ptr [{o5}], zmm26",
-        "vpsubw zmm13, zmm13, zmm17",
-        "vmovdqa64 zmmword ptr [{o3}], zmm13",
-        "prefetcht0 [{pf} + 3456]",
-        "vpaddw zmm26, zmm10, zmm11",
-        "vpsubw zmm27, zmm10, zmm11",
-        "vpaddw zmm18, zmm18, zmm26",
-        "vpaddw zmm26, zmm14, zmm26",
-        "vmovdqa64 zmmword ptr [{o1} + 1728], zmm26",
-        "vpsubw zmm14, zmm14, zmm18",
-        "vmovdqa64 zmmword ptr [{o2} + 1728], zmm14",
-        "vpaddw zmm19, zmm19, zmm27",
-        "vpaddw zmm27, zmm15, zmm27",
-        "vmovdqa64 zmmword ptr [{o5} + 1728], zmm27",
-        "vpsubw zmm15, zmm15, zmm19",
-        "vmovdqa64 zmmword ptr [{o3} + 1728], zmm15",
-        "prefetcht0 [{pf} + 5184]",
-        // Advance pointers to next pair (m + 1)
-        "add {inp}, 6336",
-        "add {o0}, 2944",
-        "add {o1}, 2944",
-        "add {o2}, 2944",
-        "add {o3}, 2944",
-        "add {o4}, 2944",
-        "add {o5}, 2944",
-        "dec {pcnt}",
-        "jnz 3b",
-        inp = inout(reg) inp => _,
-        pf = inout(reg) lut_r0 => _,
-        rcnt = inout(reg) lut_r12 => _,
-        pf_last = in(reg) pf_last,
-        pcnt = inout(reg) pairs => _,
-        o0 = inout(reg) o0 => _,
-        o1 = inout(reg) o1 => _,
-        o2 = inout(reg) o2 => _,
-        o3 = inout(reg) o3 => _,
-        o4 = inout(reg) o4 => _,
-        o5 = inout(reg) o5 => _,
-        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
-        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
-        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
-        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
-        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
-        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
-        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
-        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
-        options(nostack),
-    );
-}
 /// Vectors between consecutive tail blocks of the `H` lockstep batches in the callback buffer:
 /// the blocks' `27 H` vectors plus a pad of 5. Unpadded (`27 * 16` vectors = 27,648 B), blocks
 /// 0 and 4 and blocks 1 and 5 start at the same 4 KiB offset, so a row's six prefix stores fill
@@ -411,273 +176,6 @@ unsafe fn pack_r12_pair(
     }
 }
 
-/// Software-pipelined, port-0/5-balanced prefix pass for `band != 0` (`band = 1, 2`, even `H`).
-/// Overlaps row `i`'s 40 flexible p05 ALU/Barrett ops + 12 spread non-SIB `disp8` stores with
-/// row `i`'s `b1/b2` (8 p5) and row `i+1`'s `r0/a1/a2` (12 p5) shuffles so `p5/p0 -> ~1.02`,
-/// eliminating both the 10-miss LFB burst across the back-edge and all 11-byte SIB+`disp32` stores.
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi")]
-unsafe fn r3pair_band12_run(
-    idx: *const crate::simd::transpose_f162::SmsR3PairIndex32,
-    wbuf: *mut i16,
-    lut_r0: *const u8,
-    lut_r12: *const u8,
-    cv: *const i16,
-    band: usize,
-    pairs: usize,
-    bs_bytes: usize,
-) {
-    const _: () = assert!(
-        core::mem::size_of::<crate::simd::transpose_f162::SmsR3PairIndex32>() == 3456
-    );
-    debug_assert!(band == 1 || band == 2);
-    debug_assert!(pairs > 0);
-    let row0 = 9 * band;
-    let inp = core::ptr::addr_of!((*idx).r0).cast::<u8>().add(64 * row0);
-    let pf_last_base = if band + 1 < 3 { 9 * (band + 1) } else { 0 };
-    let pf_last = core::ptr::addr_of!((*idx).r0).cast::<u8>().add(64 * pf_last_base);
-    let o0 = (wbuf as *mut u8).add(64 * row0);
-    let o1 = o0.add(bs_bytes);
-    let o2 = o1.add(bs_bytes);
-    let o3 = o2.add(bs_bytes);
-    let o4 = o3.add(bs_bytes);
-    let o5 = o4.add(bs_bytes);
-
-    core::arch::asm!(
-        // Load all 12 constant LUTs + q/bv once across all `pairs` x 9 rows
-        "vmovdqa64 zmm0, zmmword ptr [{pf}]",
-        "vmovdqa64 zmm1, zmmword ptr [{pf} + 64]",
-        "vmovdqa64 zmm2, zmmword ptr [{rcnt}]",
-        "vmovdqa64 zmm3, zmmword ptr [{rcnt} + 64]",
-        "vmovdqa64 zmm4, zmmword ptr [{rcnt} + 128]",
-        "vmovdqa64 zmm5, zmmword ptr [{rcnt} + 192]",
-        "vmovdqa64 zmm6, zmmword ptr [{rcnt} + 256]",
-        "vmovdqa64 zmm7, zmmword ptr [{rcnt} + 320]",
-        "vmovdqa64 zmm8, zmmword ptr [{rcnt} + 384]",
-        "vmovdqa64 zmm9, zmmword ptr [{rcnt} + 448]",
-        "vmovdqa64 zmm10, zmmword ptr [{cv}]",
-        "vmovdqa64 zmm11, zmmword ptr [{cv} + 192]",
-        // Outer pair loop (m = 0..pairs; prevents LLVM from peeling m == pairs - 1)
-        ".p2align 4",
-        "3:",
-        "lea {pf}, [{inp} + 6912]",
-        "cmp {pcnt}, 1",
-        "cmove {pf}, {pf_last}",
-        "mov {rcnt}, 8",
-        // Prologue: row 0 loads + r0/a1/a2 -> zmm12..zmm21
-        "vmovdqa64 zmm22, zmmword ptr [{inp}]",
-        "vmovdqa64 zmm23, zmmword ptr [{inp} + 3456]",
-        "vmovdqa64 zmm20, zmmword ptr [{inp} + 1728]",
-        "vmovdqa64 zmm21, zmmword ptr [{inp} + 5184]",
-        "add {inp}, 64",
-        "vpsrlw zmm24, zmm22, 4",
-        "vpermb zmm22, zmm22, zmm0",
-        "vpsrlw zmm25, zmm23, 4",
-        "vpermb zmm23, zmm23, zmm0",
-        "vpermb zmm24, zmm24, zmm1",
-        "vpermb zmm25, zmm25, zmm1",
-        "vpermb zmm26, zmm20, zmm2",
-        "vpermb zmm27, zmm20, zmm3",
-        "vpaddw zmm12, zmm22, zmm24",
-        "vpsubw zmm13, zmm22, zmm24",
-        "vpunpcklbw zmm22, zmm26, zmm27",
-        "vpaddw zmm14, zmm23, zmm25",
-        "vpunpckhbw zmm24, zmm26, zmm27",
-        "vpsubw zmm15, zmm23, zmm25",
-        "vpermb zmm26, zmm21, zmm6",
-        "vpermb zmm27, zmm21, zmm7",
-        "vpunpcklbw zmm23, zmm26, zmm27",
-        "vpunpckhbw zmm25, zmm26, zmm27",
-        "vpaddw zmm16, zmm22, zmm23",
-        "vpsubw zmm17, zmm22, zmm23",
-        "vpaddw zmm18, zmm24, zmm25",
-        "vpsubw zmm19, zmm24, zmm25",
-        // Steady state: rows i = 0..7 (interleaves row i finish + row i+1 prologue)
-        ".p2align 6",
-        "2:",
-        "vpaddw zmm22, zmm12, zmm16",
-        "vpermb zmm26, zmm20, zmm4",
-        "vpaddw zmm23, zmm13, zmm17",
-        "vpermb zmm20, zmm20, zmm5",
-        "vpaddw zmm24, zmm14, zmm18",
-        "prefetcht0 [{pf}]",
-        "vpaddw zmm25, zmm15, zmm19",
-        "vpermb zmm27, zmm21, zmm8",
-        "vpmulhrsw zmm28, zmm22, zmm11",
-        "vpermb zmm21, zmm21, zmm9",
-        "vpmulhrsw zmm29, zmm23, zmm11",
-        "vpunpcklbw zmm30, zmm26, zmm20",
-        "vpunpckhbw zmm20, zmm26, zmm20",
-        "vpunpcklbw zmm26, zmm27, zmm21",
-        "vpunpckhbw zmm21, zmm27, zmm21",
-        "vpaddw zmm27, zmm30, zmm26",
-        "vpsubw zmm26, zmm30, zmm26",
-        "vpmulhrsw zmm30, zmm24, zmm11",
-        "vpmulhrsw zmm31, zmm25, zmm11",
-        "vpmullw zmm28, zmm28, zmm10",
-        "vpaddw zmm16, zmm16, zmm27",
-        "vpaddw zmm27, zmm12, zmm27",
-        "vmovdqa64 zmmword ptr [{o1}], zmm27",
-        "vpmullw zmm29, zmm29, zmm10",
-        "vpsubw zmm12, zmm12, zmm16",
-        "vmovdqa64 zmmword ptr [{o2}], zmm12",
-        "vpaddw zmm17, zmm17, zmm26",
-        "vpaddw zmm26, zmm13, zmm26",
-        "vmovdqa64 zmmword ptr [{o5}], zmm26",
-        "vpsubw zmm13, zmm13, zmm17",
-        "vmovdqa64 zmmword ptr [{o3}], zmm13",
-        "prefetcht0 [{pf} + 1728]",
-        "vpaddw zmm26, zmm20, zmm21",
-        "vpsubw zmm27, zmm20, zmm21",
-        "vmovdqa64 zmm20, zmmword ptr [{inp} + 1728]",
-        "vmovdqa64 zmm21, zmmword ptr [{inp} + 5184]",
-        "vmovdqa64 zmm16, zmmword ptr [{inp}]",
-        "vmovdqa64 zmm12, zmmword ptr [{inp} + 3456]",
-        "add {inp}, 64",
-        "vpsrlw zmm13, zmm16, 4",
-        "vpermb zmm16, zmm16, zmm0",
-        "vpsubw zmm22, zmm22, zmm28",
-        "vpermb zmm13, zmm13, zmm1",
-        "vmovdqa64 zmmword ptr [{o0}], zmm22",
-        "vpmullw zmm30, zmm30, zmm10",
-        "vpermb zmm22, zmm20, zmm2",
-        "vpsubw zmm23, zmm23, zmm29",
-        "vpermb zmm28, zmm20, zmm3",
-        "vmovdqa64 zmmword ptr [{o4}], zmm23",
-        "vpmullw zmm31, zmm31, zmm10",
-        "vpsrlw zmm17, zmm12, 4",
-        "vpermb zmm23, zmm12, zmm0",
-        "vpaddw zmm18, zmm18, zmm26",
-        "vpermb zmm17, zmm17, zmm1",
-        "prefetcht0 [{pf} + 3456]",
-        "vpaddw zmm26, zmm14, zmm26",
-        "vpermb zmm29, zmm21, zmm6",
-        "vmovdqa64 zmmword ptr [{o1} + 1728], zmm26",
-        "vpsubw zmm14, zmm14, zmm18",
-        "vpermb zmm12, zmm21, zmm7",
-        "vmovdqa64 zmmword ptr [{o2} + 1728], zmm14",
-        "vpaddw zmm19, zmm19, zmm27",
-        "vpunpcklbw zmm26, zmm22, zmm28",
-        "vpaddw zmm27, zmm15, zmm27",
-        "vpunpckhbw zmm22, zmm22, zmm28",
-        "vmovdqa64 zmmword ptr [{o5} + 1728], zmm27",
-        "vpsubw zmm15, zmm15, zmm19",
-        "vpunpcklbw zmm27, zmm29, zmm12",
-        "vmovdqa64 zmmword ptr [{o3} + 1728], zmm15",
-        "vpunpckhbw zmm28, zmm29, zmm12",
-        "prefetcht0 [{pf} + 5184]",
-        "vpsubw zmm24, zmm24, zmm30",
-        "vpaddw zmm12, zmm16, zmm13",
-        "vpsubw zmm13, zmm16, zmm13",
-        "vmovdqa64 zmmword ptr [{o0} + 1728], zmm24",
-        "vpsubw zmm25, zmm25, zmm31",
-        "vpaddw zmm14, zmm23, zmm17",
-        "vpsubw zmm15, zmm23, zmm17",
-        "vmovdqa64 zmmword ptr [{o4} + 1728], zmm25",
-        "vpaddw zmm16, zmm26, zmm27",
-        "vpsubw zmm17, zmm26, zmm27",
-        "vpaddw zmm18, zmm22, zmm28",
-        "vpsubw zmm19, zmm22, zmm28",
-        "add {pf}, 64",
-        "add {o0}, 64",
-        "add {o1}, 64",
-        "add {o2}, 64",
-        "add {o3}, 64",
-        "add {o4}, 64",
-        "add {o5}, 64",
-        "dec {rcnt}",
-        "jnz 2b",
-        // Epilogue: row 8
-        "vpaddw zmm22, zmm12, zmm16",
-        "vpermb zmm26, zmm20, zmm4",
-        "vpaddw zmm23, zmm13, zmm17",
-        "vpermb zmm20, zmm20, zmm5",
-        "vpaddw zmm24, zmm14, zmm18",
-        "prefetcht0 [{pf}]",
-        "vpaddw zmm25, zmm15, zmm19",
-        "vpermb zmm27, zmm21, zmm8",
-        "vpmulhrsw zmm28, zmm22, zmm11",
-        "vpermb zmm21, zmm21, zmm9",
-        "vpmulhrsw zmm29, zmm23, zmm11",
-        "vpunpcklbw zmm30, zmm26, zmm20",
-        "vpunpckhbw zmm20, zmm26, zmm20",
-        "vpunpcklbw zmm26, zmm27, zmm21",
-        "vpunpckhbw zmm21, zmm27, zmm21",
-        "vpaddw zmm27, zmm30, zmm26",
-        "vpsubw zmm26, zmm30, zmm26",
-        "vpmulhrsw zmm30, zmm24, zmm11",
-        "vpmulhrsw zmm31, zmm25, zmm11",
-        "vpmullw zmm28, zmm28, zmm10",
-        "vpaddw zmm16, zmm16, zmm27",
-        "vpaddw zmm27, zmm12, zmm27",
-        "vmovdqa64 zmmword ptr [{o1}], zmm27",
-        "vpmullw zmm29, zmm29, zmm10",
-        "vpsubw zmm12, zmm12, zmm16",
-        "vmovdqa64 zmmword ptr [{o2}], zmm12",
-        "vpaddw zmm17, zmm17, zmm26",
-        "vpaddw zmm26, zmm13, zmm26",
-        "vmovdqa64 zmmword ptr [{o5}], zmm26",
-        "vpsubw zmm13, zmm13, zmm17",
-        "vmovdqa64 zmmword ptr [{o3}], zmm13",
-        "prefetcht0 [{pf} + 1728]",
-        "vpaddw zmm26, zmm20, zmm21",
-        "vpsubw zmm27, zmm20, zmm21",
-        "vpsubw zmm22, zmm22, zmm28",
-        "vmovdqa64 zmmword ptr [{o0}], zmm22",
-        "vpmullw zmm30, zmm30, zmm10",
-        "vpsubw zmm23, zmm23, zmm29",
-        "vmovdqa64 zmmword ptr [{o4}], zmm23",
-        "vpmullw zmm31, zmm31, zmm10",
-        "vpaddw zmm18, zmm18, zmm26",
-        "prefetcht0 [{pf} + 3456]",
-        "vpaddw zmm26, zmm14, zmm26",
-        "vmovdqa64 zmmword ptr [{o1} + 1728], zmm26",
-        "vpsubw zmm14, zmm14, zmm18",
-        "vmovdqa64 zmmword ptr [{o2} + 1728], zmm14",
-        "vpaddw zmm19, zmm19, zmm27",
-        "vpaddw zmm27, zmm15, zmm27",
-        "vmovdqa64 zmmword ptr [{o5} + 1728], zmm27",
-        "vpsubw zmm15, zmm15, zmm19",
-        "vmovdqa64 zmmword ptr [{o3} + 1728], zmm15",
-        "prefetcht0 [{pf} + 5184]",
-        "vpsubw zmm24, zmm24, zmm30",
-        "vmovdqa64 zmmword ptr [{o0} + 1728], zmm24",
-        "vpsubw zmm25, zmm25, zmm31",
-        "vmovdqa64 zmmword ptr [{o4} + 1728], zmm25",
-        // Advance pointers to next pair (m + 1)
-        "add {inp}, 6336",
-        "add {o0}, 2944",
-        "add {o1}, 2944",
-        "add {o2}, 2944",
-        "add {o3}, 2944",
-        "add {o4}, 2944",
-        "add {o5}, 2944",
-        "dec {pcnt}",
-        "jnz 3b",
-        inp = inout(reg) inp => _,
-        pf = inout(reg) lut_r0 => _,
-        rcnt = inout(reg) lut_r12 => _,
-        cv = in(reg) cv,
-        pf_last = in(reg) pf_last,
-        pcnt = inout(reg) pairs => _,
-        o0 = inout(reg) o0 => _,
-        o1 = inout(reg) o1 => _,
-        o2 = inout(reg) o2 => _,
-        o3 = inout(reg) o3 => _,
-        o4 = inout(reg) o4 => _,
-        o5 = inout(reg) o5 => _,
-        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
-        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
-        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
-        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
-        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
-        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
-        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
-        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
-        options(nostack),
-    );
-}
-
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
 pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
@@ -704,7 +202,51 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 pack_r12_pair(idx.add(h - 1), idx.add(h));
             }
         }
+    } else {
+        for h in 0..core::hint::black_box(H) {
+            fill(h, idx.add(h));
+            if h & 1 == 1 {
+                pack_r12_pair(idx.add(h - 1), idx.add(h));
+            }
+        }
     }
+    ntt_bin_batch32_r3pair_body::<Q, H, SPARSE512, S>(idx, wbuf, sink);
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+pub(crate) unsafe fn ntt_bin_batch32_r3pair_source_pair512<
+    const Q: u16,
+    const H: usize,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+    F: FnMut(usize, *mut crate::simd::transpose_f162::SmsR3PairIndex32, *mut crate::simd::transpose_f162::SmsR3PairIndex32),
+>(
+    idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+    fill_pair: &mut F,
+) {
+    assert!(
+        Q == 9721 && SPARSE512 && H % 2 == 0,
+        "pair512 joint producer requires fixed packed-binary path and even H"
+    );
+    for m in 0..core::hint::black_box(H / 2) {
+        fill_pair(m, idx.add(2 * m), idx.add(2 * m + 1));
+    }
+    ntt_bin_batch32_r3pair_body::<Q, H, SPARSE512, S>(idx, wbuf, sink);
+}
+
+#[inline(always)]
+unsafe fn ntt_bin_batch32_r3pair_body<
+    const Q: u16,
+    const H: usize,
+    const SPARSE512: bool,
+    S: SliceSink<H>,
+>(
+    idx: *const crate::simd::transpose_f162::SmsR3PairIndex32,
+    wbuf: *mut i16,
+    sink: &mut S,
+) {
     let t = tables::<Q>();
     let c = C {
         q: bc(&t.qd),
@@ -714,50 +256,13 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     let mut bv = bc(&t.bv);
     // Prefix blocks use the callback buffer's block-major layout. A leaf loads
     // all 27 input vectors before storing any output, so its pointers may alias.
-    let buf = |w: *mut i16, j: usize| -> [*mut i16; H] {
-        core::array::from_fn(|h| w.add(32 * (r3pair_blk_vecs(H) * j + 27 * h)))
+    let buf = |j: usize| -> [*mut i16; H] {
+        core::array::from_fn(|h| wbuf.add(32 * (r3pair_blk_vecs(H) * j + 27 * h)))
     };
     let ro = |w: [*mut i16; H]| -> [*const i16; H] { core::array::from_fn(|h| w[h] as *const i16) };
-    // With a second buffer from the sink the quarters alternate between the two, and each is
-    // staged one quarter before the previous one is consumed ([`SliceSink::ahead`]). Stage 4 is
-    // then the next step's quarter 0, staged before this step's quarter 3 is consumed if the
-    // sink asks for it; the step whose quarter 0 was staged that way starts at stage 1.
-    let ahead = sink.ahead();
-    let wbufs = [wbuf, if ahead.is_null() { wbuf } else { ahead }];
-    let mut stage = if !ahead.is_null() && sink.primed() { 1usize } else { 0 };
 
-    loop {
-        let k = stage & 3;
-        let wbuf = wbufs[k & 1];
-        if FUSED && k == 0 {
-            for h in 0..core::hint::black_box(H) {
-                fill(h, idx.add(h));
-            }
-        }
+    for k in 0..4 {
         for band in 0..core::hint::black_box(3usize) {
-            if band != 0 && H % 2 == 0 && H > 0 {
-                let lut_r0 = SMS_JOINT_R0_LUT
-                    .0
-                    .get_unchecked(band)
-                    .get_unchecked(k)
-                    .as_ptr() as *const u8;
-                let lut_r12 = SMS_R3PAIR_BYTE_LUT
-                    .0
-                    .get_unchecked(band)
-                    .get_unchecked(k)
-                    .as_ptr() as *const u8;
-                r3pair_band12_run(
-                    idx,
-                    wbuf,
-                    lut_r0,
-                    lut_r12,
-                    t.cv.as_ptr().cast(),
-                    band,
-                    H / 2,
-                    64 * r3pair_blk_vecs(H),
-                );
-                continue;
-            }
             let lut = SMS_JOINT_R0_LUT
                 .0
                 .get_unchecked(band)
@@ -775,39 +280,23 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
             let (a2_lo, a2_hi, b2_lo, b2_hi) = (pair_b(1, 0, 0), pair_b(1, 0, 1), pair_b(1, 1, 0), pair_b(1, 1, 1));
 
             core::arch::asm!("/* {0} */", inout(zmm_reg) bv, options(pure, nomem, nostack, preserves_flags));
-            const R12_OFF: usize = core::mem::offset_of!(crate::simd::transpose_f162::SmsR3PairIndex32, r12);
-            const IDX_SZ: usize = core::mem::size_of::<crate::simd::transpose_f162::SmsR3PairIndex32>();
-            const { assert!(R12_OFF == 1728 && IDX_SZ == 3456); }
             macro_rules! run_rows {
-                ($red04:expr) => {{
+                ($red04:expr, $r0_mask:expr) => {{
                     let bs = r3pair_blk_vecs(H);
                     let pairs = H / 2;
                     if pairs > 0 {
-                        let base_i = 9 * band;
                         for m in 0..core::hint::black_box(pairs) {
                             let h_a = 2 * m;
-                            let p_pair = idx.add(h_a).cast::<u8>().add(64 * base_i);
-                            let bp_a = wbuf.add(32 * (27 * h_a + base_i));
-                            // The leader's next-row T0 prefetch (M-r3pf), per pair: the next pair's two
-                            // rows, or the next band's first pair after the last pair.
-                            let (nh, nbase) = if m + 1 < pairs {
-                                (h_a + 2, base_i)
-                            } else if band + 1 < 3 {
-                                (0, 9 * (band + 1))
-                            } else {
-                                (0, 0)
-                            };
-                            let np_pair = idx.add(nh).cast::<i8>().add(64 * nbase);
-                            for off in 0..9usize {
-                                let po = 64 * off;
-                                let pp = p_pair.add(po);
-                                let npp = np_pair.add(po);
-                                _mm_prefetch::<_MM_HINT_T0>(npp);
-                                _mm_prefetch::<_MM_HINT_T0>(npp.add(R12_OFF));
-                                _mm_prefetch::<_MM_HINT_T0>(npp.add(IDX_SZ));
-                                _mm_prefetch::<_MM_HINT_T0>(npp.add(IDX_SZ + R12_OFF));
-                                let r1 = _mm512_load_si512(pp.add(R12_OFF) as *const __m512i);
-                                let r2 = _mm512_load_si512(pp.add(IDX_SZ + R12_OFF) as *const __m512i);
+                            let h_b = h_a + 1;
+                            let ip0_a = core::ptr::addr_of!((*idx.add(h_a)).r0).cast::<u8>();
+                            let ip0_b = core::ptr::addr_of!((*idx.add(h_b)).r0).cast::<u8>();
+                            let ip1 = core::ptr::addr_of!((*idx.add(h_a)).r12).cast::<u8>();
+                            let ip2 = core::ptr::addr_of!((*idx.add(h_b)).r12).cast::<u8>();
+                            let bp_a = wbuf.add(32 * 27 * h_a);
+                            let bp_b = wbuf.add(32 * 27 * h_b);
+                            for i in 9 * band..9 * band + 9 {
+                                let r1 = _mm512_load_si512(ip1.add(64 * i) as *const __m512i);
+                                let r2 = _mm512_load_si512(ip2.add(64 * i) as *const __m512i);
 
                                 let lo = _mm512_permutexvar_epi8(r1, a1_lo);
                                 let hi = _mm512_permutexvar_epi8(r1, a1_hi);
@@ -840,31 +329,40 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                                 let d1_b = _mm512_sub_epi16(b1_b, b2_b);
 
                                 macro_rules! emit_half {
-                                    ($r0_ptr:expr, $bp:expr, $t0:expr, $t1:expr, $d0:expr, $d1:expr) => {{
-                                        let nx = _mm512_load_si512($r0_ptr as *const __m512i);
+                                    ($ip0:expr, $bp:expr, $t0:expr, $t1:expr, $d0:expr, $d1:expr) => {{
+                                        let nx = ldb($ip0, i);
                                         let ny = _mm512_srli_epi16::<4>(nx);
                                         let x = _mm512_permutexvar_epi8(nx, l000);
                                         let y = _mm512_permutexvar_epi8(ny, l001);
                                         let a0 = _mm512_add_epi16(x, y);
                                         let b0 = _mm512_sub_epi16(x, y);
                                         let mut u0 = _mm512_add_epi16(a0, $t0);
+                                        let u1 = _mm512_add_epi16(a0, $t1);
+                                        let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16($t0, $t1));
+                                        let mut v0 = _mm512_add_epi16(b0, $d0);
+                                        let mut v1 = _mm512_add_epi16(b0, $d1);
+                                        let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16($d0, $d1));
+                                        if $r0_mask != 0 && i == 9 * band {
+                                            v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
+                                            if $r0_mask & 1 != 0 {
+                                                u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
+                                                v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
+                                            }
+                                        }
                                         if $red04 {
                                             u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
-                                        }
-                                        st($bp, off, u0);
-                                        st($bp, off + bs, _mm512_add_epi16(a0, $t1));
-                                        st($bp, off + 2 * bs, _mm512_sub_epi16(a0, _mm512_add_epi16($t0, $t1)));
-                                        let mut v0 = _mm512_add_epi16(b0, $d0);
-                                        if $red04 {
                                             v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
                                         }
-                                        st($bp, off + 3 * bs, _mm512_sub_epi16(b0, _mm512_add_epi16($d0, $d1)));
-                                        st($bp, off + 4 * bs, v0);
-                                        st($bp, off + 5 * bs, _mm512_add_epi16(b0, $d1));
+                                        st($bp, i, u0);
+                                        st($bp, i + bs, u1);
+                                        st($bp, i + 2 * bs, u2);
+                                        st($bp, i + 3 * bs, v2);
+                                        st($bp, i + 4 * bs, v0);
+                                        st($bp, i + 5 * bs, v1);
                                     }};
                                 }
-                                emit_half!(pp, bp_a, t0_a, t1_a, d0_a, d1_a);
-                                emit_half!(pp.add(IDX_SZ), bp_a.add(32 * 27), t0_b, t1_b, d0_b, d1_b);
+                                emit_half!(ip0_a, bp_a, t0_a, t1_a, d0_a, d1_a);
+                                emit_half!(ip0_b, bp_b, t0_b, t1_b, d0_b, d1_b);
                             }
                         }
                     }
@@ -900,8 +398,15 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                             let u1 = _mm512_add_epi16(a0, t1);
                             let u2 = _mm512_sub_epi16(a0, _mm512_add_epi16(t0, t1));
                             let mut v0 = _mm512_add_epi16(b0, d0);
-                            let v1 = _mm512_add_epi16(b0, d1);
+                            let mut v1 = _mm512_add_epi16(b0, d1);
                             let v2 = _mm512_sub_epi16(b0, _mm512_add_epi16(d0, d1));
+                            if $r0_mask != 0 && off == 0 {
+                                v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
+                                if $r0_mask & 1 != 0 {
+                                    u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
+                                    v1 = _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q));
+                                }
+                            }
                             if $red04 {
                                 u0 = _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q));
                                 v0 = _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q));
@@ -917,60 +422,12 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 }};
             }
             if band != 0 {
-                run_rows!(true);
+                run_rows!(true, 0u8);
+            } else if BAND0_ROW0_BARRETT[k] != 0 {
+                run_rows!(false, BAND0_ROW0_BARRETT[k]);
             } else {
-                if H % 2 == 0 && H > 0 {
-                    r3pair_band0_run(
-                        idx,
-                        wbuf,
-                        lut,
-                        pair_band.as_ptr().cast(),
-                        H / 2,
-                        64 * r3pair_blk_vecs(H),
-                    );
-                } else {
-                    run_rows!(false);
-                }
-                let r0m = BAND0_ROW0_BARRETT[k];
-                if r0m != 0 {
-                    let bs = r3pair_blk_vecs(H);
-                    for h in 0..H {
-                        let bp = wbuf.add(32 * 27 * h);
-                        let v0 = _mm512_load_si512(bp.add(32 * (4 * bs)) as *const __m512i);
-                        st(bp, 4 * bs, _mm512_sub_epi16(v0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v0, bv), c.q)));
-                        if r0m & 1 != 0 {
-                            let u0 = _mm512_load_si512(bp as *const __m512i);
-                            st(bp, 0, _mm512_sub_epi16(u0, _mm512_mullo_epi16(_mm512_mulhrs_epi16(u0, bv), c.q)));
-                            let v1 = _mm512_load_si512(bp.add(32 * (5 * bs)) as *const __m512i);
-                            st(bp, 5 * bs, _mm512_sub_epi16(v1, _mm512_mullo_epi16(_mm512_mulhrs_epi16(v1, bv), c.q)));
-                        }
-                    }
-                }
+                run_rows!(false, 0u8);
             }
-        }
-        if !ahead.is_null() {
-            // Quarter k's tails may start; the quarter before has had this quarter's prefix to
-            // have its own run.
-            sink.post_tails(k, wbuf);
-            if (1..4).contains(&stage) {
-                sink.await_tails(stage - 1);
-                for j in 0..6 {
-                    sink.rows(6 * (stage - 1) + j, ro(buf(wbufs[(stage - 1) & 1], j)), 0, 27);
-                }
-            }
-            if stage == 3 && sink.prime() {
-                stage = 4;
-                continue;
-            }
-            if stage >= 3 {
-                sink.await_tails(3);
-                for j in 0..6 {
-                    sink.rows(18 + j, ro(buf(wbufs[1], j)), 0, 27);
-                }
-                break;
-            }
-            stage += 1;
-            continue;
         }
         let cv = t.cv.as_ptr() as *const i16;
         let tail_blocks = core::hint::black_box(6usize);
@@ -989,31 +446,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         }
         for j in 0..6 {
             let kk = 6 * k + j;
-            sink.rows(kk, ro(buf(wbuf, j)), 0, 27);
-        }
-        stage += 1;
-        if stage == 4 {
-            break;
+            sink.rows(kk, ro(buf(j)), 0, 27);
         }
     }
-}
-
-/// Tail block `j` (of six) of quarter `k` for the `H` lockstep batches staged at `wbuf`: what
-/// [`ntt_bin_batch32_r3pair_source`] runs for that block between its prefix and its sink, for a
-/// sink that has the blocks transformed itself ([`SliceSink::post_tails`]).
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-pub(crate) unsafe fn r3pair_tail_block<const H: usize>(wbuf: *mut i16, k: usize, j: usize) {
-    let cv = tables::<9721>().cv.as_ptr() as *const i16;
-    let kk = 6 * k + j;
-    let (t4, t5, t6) = (
-        SMS_BAND_T4.band_ptr(j),
-        SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
-        SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
-    );
-    let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
-    let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
-    tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
 }
 
 #[cfg(test)]
@@ -1132,7 +567,7 @@ mod sms_r3pair_source_guards {
                 &mut |h, out| {
                     assert_eq!(h, jnext);
                     jnext += 1;
-                    core::ptr::copy_nonoverlapping(&joint[h], out, 1); if FUSED && h & 1 == 1 { pack_r12_pair(out.sub(1), out); }
+                    core::ptr::copy_nonoverlapping(&joint[h], out, 1);
                 },
             );
             assert_eq!((bnext, jnext, expected.next, got.next), (H, H, 24, 24));
@@ -1172,130 +607,6 @@ mod sms_r3pair_source_guards {
             check::<4, false>();
             check::<8, false>();
             check::<16, false>();
-        }
-    }
-
-    #[test]
-    fn r3pair_band12_swp_bit_exact_against_reference() {
-        unsafe {
-            let t = tables::<9721>();
-            let bv = barrett_v(9721) as i32;
-            let barrett = |x: i16| -> i16 {
-                let q = ((x as i32 * bv + (1 << 14)) >> 15) as i16;
-                x.wrapping_sub(q.wrapping_mul(9721))
-            };
-            let mut st = 0x51a9_c3f7_84d2_10e3u64;
-            let mut next = || {
-                st ^= st << 13;
-                st ^= st >> 7;
-                st ^= st << 17;
-                st
-            };
-            for &h_cnt in &[2usize, 4, 8, 16] {
-                let bs = r3pair_blk_vecs(h_cnt);
-                let mut idx: Vec<crate::simd::transpose_f162::SmsR3PairIndex32> =
-                    (0..h_cnt).map(|_| core::mem::zeroed()).collect();
-                for m in 0..h_cnt / 2 {
-                    for row in 0..27 {
-                        for lane in 0..32 {
-                            let b0 = ((next() & 15) | ((next() & 15) << 4)) as u16;
-                            idx[2 * m].r0[row][lane] = b0 | ((b0 | 16) << 8);
-                            let b1 = ((next() & 15) | ((next() & 15) << 4)) as u16;
-                            idx[2 * m + 1].r0[row][lane] = b1 | ((b1 | 16) << 8);
-                        }
-                        for b in 0..64 {
-                            idx[2 * m].r12[row][b / 32][b % 32] = (next() & 63) as u8;
-                            idx[2 * m + 1].r12[row][b / 32][b % 32] = (next() & 63) as u8;
-                        }
-                    }
-                }
-                let sentinel = _mm512_set1_epi32(0x5a3c_1f2e_u32 as i32);
-                for k in 0..4usize {
-                    for band in 1..=2usize {
-                        let mut got = vec![sentinel; 6 * bs + 2];
-                        r3pair_band12_run(
-                            idx.as_ptr(),
-                            got.as_mut_ptr().add(1).cast::<i16>(),
-                            SMS_JOINT_R0_LUT.0[band][k].as_ptr() as *const u8,
-                            SMS_R3PAIR_BYTE_LUT.0[band][k].as_ptr() as *const u8,
-                            t.cv.as_ptr().cast(),
-                            band,
-                            h_cnt / 2,
-                            64 * bs,
-                        );
-                        assert_eq!(_mm512_cmpeq_epi32_mask(got[0], sentinel), u16::MAX);
-                        assert_eq!(_mm512_cmpeq_epi32_mask(got[got.len() - 1], sentinel), u16::MAX);
-                        let got_i16 = core::slice::from_raw_parts(
-                            got.as_ptr().add(1).cast::<i16>(),
-                            6 * bs * 32,
-                        );
-                        let r0_lut = &SMS_JOINT_R0_LUT.0[band][k];
-                        let pair_lut = &SMS_R3PAIR_LUT.0[band][k];
-                        for m in 0..h_cnt / 2 {
-                            for off in 0..9usize {
-                                let row = 9 * band + off;
-                                let r1_bytes = core::slice::from_raw_parts(
-                                    idx[2 * m].r12[row].as_ptr().cast::<u8>(),
-                                    64,
-                                );
-                                let r2_bytes = core::slice::from_raw_parts(
-                                    idx[2 * m + 1].r12[row].as_ptr().cast::<u8>(),
-                                    64,
-                                );
-                                for half in 0..2usize {
-                                    let h = 2 * m + half;
-                                    let r0_words = &idx[h].r0[row];
-                                    for lane in 0..32usize {
-                                        let blk4 = lane / 8;
-                                        let in8 = lane % 8;
-                                        let byte_idx = 16 * blk4 + 8 * half + in8;
-                                        let idx1 = r1_bytes[byte_idx] as usize;
-                                        let idx2 = r2_bytes[byte_idx] as usize;
-                                        let a1 = pair_lut[0][0][idx1];
-                                        let b1 = pair_lut[0][1][idx1];
-                                        let a2 = pair_lut[1][0][idx2];
-                                        let b2 = pair_lut[1][1][idx2];
-                                        let t0 = a1.wrapping_add(a2);
-                                        let d0 = a1.wrapping_sub(a2);
-                                        let t1 = b1.wrapping_add(b2);
-                                        let d1 = b1.wrapping_sub(b2);
-                                        let r0_w = r0_words[lane] as usize;
-                                        let nx0 = r0_w & 63;
-                                        let nx1 = (r0_w >> 8) & 63;
-                                        let ny0 = (r0_w >> 4) & 63;
-                                        let ny1 = (r0_w >> 12) & 63;
-                                        let x = i16::from_le_bytes([
-                                            r0_lut[0][nx0],
-                                            r0_lut[0][nx1],
-                                        ]);
-                                        let y = i16::from_le_bytes([
-                                            r0_lut[1][ny0],
-                                            r0_lut[1][ny1],
-                                        ]);
-                                        let a0 = x.wrapping_add(y);
-                                        let b0 = x.wrapping_sub(y);
-                                        let want = [
-                                            barrett(a0.wrapping_add(t0)),
-                                            a0.wrapping_add(t1),
-                                            a0.wrapping_sub(t0.wrapping_add(t1)),
-                                            b0.wrapping_sub(d0.wrapping_add(d1)),
-                                            barrett(b0.wrapping_add(d0)),
-                                            b0.wrapping_add(d1),
-                                        ];
-                                        for j in 0..6usize {
-                                            let pos = 32 * (j * bs + 27 * h + row) + lane;
-                                            assert_eq!(
-                                                got_i16[pos], want[j],
-                                                "H={h_cnt} k={k} band={band} h={h} row={row} j={j} lane={lane}"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
         }
     }
 }
@@ -1577,118 +888,5 @@ mod r3pair_tail_interval_proof {
             }
         }
         eprintln!("kernel: worst word {} worst output {}", worst.0, worst.1);
-    }
-}
-
-#[cfg(test)]
-mod r3pair_band0_swp_guards {
-    use super::*;
-    #[test]
-    fn r3pair_band0_swp_bit_exact_against_reference() {
-        unsafe {
-            let mut st = 0x71e3_49a5_b02c_86f1u64;
-            let mut next = || {
-                st ^= st << 13;
-                st ^= st >> 7;
-                st ^= st << 17;
-                st
-            };
-            for &h_cnt in &[2usize, 4, 8, 16] {
-                let bs = r3pair_blk_vecs(h_cnt);
-                let mut idx: Vec<crate::simd::transpose_f162::SmsR3PairIndex32> =
-                    (0..h_cnt).map(|_| core::mem::zeroed()).collect();
-                for m in 0..h_cnt / 2 {
-                    for row in 0..27 {
-                        for lane in 0..32 {
-                            let b0 = ((next() & 15) | ((next() & 15) << 4)) as u16;
-                            idx[2 * m].r0[row][lane] = b0 | ((b0 | 16) << 8);
-                            let b1 = ((next() & 15) | ((next() & 15) << 4)) as u16;
-                            idx[2 * m + 1].r0[row][lane] = b1 | ((b1 | 16) << 8);
-                        }
-                        for b in 0..64 {
-                            idx[2 * m].r12[row][b / 32][b % 32] = (next() & 63) as u8;
-                            idx[2 * m + 1].r12[row][b / 32][b % 32] = (next() & 63) as u8;
-                        }
-                    }
-                }
-                let sentinel = _mm512_set1_epi32(0x5a3c_1f2e_u32 as i32);
-                for k in 0..4usize {
-                    let mut got = vec![sentinel; 6 * bs + 2];
-                    r3pair_band0_run(
-                        idx.as_ptr(),
-                        got.as_mut_ptr().add(1).cast::<i16>(),
-                        SMS_JOINT_R0_LUT.0[0][k].as_ptr() as *const u8,
-                        SMS_R3PAIR_BYTE_LUT.0[0][k].as_ptr() as *const u8,
-                        h_cnt / 2,
-                        64 * bs,
-                    );
-                    assert_eq!(_mm512_cmpeq_epi32_mask(got[0], sentinel), u16::MAX);
-                    assert_eq!(_mm512_cmpeq_epi32_mask(got[got.len() - 1], sentinel), u16::MAX);
-                    let got_i16 = core::slice::from_raw_parts(
-                        got.as_ptr().add(1).cast::<i16>(),
-                        6 * bs * 32,
-                    );
-                    let r0_lut = &SMS_JOINT_R0_LUT.0[0][k];
-                    let pair_lut = &SMS_R3PAIR_LUT.0[0][k];
-                    for m in 0..h_cnt / 2 {
-                        for row in 0..9usize {
-                            let r1_bytes = core::slice::from_raw_parts(
-                                idx[2 * m].r12[row].as_ptr().cast::<u8>(),
-                                64,
-                            );
-                            let r2_bytes = core::slice::from_raw_parts(
-                                idx[2 * m + 1].r12[row].as_ptr().cast::<u8>(),
-                                64,
-                            );
-                            for half in 0..2usize {
-                                let h = 2 * m + half;
-                                let r0_words = &idx[h].r0[row];
-                                for lane in 0..32usize {
-                                    let blk4 = lane / 8;
-                                    let in8 = lane % 8;
-                                    let byte_idx = 16 * blk4 + 8 * half + in8;
-                                    let idx1 = r1_bytes[byte_idx] as usize;
-                                    let idx2 = r2_bytes[byte_idx] as usize;
-                                    let a1 = pair_lut[0][0][idx1];
-                                    let b1 = pair_lut[0][1][idx1];
-                                    let a2 = pair_lut[1][0][idx2];
-                                    let b2 = pair_lut[1][1][idx2];
-                                    let t0 = a1.wrapping_add(a2);
-                                    let d0 = a1.wrapping_sub(a2);
-                                    let t1 = b1.wrapping_add(b2);
-                                    let d1 = b1.wrapping_sub(b2);
-                                    let r0_w = r0_words[lane] as usize;
-                                    let x = i16::from_le_bytes([
-                                        r0_lut[0][r0_w & 63],
-                                        r0_lut[0][(r0_w >> 8) & 63],
-                                    ]);
-                                    let y = i16::from_le_bytes([
-                                        r0_lut[1][(r0_w >> 4) & 63],
-                                        r0_lut[1][(r0_w >> 12) & 63],
-                                    ]);
-                                    let a0 = x.wrapping_add(y);
-                                    let b0 = x.wrapping_sub(y);
-                                    let want = [
-                                        a0.wrapping_add(t0),
-                                        a0.wrapping_add(t1),
-                                        a0.wrapping_sub(t0.wrapping_add(t1)),
-                                        b0.wrapping_sub(d0.wrapping_add(d1)),
-                                        b0.wrapping_add(d0),
-                                        b0.wrapping_add(d1),
-                                    ];
-                                    for j in 0..6usize {
-                                        let pos = 32 * (j * bs + 27 * h + row) + lane;
-                                        assert_eq!(
-                                            got_i16[pos], want[j],
-                                            "H={h_cnt} k={k} h={h} row={row} j={j} lane={lane}"
-                                        );
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
     }
 }

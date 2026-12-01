@@ -382,16 +382,19 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
-fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript) -> bool {
+fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript,
+                          publication: &output::CommitmentPublication<'_>) -> bool {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
         let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t);
+        // Each SMS worker publishes its own disjoint range once, after its final coefficient.
+        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t,
+            &|start, block| unsafe { publication.copy_block(start, block) });
     }
     commit(values, modulus, out);
-    let _ = t;
+    let _ = (t, publication);
     false
 }
 
@@ -949,7 +952,9 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     output.wait_setup();
     let mut commitment = output.commitment_buffer();
     let mut t = transcript_prefix(seed, modulus);
-    let absorbed = commit_with_transcript(values, modulus, &mut commitment, &mut t);
+    let publication = output.commitment_publication();
+    let absorbed = commit_with_transcript(values, modulus, &mut commitment, &mut t, &publication);
+    let published_commitment = publication.finish();
     labinius::par::pool();
     timer.lap("commit");
     // No output prefault here: the switch that follows runs on every core from its first
@@ -987,6 +992,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     ProofParts {
         modulus,
         commitment,
+        published_commitment,
         partials: partials.iter().map(|v| v.0).collect(),
         rounds,
         opened: opened.0,

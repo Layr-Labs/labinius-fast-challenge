@@ -22,6 +22,7 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
+    static_link(&dir);
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
@@ -38,6 +39,54 @@ fn main() {
     ] {
         std::fs::write(dir.join(name), bytes).expect("write an SMS image");
     }
+}
+
+/// Link the prover as a fixed-address, statically linked executable on linux-gnu (the x86 track's
+/// link step, after terrapinelf and pepedesigner): no `ld.so` to map and bind `libc.so.6`,
+/// `libm.so.6` and `libgcc_s.so.1` before `main`, and no relative relocations to apply. The
+/// harness's `RUSTFLAGS` replace any `rustflags` this tree could set, so
+/// `-C target-feature=+crt-static` is out of reach; the linker arguments of a build script are not.
+/// rustc names its libraries after `-Wl,-Bdynamic` (`-lgcc_s -lutil -lrt -lpthread -lm -ldl -lc`);
+/// `ld` takes, per search directory in order, `libX.so` or else `libX.a`, so a directory that holds
+/// only linker scripts naming the static archives, searched first, links them all statically, and
+/// `-static` selects the matching startup files and drops the interpreter. `libc.a` there is a
+/// group of glibc's archive with libgcc's two (they refer to each other); `libgcc_s.a` stands for
+/// libgcc's static unwinder and support library. `-no-pie` overrides rustc's `-pie`. If any
+/// archive is missing, nothing is emitted and the link stays the dynamic PIE it was.
+fn static_link(out: &std::path::Path) {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") || env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("gnu") {
+        return;
+    }
+    println!("cargo:rerun-if-env-changed=RUSTC_LINKER");
+    println!("cargo:rerun-if-env-changed=CC");
+    let cc = env::var("RUSTC_LINKER").or_else(|_| env::var("CC")).unwrap_or_else(|_| "cc".into());
+    let find = |name: &str| -> Option<PathBuf> {
+        let out = std::process::Command::new(&cc).arg(format!("-print-file-name={name}")).output().ok()?;
+        let path = PathBuf::from(String::from_utf8(out.stdout).ok()?.trim());
+        // An archive the compiler does not know comes back as the bare name.
+        (path.is_absolute() && path.is_file()).then(|| path.canonicalize().unwrap_or(path))
+    };
+    let names = ["libc.a", "libm.a", "libpthread.a", "libdl.a", "librt.a", "libutil.a", "libgcc.a", "libgcc_eh.a"];
+    let found: Vec<Option<PathBuf>> = names.iter().map(|n| find(n)).collect();
+    if let Some(i) = found.iter().position(Option::is_none) {
+        println!("cargo:warning=dynamic link: {} not found", names[i]);
+        return;
+    }
+    let path = |n: &str| found[names.iter().position(|&x| x == n).unwrap()].clone().unwrap();
+    let dir = out.join("static-libs");
+    std::fs::create_dir_all(&dir).expect("create the static library directory");
+    let script = |file: &str, body: String| std::fs::write(dir.join(file), body).expect("write a linker script");
+    script("libc.a", format!("GROUP ( {} {} {} )\n", path("libc.a").display(), path("libgcc.a").display(), path("libgcc_eh.a").display()));
+    script("libgcc_s.a", format!("INPUT ( {} {} )\n", path("libgcc_eh.a").display(), path("libgcc.a").display()));
+    for n in ["libm.a", "libpthread.a", "libdl.a", "librt.a", "libutil.a"] {
+        script(n, format!("INPUT ( {} )\n", path(n).display()));
+    }
+    // Binaries only (a dynamically linked test would take the static libc too). `ld` applies
+    // `-L` to every `-l`, wherever it appears, and gcc passes it ahead of its own directories.
+    println!("cargo:rustc-link-arg-bins=-no-pie");
+    println!("cargo:rustc-link-arg-bins=-L{}", dir.display());
+    println!("cargo:rustc-link-arg-bins=-static");
+    println!("cargo:warning=static link against {}", path("libc.a").display());
 }
 
 #[cfg(target_arch = "aarch64")]

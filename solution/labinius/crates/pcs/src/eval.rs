@@ -430,63 +430,62 @@ fn eq_poly(p0: &[F162], workers: usize) -> Poly {
 #[derive(Clone, Copy)]
 struct EqBlock8([__m512i; 3]);
 
-fn eq_packed2(p0: &[F162], workers: usize) -> Vec<EqBlock8> {
+/// Fill packed `EqBlock8` rows `r0..r1` from `high[r0..r1]` and `low_blocks` with no bounds
+/// checks or stack bounces on `high[ih]`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
+unsafe fn fill_eq_packed2_rows(
+    high: *const F162,
+    low_blocks: &[[__m512i; 3]],
+    base: *mut EqBlock8,
+    r0: usize,
+    r1: usize,
+) {
+    let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
+    let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
+    let idx_e2 = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
+    let row_blocks = low_blocks.len();
+    let lb_ptr = low_blocks.as_ptr();
+    for ih in r0..r1 {
+        let hp = high.add(ih);
+        let h = [
+            _mm512_set1_epi64((*hp).0[0] as i64),
+            _mm512_set1_epi64((*hp).0[1] as i64),
+            _mm512_set1_epi64((*hp).0[2] as i64),
+        ];
+        let dst = base.add(ih * row_blocks);
+        for block in 0..row_blocks {
+            let p = bf::mul_soa8(*lb_ptr.add(block), h);
+            dst.add(block).write(EqBlock8([
+                _mm512_permutex2var_epi64(p[0], idx_lo, p[1]),
+                _mm512_permutex2var_epi64(p[0], idx_hi, p[1]),
+                _mm512_permutexvar_epi64(idx_e2, p[2]),
+            ]));
+        }
+    }
+}
+
+fn eq_packed2_small(p0: &[F162]) -> Vec<EqBlock8> {
     let n = 1usize << p0.len();
     assert!(n >= 8 && n % 8 == 0);
-    let low_bits = p0.len() / 2;
-    if low_bits < 3 {
-        let eq = Poly::from_scalars(&eq_table(p0));
-        let blocks = n / 8;
-        let mut out: Vec<EqBlock8> = Vec::with_capacity(blocks);
-        unsafe {
-            let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
-            let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
-            let idx_e2 = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-            for t in 0..blocks {
-                let w0 = _mm512_loadu_si512(eq.w[0].as_ptr().add(8 * t) as *const __m512i);
-                let w1 = _mm512_loadu_si512(eq.w[1].as_ptr().add(8 * t) as *const __m512i);
-                let w2 = _mm512_loadu_si512(eq.w[2].as_ptr().add(8 * t) as *const __m512i);
-                out.as_mut_ptr().add(t).write(EqBlock8([
-                    _mm512_permutex2var_epi64(w0, idx_lo, w1),
-                    _mm512_permutex2var_epi64(w0, idx_hi, w1),
-                    _mm512_permutexvar_epi64(idx_e2, w2),
-                ]));
-            }
-            out.set_len(blocks);
-        }
-        return out;
-    }
-    let (low_coords, high_coords) = p0.split_at(low_bits);
-    let low = eq_table(low_coords);
-    let high = eq_table(high_coords);
-    let indices = unsafe { idx() };
-    let low_blocks: Vec<_> = low.chunks_exact(8).map(|group| unsafe {
-        load_soa8(&indices, group.as_ptr().cast())
-    }).collect();
-    let total_blocks = n / 8;
-    let mut out: Vec<EqBlock8> = Vec::with_capacity(total_blocks);
-    let out_addr = out.as_mut_ptr() as usize;
-    let row_blocks = 1usize << (low_bits - 3);
-    let runs = crate::par::ranges(high.len(), workers, 1);
-    crate::par::pool().run(runs.len(), |r| unsafe {
+    let eq = Poly::from_scalars(&eq_table(p0));
+    let blocks = n / 8;
+    let mut out: Vec<EqBlock8> = Vec::with_capacity(blocks);
+    unsafe {
         let idx_lo = _mm512_setr_epi64(0, 8, 1, 9, 2, 10, 3, 11);
         let idx_hi = _mm512_setr_epi64(4, 12, 5, 13, 6, 14, 7, 15);
         let idx_e2 = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
-        let base = out_addr as *mut EqBlock8;
-        for ih in runs[r].clone() {
-            let h = high[ih].0.map(|limb| _mm512_set1_epi64(limb as i64));
-            let row = ih * row_blocks;
-            for (block, &l) in low_blocks.iter().enumerate() {
-                let p = bf::mul_soa8(l, h);
-                base.add(row + block).write(EqBlock8([
-                    _mm512_permutex2var_epi64(p[0], idx_lo, p[1]),
-                    _mm512_permutex2var_epi64(p[0], idx_hi, p[1]),
-                    _mm512_permutexvar_epi64(idx_e2, p[2]),
-                ]));
-            }
+        for t in 0..blocks {
+            let w0 = _mm512_loadu_si512(eq.w[0].as_ptr().add(8 * t) as *const __m512i);
+            let w1 = _mm512_loadu_si512(eq.w[1].as_ptr().add(8 * t) as *const __m512i);
+            let w2 = _mm512_loadu_si512(eq.w[2].as_ptr().add(8 * t) as *const __m512i);
+            out.as_mut_ptr().add(t).write(EqBlock8([
+                _mm512_permutex2var_epi64(w0, idx_lo, w1),
+                _mm512_permutex2var_epi64(w0, idx_hi, w1),
+                _mm512_permutexvar_epi64(idx_e2, w2),
+            ]));
         }
-    });
-    unsafe { out.set_len(total_blocks) };
+        out.set_len(blocks);
+    }
     out
 }
 
@@ -603,29 +602,99 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
     );
     let columns = words.len() / wdim;
     if columns >= 4 && columns % 4 == 0 && wdim >= 8 && wdim % 8 == 0 {
-        let eq = eq_packed2(p0, workers);
-        let mut out = vec![F162::ZERO; columns];
         let chunk = 4usize;
         let chunks = columns / chunk;
+        let nworkers = workers.clamp(1, chunks);
+        let mut out: Vec<F162> = Vec::with_capacity(columns);
         let out_addr = out.as_mut_ptr() as usize;
         let next = std::sync::atomic::AtomicUsize::new(0);
-        crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
-            let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k >= chunks {
-                break;
+        let low_bits = p0.len() / 2;
+        if low_bits < 3 {
+            let eq = eq_packed2_small(p0);
+            crate::par::pool().run(nworkers, |_| loop {
+                let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if k >= chunks {
+                    break;
+                }
+                let base = words.as_ptr();
+                let mut j = k * chunk;
+                let end = j + chunk;
+                while j + 1 < end {
+                    let [v0, v1] = unsafe { dot_words2_packed(&eq, base.add(j * wdim), base.add((j + 1) * wdim)) };
+                    unsafe {
+                        (out_addr as *mut F162).add(j).write(v0);
+                        (out_addr as *mut F162).add(j + 1).write(v1);
+                    }
+                    j += 2;
+                }
+            });
+            unsafe { out.set_len(columns) };
+            return out;
+        }
+        // Fuse `eq_packed2` generation and `dot_words2_packed` into one pool dispatch: workers
+        // dynamically claim row chunks of `eq`, synchronize via an atomic completion count (so a
+        // late worker cannot stall `eq`), and fall straight into column evaluation while `eq` is
+        // hot in cache.
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::{AcqRel, Acquire, Relaxed, Release}};
+        let (low_coords, high_coords) = p0.split_at(low_bits);
+        let low = eq_table(low_coords);
+        let high = eq_table(high_coords);
+        let indices = unsafe { idx() };
+        let low_blocks: Vec<_> = low
+            .chunks_exact(8)
+            .map(|group| unsafe { load_soa8(&indices, group.as_ptr().cast()) })
+            .collect();
+        let total_blocks = wdim / 8;
+        let mut eq: Vec<EqBlock8> = Vec::with_capacity(total_blocks);
+        let eq_addr = eq.as_mut_ptr() as usize;
+        let high_len = high.len();
+        let eq_chunk_rows = (high_len / (nworkers * 4)).clamp(1, 4);
+        let eq_chunks = high_len.div_ceil(eq_chunk_rows);
+        let eq_next = AtomicUsize::new(0);
+        let eq_done = AtomicUsize::new(0);
+        let eq_ready = AtomicBool::new(false);
+        let (high_ref, low_blocks_ref, eq_next_ref, eq_done_ref, eq_ready_ref, next_ref) =
+            (&high, &low_blocks, &eq_next, &eq_done, &eq_ready, &next);
+        crate::par::pool().run(nworkers, |_| unsafe {
+            let mut ran_eq = 0usize;
+            loop {
+                let rc = eq_next_ref.fetch_add(1, Relaxed);
+                if rc >= eq_chunks {
+                    break;
+                }
+                let r0 = rc * eq_chunk_rows;
+                let r1 = (r0 + eq_chunk_rows).min(high_len);
+                fill_eq_packed2_rows(high_ref.as_ptr(), low_blocks_ref, eq_addr as *mut EqBlock8, r0, r1);
+                ran_eq += 1;
             }
+            if ran_eq > 0 && eq_done_ref.fetch_add(ran_eq, AcqRel) + ran_eq == eq_chunks {
+                eq_ready_ref.store(true, Release);
+            } else {
+                while !eq_ready_ref.load(Acquire) {
+                    core::hint::spin_loop();
+                }
+            }
+            let eq_slice = core::slice::from_raw_parts(eq_addr as *const EqBlock8, total_blocks);
             let base = words.as_ptr();
-            let mut j = k * chunk;
-            let end = j + chunk;
-            while j + 1 < end {
-                let [v0, v1] = unsafe { dot_words2_packed(&eq, base.add(j * wdim), base.add((j + 1) * wdim)) };
-                unsafe {
+            loop {
+                let k = next_ref.fetch_add(1, Relaxed);
+                if k >= chunks {
+                    break;
+                }
+                let mut j = k * chunk;
+                let end = j + chunk;
+                while j + 1 < end {
+                    let [v0, v1] = dot_words2_packed(eq_slice, base.add(j * wdim), base.add((j + 1) * wdim));
                     (out_addr as *mut F162).add(j).write(v0);
                     (out_addr as *mut F162).add(j + 1).write(v1);
+                    j += 2;
                 }
-                j += 2;
             }
         });
+        unsafe {
+            eq.set_len(total_blocks);
+            out.set_len(columns);
+        }
         #[cfg(not(test))]
         if eq.len() == 2048 {
             core::mem::forget(eq);
@@ -633,7 +702,7 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
         return out;
     }
     let eq = eq_poly(p0, workers);
-    let mut out = vec![F162::ZERO; columns];
+    let mut out: Vec<F162> = Vec::with_capacity(columns);
     if columns == 0 {
         return out;
     }
@@ -672,6 +741,7 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
             put(j, unsafe { dot_words(&eq, 0, words.as_ptr().add(j * wdim), wdim) });
         }
     });
+    unsafe { out.set_len(columns) };
     out
 }
 
@@ -715,6 +785,49 @@ mod word_tests {
                 assert_eq!(row_evaluate_words(&words, &p, workers), expected, "log {log}, workers {workers}");
                 let poly = eq_poly(&p, workers);
                 assert_eq!((0..eq.len()).map(|i| poly.get(i)).collect::<Vec<_>>(), eq, "log {log}");
+            }
+        }
+    }
+
+    #[test]
+    fn fused_eq_packed2_row_evaluate_matches_scalar_all_shapes() {
+        let mut state = 0xfeed_face_cafe_beefu64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        // Exercise `columns >= 4 && columns % 4 == 0 && wdim >= 8` across `low_bits < 3`
+        // (`log = 3, 5`), `low_bits >= 3` (`log = 6, 7, 10, 14`), `eq_chunks < workers` and
+        // `eq_chunks > workers`, and `workers in [1, 3, 8]`.
+        for &(log, columns) in &[
+            (3usize, 4usize),
+            (5, 8),
+            (6, 12),
+            (7, 16),
+            (10, 36),
+            (14, 16),
+        ] {
+            let p: Vec<_> = (0..log)
+                .map(|_| F162([next(), next(), next() & ((1 << 34) - 1)]))
+                .collect();
+            let wdim = 1usize << log;
+            let words: Vec<_> = (0..columns * wdim)
+                .map(|_| crate::fields::scalar::B128((next() as u128) | ((next() as u128) << 64)))
+                .collect();
+            let eq = eq_table(&p);
+            let expected: Vec<_> = words
+                .chunks_exact(wdim)
+                .map(|column| {
+                    eq.iter()
+                        .zip(column)
+                        .fold(F162::ZERO, |a, (&e, &w)| a + e * F162::from_b128(w))
+                })
+                .collect();
+            for workers in [1usize, 3, 8] {
+                let got = row_evaluate_words(&words, &p, workers);
+                assert_eq!(got, expected, "log={log} columns={columns} workers={workers}");
             }
         }
     }

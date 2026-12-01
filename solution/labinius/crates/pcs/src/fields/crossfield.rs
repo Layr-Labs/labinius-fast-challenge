@@ -1670,7 +1670,12 @@ pub fn partials_from_sets(v: &[Vec<B128>], r_hi: &[B128]) -> Vec<B128> {
 
 fn partials_from_blocks(v: &[Vec<B128>], r_hi: &[B128]) -> Vec<B128> {
     let prefix = v.len().trailing_zeros() as usize;
-    let c: Vec<_> = r_hi[..prefix].iter().copied().map(half_ratio).collect();
+    // c_k = r/(1+r) = 1 + 1/(1+r) in characteristic two: the prefix's denominators share one
+    // inversion. A coordinate equal to one has no ratio; keep the per-coordinate path for it.
+    let c: Vec<_> = match inverse_denominators(&r_hi[..prefix]) {
+        Some(inverses) => inverses.into_iter().map(|i| B128::ONE + i).collect(),
+        None => r_hi[..prefix].iter().copied().map(half_ratio).collect(),
+    };
     let scales: Vec<_> = (0..v.len()).map(|q| {
         (0..prefix).filter(|&k| q & (1 << (prefix - 1 - k)) != 0)
             .fold(B128::ONE, |a, k| a * c[k])
@@ -1823,6 +1828,30 @@ fn b128_inv(x: B128) -> B128 {
     let t126 = sqn(t63, 63) * t63;
     let t127 = sqn(t126, 1) * t1;
     t127 * t127
+}
+
+/// Compute all 1/(1+r) with one inversion. A zero product selects the full-workspace
+/// switch, exactly when at least one coordinate is one.
+fn inverse_denominators(coords: &[B128]) -> Option<Vec<B128>> {
+    let (&first, rest) = coords.split_first()?;
+    let mut prefixes = Vec::with_capacity(coords.len());
+    let mut product = B128::ONE + first;
+    prefixes.push(product);
+    for &r in rest {
+        product = product * (B128::ONE + r);
+        prefixes.push(product);
+    }
+    if product == B128::ZERO {
+        return None;
+    }
+    let mut inverse = b128_inv(product);
+    for i in (1..coords.len()).rev() {
+        // inverse is the reciprocal of the product through i.
+        prefixes[i] = prefixes[i - 1] * inverse;
+        inverse = inverse * (B128::ONE + coords[i]);
+    }
+    prefixes[0] = inverse;
+    Some(prefixes)
 }
 
 /// `L(x) = sum_k bit_k(x) images[k]`.
@@ -2455,7 +2484,7 @@ pub const MAX_PREFIX: usize = 8;
 pub struct LeanSwitch<'a> {
     pi0: &'a [B128],
     eq: EqView<'a>,
-    r_hi: &'a [B128],
+    inverse_denominators: Vec<B128>,
     /// `L_k`, as the images of the 128 basis words.
     l: Vec<F162>,
     /// `L'_k = L_k o (x -> d_k x)`.
@@ -2578,15 +2607,13 @@ impl<'a> LeanSwitch<'a> {
         for plane in &planes {
             assert!(plane.len() >= Self::plane_len(n), "a plane is too short");
         }
-        if r_hi.iter().any(|&r| r == B128::ONE) {
-            return None;
-        }
+        let inverse_denominators = inverse_denominators(r_hi)?;
         let l = batch.to_vec();
-        let lp = compose_scale(&l, b128_inv(B128::ONE + r_hi[0]));
+        let lp = compose_scale(&l, inverse_denominators[0]);
         Some(LeanSwitch {
             pi0,
             eq,
-            r_hi,
+            inverse_denominators,
             l,
             lp,
             p: planes,
@@ -2617,10 +2644,11 @@ impl<'a> LeanSwitch<'a> {
         let prefix = sets.len().trailing_zeros() as usize;
         let k = self.round;
         let suffix = prefix - k - 1;
-        let ratios: Vec<_> = self.r_hi[k + 1..prefix].iter().copied().map(half_ratio).collect();
+        // In characteristic two, r/(1+r) = 1 + 1/(1+r).
+        let inverses = &self.inverse_denominators[k + 1..prefix];
         let scales: Vec<_> = (0..1usize << suffix).map(|q| {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
-                .fold(B128::ONE, |a, i| a * ratios[i])
+                .fold(B128::ONE, |a, i| a * (B128::ONE + inverses[i]))
         }).collect();
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
@@ -2687,10 +2715,11 @@ impl<'a> LeanSwitch<'a> {
         let prefix = sets.len().trailing_zeros() as usize;
         let k = self.round;
         let suffix = prefix - k - 1;
-        let ratios: Vec<_> = self.r_hi[k + 1..prefix].iter().copied().map(half_ratio).collect();
+        // In characteristic two, r/(1+r) = 1 + 1/(1+r).
+        let inverses = &self.inverse_denominators[k + 1..prefix];
         let scales: Vec<_> = (0..1usize << suffix).map(|q| {
             (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
-                .fold(B128::ONE, |a, i| a * ratios[i])
+                .fold(B128::ONE, |a, i| a * (B128::ONE + inverses[i]))
         }).collect();
         let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
@@ -2857,7 +2886,7 @@ impl<'a> LeanSwitch<'a> {
     pub fn fold(&mut self, r: F162) {
         let half = self.half;
         let hh = half / 2;
-        let last = self.round + 1 == self.r_hi.len();
+        let last = self.round + 1 == self.inverse_denominators.len();
         let src = self.src();
         let dst = self.dst();
         // Before the virtual prefix is bound, p may still be implicit and eq
@@ -2880,7 +2909,7 @@ impl<'a> LeanSwitch<'a> {
             self.l[i] = self.l[i] + r * self.lp[i];
         }
         if !last {
-            self.lp = compose_scale(&self.l, b128_inv(B128::ONE + self.r_hi[self.round + 1]));
+            self.lp = compose_scale(&self.l, self.inverse_denominators[self.round + 1]);
         }
         if last {
             debug_assert_eq!(half, 1);
@@ -3014,7 +3043,7 @@ impl<'a> LeanSwitch<'a> {
     /// `p` at the end of the sumcheck: the value the commitment opens to. Every last fold
     /// writes it to the planes' first element.
     pub fn final_eval(&self) -> F162 {
-        assert_eq!(self.round, self.r_hi.len(), "the sumcheck has not finished");
+        assert_eq!(self.round, self.inverse_denominators.len(), "the sumcheck has not finished");
         F162([
             unsafe { *self.p[0].as_ptr() },
             unsafe { *self.p[1].as_ptr() },
@@ -3318,6 +3347,26 @@ mod lean_tests {
                 assert_eq!(sw.dense_tail.is_some(), block >= 2 * TILE && k >= log - 7);
             }
             assert_eq!(sw.final_eval(), reference.final_eval());
+        }
+    }
+
+    #[test]
+    fn batch_denominators_match_individual_inverses() {
+        let mut state = 0x9e3779b97f4a7c15u128;
+        let mut coords: Vec<_> = (0..24).map(|_| B128(next(&mut state))).collect();
+        coords[0] = B128::ZERO;
+        coords[23] = coords[1];
+        for len in [1, 2, 6, 24] {
+            let inverses = inverse_denominators(&coords[..len]).unwrap();
+            for (&r, &inverse) in coords[..len].iter().zip(&inverses) {
+                assert_eq!(inverse, b128_inv(B128::ONE + r));
+                assert_eq!(B128::ONE + inverse, half_ratio(r));
+            }
+        }
+        for i in 0..coords.len() {
+            let mut singular = coords.clone();
+            singular[i] = B128::ONE;
+            assert!(inverse_denominators(&singular).is_none());
         }
     }
 

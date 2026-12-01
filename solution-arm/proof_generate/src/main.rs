@@ -382,19 +382,16 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
-fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript,
-                          publication: &output::CommitmentPublication<'_>) -> bool {
+fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript) -> bool {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
         let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        // Each SMS worker publishes its own disjoint range once, after its final coefficient.
-        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t,
-            &|start, block| unsafe { publication.copy_block(start, block) });
+        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t);
     }
     commit(values, modulus, out);
-    let _ = (t, publication);
+    let _ = t;
     false
 }
 
@@ -949,20 +946,18 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
 }
 
 fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
-    output.wait_setup();
-    let mut commitment = output.commitment_buffer();
+    let mut target = output.commitment_target();
     let mut t = transcript_prefix(seed, modulus);
-    let publication = output.commitment_publication();
-    let absorbed = commit_with_transcript(values, modulus, &mut commitment, &mut t, &publication);
-    let published_commitment = publication.finish();
+    let absorbed = commit_with_transcript(values, modulus, target.as_mut_slice(), &mut t);
     labinius::par::pool();
     timer.lap("commit");
     // No output prefault here: the switch that follows runs on every core from its first
     // round, and idle population workers measurably slowed it. The final encode faults the
     // file pages itself, in parallel.
     if !absorbed {
-        t.absorb_bytes_parallel(&commitment, labinius::par::threads());
+        t.absorb_bytes_parallel(target.as_slice(), labinius::par::threads());
     }
+    let (commitment, published_commitment) = target.finish();
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
     let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
@@ -1012,7 +1007,32 @@ impl Timer {
     }
 }
 
+/// Put this thread, and therefore every helper thread created after it, under `SCHED_BATCH`.
+///
+/// The prover is a CPU-bound batch job with frequent pool barriers. `SCHED_BATCH` retains the
+/// normal fair-share weight while removing interactive wakeup-preemption treatment, so a pool
+/// worker becoming runnable does not needlessly displace another useful runnable task. Linux
+/// permits an unprivileged process to select this policy; failure is only a performance hint.
+#[cfg(target_os = "linux")]
+fn select_batch_scheduler() -> bool {
+    #[repr(C)]
+    struct SchedParam {
+        priority: i32,
+    }
+    extern "C" {
+        fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
+    }
+    const SCHED_BATCH: i32 = 3;
+    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) == 0 }
+}
+
 fn main() {
+    // Select the policy before `Output::start` and the worker pool create threads: Linux threads
+    // inherit their creator's scheduling policy. The escape hatch also makes A/B runs direct.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        let _ = select_batch_scheduler();
+    }
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -1105,6 +1125,22 @@ fn sms_packed(values: &[B128], a: &ntt::neon::sms::SmsMatrix, workers: usize, q:
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn batch_scheduler_is_selected_for_a_new_thread() {
+        const SCHED_BATCH: i32 = 3;
+        let policy = std::thread::spawn(|| {
+            extern "C" {
+                fn sched_getscheduler(pid: i32) -> i32;
+            }
+            assert!(select_batch_scheduler(), "the unprivileged SCHED_BATCH hint was refused");
+            unsafe { sched_getscheduler(0) }
+        })
+        .join()
+        .expect("scheduler test thread");
+        assert_eq!(policy, SCHED_BATCH);
+    }
 
     #[test]
     fn table_load_matches_little_endian_words() {

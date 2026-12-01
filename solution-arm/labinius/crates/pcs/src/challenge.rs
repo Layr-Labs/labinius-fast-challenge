@@ -391,6 +391,25 @@ impl Transcript {
         let cvs = (0..pieces.len())
             .map(|_| core::cell::UnsafeCell::new([0u8; 32]))
             .collect();
+        // Four adjacent pieces make an independent mini-subtree. Producers merge these in
+        // parallel; the coordinator later has only the much smaller tree of mini-subtree roots.
+        let mut merge_plan = Vec::new();
+        let mut subtree_parts = Vec::with_capacity(subtrees.len());
+        for &(first, count) in &subtrees {
+            let count = count as usize;
+            let width = count.min(4);
+            let begin = merge_plan.len();
+            for p in 0..count / width {
+                merge_plan.push((first + p * width, width));
+            }
+            subtree_parts.push((begin, count / width));
+        }
+        let merged = (0..merge_plan.len())
+            .map(|_| core::cell::UnsafeCell::new([0u8; 32]))
+            .collect();
+        let merged_ready = (0..merge_plan.len())
+            .map(|_| core::sync::atomic::AtomicBool::new(false))
+            .collect();
         Some(ParallelAbsorb {
             plain,
             head,
@@ -405,7 +424,12 @@ impl Transcript {
             done_mask: core::sync::atomic::AtomicU64::new(0),
             claimed,
             claimed_count: core::sync::atomic::AtomicUsize::new(0),
+            workers_ready: (0..nw).map(|_| core::sync::atomic::AtomicBool::new(false)).collect(),
             cvs,
+            merge_plan,
+            subtree_parts,
+            merged,
+            merged_ready,
         })
     }
 
@@ -421,16 +445,13 @@ impl Transcript {
         }
         let mut left = [[0u8; 32]; MAX_DEPTH];
         for (d, &(first, count)) in job.subtrees.iter().enumerate() {
-            let mut level: Vec<ChainingValue> = (first..first + count as usize)
-                .map(|i| unsafe { *job.cvs[i].get() })
-                .collect();
-            while level.len() > 1 {
-                level = level
-                    .chunks_exact(2)
-                    .map(|p| hazmat::merge_subtrees_non_root(&p[0], &p[1], Mode::Hash))
-                    .collect();
-            }
-            left[d] = level[0];
+            let (part_first, part_count) = job.subtree_parts[d];
+            left[d] = if job.merged_ready[part_first..part_first + part_count]
+                .iter().all(|ready| ready.load(core::sync::atomic::Ordering::Acquire)) {
+                unsafe { job.merge_precomputed(part_first, part_count) }
+            } else {
+                unsafe { job.merge_subtree(first, count as usize) }
+            };
         }
         let mut tail = Hasher::new();
         tail.set_input_offset(job.x);
@@ -670,6 +691,23 @@ static SIGN_KEY: LazyLock<([u32; 8], blake3::platform::Platform)> = LazyLock::ne
     )
 });
 
+const POS_MASK: [[u128; 2]; MAX_WEIGHT + 1] = {
+    let mut t = [[0u128; 2]; MAX_WEIGHT + 1];
+    let mut w = 0;
+    while w <= MAX_WEIGHT {
+        t[w][0] = if w >= 16 { u128::MAX } else { (1u128 << (w * 8)) - 1 };
+        t[w][1] = if w <= 16 {
+            0
+        } else if w >= 32 {
+            u128::MAX
+        } else {
+            (1u128 << ((w - 16) * 8)) - 1
+        };
+        w += 1;
+    }
+    t
+};
+
 impl ShortChallenge {
     /// The zero element (weight 0).
     pub fn zero() -> Self {
@@ -690,13 +728,26 @@ impl ShortChallenge {
     }
 
     pub fn signed(&self) -> Self {
-        let &(mut cv, platform) = &*SIGN_KEY;
+        self.signed_with_key(&SIGN_KEY)
+    }
+
+    #[inline(always)]
+    fn signed_with_key(&self, key: &([u32; 8], blake3::platform::Platform)) -> Self {
+        let &(mut cv, platform) = key;
+        let w = self.weight;
+        assert!(w <= MAX_WEIGHT, "weight {w} exceeds MAX_WEIGHT = {MAX_WEIGHT}");
         let mut block = [0u8; 64];
-        block[..8].copy_from_slice(&(self.weight as u64).to_le_bytes());
-        block[8..8 + self.weight].copy_from_slice(&self.positions[..self.weight]);
+        block[..8].copy_from_slice(&(w as u64).to_le_bytes());
+        // Copy all 32 position bytes with a precomputed mask (no dynamic-length memcpy call)
+        // while zeroing any trailing bytes >= w so the single-block BLAKE3 input is exact.
+        let [m0, m1] = POS_MASK[w];
+        let lo = u128::from_le_bytes(self.positions[0..16].try_into().unwrap()) & m0;
+        let hi = u128::from_le_bytes(self.positions[16..32].try_into().unwrap()) & m1;
+        block[8..24].copy_from_slice(&lo.to_le_bytes());
+        block[24..40].copy_from_slice(&hi.to_le_bytes());
         // Single-block derive-key material: CHUNK_START(1) | CHUNK_END(2) | ROOT(8) | DERIVE_KEY_MATERIAL(64) = 75.
-        platform.compress_in_place(&mut cv, &block, (8 + self.weight) as u8, 0, 75);
-        let mask = ((1u64 << self.weight) - 1) as u32;
+        platform.compress_in_place(&mut cv, &block, (8 + w) as u8, 0, 75);
+        let mask = ((1u64 << w) - 1) as u32;
         ShortChallenge {
             signs: cv[0] & mask,
             ..*self
@@ -797,42 +848,101 @@ static PHASE: LazyLock<(Vec<f64>, Vec<f64>)> = LazyLock::new(|| {
     (re, im)
 });
 
-/// Block-major signed f32 phase table for fast exact screening on AArch64 NEON:
-/// 6 blocks of 16 roots (96 lanes >= HALF=81, zero-padded), 324 signed rows (`2*pos + sign_bit`)
-/// per block, each row `[re[0..16], im[0..16]]` (128B = 2 cache lines; 41.5 KiB per block fits L1D).
-#[cfg(target_arch = "aarch64")]
-const F32_STEP: usize = 16;
-#[cfg(target_arch = "aarch64")]
-const F32_BLOCKS: usize = HALF.div_ceil(F32_STEP);
-#[cfg(target_arch = "aarch64")]
+/// L1D-resident Q1.10 i16 phase table for exact screening on AArch64 NEON:
+/// 162 unsigned rows (pos/neg split avoids sign duplication, 4.85x smaller than signed f32):
+///   - `b0`: roots 0..32  (32 re + 32 im = 128 B = 2 cache lines/row, 20.25 KiB)
+///   - `b1`: roots 32..80 (48 re + 48 im = 192 B = 3 cache lines/row, 30.375 KiB)
+///   - `r80`: root 80     (1 re + 1 im   = 4 B/row, 0.63 KiB, scalar)
+/// Total = 51.26 KiB, fitting completely inside Neoverse V2's 64 KiB L1D cache.
+/// For `weight <= 28`, `|sum| <= 28 * 1024 = 28672 < i16::MAX` and
+/// `re^2 + im^2 <= 2 * 28672^2 = 1.644e9 < i32::MAX` (exact i16/i32, zero overflow).
+#[cfg(any(target_arch = "aarch64", test))]
+const I16_SCALE: i32 = 1024;
+#[cfg(any(target_arch = "aarch64", test))]
+const I16_SCALE_F64: f64 = 1024.0;
+#[cfg(any(target_arch = "aarch64", test))]
+const I16_B0: usize = 32;
+#[cfg(any(target_arch = "aarch64", test))]
+const I16_B1: usize = 48;
+#[cfg(any(target_arch = "aarch64", test))]
+const _: () = assert!(I16_B0 + I16_B1 + 1 == HALF);
+
+#[cfg(any(target_arch = "aarch64", test))]
 #[repr(align(64))]
-struct PhaseF32Row([f32; 2 * F32_STEP]);
-#[cfg(target_arch = "aarch64")]
-static PHASE_F32: LazyLock<Vec<PhaseF32Row>> = LazyLock::new(|| {
+struct PhaseI16B0([i16; 2 * I16_B0]);
+
+#[cfg(any(target_arch = "aarch64", test))]
+#[repr(align(64))]
+struct PhaseI16B1([i16; 2 * I16_B1]);
+
+#[cfg(any(target_arch = "aarch64", test))]
+struct PhaseI16 {
+    b0: Box<[PhaseI16B0; N162]>,
+    b1: Box<[PhaseI16B1; N162]>,
+    r80: [[i16; 2]; N162],
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+static PHASE_I16: LazyLock<PhaseI16> = LazyLock::new(|| {
     let (re, im) = &*PHASE;
-    let mut rows = Vec::with_capacity(F32_BLOCKS * 2 * N162);
-    for b in 0..F32_BLOCKS {
-        let off = b * F32_STEP;
-        for p in 0..N162 {
-            let mut pos = [0.0f32; 2 * F32_STEP];
-            let mut neg = [0.0f32; 2 * F32_STEP];
-            for k in 0..F32_STEP {
-                let idx = off + k;
-                if idx < HALF {
-                    let r = re[p * LANES + idx] as f32;
-                    let i = im[p * LANES + idx] as f32;
-                    pos[k] = r;
-                    pos[F32_STEP + k] = i;
-                    neg[k] = -r;
-                    neg[F32_STEP + k] = -i;
-                }
-            }
-            rows.push(PhaseF32Row(pos));
-            rows.push(PhaseF32Row(neg));
+    let mut b0 = Vec::with_capacity(N162);
+    let mut b1 = Vec::with_capacity(N162);
+    let mut r80 = [[0i16; 2]; N162];
+    for p in 0..N162 {
+        let mut row0 = [0i16; 2 * I16_B0];
+        for k in 0..I16_B0 {
+            row0[k] = (re[p * LANES + k] * I16_SCALE_F64).round() as i16;
+            row0[I16_B0 + k] = (im[p * LANES + k] * I16_SCALE_F64).round() as i16;
+        }
+        b0.push(PhaseI16B0(row0));
+
+        let mut row1 = [0i16; 2 * I16_B1];
+        for k in 0..I16_B1 {
+            row1[k] = (re[p * LANES + I16_B0 + k] * I16_SCALE_F64).round() as i16;
+            row1[I16_B1 + k] = (im[p * LANES + I16_B0 + k] * I16_SCALE_F64).round() as i16;
+        }
+        b1.push(PhaseI16B1(row1));
+
+        r80[p] = [
+            (re[p * LANES + (HALF - 1)] * I16_SCALE_F64).round() as i16,
+            (im[p * LANES + (HALF - 1)] * I16_SCALE_F64).round() as i16,
+        ];
+    }
+    PhaseI16 {
+        b0: b0.into_boxed_slice().try_into().ok().unwrap(),
+        b1: b1.into_boxed_slice().try_into().ok().unwrap(),
+        r80,
+    }
+});
+
+#[cfg(any(target_arch = "aarch64", test))]
+#[derive(Clone, Copy)]
+struct ScreenBounds {
+    hi: i32,
+    lo: i32,
+    use_i16: bool,
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+impl ScreenBounds {
+    #[inline]
+    fn new(weight: usize, bound_sq: f64) -> Self {
+        if weight > 28 || !(bound_sq > 0.125 && bound_sq < 1600.0) {
+            return Self { hi: 0, lo: 0, use_i16: false };
+        }
+        let r = bound_sq.sqrt();
+        // Per-term Q1.10 coordinate error <= 0.5 / 1024 -> Euclidean error <= sqrt(2) * w / 2048
+        // (+ 1e-6 margin absorbing f64 sum/sqrt rounding << 1e-10).
+        let eps = (weight as f64) * (core::f64::consts::SQRT_2 / (2.0 * I16_SCALE_F64)) + 1e-6;
+        let hi_f = (r + eps) * I16_SCALE_F64;
+        let lo_f = (r - eps).max(0.0) * I16_SCALE_F64;
+        Self {
+            hi: (hi_f * hi_f).ceil() as i32,
+            lo: (lo_f * lo_f).floor() as i32,
+            use_i16: true,
         }
     }
-    rows
-});
+}
 
 #[inline(always)]
 unsafe fn accumulate<const V: usize>(
@@ -910,7 +1020,7 @@ pub fn canonical_inf_norm_sq(c: &ShortChallenge) -> f64 {
 pub fn warm() {
     LazyLock::force(&PHASE);
     #[cfg(target_arch = "aarch64")]
-    LazyLock::force(&PHASE_F32);
+    LazyLock::force(&PHASE_I16);
     LazyLock::force(&SIGN_KEY);
 }
 
@@ -930,6 +1040,8 @@ fn within(c: &ShortChallenge, bound_sq: f64) -> bool {
 /// eight with a root over the bound. Each root's value is bit-identical to the AVX-512 kernel's,
 /// so the decision is too (eight at a time measured faster than sixteen or twenty-four).
 #[cfg(target_arch = "aarch64")]
+#[cold]
+#[inline(never)]
 unsafe fn within_neon_f64(c: &ShortChallenge, bound_sq: f64) -> bool {
     use core::arch::aarch64::*;
     const STEP: usize = 8;
@@ -963,60 +1075,121 @@ unsafe fn within_neon_f64(c: &ShortChallenge, bound_sq: f64) -> bool {
     true
 }
 
-/// Exact f32-screened NEON norm check: for `weight <= 28` and `0.125 < bound_sq < 4096.0`,
-/// worst-case `|sq_f32 - sq_f64| < 0.004 << 0.0625`. Any root with `sq_f32 > bound_sq + 0.0625`
-/// rejects immediately; any block with a root in `[bound_sq - 0.0625, bound_sq + 0.0625]`
-/// defers to `within_neon_f64`, guaranteeing 100% bit-identical accept/reject decisions.
 #[cfg(target_arch = "aarch64")]
-unsafe fn within_neon(c: &ShortChallenge, bound_sq: f64) -> bool {
+#[inline(always)]
+unsafe fn eval_block_i16<const V: usize>(
+    base: *const i16,
+    positions: *const u8,
+    mut pos_bits: u32,
+    mut neg_bits: u32,
+) -> i32 {
     use core::arch::aarch64::*;
-    if c.weight > 28 || !(bound_sq > 0.125 && bound_sq < 4096.0) {
+    let stride = 16 * V;
+    let mut vr = [vdupq_n_s16(0); V];
+    let mut vi = [vdupq_n_s16(0); V];
+    while pos_bits != 0 {
+        let i = pos_bits.trailing_zeros() as usize;
+        pos_bits &= pos_bits - 1;
+        let row = base.add((*positions.add(i) as usize) * stride);
+        for k in 0..V {
+            vr[k] = vaddq_s16(vr[k], vld1q_s16(row.add(8 * k)));
+        }
+        for k in 0..V {
+            vi[k] = vaddq_s16(vi[k], vld1q_s16(row.add(8 * (V + k))));
+        }
+    }
+    while neg_bits != 0 {
+        let i = neg_bits.trailing_zeros() as usize;
+        neg_bits &= neg_bits - 1;
+        let row = base.add((*positions.add(i) as usize) * stride);
+        for k in 0..V {
+            vr[k] = vsubq_s16(vr[k], vld1q_s16(row.add(8 * k)));
+        }
+        for k in 0..V {
+            vi[k] = vsubq_s16(vi[k], vld1q_s16(row.add(8 * (V + k))));
+        }
+    }
+    let mut max_sq = vdupq_n_s32(0);
+    for k in 0..V {
+        let sq_lo = vmlal_s16(
+            vmull_s16(vget_low_s16(vr[k]), vget_low_s16(vr[k])),
+            vget_low_s16(vi[k]),
+            vget_low_s16(vi[k]),
+        );
+        let sq_hi = vmlal_high_s16(vmull_high_s16(vr[k], vr[k]), vi[k], vi[k]);
+        max_sq = vmaxq_s32(max_sq, vmaxq_s32(sq_lo, sq_hi));
+    }
+    vmaxvq_s32(max_sq)
+}
+
+/// Exact Q1.10 i16-screened NEON norm check: for `weight <= 28` and `0.125 < bound_sq < 1600.0`,
+/// all sums fit in exact `i16` (`|sum| <= 28672 < 32767`) and squared norms in exact `i32`
+/// (`re^2 + im^2 <= 1.644e9 < i32::MAX`). Any root with `qsq > hi` rejects immediately; any root
+/// in `[lo, hi]` defers to `within_neon_f64`, guaranteeing 100% bit-identical decisions.
+#[cfg(target_arch = "aarch64")]
+#[inline(always)]
+unsafe fn within_neon_with_table(
+    c: &ShortChallenge,
+    bound_sq: f64,
+    table: &PhaseI16,
+    bounds: ScreenBounds,
+) -> bool {
+    if !bounds.use_i16 {
         return within_neon_f64(c, bound_sq);
     }
-    let table = &*PHASE_F32;
-    let mut idx = [0usize; 28];
-    let w = c.weight;
-    let signs = c.signs;
-    for i in 0..w {
-        idx[i] = ((c.positions[i] as usize) << 1) | (((signs >> i) & 1) as usize);
+    let mask = (1u32 << c.weight) - 1;
+    let pos_bits = (!c.signs) & mask;
+    let neg_bits = c.signs & mask;
+    let positions = c.positions.as_ptr();
+
+    let max0 = eval_block_i16::<4>(table.b0.as_ptr().cast::<i16>(), positions, pos_bits, neg_bits);
+    if max0 > bounds.hi {
+        return false;
     }
-    let hi = vdupq_n_f32((bound_sq + 0.0625) as f32);
-    let lo = vdupq_n_f32((bound_sq - 0.0625) as f32);
-    let mut need_exact = false;
-    for blk in 0..F32_BLOCKS {
-        let base = table.as_ptr().add(blk * 2 * N162);
-        let mut vr = [vdupq_n_f32(0.0); 4];
-        let mut vi = [vdupq_n_f32(0.0); 4];
-        for i in 0..w {
-            let p = (*base.add(*idx.get_unchecked(i))).0.as_ptr();
-            vr[0] = vaddq_f32(vr[0], vld1q_f32(p));
-            vr[1] = vaddq_f32(vr[1], vld1q_f32(p.add(4)));
-            vr[2] = vaddq_f32(vr[2], vld1q_f32(p.add(8)));
-            vr[3] = vaddq_f32(vr[3], vld1q_f32(p.add(12)));
-            vi[0] = vaddq_f32(vi[0], vld1q_f32(p.add(16)));
-            vi[1] = vaddq_f32(vi[1], vld1q_f32(p.add(20)));
-            vi[2] = vaddq_f32(vi[2], vld1q_f32(p.add(24)));
-            vi[3] = vaddq_f32(vi[3], vld1q_f32(p.add(28)));
-        }
-        let mut over_hi = vdupq_n_u32(0);
-        let mut over_lo = vdupq_n_u32(0);
-        for k in 0..4 {
-            let sq = vfmaq_f32(vmulq_f32(vr[k], vr[k]), vi[k], vi[k]);
-            over_hi = vorrq_u32(over_hi, vcgtq_f32(sq, hi));
-            over_lo = vorrq_u32(over_lo, vcgeq_f32(sq, lo));
-        }
-        if vmaxvq_u32(over_hi) != 0 {
-            return false;
-        }
-        if vmaxvq_u32(over_lo) != 0 {
-            need_exact = true;
-        }
+    let mut need_exact = max0 >= bounds.lo;
+
+    let max1 = eval_block_i16::<6>(table.b1.as_ptr().cast::<i16>(), positions, pos_bits, neg_bits);
+    if max1 > bounds.hi {
+        return false;
     }
-    if need_exact {
+    need_exact |= max1 >= bounds.lo;
+
+    let mut r80 = 0i32;
+    let mut i80 = 0i32;
+    let mut pb = pos_bits;
+    while pb != 0 {
+        let i = pb.trailing_zeros() as usize;
+        pb &= pb - 1;
+        let [rr, ii] = *table.r80.get_unchecked(*positions.add(i) as usize);
+        r80 += rr as i32;
+        i80 += ii as i32;
+    }
+    let mut nb = neg_bits;
+    while nb != 0 {
+        let i = nb.trailing_zeros() as usize;
+        nb &= nb - 1;
+        let [rr, ii] = *table.r80.get_unchecked(*positions.add(i) as usize);
+        r80 -= rr as i32;
+        i80 -= ii as i32;
+    }
+    let sq80 = r80 * r80 + i80 * i80;
+    if sq80 > bounds.hi {
+        return false;
+    }
+    if need_exact || sq80 >= bounds.lo {
         within_neon_f64(c, bound_sq)
     } else {
         true
     }
+}
+
+#[cfg(target_arch = "aarch64")]
+unsafe fn within_neon(c: &ShortChallenge, bound_sq: f64) -> bool {
+    let bounds = ScreenBounds::new(c.weight, bound_sq);
+    if !bounds.use_i16 {
+        return within_neon_f64(c, bound_sq);
+    }
+    within_neon_with_table(c, bound_sq, &PHASE_I16, bounds)
 }
 
 /// The same quantity by Horner's rule in complex f64 over all 162 roots and all 162 coefficients —
@@ -1056,14 +1229,22 @@ pub fn sample_attempt(t: &mut Transcript, weight: usize) -> ShortChallenge {
     )
 }
 
+const IDENT: [u8; N162] = {
+    let mut a = [0u8; N162];
+    let mut i = 0;
+    while i < N162 {
+        a[i] = i as u8;
+        i += 1;
+    }
+    a
+};
+
 fn attempt(x: &mut Xof, weight: usize, perm: &mut [u8; N162]) -> ShortChallenge {
     assert!(
         weight <= MAX_WEIGHT && weight <= N162,
         "weight {weight} exceeds MAX_WEIGHT = {MAX_WEIGHT}"
     );
-    for (i, p) in perm.iter_mut().enumerate() {
-        *p = i as u8;
-    }
+    *perm = IDENT;
     let mut out = ShortChallenge::zero();
     out.weight = weight;
     for i in 0..weight {
@@ -1073,12 +1254,19 @@ fn attempt(x: &mut Xof, weight: usize, perm: &mut [u8; N162]) -> ShortChallenge 
     let out_positions = &perm[..weight];
     let mut seen = [0u64; N162.div_ceil(64)];
     for &p in out_positions {
-        seen[p as usize >> 6] |= 1u64 << (p & 63);
+        // SAFETY: `perm` is a permutation of `0..N162` (162 < 192 = 3 * 64), so `p >> 6 < 3`.
+        unsafe {
+            *seen.get_unchecked_mut(p as usize >> 6) |= 1u64 << (p & 63);
+        }
     }
-    let mut n = 0;
+    let mut n = 0usize;
     for (w, mut b) in seen.into_iter().enumerate() {
+        let base = (64 * w) as u8;
         while b != 0 {
-            out.positions[n] = (64 * w + b.trailing_zeros() as usize) as u8;
+            // SAFETY: `seen` holds at most `weight <= MAX_WEIGHT` set bits.
+            unsafe {
+                *out.positions.get_unchecked_mut(n) = base + b.trailing_zeros() as u8;
+            }
             b &= b - 1;
             n += 1;
         }
@@ -1113,6 +1301,11 @@ pub fn sample_short_challenges(
     let mut out = vec![ShortChallenge::zero(); n];
     if n > 0 {
         warm();
+        let sign_key = &*SIGN_KEY;
+        #[cfg(target_arch = "aarch64")]
+        let phase_i16 = &*PHASE_I16;
+        #[cfg(target_arch = "aarch64")]
+        let bounds = ScreenBounds::new(weight, bound_sq);
         // Dynamic short runs (4 samples/run for 1024 on 8 threads) eliminate geometric stragglers.
         let runs = (threads * 32).min(n);
         let out_addr = out.as_mut_ptr() as usize;
@@ -1123,8 +1316,12 @@ pub fn sample_short_challenges(
             for i in s..e {
                 let mut x = Xof::new(derive(state, base + i as u64, LABEL));
                 let c = loop {
-                    let c = attempt(&mut x, weight, &mut perm).signed();
-                    if within(&c, bound_sq) {
+                    let c = attempt(&mut x, weight, &mut perm).signed_with_key(sign_key);
+                    #[cfg(target_arch = "aarch64")]
+                    let ok = unsafe { within_neon_with_table(&c, bound_sq, phase_i16, bounds) };
+                    #[cfg(not(target_arch = "aarch64"))]
+                    let ok = within(&c, bound_sq);
+                    if ok {
                         break c;
                     }
                 };
@@ -1228,11 +1425,51 @@ mod batch_tests {
         }
     }
 
+    #[test]
+    fn i16_table_quantization_and_overflow_bounds() {
+        let (re, im) = &*PHASE;
+        let tbl = &*PHASE_I16;
+        let half_lsb = 0.5 / I16_SCALE_F64 + 1e-15;
+        let mut max_err_2d = 0.0f64;
+        for p in 0..N162 {
+            for k in 0..HALF {
+                let (rq, iq) = if k < I16_B0 {
+                    (tbl.b0[p].0[k], tbl.b0[p].0[I16_B0 + k])
+                } else if k < I16_B0 + I16_B1 {
+                    let j = k - I16_B0;
+                    (tbl.b1[p].0[j], tbl.b1[p].0[I16_B1 + j])
+                } else {
+                    (tbl.r80[p][0], tbl.r80[p][1])
+                };
+                assert!(rq.abs() as i32 <= I16_SCALE && iq.abs() as i32 <= I16_SCALE);
+                let er = (rq as f64 / I16_SCALE_F64 - re[p * LANES + k]).abs();
+                let ei = (iq as f64 / I16_SCALE_F64 - im[p * LANES + k]).abs();
+                assert!(er <= half_lsb && ei <= half_lsb);
+                max_err_2d = max_err_2d.max(er.hypot(ei));
+            }
+        }
+        assert!(max_err_2d <= core::f64::consts::SQRT_2 / (2.0 * I16_SCALE_F64) + 1e-12);
+        // Certify zero i16 sum overflow and zero i32 squared-norm overflow for weight <= 28.
+        let max_sum = 28i64 * I16_SCALE as i64;
+        assert!(max_sum <= i16::MAX as i64);
+        assert!(2 * max_sum * max_sum < i32::MAX as i64);
+        // Certify ScreenBounds stays strictly inside i32 across the full active domain.
+        for &w in &[0usize, 1, 14, 28] {
+            for &bsq in &[0.126f64, 1.0, 144.0 + 1e-12, 1599.0] {
+                let b = ScreenBounds::new(w, bsq);
+                assert!(b.use_i16 && b.lo >= 0 && b.lo <= b.hi);
+            }
+        }
+        assert!(!ScreenBounds::new(29, 144.0).use_i16);
+        assert!(!ScreenBounds::new(28, 0.125).use_i16);
+        assert!(!ScreenBounds::new(28, 1600.0).use_i16);
+    }
+
     #[cfg(target_arch = "aarch64")]
     #[test]
-    fn f32_screen_matches_exact_f64_across_attempts_and_boundaries() {
+    fn i16_screen_matches_exact_f64_across_attempts_and_boundaries() {
         warm();
-        let mut t = Transcript::new(b"f32-screen-check");
+        let mut t = Transcript::new(b"i16-screen-check");
         let mut perm = [0u8; N162];
         let mut x = Xof::new(t.reader(b"attempts"));
         let default_bound_sq = 144.0 + 1e-12;
@@ -1242,15 +1479,31 @@ mod batch_tests {
             let exact = unsafe { within_neon_f64(&c, default_bound_sq) };
             let fast = unsafe { within_neon(&c, default_bound_sq) };
             assert_eq!(fast, exact, "mismatch at default bound");
-            if exact { accepted += 1; }
-            // Also test right on the exact true norm boundary (inside the +-0.0625 fallback band).
+            if exact {
+                accepted += 1;
+            }
+            // Also test right on the exact true norm boundary and across the fallback band edges.
             let norm_sq = canonical_inf_norm_sq(&c);
-            for delta in [-1e-9, -1e-6, 0.0, 1e-6, 1e-9] {
-                let b = norm_sq + delta;
+            for delta in [-0.6, -0.5, -1e-6, -1e-9, 0.0, 1e-9, 1e-6, 0.5, 0.6] {
+                let b = (norm_sq + delta).max(0.0);
                 assert_eq!(unsafe { within_neon(&c, b) }, unsafe { within_neon_f64(&c, b) });
             }
         }
         assert!(accepted > 0 && accepted < 2000);
+        // Exercise edge weights (0, 1, 16, 29, 32) and signed() with dirty trailing position slots.
+        for w in [0usize, 1, 16, 28, 29, 32] {
+            let mut c = attempt(&mut x, w, &mut perm);
+            let clean = c.signed();
+            for j in w..MAX_WEIGHT {
+                c.positions[j] = 0xAA;
+            }
+            let dirty = c.signed();
+            assert_eq!(dirty.signs, clean.signs, "signed() tail mask mismatch at weight {w}");
+            assert_eq!(
+                unsafe { within_neon(&clean, default_bound_sq) },
+                unsafe { within_neon_f64(&clean, default_bound_sq) }
+            );
+        }
     }
 }
 
@@ -1337,6 +1590,29 @@ mod parallel_absorb_tests {
             assert_eq!(u, v, "n={n} nw={nw}");
         }
     }
+
+    #[test]
+    fn overlapped_workers_premerge_every_complete_subtree() {
+        use core::sync::atomic::Ordering;
+
+        let n = 500_000usize;
+        let workers = 4usize;
+        let data: Vec<u8> = (0..n).map(|i| (i.wrapping_mul(137) >> 3) as u8).collect();
+        let mut sequential = Transcript::new(b"labinius/premerged-subtrees");
+        let mut overlapped = sequential.clone();
+        sequential.absorb_bytes(&data);
+        let edges: Vec<(usize, usize)> = (0..workers)
+            .map(|w| (n * w / workers, n * (w + 1) / workers))
+            .collect();
+        let job = overlapped.prepare_bytes_parallel(n, &edges).expect("parallel absorb job");
+        let out_addr = data.as_ptr() as usize;
+        crate::par::for_each(edges.iter().copied(), |(lo, _)| unsafe {
+            job.worker_done_and_help(lo, out_addr as *const u8, n);
+        });
+        assert!(job.merged_ready.iter().all(|ready| ready.load(Ordering::Acquire)));
+        overlapped.finish_bytes_parallel(job, &data);
+        assert_eq!(sequential.sample_b128(b"after", 1), overlapped.sample_b128(b"after", 1));
+    }
 }
 
 /// Lock-free state for overlapping BLAKE3 subtree hashing into the producer workers that write
@@ -1355,13 +1631,22 @@ pub struct ParallelAbsorb {
     done_mask: core::sync::atomic::AtomicU64,
     claimed: Vec<core::sync::atomic::AtomicU64>,
     claimed_count: core::sync::atomic::AtomicUsize,
+    /// A producer publishes here only after all pieces it claimed have their final CV.
+    workers_ready: Vec<core::sync::atomic::AtomicBool>,
     cvs: Vec<core::cell::UnsafeCell<ChainingValue>>,
+    /// Independent groups of at most four piece CVs, then their producer-computed roots.
+    merge_plan: Vec<(usize, usize)>,
+    subtree_parts: Vec<(usize, usize)>,
+    merged: Vec<core::cell::UnsafeCell<ChainingValue>>,
+    merged_ready: Vec<core::sync::atomic::AtomicBool>,
 }
 
 // SAFETY: `done_mask` Release/Acquire establishes happens-before from every producer worker's
 // disjoint writes into the output buffer to any worker reading a piece whose `piece_owners`
 // bits are all set. `claimed` `fetch_or` ensures each `cvs[i]` slot is written by at most one
-// worker, and all workers join before `finish_bytes_parallel` reads `cvs`.
+// worker. Each producer publishes `workers_ready` after its final CV; acquiring every producer's
+// flag publishes all CVs before workers merge them, and the pool join publishes those merges to
+// `finish_bytes_parallel`.
 unsafe impl Sync for ParallelAbsorb {}
 
 impl ParallelAbsorb {
@@ -1398,7 +1683,8 @@ impl ParallelAbsorb {
             let slice = core::slice::from_raw_parts(out_ptr.add(off), take);
             #[cfg(all(target_arch = "aarch64", target_os = "linux"))]
             if len >= 4 * CHUNK_LEN {
-                *self.cvs[i].get() = x4::subtree_cv(slice, start);
+                let cv = x4::subtree_cv(slice, start);
+                *self.cvs[i].get() = cv;
                 return;
             }
             let mut h = Hasher::new();
@@ -1407,6 +1693,75 @@ impl ParallelAbsorb {
             h.finalize_non_root()
         };
         *self.cvs[i].get() = cv;
+    }
+
+    /// Merge a power-of-two run of the transcript's already-published piece CVs. This is the same
+    /// left-to-right tree that `Hasher::update` constructs for that run.
+    unsafe fn merge_subtree(&self, first: usize, count: usize) -> ChainingValue {
+        debug_assert!(count.is_power_of_two());
+        if count == 1 {
+            return *self.cvs[first].get();
+        }
+        if count == 2 {
+            return hazmat::merge_subtrees_non_root(&*self.cvs[first].get(), &*self.cvs[first + 1].get(), Mode::Hash);
+        }
+        if count == 4 {
+            let a = hazmat::merge_subtrees_non_root(&*self.cvs[first].get(), &*self.cvs[first + 1].get(), Mode::Hash);
+            let b = hazmat::merge_subtrees_non_root(&*self.cvs[first + 2].get(), &*self.cvs[first + 3].get(), Mode::Hash);
+            return hazmat::merge_subtrees_non_root(&a, &b, Mode::Hash);
+        }
+        let mut level: Vec<ChainingValue> = (first..first + count)
+            .map(|i| *self.cvs[i].get())
+            .collect();
+        while level.len() > 1 {
+            for i in 0..level.len() / 2 {
+                level[i] = hazmat::merge_subtrees_non_root(&level[2 * i], &level[2 * i + 1], Mode::Hash);
+            }
+            level.truncate(level.len() / 2);
+        }
+        level[0]
+    }
+
+    /// Merge already-computed mini-subtree roots into their complete subtree.
+    unsafe fn merge_precomputed(&self, first: usize, count: usize) -> ChainingValue {
+        debug_assert!(count.is_power_of_two());
+        if count == 1 {
+            return *self.merged[first].get();
+        }
+        if count == 2 {
+            return hazmat::merge_subtrees_non_root(&*self.merged[first].get(), &*self.merged[first + 1].get(), Mode::Hash);
+        }
+        if count == 4 {
+            let a = hazmat::merge_subtrees_non_root(&*self.merged[first].get(), &*self.merged[first + 1].get(), Mode::Hash);
+            let b = hazmat::merge_subtrees_non_root(&*self.merged[first + 2].get(), &*self.merged[first + 3].get(), Mode::Hash);
+            return hazmat::merge_subtrees_non_root(&a, &b, Mode::Hash);
+        }
+        let mut level: Vec<ChainingValue> = (first..first + count)
+            .map(|i| *self.merged[i].get())
+            .collect();
+        while level.len() > 1 {
+            for i in 0..level.len() / 2 {
+                level[i] = hazmat::merge_subtrees_non_root(&level[2 * i], &level[2 * i + 1], Mode::Hash);
+            }
+            level.truncate(level.len() / 2);
+        }
+        level[0]
+    }
+
+    /// Split independent four-piece mini-subtree merges over the producer workers. Every producer
+    /// waits for published CVs rather than claimed pieces, so no worker can read a CV still being
+    /// written by another one. The pool join publishes the mini-subtree roots to the coordinator.
+    unsafe fn merge_owned_subtrees(&self, worker: usize, workers: usize) {
+        use core::sync::atomic::Ordering;
+        self.workers_ready[worker].store(true, Ordering::Release);
+        while !self.workers_ready.iter().all(|ready| ready.load(Ordering::Acquire)) {
+            core::hint::spin_loop();
+        }
+        for part in (worker..self.merge_plan.len()).step_by(workers) {
+            let (first, count) = self.merge_plan[part];
+            *self.merged[part].get() = self.merge_subtree(first, count);
+            self.merged_ready[part].store(true, Ordering::Release);
+        }
     }
 
     /// Publish that the worker owning the slice starting at `byte_start` has finished all writes
@@ -1461,5 +1816,6 @@ impl ParallelAbsorb {
             }
             done = self.done_mask.load(Ordering::Acquire);
         }
+        self.merge_owned_subtrees(w, self.worker_starts.len());
     }
 }

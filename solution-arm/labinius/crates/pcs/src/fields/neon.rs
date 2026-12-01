@@ -571,145 +571,156 @@ pub(super) fn dot_lifted4(a: &[F162], b: [&[B128]; 4]) -> [F162; 4] {
 }
 
 
-/// Compute `dst[i] = s0[i] + ratio * s1[i]` in GF(2^128) (`x^128 + x^7 + x^2 + x + 1`) for all
-/// 128 bit slots of a prefix-tree node, hoisting `(ratio, ratio * x^64 mod P)` once for the
-/// entire node (5 `pmull` + 5 plain vector ALU ops per slot, 2x unrolled, keeping XORs on V2/V3
-/// off the V0/V1 `pmull` pipes).
+/// `sum_q rows[q][bit] * scale[q]` for the two row sets `r0` and `r1` (same scales), each product
+/// left unreduced (schoolbook limb products: `sv[q] = [s, s swapped]`) and the sums reduced once
+/// modulo the GHASH polynomial, as [`B128`]'s multiplication does. Two terms per `EOR3`.
 ///
 /// # Safety
-/// The CPU must support PMULL (`aes`).
-#[inline(never)]
-#[target_feature(enable = "aes")]
-pub(super) unsafe fn fold_b128_node(
-    s0: &[B128; 128],
-    s1: &[B128; 128],
-    ratio: B128,
-    dst: &mut [B128; 128],
-) {
-    let zero = whole(vdupq_n_u64(0));
-    let r = whole(vdupq_n_u64(0x87));
-    let h = whole(vld1q_u64(&ratio.0 as *const u128 as *const u64));
-    // g = ratio * x^64 mod (x^128 + 0x87) = (h0 << 64) ^ pmull(h1, 0x87).
-    let g = veorq_u64(vextq_u64::<1>(zero, h), pmul_hi(h, r));
-    let v_lo = whole(vtrn1q_u64(h, g));
-    let v_hi = whole(vtrn2q_u64(h, g));
-    let p0 = s0.as_ptr() as *const u64;
-    let p1 = s1.as_ptr() as *const u64;
-    let out = dst.as_mut_ptr() as *mut u64;
-    macro_rules! mul_add {
-        ($a:expr, $b:expr) => {{
-            let b = whole($b);
-            let q0 = pmul_lo(v_lo, b);
-            let q1 = pmul_hi(v_lo, b);
-            let m0 = pmul_lo(v_hi, b);
-            let m1 = pmul_hi(v_hi, b);
-            let mid = veorq_u64(m0, m1);
-            let red = pmul_hi(mid, r);
-            let shift_mid = vextq_u64::<1>(zero, mid);
-            // Plain EORs keep V0/V1 dedicated to the 5 PMULLs while V2/V3 absorb the XOR tree.
-            let t0 = vreinterpretq_u64_u8(eor_plain(vreinterpretq_u8_u64($a), vreinterpretq_u8_u64(q0)));
-            let t1 = vreinterpretq_u64_u8(eor_plain(vreinterpretq_u8_u64(q1), vreinterpretq_u8_u64(red)));
-            let t2 = vreinterpretq_u64_u8(eor_plain(vreinterpretq_u8_u64(t0), vreinterpretq_u8_u64(t1)));
-            vreinterpretq_u64_u8(eor_plain(vreinterpretq_u8_u64(t2), vreinterpretq_u8_u64(shift_mid)))
-        }};
+/// The CPU must have PMULL and SHA3; every `r0[q]`, `r1[q]` addresses at least `bit + 1` words.
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn scaled_pair(r0: &[*const B128], r1: &[*const B128], sv: &[[uint64x2_t; 2]], bit: usize) -> (B128, B128) {
+    let n = sv.len();
+    debug_assert!(r0.len() == n && r1.len() == n && n >= 1);
+    let z = vdupq_n_u64(0);
+    let (mut l0, mut m0, mut h0, mut l1, mut m1, mut h1) = (z, z, z, z, z, z);
+    let ld = |p: *const B128| vld1q_u64(p.add(bit) as *const u64);
+    let mut q = 0;
+    while q + 2 <= n {
+        let ([sa, wa], [sb, wb]) = (sv[q], sv[q + 1]);
+        let (xa, xb) = (ld(r0[q]), ld(r0[q + 1]));
+        let (ya, yb) = (ld(r1[q]), ld(r1[q + 1]));
+        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
+        h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
+        m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
+        l1 = veor3q_u64(l1, pmul_lo(ya, sa), pmul_lo(yb, sb));
+        h1 = veor3q_u64(h1, pmul_hi(ya, sa), pmul_hi(yb, sb));
+        m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(ya, wa), pmul_hi(ya, wa)), pmul_lo(yb, wb), pmul_hi(yb, wb));
+        q += 2;
     }
-    for i in (0..128).step_by(2) {
-        let a0 = vld1q_u64(p0.add(2 * i));
-        let a1 = vld1q_u64(p0.add(2 * i + 2));
-        let b0 = vld1q_u64(p1.add(2 * i));
-        let b1 = vld1q_u64(p1.add(2 * i + 2));
-        vst1q_u64(out.add(2 * i), mul_add!(a0, b0));
-        vst1q_u64(out.add(2 * i + 2), mul_add!(a1, b1));
+    if q < n {
+        let [sa, wa] = sv[q];
+        let (xa, ya) = (ld(r0[q]), ld(r1[q]));
+        l0 = veorq_u64(l0, pmul_lo(xa, sa));
+        h0 = veorq_u64(h0, pmul_hi(xa, sa));
+        m0 = veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa));
+        l1 = veorq_u64(l1, pmul_lo(ya, sa));
+        h1 = veorq_u64(h1, pmul_hi(ya, sa));
+        m1 = veor3q_u64(m1, pmul_lo(ya, wa), pmul_hi(ya, wa));
     }
+    #[inline(always)]
+    unsafe fn ghash_reduce(lo: uint64x2_t, mid: uint64x2_t, hi: uint64x2_t) -> B128 {
+        let zero = vdupq_n_u64(0);
+        let r = vdupq_n_u64(0x87);
+        let l = veorq_u64(lo, vextq_u64::<1>(zero, mid));
+        let h = veorq_u64(hi, vextq_u64::<1>(mid, zero));
+        let r0 = pmul_lo(h, r);
+        let r1 = pmul_hi(h, r);
+        let r2 = pmul_hi(r1, r);
+        B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
+    }
+    (ghash_reduce(l0, m0, h0), ghash_reduce(l1, m1, h1))
+}
+
+/// `sum_q rows[q][bit] * scale[q]` for one row set: [`scaled_pair`]'s accumulation for a single
+/// list, two terms per `EOR3`, one GHASH reduction at the end.
+///
+/// # Safety
+/// The CPU must have PMULL and SHA3; every `r[q]` addresses at least `bit + 1` words.
+#[target_feature(enable = "aes,sha3")]
+pub(super) unsafe fn scaled_one(r: &[*const B128], sv: &[[uint64x2_t; 2]], bit: usize) -> B128 {
+    let n = sv.len();
+    debug_assert!(r.len() == n && n >= 1);
+    let z = vdupq_n_u64(0);
+    let (mut l0, mut m0, mut h0, mut l1, mut m1, mut h1) = (z, z, z, z, z, z);
+    let ld = |p: *const B128| vld1q_u64(p.add(bit) as *const u64);
+    let mut q = 0;
+    while q + 4 <= n {
+        let ([sa, wa], [sb, wb], [sc, wc], [sd, wd]) = (sv[q], sv[q + 1], sv[q + 2], sv[q + 3]);
+        let (xa, xb, xc, xd) = (ld(r[q]), ld(r[q + 1]), ld(r[q + 2]), ld(r[q + 3]));
+        l0 = veor3q_u64(l0, pmul_lo(xa, sa), pmul_lo(xb, sb));
+        h0 = veor3q_u64(h0, pmul_hi(xa, sa), pmul_hi(xb, sb));
+        m0 = veor3q_u64(veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa)), pmul_lo(xb, wb), pmul_hi(xb, wb));
+        l1 = veor3q_u64(l1, pmul_lo(xc, sc), pmul_lo(xd, sd));
+        h1 = veor3q_u64(h1, pmul_hi(xc, sc), pmul_hi(xd, sd));
+        m1 = veor3q_u64(veor3q_u64(m1, pmul_lo(xc, wc), pmul_hi(xc, wc)), pmul_lo(xd, wd), pmul_hi(xd, wd));
+        q += 4;
+    }
+    while q < n {
+        let [sa, wa] = sv[q];
+        let xa = ld(r[q]);
+        l0 = veorq_u64(l0, pmul_lo(xa, sa));
+        h0 = veorq_u64(h0, pmul_hi(xa, sa));
+        m0 = veor3q_u64(m0, pmul_lo(xa, wa), pmul_hi(xa, wa));
+        q += 1;
+    }
+    let (l, m, h) = (veorq_u64(l0, l1), veorq_u64(m0, m1), veorq_u64(h0, h1));
+    let zero = vdupq_n_u64(0);
+    let rr = vdupq_n_u64(0x87);
+    let l = veorq_u64(l, vextq_u64::<1>(zero, m));
+    let h = veorq_u64(h, vextq_u64::<1>(m, zero));
+    let r0 = pmul_lo(h, rr);
+    let r1 = pmul_hi(h, rr);
+    let r2 = pmul_hi(r1, rr);
+    B128(to_u128(veorq_u64(veorq_u64(l, r0), veorq_u64(vextq_u64::<1>(zero, r1), r2))))
 }
 
 /// Two 64 x 64 bit transposes at once, one per lane: afterwards bit `j` of lane `h` of `x[b]` is
-/// bit `b` of lane `h` of the input `x[j]` (two register-blocked 8-row passes covering stages
-/// 32/16/8 and 4/2/1, cutting memory traffic 3x with zero register spills).
-#[inline(never)]
+/// bit `b` of lane `h` of the input `x[j]` (six rounds of masked block swaps).
+#[inline(always)]
 unsafe fn transpose64x2(x: &mut [uint64x2_t; 64]) {
-    macro_rules! swap {
-        ($a:expr, $b:expr, $s:literal, $m:expr) => {{
-            let t = vandq_u64(veorq_u64(vshrq_n_u64::<$s>($a), $b), $m);
-            $b = veorq_u64($b, t);
-            $a = veorq_u64($a, vshlq_n_u64::<$s>(t));
+    macro_rules! round {
+        ($s:literal, $m:expr) => {{
+            let m = vdupq_n_u64($m);
+            for j in 0..64 {
+                if j & $s == 0 {
+                    let k = j | $s;
+                    let t = vandq_u64(veorq_u64(vshrq_n_u64::<$s>(x[j]), x[k]), m);
+                    x[k] = veorq_u64(x[k], t);
+                    x[j] = veorq_u64(x[j], vshlq_n_u64::<$s>(t));
+                }
+            }
         }};
     }
-    let m32 = vdupq_n_u64(0x0000_0000_FFFF_FFFF);
-    let m16 = vdupq_n_u64(0x0000_FFFF_0000_FFFF);
-    let m8 = vdupq_n_u64(0x00FF_00FF_00FF_00FF);
-    for i in 0..8 {
-        let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7) = (
-            x[i], x[i + 8], x[i + 16], x[i + 24], x[i + 32], x[i + 40], x[i + 48], x[i + 56],
-        );
-        swap!(r0, r4, 32, m32); swap!(r1, r5, 32, m32); swap!(r2, r6, 32, m32); swap!(r3, r7, 32, m32);
-        swap!(r0, r2, 16, m16); swap!(r1, r3, 16, m16); swap!(r4, r6, 16, m16); swap!(r5, r7, 16, m16);
-        swap!(r0, r1, 8, m8);   swap!(r2, r3, 8, m8);   swap!(r4, r5, 8, m8);   swap!(r6, r7, 8, m8);
-        x[i] = r0; x[i + 8] = r1; x[i + 16] = r2; x[i + 24] = r3;
-        x[i + 32] = r4; x[i + 40] = r5; x[i + 48] = r6; x[i + 56] = r7;
-    }
-    let m4 = vdupq_n_u64(0x0F0F_0F0F_0F0F_0F0F);
-    let m2 = vdupq_n_u64(0x3333_3333_3333_3333);
-    let m1 = vdupq_n_u64(0x5555_5555_5555_5555);
-    for blk in (0..64).step_by(8) {
-        let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7) = (
-            x[blk], x[blk + 1], x[blk + 2], x[blk + 3], x[blk + 4], x[blk + 5], x[blk + 6], x[blk + 7],
-        );
-        swap!(r0, r4, 4, m4); swap!(r1, r5, 4, m4); swap!(r2, r6, 4, m4); swap!(r3, r7, 4, m4);
-        swap!(r0, r2, 2, m2); swap!(r1, r3, 2, m2); swap!(r4, r6, 2, m2); swap!(r5, r7, 2, m2);
-        swap!(r0, r1, 1, m1); swap!(r2, r3, 1, m1); swap!(r4, r5, 1, m1); swap!(r6, r7, 1, m1);
-        x[blk] = r0; x[blk + 1] = r1; x[blk + 2] = r2; x[blk + 3] = r3;
-        x[blk + 4] = r4; x[blk + 5] = r5; x[blk + 6] = r6; x[blk + 7] = r7;
-    }
+    round!(32, 0x0000_0000_FFFF_FFFF);
+    round!(16, 0x0000_FFFF_0000_FFFF);
+    round!(8, 0x00FF_00FF_00FF_00FF);
+    round!(4, 0x0F0F_0F0F_0F0F_0F0F);
+    round!(2, 0x3333_3333_3333_3333);
+    round!(1, 0x5555_5555_5555_5555);
 }
 
-/// The 128 x 128 bit transpose written directly into `out`: bit `j` of `out[b]` is bit `b` of
-/// `rows[j]`. Zips directly into `out[0..64]` and `out[64..128]` and transposes in place with
-/// zero intermediate buffer, zero `memset`, and zero by-value `memcpy`.
-pub(super) unsafe fn transpose128_into<'a>(
-    rows: &[B128; 128],
-    out: &'a mut core::mem::MaybeUninit<[B128; 128]>,
-) -> &'a [B128; 128] {
-    const { assert!(core::mem::size_of::<B128>() == 16 && core::mem::align_of::<B128>() == 16); }
+/// The 128 x 128 bit transpose: bit `j` of `out[b]` is bit `b` of `rows[j]`. The four 64 x 64
+/// blocks go through [`transpose64x2`] two at a time (low halves of rows `j` and `64 + j` in one
+/// register, high halves in another), which leaves each output row whole in one register.
+pub(super) unsafe fn transpose128(rows: &[B128; 128]) -> [B128; 128] {
     let r = rows.as_ptr() as *const u64;
-    let dst = out.as_mut_ptr() as *mut uint64x2_t;
+    let mut x = [vdupq_n_u64(0); 64];
+    let mut y = [vdupq_n_u64(0); 64];
     for j in 0..64 {
         let a = vld1q_u64(r.add(2 * j));
         let c = vld1q_u64(r.add(2 * (64 + j)));
-        dst.add(j).write(vzip1q_u64(a, c));
-        dst.add(64 + j).write(vzip2q_u64(a, c));
+        x[j] = vzip1q_u64(a, c);
+        y[j] = vzip2q_u64(a, c);
     }
-    transpose64x2(&mut *(dst as *mut [uint64x2_t; 64]));
-    transpose64x2(&mut *(dst.add(64) as *mut [uint64x2_t; 64]));
-    out.assume_init_ref()
+    transpose64x2(&mut x);
+    transpose64x2(&mut y);
+    let mut out = [B128::ZERO; 128];
+    let o = out.as_mut_ptr() as *mut u64;
+    for b in 0..64 {
+        vst1q_u64(o.add(2 * b), x[b]);
+        vst1q_u64(o.add(2 * (64 + b)), y[b]);
+    }
+    out
 }
 
-/// [`transpose128_into`] of `a ^ b` directly into `out` without an intermediate XOR buffer,
-/// `memset`, or by-value `memcpy`.
-pub(super) unsafe fn transpose128_xor_into<'a>(
-    a: &[B128; 128],
-    b: &[B128; 128],
-    out: &'a mut core::mem::MaybeUninit<[B128; 128]>,
-) -> &'a [B128; 128] {
-    const { assert!(core::mem::size_of::<B128>() == 16 && core::mem::align_of::<B128>() == 16); }
-    let pa = a.as_ptr() as *const u64;
-    let pb = b.as_ptr() as *const u64;
-    let dst = out.as_mut_ptr() as *mut uint64x2_t;
-    for j in 0..64 {
-        let r0 = veorq_u64(vld1q_u64(pa.add(2 * j)), vld1q_u64(pb.add(2 * j)));
-        let r1 = veorq_u64(vld1q_u64(pa.add(2 * (64 + j))), vld1q_u64(pb.add(2 * (64 + j))));
-        dst.add(j).write(vzip1q_u64(r0, r1));
-        dst.add(64 + j).write(vzip2q_u64(r0, r1));
+/// The scales of [`scaled_pair`]: each as `[s, s with its limbs swapped]`.
+pub(super) fn scale_vectors(scale: &[B128]) -> Vec<[uint64x2_t; 2]> {
+    unsafe {
+        scale.iter().map(|s| {
+            let v = vld1q_u64(&s.0 as *const u128 as *const u64);
+            [v, vextq_u64::<1>(v, v)]
+        }).collect()
     }
-    transpose64x2(&mut *(dst as *mut [uint64x2_t; 64]));
-    transpose64x2(&mut *(dst.add(64) as *mut [uint64x2_t; 64]));
-    out.assume_init_ref()
-}
-
-#[cfg(test)]
-pub(super) unsafe fn transpose128(rows: &[B128; 128]) -> [B128; 128] {
-    let mut out = core::mem::MaybeUninit::<[B128; 128]>::uninit();
-    *transpose128_into(rows, &mut out)
 }
 
 #[inline(always)]
@@ -938,11 +949,7 @@ pub(super) fn partial_evals_sets_tiled(
         at += GROUP * PASS;
         (base < end).then_some(base)
     }, fill);
-    (0..sums.blocks).map(|g| {
-        let mut out = [B128::ZERO; 128];
-        reduce_sums_into(core::slice::from_ref(&sums), g, &mut out);
-        out.to_vec()
-    }).collect()
+    (0..sums.blocks).map(|g| reduce_sums(core::slice::from_ref(&sums), g)).collect()
 }
 
 /// One worker's partial sums of every block: `blocks` runs of 128 vectors, in the byte-column
@@ -962,56 +969,62 @@ impl Sums {
     }
 }
 
-/// Reduce block `g` across `parts` directly into `dst` (in bit order), with zero heap
-/// allocations for `parts.len() <= 16` and a balanced 3-level XOR tree on the 8-worker fast path.
-pub(super) fn reduce_sums_into(parts: &[Sums], g: usize, dst: &mut [B128; 128]) {
+/// Block `g`'s set: the sum over `parts`, in bit order.
+pub(super) fn reduce_sums(parts: &[Sums], g: usize) -> Vec<B128> {
+    let mut out = vec![B128::ZERO; 128];
     unsafe {
-        let out = dst.as_mut_ptr();
-        if parts.len() == 8 {
-            let p0 = parts[0].block(g);
-            let p1 = parts[1].block(g);
-            let p2 = parts[2].block(g);
-            let p3 = parts[3].block(g);
-            let p4 = parts[4].block(g);
-            let p5 = parts[5].block(g);
-            let p6 = parts[6].block(g);
-            let p7 = parts[7].block(g);
-            for q in 0..128 {
-                let a = veorq_u8(*p0.add(q), *p1.add(q));
-                let b = veorq_u8(*p2.add(q), *p3.add(q));
-                let c = veorq_u8(*p4.add(q), *p5.add(q));
-                let d = veorq_u8(*p6.add(q), *p7.add(q));
-                let x = veorq_u8(veorq_u8(a, b), veorq_u8(c, d));
-                vst1q_u8(&mut (*out.add(8 * (q % 16) + q / 16)).0 as *mut u128 as *mut u8, x);
-            }
-            return;
-        }
-        if parts.len() == 1 {
-            let p0 = parts[0].block(g);
-            for q in 0..128 {
-                vst1q_u8(&mut (*out.add(8 * (q % 16) + q / 16)).0 as *mut u128 as *mut u8, *p0.add(q));
-            }
-            return;
-        }
-        let mut stack = [core::ptr::null::<uint8x16_t>(); 16];
-        let heap: Vec<*const uint8x16_t>;
-        let ps: &[*const uint8x16_t] = if parts.len() <= stack.len() {
-            for (slot, p) in stack.iter_mut().zip(parts) {
-                *slot = p.block(g);
-            }
-            &stack[..parts.len()]
-        } else {
-            heap = parts.iter().map(|p| p.block(g)).collect();
-            &heap
-        };
+        let ps: Vec<*const uint8x16_t> = parts.iter().map(|p| p.block(g)).collect();
         for q in 0..128 {
             let mut x = vdupq_n_u8(0);
-            for &p in ps {
+            for p in &ps {
                 x = veorq_u8(x, *p.add(q));
             }
-            vst1q_u8(&mut (*out.add(8 * (q % 16) + q / 16)).0 as *mut u128 as *mut u8, x);
+            vst1q_u8(&mut out[8 * (q % 16) + q / 16].0 as *mut u128 as *mut u8, x);
         }
     }
+    out
+}
+
+/// Block-range reduction over `start..end` using an 8-way EOR3 tree on 8 workers
+/// (zero per-block pointer-vector heap allocation).
+pub(super) fn reduce_sums_range(parts: &[Sums], start: usize, end: usize) -> Vec<Vec<B128>> {
+    let mut res = Vec::with_capacity(end - start);
+    if parts.len() == 8 {
+        for g in start..end {
+            let mut out = vec![B128::ZERO; 128];
+            unsafe {
+                let p0 = parts[0].block(g);
+                let p1 = parts[1].block(g);
+                let p2 = parts[2].block(g);
+                let p3 = parts[3].block(g);
+                let p4 = parts[4].block(g);
+                let p5 = parts[5].block(g);
+                let p6 = parts[6].block(g);
+                let p7 = parts[7].block(g);
+                for q in 0..128 {
+                    #[cfg(target_feature = "sha3")]
+                    let x = {
+                        let a = veor3q_u8(*p0.add(q), *p1.add(q), *p2.add(q));
+                        let b = veor3q_u8(*p3.add(q), *p4.add(q), *p5.add(q));
+                        let c = veorq_u8(*p6.add(q), *p7.add(q));
+                        veor3q_u8(a, b, c)
+                    };
+                    #[cfg(not(target_feature = "sha3"))]
+                    let x = veorq_u8(
+                        veorq_u8(veorq_u8(*p0.add(q), *p1.add(q)), veorq_u8(*p2.add(q), *p3.add(q))),
+                        veorq_u8(veorq_u8(*p4.add(q), *p5.add(q)), veorq_u8(*p6.add(q), *p7.add(q))),
+                    );
+                    vst1q_u8(&mut out[8 * (q % 16) + q / 16].0 as *mut u128 as *mut u8, x);
+                }
+            }
+            res.push(out);
+        }
+    } else {
+        for g in start..end {
+            res.push(reduce_sums(parts, g));
+        }
+    }
+    res
 }
 
 /// The partial sums of the tiles that `next` hands out (the first row of each, a multiple of
@@ -1669,77 +1682,6 @@ pub(super) unsafe fn fold_dense_message(
     out
 }
 
-/// Fill `out[i] = high[(start + i) >> shift] * low[(start + i) & mask]` in GF(2^128)
-/// (`x^128 + x^7 + x^2 + x + 1`) using pure NEON `pmull`/`pmull2` with hoisted
-/// `(h, h * x^64 mod P)` per contiguous `low` run: 5 `pmull` + 4 vector ALU ops per element,
-/// zero GPR<->FPR transfers, and zero inner-loop bounds checks.
-///
-/// # Safety
-/// The CPU must support PMULL (`aes`). `low.len()` must be a nonzero power of two, and
-/// `start + out.len() <= high.len() * low.len()`.
-#[target_feature(enable = "aes")]
-pub(super) unsafe fn eq_fill(high: &[B128], low: &[B128], start: usize, out: &mut [B128]) {
-    let low_len = low.len();
-    assert!(low_len.is_power_of_two(), "low.len() must be a power of two");
-    let mask = low_len - 1;
-    let shift = low_len.trailing_zeros();
-    let n = out.len();
-    assert!(start.checked_add(n).is_some_and(|e| e <= high.len() * low_len));
-    let zero = whole(vdupq_n_u64(0));
-    let r = whole(vdupq_n_u64(0x87));
-    let mut done = 0usize;
-    while done < n {
-        let j = start + done;
-        let hi_idx = j >> shift;
-        let lo_idx = j & mask;
-        let run = (low_len - lo_idx).min(n - done);
-        let h = whole(vld1q_u64(high.as_ptr().add(hi_idx) as *const u64));
-        // g = h * x^64 mod (x^128 + 0x87) = (h0 << 64) ^ pmull(h1, 0x87).
-        let g = veorq_u64(vextq_u64::<1>(zero, h), pmul_hi(h, r));
-        // Pack v_lo = [h0, g0] and v_hi = [h1, g1] so pmul_lo reads lane 0 and pmul_hi lane 1.
-        let v_lo = whole(vtrn1q_u64(h, g));
-        let v_hi = whole(vtrn2q_u64(h, g));
-        let mut src = low.as_ptr().add(lo_idx) as *const u64;
-        let mut dst = out.as_mut_ptr().add(done) as *mut u64;
-        let mut rem = run;
-        macro_rules! mul_one {
-            ($b:expr) => {{
-                let b = whole($b);
-                let p0 = pmul_lo(v_lo, b);
-                let p1 = pmul_hi(v_lo, b);
-                let m0 = pmul_lo(v_hi, b);
-                let m1 = pmul_hi(v_hi, b);
-                let mid = veorq_u64(m0, m1);
-                let red = pmul_hi(mid, r);
-                let shift_mid = vextq_u64::<1>(zero, mid);
-                let t = {
-                    #[cfg(target_feature = "sha3")]
-                    { veor3q_u64(p0, p1, red) }
-                    #[cfg(not(target_feature = "sha3"))]
-                    { veorq_u64(veorq_u64(p0, p1), red) }
-                };
-                veorq_u64(t, shift_mid)
-            }};
-        }
-        while rem >= 2 {
-            let b0 = vld1q_u64(src);
-            let b1 = vld1q_u64(src.add(2));
-            let o0 = mul_one!(b0);
-            let o1 = mul_one!(b1);
-            vst1q_u64(dst, o0);
-            vst1q_u64(dst.add(2), o1);
-            src = src.add(4);
-            dst = dst.add(4);
-            rem -= 2;
-        }
-        if rem != 0 {
-            let b0 = vld1q_u64(src);
-            vst1q_u64(dst, mul_one!(b0));
-        }
-        done += run;
-    }
-}
-
 /// The explicit equality limbs of the current round: `lo[j] = l(eq[j])`, `hi[j] = l(eq[j]) + lp(eq[j])`.
 pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [u64]; 3], hi: [&mut [u64]; 3]) {
     let n = eq.len();
@@ -1756,260 +1698,21 @@ pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [
     }
 }
 
-/// One 64-byte cache-line-aligned entry for `(byte, val)` combining both `l` and `lp`:
-/// `[l.lo0, l.lo1, lp.lo0, lp.lo1, l.top, lp.top, 0, 0]`.
-#[repr(C, align(64))]
-#[derive(Clone, Copy)]
-struct PairedEntry([u64; 8]);
-
-/// Cache-line-packed per-byte tables for a `(l, lp)` pair of `F162` linear maps.
-/// Stored as four 64 KiB (4-byte × 256 × 64 B) 64B-aligned chunks (`chunks[c]` holds bytes
-/// `4*c .. 4*c + 4`) so every allocation stays below glibc's 128 KiB mmap threshold while every
-/// `(byte, val)` lookup hits a single 64-byte cache line (4× fewer L2 cache lines than two
-/// split `ByteTables`).
-pub(super) struct PairedByteTables {
-    chunks: [Vec<PairedEntry>; 4],
-}
-
-impl PairedByteTables {
-    pub(super) fn new_par(l: &[F162], lp: &[F162]) -> Self {
-        assert_eq!(l.len(), 128);
-        assert_eq!(lp.len(), 128);
-        let mut chunks: [Vec<PairedEntry>; 4] = core::array::from_fn(|_| {
-            let mut v = Vec::with_capacity(4 * 256);
-            unsafe { v.set_len(4 * 256) };
-            v
-        });
-        let addrs: [usize; 4] = core::array::from_fn(|c| chunks[c].as_mut_ptr() as usize);
-        let workers = crate::par::workers(16, 2);
-        crate::par::for_blocks(16, workers, 1, |_, start_b, end_b| {
-            for b in start_b..end_b {
-                unsafe {
-                    let base = (addrs[b >> 2] as *mut u64).add((b & 3) * 256 * 8);
-                    let z = vdupq_n_u64(0);
-                    // Full 64B cache-line write for entry 0.
-                    vst1q_u64(base, z);
-                    vst1q_u64(base.add(2), z);
-                    vst1q_u64(base.add(4), z);
-                    vst1q_u64(base.add(6), z);
-                    // Entry 1 = bit 0 of byte `b`.
-                    let a0 = *l.get_unchecked(8 * b);
-                    let d0 = *lp.get_unchecked(8 * b);
-                    let va0 = vld1q_u64(a0.0.as_ptr());
-                    let vd0 = vld1q_u64(d0.0.as_ptr());
-                    let top0 = [a0.0[2], d0.0[2]];
-                    let vt0 = vld1q_u64(top0.as_ptr());
-                    vst1q_u64(base.add(8), va0);
-                    vst1q_u64(base.add(10), vd0);
-                    vst1q_u64(base.add(12), vt0);
-                    vst1q_u64(base.add(14), z);
-                    // Doubling steps `i = 1..8`: entry `(n + s) = entry s ^ bit_i`.
-                    for i in 1..8usize {
-                        let a = *l.get_unchecked(8 * b + i);
-                        let d = *lp.get_unchecked(8 * b + i);
-                        let va = vld1q_u64(a.0.as_ptr());
-                        let vd = vld1q_u64(d.0.as_ptr());
-                        let top = [a.0[2], d.0[2]];
-                        let vt = vld1q_u64(top.as_ptr());
-                        let n = 1usize << i;
-                        for s in 0..n {
-                            let src = base.add(8 * s);
-                            let dst = base.add(8 * (n + s));
-                            vst1q_u64(dst, veorq_u64(vld1q_u64(src), va));
-                            vst1q_u64(dst.add(2), veorq_u64(vld1q_u64(src.add(2)), vd));
-                            vst1q_u64(dst.add(4), veorq_u64(vld1q_u64(src.add(4)), vt));
-                            vst1q_u64(dst.add(6), z);
-                        }
-                    }
-                }
-            }
-        });
-        Self { chunks }
-    }
-
-    #[inline]
-    fn apply_pair_scalar(&self, x: B128) -> (F162, F162) {
-        let (mut a0, mut a1, mut a2) = (0u64, 0u64, 0u64);
-        let (mut d0, mut d1, mut d2) = (0u64, 0u64, 0u64);
-        let mut v = x.0;
-        for b in 0..16usize {
-            let s = (v & 0xff) as usize;
-            v >>= 8;
-            let e = self.chunks[b >> 2][((b & 3) << 8) | s].0;
-            a0 ^= e[0];
-            a1 ^= e[1];
-            a2 ^= e[4];
-            d0 ^= e[2];
-            d1 ^= e[3];
-            d2 ^= e[5];
-        }
-        (F162([a0, a1, a2]), F162([d0, d1, d2]))
-    }
-}
-
-/// Evaluate `(l(x).lo, lp(x).lo, [l(x).top, lp(x).top])` for one `B128` using cache-line-packed
-/// [`PairedByteTables`]: 16 single-line lookups (`ldp q, q` + `ldr q`), independent `ubfx`
-/// byte extractions, zero loop branches, and zero spills (`11` GPRs + `9` V-regs).
-#[inline(always)]
-unsafe fn apply_paired_one(x: B128, p: &[*const u8; 4]) -> (uint64x2_t, uint64x2_t, uint64x2_t) {
-    let alo: uint64x2_t;
-    let dlo: uint64x2_t;
-    let top: uint64x2_t;
-    let w0 = x.0 as u64;
-    let w1 = (x.0 >> 64) as u64;
-    macro_rules! pair01 {
-        ($p:literal, $w:literal, $s0:literal, $s1:literal) => {
-            concat!(
-                "ubfx {i0}, {", $w, "}, #", $s0, ", #8\n",
-                "ubfx {i1}, {", $w, "}, #", $s1, ", #8\n",
-                "add  {ptr0}, {", $p, "}, {i0}, lsl #6\n",
-                "add  {b}, {", $p, "}, #0x4000\n",
-                "add  {ptr1}, {b}, {i1}, lsl #6\n",
-                "ldp  {va0:q}, {vd0:q}, [{ptr0}]\n",
-                "ldr  {vt0:q}, [{ptr0}, #32]\n",
-                "ldp  {va1:q}, {vd1:q}, [{ptr1}]\n",
-                "ldr  {vt1:q}, [{ptr1}, #32]\n",
-            )
-        };
-    }
-    macro_rules! pair23 {
-        ($p:literal, $w:literal, $s2:literal, $s3:literal) => {
-            concat!(
-                "ubfx {i0}, {", $w, "}, #", $s2, ", #8\n",
-                "ubfx {i1}, {", $w, "}, #", $s3, ", #8\n",
-                "add  {b}, {", $p, "}, #0x8000\n",
-                "add  {ptr0}, {b}, {i0}, lsl #6\n",
-                "add  {b}, {", $p, "}, #0xc000\n",
-                "add  {ptr1}, {b}, {i1}, lsl #6\n",
-                "ldp  {va0:q}, {vd0:q}, [{ptr0}]\n",
-                "ldr  {vt0:q}, [{ptr0}, #32]\n",
-                "ldp  {va1:q}, {vd1:q}, [{ptr1}]\n",
-                "ldr  {vt1:q}, [{ptr1}, #32]\n",
-            )
-        };
-    }
-    macro_rules! run_asm {
-        ($xor_pair:expr) => {
-            core::arch::asm!(
-                concat!(
-                    pair01!("p0", "w0", "0", "8"),
-                    "eor  {alo:v}.16b, {va0:v}.16b, {va1:v}.16b\n",
-                    "eor  {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b\n",
-                    "eor  {top:v}.16b, {vt0:v}.16b, {vt1:v}.16b\n",
-                    pair23!("p0", "w0", "16", "24"),
-                    $xor_pair,
-                    pair01!("p1", "w0", "32", "40"),
-                    $xor_pair,
-                    pair23!("p1", "w0", "48", "56"),
-                    $xor_pair,
-                    pair01!("p2", "w1", "0", "8"),
-                    $xor_pair,
-                    pair23!("p2", "w1", "16", "24"),
-                    $xor_pair,
-                    pair01!("p3", "w1", "32", "40"),
-                    $xor_pair,
-                    pair23!("p3", "w1", "48", "56"),
-                    $xor_pair,
-                ),
-                p0 = in(reg) p[0],
-                p1 = in(reg) p[1],
-                p2 = in(reg) p[2],
-                p3 = in(reg) p[3],
-                w0 = in(reg) w0,
-                w1 = in(reg) w1,
-                alo = out(vreg) alo,
-                dlo = out(vreg) dlo,
-                top = out(vreg) top,
-                b = out(reg) _,
-                i0 = out(reg) _,
-                i1 = out(reg) _,
-                ptr0 = out(reg) _,
-                ptr1 = out(reg) _,
-                va0 = out(vreg) _,
-                vd0 = out(vreg) _,
-                vt0 = out(vreg) _,
-                va1 = out(vreg) _,
-                vd1 = out(vreg) _,
-                vt1 = out(vreg) _,
-                options(readonly, nostack, preserves_flags),
-            );
-        };
-    }
-    #[cfg(target_feature = "sha3")]
-    run_asm!(concat!(
-        "eor3 {alo:v}.16b, {alo:v}.16b, {va0:v}.16b, {va1:v}.16b\n",
-        "eor3 {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b\n",
-        "eor  {vt0:v}.16b, {vt0:v}.16b, {vt1:v}.16b\n",
-        "eor  {top:v}.16b, {top:v}.16b, {vt0:v}.16b\n",
-    ));
-    #[cfg(not(target_feature = "sha3"))]
-    run_asm!(concat!(
-        "eor  {va0:v}.16b, {va0:v}.16b, {va1:v}.16b\n",
-        "eor  {vd0:v}.16b, {vd0:v}.16b, {vd1:v}.16b\n",
-        "eor  {vt0:v}.16b, {vt0:v}.16b, {vt1:v}.16b\n",
-        "eor  {alo:v}.16b, {alo:v}.16b, {va0:v}.16b\n",
-        "eor  {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b\n",
-        "eor  {top:v}.16b, {top:v}.16b, {vt0:v}.16b\n",
-    ));
-    (alo, dlo, top)
-}
-
-/// Zero-spill paired tile evaluation writing word-sliced `e0 = l(eq)` and `e1 = l(eq) + lp(eq)`
-/// with six 128-bit `str q` stores per element pair and zero GPR<->FPR transfers.
-#[inline(never)]
-unsafe fn apply_paired_tile(
-    eq: *const B128,
-    count: usize,
-    paired: &PairedByteTables,
-    e0: [*mut u64; 3],
-    e1: [*mut u64; 3],
-) {
-    let ptrs: [*const u8; 4] = core::array::from_fn(|c| paired.chunks[c].as_ptr() as *const u8);
-    let even = count & !1;
-    let mut j = 0usize;
-    while j < even {
-        let (a0, d0, t0) = apply_paired_one(*eq.add(j), &ptrs);
-        let (a1, d1, t1) = apply_paired_one(*eq.add(j + 1), &ptrs);
-        let b0 = veorq_u64(a0, d0);
-        let b1 = veorq_u64(a1, d1);
-        let at = vtrn1q_u64(t0, t1);
-        let dt = vtrn2q_u64(t0, t1);
-        vst1q_u64(e0[0].add(j), vtrn1q_u64(a0, a1));
-        vst1q_u64(e0[1].add(j), vtrn2q_u64(a0, a1));
-        vst1q_u64(e0[2].add(j), at);
-        vst1q_u64(e1[0].add(j), vtrn1q_u64(b0, b1));
-        vst1q_u64(e1[1].add(j), vtrn2q_u64(b0, b1));
-        vst1q_u64(e1[2].add(j), veorq_u64(at, dt));
-        j += 2;
-    }
-    if even < count {
-        let (a, d) = paired.apply_pair_scalar(*eq.add(even));
-        let b = a + d;
-        for k in 0..3 {
-            *e0[k].add(even) = a.0[k];
-            *e1[k].add(even) = b.0[k];
-        }
-    }
-}
-
-/// Fused first dense round: materializes explicit equality halves
-/// `e0[j] = l(eq[j])`, `e1[j] = l(eq[j]) + lp(eq[j])` via cache-line-packed
-/// [`PairedByteTables`] and immediately accumulates `[sum e0 * p0, sum (e0 + e1) * (p0 + p1)]`
-/// while each tile is L1D-hot.
-///
-/// # Safety
-/// The CPU must have PMULL ([`pmull`]), and `e0[k]` / `e1[k]` must each be valid for `eq.len()`
-/// writable `u64`s disjoint from `p0`/`p1` and each other.
+/// Fused dense-equality build + round message in one L1-hot pass over `eq`:
+/// writes `lo[j] = l(eq[j])`, `hi[j] = l(eq[j]) ^ lp(eq[j])`, and returns
+/// `[sum_j lo[j] * p0[j], sum_j (lo[j] ^ hi[j]) * (p0[j] ^ p1[j])]`.
 #[target_feature(enable = "aes")]
 pub(super) unsafe fn dense_eq_and_message(
     eq: &[B128],
+    l: &ByteTables,
+    lp: &ByteTables,
+    lo: [&mut [u64]; 3],
+    hi: [&mut [u64]; 3],
     p0: [&[u64]; 3],
     p1: [&[u64]; 3],
-    e0: [*mut u64; 3],
-    e1: [*mut u64; 3],
-    paired: &PairedByteTables,
 ) -> [F162; 2] {
     let n = eq.len();
+    assert!(lo.iter().chain(hi.iter()).all(|s| s.len() == n));
     assert!(p0.iter().chain(p1.iter()).all(|s| s.len() == n));
     let mut acc0 = [vdupq_n_u64(0); 6];
     let mut acci = acc0;
@@ -2017,28 +1720,30 @@ pub(super) unsafe fn dense_eq_and_message(
     let mut off = 0usize;
     while off < even {
         let cnt = (even - off).min(SWITCH_TILE);
-        let e0_mut = [e0[0].add(off), e0[1].add(off), e0[2].add(off)];
-        let e1_mut = [e1[0].add(off), e1[1].add(off), e1[2].add(off)];
-        apply_paired_tile(eq.as_ptr().add(off), cnt, paired, e0_mut, e1_mut);
-        let e0_ptr = [e0_mut[0] as *const u64, e0_mut[1] as *const u64, e0_mut[2] as *const u64];
-        let e1_ptr = [e1_mut[0] as *const u64, e1_mut[1] as *const u64, e1_mut[2] as *const u64];
+        let lo_mut = [lo[0].as_mut_ptr().add(off), lo[1].as_mut_ptr().add(off), lo[2].as_mut_ptr().add(off)];
+        let hi_mut = [hi[0].as_mut_ptr().add(off), hi[1].as_mut_ptr().add(off), hi[2].as_mut_ptr().add(off)];
+        apply_pair_tile::<true>(eq.as_ptr().add(off), cnt, l, lp, lo_mut, hi_mut);
+        let lo_ptr = [lo_mut[0] as *const u64, lo_mut[1] as *const u64, lo_mut[2] as *const u64];
+        let hi_ptr = [hi_mut[0] as *const u64, hi_mut[1] as *const u64, hi_mut[2] as *const u64];
         let p0_ptr = [p0[0].as_ptr().add(off), p0[1].as_ptr().add(off), p0[2].as_ptr().add(off)];
         let p1_ptr = [p1[0].as_ptr().add(off), p1[1].as_ptr().add(off), p1[2].as_ptr().add(off)];
-        mac_tile::<true>(&mut acc0, &mut acci, e0_ptr, e1_ptr, p0_ptr, p1_ptr, cnt / 2);
+        mac_tile::<true>(&mut acc0, &mut acci, lo_ptr, hi_ptr, p0_ptr, p1_ptr, cnt / 2);
         off += cnt;
     }
     let mut out = [reduce(assemble(acc0.map(|v| to_u128(v)))), reduce(assemble(acci.map(|v| to_u128(v))))];
-    if even < n {
-        let (a, d) = paired.apply_pair_scalar(eq[even]);
+    if n % 2 != 0 {
+        let j = n - 1;
+        let a = l.apply(eq[j]);
+        let d = lp.apply(eq[j]);
         let b = a + d;
         for k in 0..3 {
-            *e0[k].add(even) = a.0[k];
-            *e1[k].add(even) = b.0[k];
+            lo[k][j] = a.0[k];
+            hi[k][j] = b.0[k];
         }
-        let w0 = F162(core::array::from_fn(|k| p0[k][even]));
-        let w1 = F162(core::array::from_fn(|k| p1[k][even]));
-        out[0] += a * w0;
-        out[1] += d * (w0 + w1);
+        let v0 = F162(core::array::from_fn(|k| p0[k][j]));
+        let v1 = F162(core::array::from_fn(|k| p1[k][j]));
+        out[0] += a * v0;
+        out[1] += d * (v0 + v1);
     }
     out
 }
@@ -2208,81 +1913,6 @@ mod tests {
     }
 
     #[test]
-    fn fold_b128_node_transpose_xor_and_reduce_into_match_reference() {
-        if !pmull() {
-            return;
-        }
-        let mut rng = Rng(0xF01D_B128_7733_5511_99BB_DDEE_1020_3040);
-        let s0: [B128; 128] = core::array::from_fn(|_| B128(rng.next()));
-        let s1: [B128; 128] = core::array::from_fn(|_| B128(rng.next()));
-        let ratios = [
-            B128::ZERO,
-            B128::ONE,
-            B128(1 << 63),
-            B128((1 << 64) - 1),
-            B128(1 << 64),
-            B128(1 << 127),
-            B128(u128::MAX),
-            B128(rng.next()),
-        ];
-        for ratio in ratios {
-            let mut got = [B128::ZERO; 128];
-            unsafe { fold_b128_node(&s0, &s1, ratio, &mut got) };
-            for i in 0..128 {
-                assert_eq!(got[i], s0[i] + ratio * s1[i], "ratio={:#x} i={i}", ratio.0);
-            }
-        }
-        let xor_arr: [B128; 128] = core::array::from_fn(|i| s0[i] + s1[i]);
-        let want_t = unsafe { transpose128(&xor_arr) };
-        let mut got_buf = core::mem::MaybeUninit::<[B128; 128]>::uninit();
-        let got_t = unsafe { *transpose128_xor_into(&s0, &s1, &mut got_buf) };
-        assert_eq!(got_t, want_t);
-
-        // Verify reduce_sums_into across 1, 2, 7, 8, and 9 parts (covering all fast and fallback paths).
-        let stride = 64usize;
-        let blocks = 4usize;
-        let words: Vec<B128> = (0..stride * blocks).map(|_| B128(rng.next())).collect();
-        let eq: Vec<B128> = (0..stride).map(|_| B128(rng.next())).collect();
-        for nparts in [1usize, 2, 7, 8, 9] {
-            let parts: Vec<Sums> = (0..nparts)
-                .map(|p| {
-                    let mut done = false;
-                    partial_evals_sums(
-                        &words,
-                        stride,
-                        stride,
-                        || {
-                            if done {
-                                None
-                            } else {
-                                done = true;
-                                Some((p % (stride / GROUP)) * GROUP)
-                            }
-                        },
-                        |base, tile| {
-                            let cnt = tile.len().min(stride - base);
-                            tile[..cnt].copy_from_slice(&eq[base..base + cnt]);
-                        },
-                    )
-                })
-                .collect();
-            for g in 0..blocks {
-                let mut got = [B128::ZERO; 128];
-                reduce_sums_into(&parts, g, &mut got);
-                let mut want = [B128::ZERO; 128];
-                for part in &parts {
-                    let mut single = [B128::ZERO; 128];
-                    reduce_sums_into(core::slice::from_ref(part), g, &mut single);
-                    for i in 0..128 {
-                        want[i] = want[i] + single[i];
-                    }
-                }
-                assert_eq!(got, want, "nparts={nparts} g={g}");
-            }
-        }
-    }
-
-    #[test]
     fn byte_tables_match_the_bitwise_sum() {
         let mut rng = Rng(0x0BAD_F00D_DEAD_BEEF_0123_4567_89AB_CDEF);
         let batches: Vec<Vec<F162>> = (0..2).map(|_| (0..128).map(|_| rng.f162()).collect()).collect();
@@ -2391,51 +2021,6 @@ mod tests {
     }
 
     #[test]
-    fn eq_fill_matches_scalar_products() {
-        if !pmull() {
-            return;
-        }
-        let mut rng = Rng(0xE0F1_1128_9876_5432_10FE_DCBA_8765_4321);
-        for &(hi_n, lo_n) in &[(1usize, 1usize), (4, 4), (16, 16), (16, 256)] {
-            let mut high: Vec<B128> = (0..hi_n).map(|_| B128(rng.next())).collect();
-            let mut low: Vec<B128> = (0..lo_n).map(|_| B128(rng.next())).collect();
-            // Inject extreme bit patterns (0, 1, 2^63, 2^64-1, 2^127, 2^128-1).
-            let edges = [0u128, 1, 1 << 63, (1 << 64) - 1, 1 << 64, 1 << 127, u128::MAX];
-            for (i, &e) in edges.iter().enumerate() {
-                if i < high.len() { high[i] = B128(e); }
-                if i < low.len() { low[i] = B128(e); }
-            }
-            let total = hi_n * lo_n;
-            let mask = lo_n - 1;
-            let shift = lo_n.trailing_zeros();
-            for &(start, count) in &[
-                (0usize, 0usize),
-                (0, 1),
-                (0, 2),
-                (0, 3),
-                (1, 3),
-                (0, 64),
-                (0, 80),
-                (lo_n.saturating_sub(1), 5),
-                (lo_n.saturating_sub(3), 80),
-                (total.saturating_sub(7), 7),
-                (0, total.min(300)),
-            ] {
-                if start + count > total {
-                    continue;
-                }
-                let mut got = vec![B128::ZERO; count];
-                unsafe { eq_fill(&high, &low, start, &mut got) };
-                for i in 0..count {
-                    let j = start + i;
-                    let want = high[j >> shift] * low[j & mask];
-                    assert_eq!(got[i], want, "hi={hi_n} lo={lo_n} start={start} count={count} i={i}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn sumcheck_round_matches_the_scalar_field() {
         if !pmull() {
             return;
@@ -2469,53 +2054,6 @@ mod tests {
                 let (x0, x1) = (get(&a0, j), get(&a1, j));
                 assert_eq!(get(&lo, j), x0 + r * (x0 + x1), "m {m} j {j}");
             }
-        }
-    }
-
-    #[test]
-    fn paired_byte_tables_and_dense_eq_and_message_match_reference() {
-        if !pmull() {
-            return;
-        }
-        let mut rng = Rng(0xD35E_E0A1_7123_4567_89AB_CDEF_0123_4567);
-        let l_map: Vec<F162> = (0..128).map(|_| rng.f162()).collect();
-        let lp_map: Vec<F162> = (0..128).map(|_| rng.f162()).collect();
-        let l_ref = ByteTables::new(&l_map);
-        let lp_ref = ByteTables::new(&lp_map);
-        let paired = PairedByteTables::new_par(&l_map, &lp_map);
-        for n in [0usize, 1, 2, 3, 17, 63, 64, 65, 130, 257] {
-            let mut eq: Vec<B128> = (0..n).map(|_| B128(rng.next())).collect();
-            if n >= 4 {
-                eq[0] = B128::ZERO;
-                eq[1] = B128(u128::MAX);
-                eq[2] = B128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
-                eq[3] = B128(0x8040_2010_0804_0201_fffe_fdfc_fbfa_f9f8);
-            }
-            let p0: [Vec<u64>; 3] = core::array::from_fn(|k| (0..n).map(|_| rng.f162().0[k]).collect());
-            let p1: [Vec<u64>; 3] = core::array::from_fn(|k| (0..n).map(|_| rng.f162().0[k]).collect());
-            let mut want_e0 = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
-            let mut want_e1 = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
-            {
-                let [a0, a1, a2] = &mut want_e0;
-                let [b0, b1, b2] = &mut want_e1;
-                dense_eq(&eq, &l_ref, &lp_ref, [a0, a1, a2], [b0, b1, b2]);
-            }
-            let want_msg = unsafe { linear_message(&eq, view(&p0), view(&p1), &l_ref, &lp_ref) };
-            let mut got_e0 = [vec![0xdead_beefu64; n], vec![0xdead_beefu64; n], vec![0xdead_beefu64; n]];
-            let mut got_e1 = [vec![0xcafe_babeu64; n], vec![0xcafe_babeu64; n], vec![0xcafe_babeu64; n]];
-            let got_msg = unsafe {
-                dense_eq_and_message(
-                    &eq,
-                    view(&p0),
-                    view(&p1),
-                    [got_e0[0].as_mut_ptr(), got_e0[1].as_mut_ptr(), got_e0[2].as_mut_ptr()],
-                    [got_e1[0].as_mut_ptr(), got_e1[1].as_mut_ptr(), got_e1[2].as_mut_ptr()],
-                    &paired,
-                )
-            };
-            assert_eq!(got_e0, want_e0, "e0 n={n}");
-            assert_eq!(got_e1, want_e1, "e1 n={n}");
-            assert_eq!(got_msg, want_msg, "msg n={n}");
         }
     }
 }

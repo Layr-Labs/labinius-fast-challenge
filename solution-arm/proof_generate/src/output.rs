@@ -7,8 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 pub(super) struct ProofParts {
     pub modulus: u128,
-    pub commitment: Vec<u8>,
-    pub published_commitment: Option<PublishedCommitment>,
+    pub commitment: Commitment,
     pub partials: Vec<u128>,
     pub rounds: Vec<[[u64; 3]; 2]>,
     pub opened: [u64; 3],
@@ -52,36 +51,46 @@ impl Layout {
     fn len(self) -> usize { self.folded_at() + self.folded }
 }
 
-/// Retains the identity of the file mapping that received every commitment byte.
-pub(super) struct PublishedCommitment(std::sync::Weak<State>);
+/// A finalized commitment. Keeping a mapped extent alive lets a later writer
+/// still encode the proof into a different destination.
+pub(super) struct Commitment(Storage);
 
-pub(super) struct CommitmentPublication<'a> {
-    state: &'a Arc<State>,
-    copied: std::sync::atomic::AtomicUsize,
+enum Storage {
+    Heap(Vec<u8>),
+    File(Arc<State>),
 }
 
-impl CommitmentPublication<'_> {
-    /// The caller gives each completed, disjoint range to exactly one worker.
-    /// File setup may still be in flight. A missed range leaves the ordinary final copy active.
-    pub(super) unsafe fn copy_block(&self, start: usize, block: &[u8]) {
-        let Some(Some(map)) = self.state.map.get() else { return; };
-        let length = self.state.layout.commitment;
-        assert!(start <= length && block.len() <= length - start);
-        let dst = (map.addr as *mut u8).add(Layout::HEAD + start);
-        core::ptr::copy_nonoverlapping(block.as_ptr(), dst, block.len());
-        self.copied.fetch_add(block.len(), std::sync::atomic::Ordering::Relaxed);
+impl Commitment {
+    pub fn len(&self) -> usize {
+        match &self.0 {
+            Storage::Heap(bytes) => bytes.len(),
+            Storage::File(owner) => owner.layout.commitment,
+        }
     }
 
-    pub(super) fn finish(self) -> Option<PublishedCommitment> {
-        let complete = self.copied.into_inner() == self.state.layout.commitment;
-        complete.then(|| PublishedCommitment(Arc::downgrade(self.state)))
+    pub fn heap(&self) -> Option<&[u8]> {
+        match &self.0 { Storage::Heap(bytes) => Some(bytes), Storage::File(_) => None }
+    }
+
+    fn owns_extent(&self, state: &Arc<State>) -> bool {
+        matches!(&self.0, Storage::File(owner) if Arc::ptr_eq(owner, state))
+    }
+
+    /// Caller provides a disjoint writable destination. File-backed bytes are
+    /// finalized, and Output refuses to overwrite that extent with another proof.
+    unsafe fn copy_range(&self, start: usize, dst: *mut u8, len: usize) {
+        let src = match &self.0 {
+            Storage::Heap(bytes) => bytes.as_ptr(),
+            Storage::File(owner) => (owner.mapped().unwrap().addr + Layout::HEAD) as *const u8,
+        };
+        core::ptr::copy_nonoverlapping(src.add(start), dst, len);
     }
 }
 
 /// # Safety
-/// `out` is writable for exactly `layout.len()` bytes and does not overlap `p`'s storage.
+/// `out` is writable for exactly `layout.len()` bytes and is disjoint from source bytes being copied. A commitment already in place is skipped.
 /// The caller must supply Layout::parts(p). Only disjoint output ranges are sent to workers.
-unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
+unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8, commitment_present: bool) {
     assert_eq!(layout, Layout::parts(p));
     assert!(layout.len() as u64 <= LIMIT, "proof exceeds the size limit");
     let put = |at: &mut usize, bytes: &[u8]| {
@@ -113,14 +122,14 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
         }
         None => &[],
     };
-    let ctasks = if p.commitment.is_empty() { 0 } else { 4 };
+    let ctasks = if commitment_present || p.commitment.len() == 0 { 0 } else { 4 };
     let ftasks = if elements.is_empty() { 0 } else { 4 * par::threads() };
     if ctasks + ftasks > 0 {
         par::pool().run(ctasks + ftasks, |i| {
             let out = addr as *mut u8;
             if i < ctasks {
                 let (s, e) = par::block(p.commitment.len(), ctasks, i, 4096);
-                core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
+                p.commitment.copy_range(s, out.add(Layout::HEAD + s), e - s);
             } else {
                 let (s, e) = par::block(elements.len(), ftasks, i - ctasks, 1);
                 let mut dst = out.add(layout.folded_at() + 4 * rq::N * s);
@@ -159,20 +168,22 @@ unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_
     let addr = out as usize;
     let elements: &[_] = match &p.folded { Some(f) => f.elements(), None => &[] };
     let parts = par::threads();
-    let comm_base = p.commitment.as_ptr() as usize;
+    let comm_base = p.commitment.heap().map(|bytes| bytes.as_ptr() as usize);
     let comm_len = p.commitment.len();
     let fold_base = if elements.is_empty() { 0 } else { elements.as_ptr() as usize };
     let fold_bytes = elements.len() * core::mem::size_of::<super::RingElement648>();
     par::pool().run(parts, |part| {
         let out = addr as *mut u8;
-        if comm_len > 0 {
+        if comm_len > 0 && (!commitment_present || comm_base.is_some()) {
             let (s, e) = par::block(comm_len, parts, part, 4096);
             if !commitment_present {
-                core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
+                p.commitment.copy_range(s, out.add(Layout::HEAD + s), e - s);
             }
-            let lo = (comm_base + s + 4095) & !4095;
-            let hi = (comm_base + e) & !4095;
-            if hi > lo { sys::madvise(lo as *mut u8, hi - lo, 4); }
+            if let Some(base) = comm_base {
+                let lo = (base + s + 4095) & !4095;
+                let hi = (base + e) & !4095;
+                if hi > lo { sys::madvise(lo as *mut u8, hi - lo, 4); }
+            }
         }
         if !elements.is_empty() {
             let (s, e) = par::block(elements.len(), parts, part, 1);
@@ -225,8 +236,6 @@ impl Drop for Mapped {
 const CHUNK: usize = 2 << 20;
 
 struct State {
-    /// The commitment buffer's pages are faulted in: the commit may write it.
-    buffer_ready: std::sync::atomic::AtomicBool,
     path: String,
     layout: Layout,
     map: OnceLock<Option<Mapped>>,
@@ -275,56 +284,51 @@ pub(super) struct Output {
     state: Arc<State>,
     setup: Mutex<Option<std::thread::JoinHandle<()>>>,
     populate: OnceLock<&'static par::IdleJob>,
-    commitment: Mutex<Option<Vec<u8>>>,
+    commitment_taken: bool,
 }
 impl Output {
     pub fn start(path: &str, q: u128) -> Self {
         let layout = Layout::instance(q);
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-        let state = Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(false), path: path.to_owned(), layout, map: OnceLock::new(), claimed });
-        let mut commitment = vec![0u8; layout.commitment];
-        let addr = commitment.as_mut_ptr() as usize;
-        let bytes = commitment.len();
+        let state = Arc::new(State { path: path.to_owned(), layout, map: OnceLock::new(), claimed });
         let worker = Arc::downgrade(&state);
-        // Kernel-owned code still uses scoped threads. Starting seven spinning workers now
         let setup = std::thread::spawn(move || {
-            // Only what the commit needs, while `main` maps the key and the table: the proof file
-            // (created, sized and mapped, not faulted) and the commitment buffer's pages. The
-            // record also built the challenge tables and faulted the whole proof mapping here,
-            // and the commit could not start until 2.5 to 3.4 ms after `main`; both now happen
-            // between the commit threads' batch pairs ([`Output::between`]).
-            // The commitment buffer first: the commit waits only for it, and the proof file is
-            // created and mapped while the commit runs.
-            let state = worker.upgrade();
-            for offset in (0..bytes).step_by(4096) {
-                unsafe { core::ptr::write_volatile((addr + offset) as *mut u8, 0); }
-            }
-            if let Some(state) = &state {
-                state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(state) = worker.upgrade() {
                 let _ = state.mapped();
             }
         });
-        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
-    }
-    /// Waits until the commitment buffer is faulted in; the proof file may still be in the works.
-    pub fn wait_setup(&self) {
-        while !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
-            if self.setup.lock().unwrap().as_ref().map_or(true, |t| t.is_finished()) { break; }
-            std::hint::spin_loop();
-        }
+        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment_taken: false }
     }
     fn finish_setup(&self) {
         if let Some(thread) = self.setup.lock().unwrap().take() {
             thread.join().expect("output preparation thread panicked");
         }
     }
-    pub fn commitment_publication(&self) -> CommitmentPublication<'_> {
-        CommitmentPublication { state: &self.state, copied: 0.into() }
+    /// The producer and transcript helpers share the file extent only within this
+    /// call. The pool joins them before the producer returns. Other output tasks
+    /// may prefault pages, but never modify commitment bytes during this phase.
+    pub fn build_commitment(&mut self, produce: impl FnOnce(&mut [u8])) -> Commitment {
+        assert!(!self.commitment_taken, "commitment produced once per output");
+        self.commitment_taken = true;
+        let len = self.state.layout.commitment;
+        if let Some(map) = self.state.mapped() {
+            let dst = (map.addr + Layout::HEAD) as *mut u8;
+            produce(unsafe { core::slice::from_raw_parts_mut(dst, len) });
+            Commitment(Storage::File(Arc::clone(&self.state)))
+        } else {
+            let mut bytes = vec![0; len];
+            produce(&mut bytes);
+            Commitment(Storage::Heap(bytes))
+        }
     }
-    pub fn commitment_buffer(&self) -> Vec<u8> {
-        self.wait_setup();
-        self.commitment.lock().unwrap().take().expect("commitment buffer used once")
+
+    fn commitment_present(&self, p: &ProofParts) -> bool {
+        let direct = p.commitment.owns_extent(&self.state);
+        assert!(direct || !self.commitment_taken || self.state.mapped().is_none(),
+                "output already owns a different finalized commitment");
+        direct
     }
+
     /// Called before transcript absorb, while the caller is about to run alone. Avoid file
     /// population chunks at commitment dispatch: they can delay a coarse commitment task.
     pub fn populate(&self) {
@@ -362,11 +366,10 @@ impl Output {
     pub fn write_and_zap(&self, p: &ProofParts, zap_ranges: &[(usize, usize)]) -> bool {
         self.quiesce();
         for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
+        let commitment_present = self.commitment_present(p);
         let layout = Layout::parts(p);
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {
-                let commitment_present = p.published_commitment.as_ref()
-                    .is_some_and(|publication| publication.0.as_ptr() == Arc::as_ptr(&self.state));
                 unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges, commitment_present); }
                 return true;
             }
@@ -377,10 +380,11 @@ impl Output {
     pub fn write(&self, p: &ProofParts) {
         self.quiesce();
         for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
+        let commitment_present = self.commitment_present(p);
         let layout = Layout::parts(p);
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {
-                unsafe { encode_into(p, layout, map.addr as *mut u8); }
+                unsafe { encode_into(p, layout, map.addr as *mut u8, commitment_present); }
                 return;
             }
         }
@@ -398,7 +402,7 @@ impl Drop for Output { fn drop(&mut self) { self.quiesce(); } }
 fn encode_vec(p: &ProofParts) -> Vec<u8> {
     let layout = Layout::parts(p);
     let mut bytes = vec![0; layout.len()];
-    unsafe { encode_into(p, layout, bytes.as_mut_ptr()); }
+    unsafe { encode_into(p, layout, bytes.as_mut_ptr(), false); }
     bytes
 }
 
@@ -465,8 +469,7 @@ mod tests {
         }
         let p = ProofParts {
             modulus: 35039150080,
-            published_commitment: None,
-            commitment: (0..n * 648 + 3).map(|_| next() as u8).collect(),
+            commitment: Commitment(Storage::Heap((0..n * 648 + 3).map(|_| next() as u8).collect())),
             partials: (0..n + 2).map(|_| (next() as u128) << 64 | next() as u128).collect(),
             rounds: (0..n + 1).map(|_| [[next(), next(), next()], [next(), next(), next()]]).collect(),
             opened: [next(), next(), next()],
@@ -474,7 +477,7 @@ mod tests {
             folded: Some(FoldedWitness::of(elements)),
         };
         let reference = Proof {
-            version: 1, modulus: p.modulus, commitment: p.commitment.clone(),
+            version: 1, modulus: p.modulus, commitment: p.commitment.heap().unwrap().to_vec(),
             partials: p.partials.clone(), rounds: p.rounds.clone(), opened: p.opened,
             row: p.row.clone(), folded: pack_folded(p.folded.as_ref().unwrap()),
         };
@@ -490,7 +493,7 @@ mod tests {
             assert_eq!(layout.len(), want.len());
             assert_eq!(encode_vec(&p), want, "elements {n}");
             let mut guarded = vec![0x5a; layout.len() + 34];
-            unsafe { encode_into(&p, layout, guarded.as_mut_ptr().add(17)); }
+            unsafe { encode_into(&p, layout, guarded.as_mut_ptr().add(17), false); }
             assert_eq!(&guarded[..17], &[0x5a; 17]);
             assert_eq!(&guarded[17..17 + want.len()], &want);
             assert_eq!(&guarded[17 + want.len()..], &[0x5a; 17]);
@@ -512,43 +515,51 @@ mod tests {
         let map = OnceLock::new();
         if force_write { assert!(map.set(None).is_ok()); }
         Output {
-            state: Arc::new(State { buffer_ready: std::sync::atomic::AtomicBool::new(true), path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
+            state: Arc::new(State { path: path.to_owned(), claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(), layout, map }),
             setup: Mutex::new(None),
             populate: OnceLock::new(),
-            commitment: Mutex::new(None),
+            commitment_taken: false,
         }
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
-    fn early_commitment_copy_requires_full_coverage_in_the_same_mapping() {
-        let (mut proof, wire) = fixture(2);
-        let path = std::env::temp_dir().join(format!("labinius-published-{}", std::process::id()));
+    fn produced_commitment_survives_output_and_encodes_to_another_destination() {
+        let path = std::env::temp_dir().join(format!("labinius-commit-map-{}", std::process::id()));
         let other = path.with_extension("other");
-        let layout = Layout::parts(&proof);
-        let output = test_output(path.to_str().unwrap(), layout, false);
-        let map = output.state.mapped().unwrap();
-        let cut = proof.commitment.len() / 2;
-        let partial = output.commitment_publication();
-        unsafe { partial.copy_block(0, &proof.commitment[..cut]); }
-        assert!(partial.finish().is_none());
-
-        let complete = output.commitment_publication();
-        unsafe {
-            complete.copy_block(cut, &proof.commitment[cut..]);
-            complete.copy_block(0, &proof.commitment[..cut]);
-            let written = core::slice::from_raw_parts((map.addr + Layout::HEAD) as *const u8, proof.commitment.len());
-            assert_eq!(written, proof.commitment);
+        let check_wire = |actual: Vec<u8>, expected: &[u8]| {
+            assert_eq!(actual.len(), expected.len());
+            assert_eq!(actual.iter().zip(expected).position(|(a, b)| a != b), None);
+        };
+        for (force_write, finish_in_original) in [(true, false), (false, true), (false, false)] {
+            let (mut proof, expected) = fixture(37);
+            let layout = Layout::parts(&proof);
+            let input = proof.commitment.heap().unwrap().to_vec();
+            let mut first = test_output(path.to_str().unwrap(), layout, force_write);
+            proof.commitment = first.build_commitment(|dst| dst.copy_from_slice(&input));
+            #[cfg(target_os = "linux")]
+            assert_eq!(proof.commitment.owns_extent(&first.state), !force_write);
+            first.write(&proof);
+            check_wire(std::fs::read(&path).unwrap(), &expected);
+            if finish_in_original {
+                #[cfg(target_os = "linux")]
+                {
+                    assert!(first.write_and_zap(&proof, &[]));
+                    check_wire(std::fs::read(&path).unwrap(), &expected);
+                }
+                // write_and_zap consumes the separate heap-backed folded witness.
+                continue;
+            }
+            drop(first);
+            check_wire(encode_vec(&proof), &expected);
+            let second = test_output(other.to_str().unwrap(), layout, false);
+            second.write(&proof);
+            check_wire(std::fs::read(&other).unwrap(), &expected);
+            #[cfg(target_os = "linux")]
+            if !force_write {
+                assert!(second.write_and_zap(&proof, &[]));
+                check_wire(std::fs::read(&other).unwrap(), &expected);
+            }
         }
-        proof.published_commitment = complete.finish();
-        assert!(proof.published_commitment.is_some());
-        assert!(output.write_and_zap(&proof, &[]));
-        assert_eq!(std::fs::read(&path).unwrap(), wire);
-
-        let second = test_output(other.to_str().unwrap(), layout, false);
-        assert!(second.write_and_zap(&proof, &[]));
-        assert_eq!(std::fs::read(&other).unwrap(), wire);
-        drop((output, second));
         std::fs::remove_file(path).unwrap();
         std::fs::remove_file(other).unwrap();
     }

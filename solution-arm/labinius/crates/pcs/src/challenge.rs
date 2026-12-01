@@ -1441,25 +1441,28 @@ impl ParallelAbsorb {
         // producer workers publish `done == all_mask`.
         loop {
             let scan_done = done;
-            let mut did_work = false;
             for k in 0..n_pieces {
                 let i = (hint + k) % n_pieces;
                 let owners = self.piece_owners[i];
                 if (scan_done & owners) == owners && self.try_claim(i) {
                     self.hash_piece(i, out_ptr, out_len);
-                    did_work = true;
                 }
             }
-            if self.claimed_count.load(Ordering::Relaxed) >= n_pieces {
-                break;
+            // Every piece ready under this snapshot now has a permanent claim.
+            // Only a producer publishing another owner bit can expose more work.
+            if scan_done == self.all_mask {
+                return;
             }
-            if !did_work {
-                if scan_done == self.all_mask {
+            loop {
+                if self.claimed_count.load(Ordering::Relaxed) >= n_pieces {
+                    return;
+                }
+                done = self.done_mask.load(Ordering::Acquire);
+                if done != scan_done {
                     break;
                 }
                 core::hint::spin_loop();
             }
-            done = self.done_mask.load(Ordering::Acquire);
         }
     }
 }

@@ -1307,13 +1307,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
-fn commitment_into_sms(
-    rows: &[[u32; N]],
-    columns: usize,
-    workers: usize,
-    out: &mut [u8],
-    tail_lift: Option<&SmsTailLift<'_>>,
-) {
+fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8], done: &[std::sync::atomic::AtomicBool]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
     let width = rq::coefficient_bytes(sms::MODULUS);
@@ -1335,10 +1329,7 @@ fn commitment_into_sms(
             if blk >= blocks {
                 break;
             }
-            if tail_lift
-                .and_then(|tl| tl.done.get(blk))
-                .is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire))
-            {
+            if done.get(blk).is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
                 continue;
             }
             let c0 = blk * 32;
@@ -1361,12 +1352,6 @@ fn commitment_into_sms(
                     word.copy_from_slice(&value.to_le_bytes()[..5]);
                 }
             }
-            if let Some(tl) = tail_lift {
-                tl.mark_written_and_hash(out_addr, blk);
-            }
-        }
-        if let Some(tl) = tail_lift {
-            tl.drain_hashes(out_addr);
         }
     });
 }
@@ -1425,41 +1410,19 @@ unsafe fn lift_sms_block_wide(rows: *const [u32; N], columns: usize, blk: usize,
 }
 
 struct SmsTailLift<'a> {
-    output: Option<&'a Output>,
+    output: &'a Output,
     done: Vec<std::sync::atomic::AtomicBool>,
     written: Vec<std::sync::atomic::AtomicBool>,
     head: Transcript,
-    plan: Option<labinius::challenge::ParallelPiecePlan>,
     pieces: Vec<core::ops::Range<usize>>,
-    block_pieces: Vec<core::ops::Range<usize>>,
     claimed: Vec<std::sync::atomic::AtomicBool>,
     cvs: Vec<std::sync::OnceLock<[u8; 32]>>,
 }
 
-impl<'a> SmsTailLift<'a> {
-    fn new(output: &'a Output, head: Transcript) -> SmsTailLift<'a> {
-        Self::new_for(Some(output), head, COLUMNS, threads())
-    }
-
-    fn new_for(output: Option<&'a Output>, head: Transcript, columns: usize, workers: usize) -> SmsTailLift<'a> {
-        let blocks = columns.div_ceil(32);
-        let plan = head.parallel_piece_plan(columns * N * 5, workers);
-        let pieces = plan.as_ref().map_or_else(Vec::new, |p| p.byte_ranges());
-        let block_bytes = 32 * N * 5;
-        let mut block_pieces = vec![0..0; blocks];
-        for (i, r) in pieces.iter().enumerate() {
-            if r.is_empty() {
-                continue;
-            }
-            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
-            for b in b0..=b1 {
-                if block_pieces[b].is_empty() {
-                    block_pieces[b] = i..i + 1;
-                } else {
-                    block_pieces[b].end = i + 1;
-                }
-            }
-        }
+impl SmsTailLift<'_> {
+    fn new(output: &Output, head: Transcript) -> SmsTailLift<'_> {
+        let blocks = COLUMNS.div_ceil(32);
+        let pieces = head.parallel_pieces(COLUMNS * N * 5, threads());
         SmsTailLift {
             output,
             done: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -1467,69 +1430,31 @@ impl<'a> SmsTailLift<'a> {
             claimed: (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             cvs: (0..pieces.len()).map(|_| std::sync::OnceLock::new()).collect(),
             head,
-            plan,
             pieces,
-            block_pieces,
-        }
-    }
-
-    fn try_hash_piece(&self, base: usize, i: usize) -> bool {
-        use std::sync::atomic::Ordering;
-        let Some(plan) = &self.plan else { return false };
-        let r = &self.pieces[i];
-        if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
-            return false;
-        }
-        let block_bytes = 32 * N * 5;
-        let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
-        if !(b0..=b1).all(|b| self.written[b].load(Ordering::SeqCst))
-            || self.claimed[i].swap(true, Ordering::AcqRel)
-        {
-            return false;
-        }
-        let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
-        let _ = self.cvs[i].set(plan.piece_cv(i, piece));
-        true
-    }
-
-    fn mark_written_and_hash(&self, base: usize, blk: usize) {
-        use std::sync::atomic::Ordering;
-        self.written[blk].store(true, Ordering::SeqCst);
-        if let Some(range) = self.block_pieces.get(blk) {
-            for i in range.clone() {
-                self.try_hash_piece(base, i);
-            }
-        }
-    }
-
-    fn drain_hashes(&self, base: usize) {
-        use std::sync::atomic::Ordering;
-        if self.plan.is_none() {
-            return;
-        }
-        for i in 0..self.pieces.len() {
-            if !self.claimed[i].load(Ordering::Relaxed) {
-                self.try_hash_piece(base, i);
-            }
         }
     }
 
     fn hash_step(&self, base: usize) -> bool {
-        if self.plan.is_none() {
-            return false;
-        }
-        for i in 0..self.pieces.len() {
-            if self.try_hash_piece(base, i) {
-                return true;
+        use std::sync::atomic::Ordering;
+        let block_bytes = 32 * N * 5;
+        for (i, r) in self.pieces.iter().enumerate() {
+            if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
+                continue;
             }
+            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
+            if !(b0..=b1).all(|b| self.written[b].load(Ordering::Acquire)) || self.claimed[i].swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
+            let _ = self.cvs[i].set(self.head.parallel_piece_cv(COLUMNS * N * 5, threads(), i, piece));
+            return true;
         }
         false
     }
 
     fn step(&self, rows: usize, complete: &[std::sync::atomic::AtomicBool]) -> bool {
         use std::sync::atomic::Ordering;
-        let Some(output) = self.output else { return false };
-        let state = &output.state;
+        let state = &self.output.state;
         if state.layout.commitment_bytes != COLUMNS * N * 5 || !lift_hybrid_wide_available() {
             return false;
         }
@@ -1544,7 +1469,7 @@ impl<'a> SmsTailLift<'a> {
             }
             let mut residues = [0i16; 32 * N];
             unsafe { lift_sms_block_wide(rows as *const [u32; N], COLUMNS, b, (mapped.addr + state.layout.commitment_at()) as *mut u8, &mut residues) };
-            self.written[b].store(true, Ordering::SeqCst);
+            self.written[b].store(true, Ordering::Release);
             return true;
         }
         self.hash_step(mapped.addr + state.layout.commitment_at())
@@ -2645,13 +2570,13 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
         // Nothing else refers to the commitment region until this exclusive borrow ends: the
         // output's idle jobs are quiesced or not yet started, and the fold and the encoding
         // run after it.
-        let active_lift = match (&tail_lift, &commitment) {
-            (Some(t), CommitmentData::Mapped(_)) => Some(t),
-            _ => None,
+        let lifted: &[std::sync::atomic::AtomicBool] = match (&tail_lift, &commitment) {
+            (Some(t), CommitmentData::Mapped(_)) => &t.done,
+            _ => &[],
         };
         let out = unsafe { commitment.bytes_mut() };
         if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out, active_lift)
+            commitment_into_sms(&rows, COLUMNS, workers, out, lifted)
         } else {
             commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
         }
@@ -2784,7 +2709,33 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
+    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
+    // the challenges (the main thread used to issue them itself, before the sampling).
+    #[cfg(target_arch = "x86_64")]
+    let fold_prefetch = {
+        const PF_BLOCKS: usize = 16;
+        const PF_CHUNKS: usize = 16;
+        let at = values.as_ptr() as usize;
+        let col_words = COLUMN_LEN / 128;
+        let blocks = col_words / 512;
+        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
+            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
+            let lo = blocks.saturating_sub(PF_BLOCKS);
+            let per = (blocks - lo).div_ceil(PF_CHUNKS);
+            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
+            for b in b0..b1 {
+                for j in 0..32usize {
+                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
+                    }
+                }
+            }
+        })
+    };
     let challenges = folding_challenges(&mut t, &row);
+    #[cfg(target_arch = "x86_64")]
+    labinius::par::pool().quiesce(fold_prefetch);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
         FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
@@ -2847,15 +2798,22 @@ fn monotonic_ns() -> u128 {
     ts.sec as u128 * 1_000_000_000 + ts.nsec as u128
 }
 
-/// Run every thread of this process under `SCHED_BATCH`: the prover's own wakeups (a pool
-/// dispatch unparking a worker) never preempt another task, so a timer's wakeup, a kernel worker
-/// or the runner's agent is not pushed back by them; but each prover thread keeps a normal
-/// fair-share weight. Under `SCHED_IDLE` (weight 3 against 1024) a thread whose CPU also has a
-/// runnable normal task gets almost none of that CPU until the task sleeps, and every pool
-/// phase ends at a barrier, so the other seven threads spin waiting for it. Threads created
-/// later inherit the policy. Choosing `SCHED_BATCH` for oneself needs no privilege; a refusal
-/// changes nothing. `LABINIUS_NORMAL_SCHED` (any value) keeps the default policy, for A/B
-/// measurements.
+/// Run every thread of this process under `SCHED_IDLE`: on a CPU where another runnable task
+/// appears (a timer's wakeup, a kernel worker, the runner's agent) that task runs at once instead
+/// of waiting for one of the prover's threads to be preempted. The prover still has every CPU
+/// nothing else wants, which on an otherwise idle host is all of them. Lowering a thread's
+/// policy needs no privilege; a refusal changes nothing. `LABINIUS_NORMAL_SCHED` (any value)
+/// keeps the default policy, for A/B measurements.
+///
+/// Called once the pool's workers exist, for each of the process's threads (`/proc/self/task`;
+/// the calling thread alone where that cannot be read), and not before: a thread inherits the
+/// policy of the thread that creates it, and the kernel places a new thread on a CPU that runs
+/// only `SCHED_IDLE` tasks before it looks for an idle one (it expects the newcomer to preempt
+/// them, which a `SCHED_IDLE` newcomer does not). Created under the policy, a worker waited on
+/// a busy worker's CPU or displaced the thread creating it: event logs of six runs, one spawn
+/// held the main thread 0.6-0.9 ms in three of them, and one worker started 4.2 ms after its
+/// spawn and joined the commitment 3.4 ms late. With the workers created under the default
+/// policy, all of them were up within 0.7 ms of `main` in every run (eight runs).
 #[cfg(target_os = "linux")]
 fn yield_to_everything_else() {
     #[repr(C)]
@@ -2865,8 +2823,20 @@ fn yield_to_everything_else() {
     extern "C" {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     }
-    const SCHED_BATCH: i32 = 3;
-    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) };
+    const SCHED_IDLE: i32 = 5;
+    let idle = |tid: i32| unsafe { sched_setscheduler(tid, SCHED_IDLE, &SchedParam { priority: 0 }) };
+    match std::fs::read_dir("/proc/self/task") {
+        Ok(tasks) => {
+            for task in tasks.flatten() {
+                if let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
+                    idle(tid);
+                }
+            }
+        }
+        Err(_) => {
+            idle(0);
+        }
+    }
 }
 
 /// Grow the main thread's stack mapping by 1 MiB now, with one fault.
@@ -2906,10 +2876,6 @@ fn main() {
     extend_stack();
     #[cfg(target_os = "linux")]
     huge::reserve();
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        yield_to_everything_else();
-    }
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -2936,6 +2902,11 @@ fn main() {
     }
     let output_clock = std::time::Instant::now();
     let output = Output::start(&args[2], modulus);
+    // The pool's workers exist now (`Output::start` made the pool).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        yield_to_everything_else();
+    }
     let proof = prove_table(&seed, modulus, table, load_time, Some(&output));
     let prove_return = output_clock.elapsed();
     output.write(proof);
@@ -3612,93 +3583,6 @@ mod tests {
         for c in 0..columns {
             let lifted:Vec<F162>=cols[c].iter().map(|&v|F162::from_b128(v)).collect();
             assert_eq!(&coefficients[c*N..(c+1)*N],&rq::commit_binary_column(&matrix,&lifted,q)[..]);
-        }
-    }
-
-    #[test]
-    fn commitment_into_sms_fuses_tail_lift_blake3_exact() {
-        use labinius::simd::commit::sms;
-        use std::sync::atomic::Ordering;
-        let mut x = 0x517c_c1b7_2722_0a95u64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let seed = [0x42u8; 32];
-        for &columns in &[128usize, 256] {
-            let mut rows = vec![[0u32; N]; 2 * columns];
-            for c in 0..columns {
-                for j in 0..N {
-                    rows[2 * c][j] = (next() % sms::P as u64) as u32;
-                    rows[2 * c + 1][j] = (next() % sms::TAIL_MODULUS as u64) as u32;
-                }
-            }
-            let total_bytes = columns * N * 5;
-            let mut ref_out = vec![0u8; total_bytes];
-            commitment_into_sms(&rows, columns, 4, &mut ref_out, None);
-            let mut ref_t = transcript(&seed, modulus_choice::SMS_MODULUS, &ref_out);
-            let mut ref_digest = [0u8; 64];
-            ref_t.fill(b"verify", &mut ref_digest);
-
-            let blocks = columns.div_ceil(32);
-            for pre_mode in 0..3 {
-                for &workers in &[4usize, 8] {
-                    let tl = SmsTailLift::new_for(
-                        None,
-                        transcript_head(&seed, modulus_choice::SMS_MODULUS),
-                        columns,
-                        workers,
-                    );
-                    assert!(!tl.pieces.is_empty(), "test shape must exercise parallel pieces");
-                    let mut out = vec![0u8; total_bytes];
-                    // Simulate blocks already lifted during `commit_roles`:
-                    // mode 0 = none, mode 1 = even blocks (+ opportunistic hash_step), mode 2 = all blocks (0 pre-hashed).
-                    let mut residues = [0i16; 32 * N];
-                    for b in 0..blocks {
-                        let pre = match pre_mode {
-                            0 => false,
-                            1 => b % 2 == 0,
-                            _ => true,
-                        };
-                        if pre {
-                            tl.done[b].store(true, Ordering::Release);
-                            if lift_hybrid_wide_available() {
-                                unsafe {
-                                    lift_sms_block_wide(
-                                        rows.as_ptr(),
-                                        columns,
-                                        b,
-                                        out.as_mut_ptr(),
-                                        &mut residues,
-                                    );
-                                }
-                            } else {
-                                let lo = b * 32 * N * 5;
-                                let hi = ((b + 1) * 32 * N * 5).min(total_bytes);
-                                out[lo..hi].copy_from_slice(&ref_out[lo..hi]);
-                            }
-                            tl.written[b].store(true, Ordering::SeqCst);
-                        }
-                    }
-                    if pre_mode == 1 {
-                        while tl.hash_step(out.as_ptr() as usize) {}
-                    }
-                    commitment_into_sms(&rows, columns, workers, &mut out, Some(&tl));
-                    assert_eq!(out, ref_out, "columns={columns} pre={pre_mode} workers={workers}");
-                    assert!(
-                        tl.cvs.iter().all(|c| c.get().is_some()),
-                        "all {} piece CVs must be populated during fused commitment_into_sms (columns={columns} pre={pre_mode} workers={workers})",
-                        tl.cvs.len()
-                    );
-                    let mut got_t = tl.head.clone();
-                    got_t.absorb_bytes_parallel_with(&out, workers, &|i| tl.cvs[i].get().copied());
-                    let mut got_digest = [0u8; 64];
-                    got_t.fill(b"verify", &mut got_digest);
-                    assert_eq!(got_digest, ref_digest, "transcript mismatch columns={columns} pre={pre_mode} workers={workers}");
-                }
-            }
         }
     }
 

@@ -4458,7 +4458,7 @@ pub unsafe fn split_row_partials_into_with_page0(
             if !pace_pf {
                 return;
             }
-            const LEAD: usize = 2;
+            const LEAD: usize = 6;
             let nxt = next_pf_ref.load(Ordering::Relaxed);
             if nxt >= total_hp || nxt > cur_scratch_p.saturating_add(LEAD) {
                 return;

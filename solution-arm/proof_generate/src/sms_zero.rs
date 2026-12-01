@@ -408,14 +408,13 @@ unsafe fn linear_class<const CERTIFIED: bool>(
 #[cold]
 #[inline(never)]
 unsafe fn materialize_phase_class(raw: *mut int16x8_t, phase: *const i16, class: usize) {
-    let pk = vdupq_n_s16(super::PHASE_EXACT_K as i16);
     let neg_p = vdupq_n_s16(-(P as i16));
     for i in 0..SITES {
         let k = class + 4 * i;
         let low = raw.add(k);
         let high = low.add(MATE);
-        let a_raw = vmlaq_s16(vld1q_dup_s16(phase.add(k)), low.read(), pk);
-        let b_raw = vmlaq_s16(vld1q_dup_s16(phase.add(k + MATE)), high.read(), pk);
+        let a_raw = vsubq_s16(vld1q_dup_s16(phase.add(k)), low.read());
+        let b_raw = vsubq_s16(vld1q_dup_s16(phase.add(k + MATE)), high.read());
         // -P != -32768, so sqdmulh(x, -P) >> 1 == smulh(x, -P) for every signed halfword.
         let a = vshrq_n_s16::<1>(vqdmulhq_s16(a_raw, neg_p));
         let b = vshrq_n_s16::<1>(vqdmulhq_s16(b_raw, neg_p));
@@ -1116,11 +1115,12 @@ const PAIR_WEIGHTS: [[i16; 4]; 40] = [
     [-90, -46, -29, -42],
 ];
 
-static PRED_PAIR_CONSTS: [i16; 8] = [super::PHASE_EXACT_K as i16, 1, 2, 0, 0, 0, 0, 0];
+static PRED_PAIR_CONSTS: [i16; 8] = [0, 1, 2, 0, 0, 0, 0, 0];
 
 /// Two-class fused phase predicate: processes `(class, class + 1)` together using contiguous
-/// `ldp`/`stp` on `raw`/`carry`, pure-SIMD `ldr q` + lane `dup` on `phase` (zero M0 cross-domain
-/// GPR->SIMD transfers), shared `PAIR_WEIGHTS` loads, and balanced cold `mla`/`mls` for carry
+/// `ldp`/`stp` on `raw`/`carry` and `ldr q` plus lane `dup` on `phase`. The inverse
+/// prepares `-K*y` in `raw`, so a subtraction supplies `phase + K*y` to the high
+/// product. Shared `PAIR_WEIGHTS` loads and cold `mla`/`mls` provide carry
 /// accumulation and pair-weight linear combinations.
 #[inline(always)]
 unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
@@ -1154,12 +1154,12 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "dup v26.8h, v23.h[0]",
         "dup v29.8h, v24.h[4]",
         "dup v30.8h, v23.h[4]",
-        "mla v25.8h, v8.8h, v5.h[0]",
-        "mla v26.8h, v9.8h, v5.h[0]",
+        "sub v25.8h, v25.8h, v8.8h",
+        "sub v26.8h, v26.8h, v9.8h",
         "dup v21.8h, v24.h[1]",
         "dup v22.8h, v23.h[1]",
-        "mla v29.8h, v19.8h, v5.h[0]",
-        "mla v30.8h, v20.8h, v5.h[0]",
+        "sub v29.8h, v29.8h, v19.8h",
+        "sub v30.8h, v30.8h, v20.8h",
         "dup v31.8h, v24.h[5]",
         "dup v2.8h, v23.h[5]",
         ".if {sve}",
@@ -1178,12 +1178,12 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "sshr v20.8h, v20.8h, #1",
         ".endif",
         // Interleave Class A facet ALU with Class B phase mla+smulh
-        "mla v21.8h, v10.8h, v5.h[0]",
-        "mla v22.8h, v11.8h, v5.h[0]",
+        "sub v21.8h, v21.8h, v10.8h",
+        "sub v22.8h, v22.8h, v11.8h",
         "add v24.8h, v8.8h, v9.8h",
         "sabd v23.8h, v8.8h, v9.8h",
-        "mla v31.8h, v12.8h, v5.h[0]",
-        "mla v2.8h, v13.8h, v5.h[0]",
+        "sub v31.8h, v31.8h, v12.8h",
+        "sub v2.8h, v2.8h, v13.8h",
         "add v29.8h, v19.8h, v20.8h",
         "sabd v30.8h, v19.8h, v20.8h",
         ".if {sve}",
@@ -1341,10 +1341,10 @@ unsafe fn predicate_exact_pair<const SVE: bool, const FIRST: bool>(
         "dup v26.8h, v23.h[0]",
         "dup v21.8h, v24.h[1]",
         "dup v22.8h, v23.h[1]",
-        "mla v25.8h, v8.8h, v5.h[0]",
-        "mla v26.8h, v9.8h, v5.h[0]",
-        "mla v21.8h, v10.8h, v5.h[0]",
-        "mla v22.8h, v11.8h, v5.h[0]",
+        "sub v25.8h, v25.8h, v8.8h",
+        "sub v26.8h, v26.8h, v9.8h",
+        "sub v21.8h, v21.8h, v10.8h",
+        "sub v22.8h, v22.8h, v11.8h",
         ".if {sve}",
         "smulh z8.h, z25.h, z6.h",
         "smulh z9.h, z26.h, z6.h",
@@ -2422,6 +2422,59 @@ unsafe fn predicate_body<const SVE: bool, const PHASE: bool>(
     let reduce = |a| vreinterpretq_s16_s32(vmlsq_n_s32(a, vqrdmulhq_n_s32(a, 4409617), Q));
     ([vuzp1q_s16(reduce(forward_lo), reduce(forward_hi)),
       vuzp1q_s16(reduce(reverse_lo), reduce(reverse_hi))], mass)
+}
+
+#[cfg(test)]
+#[test]
+fn prepared_phase_matches_legacy_scan_and_materialization() {
+    unsafe fn check<const FIRST: bool>() {
+        const SVE: bool = cfg!(target_feature = "sve");
+        let mut state = 0x46ee7441da1ca650u64;
+        let mut next = || crate::ntt::tests::xorshift(&mut state) as i16;
+        let mut raw: [int16x8_t; N] = core::array::from_fn(|slot| {
+            let words: [i16; 8] = core::array::from_fn(|lane| match (slot + lane) % 11 {
+                0 => -16384,
+                1 => 16384,
+                2 => 0,
+                _ => next(),
+            });
+            vld1q_s16(words.as_ptr())
+        });
+        let factor = -(super::PHASE_EXACT_K as i16);
+        let mut prepared = raw.map(|word| vmulq_n_s16(word, factor));
+        let phase: [i16; N] = core::array::from_fn(|_| next());
+        let sides = [[-117, 203], [79, -51], [234, -99], [-141, 64]];
+        let mut expected_carry = [vdupq_n_s16(7301); N];
+        let mut actual_carry = expected_carry;
+        for first in (0..4).step_by(2) {
+            let (a, b) = predicate_exact_pair::<SVE, FIRST>(
+                prepared.as_mut_ptr(), phase.as_ptr(), actual_carry.as_mut_ptr(), first,
+                sides[first], sides[first + 1],
+            );
+            for (class, (projected, mass)) in [(first, a), (first + 1, b)] {
+                let (expected, expected_mass) = predicate_exact::<SVE, FIRST>(
+                    raw.as_mut_ptr(), phase.as_ptr(), expected_carry.as_mut_ptr(), class, sides[class],
+                );
+                assert_eq!(core::mem::transmute::<_, [[i16; 8]; 2]>(projected),
+                           core::mem::transmute::<_, [[i16; 8]; 2]>(expected));
+                assert_eq!(core::mem::transmute::<_, [u16; 8]>(mass),
+                           core::mem::transmute::<_, [u16; 8]>(expected_mass));
+                materialize_phase_class(prepared.as_mut_ptr(), phase.as_ptr(), class);
+            }
+        }
+        for slot in 0..N {
+            let expected: [i16; 8] = core::mem::transmute(expected_carry[slot]);
+            let actual: [i16; 8] = core::mem::transmute(actual_carry[slot]);
+            let materialized: [i16; 8] = core::mem::transmute(prepared[slot]);
+            assert_eq!(expected, actual);
+            let initial = if FIRST { 0 } else { 7301 };
+            assert_eq!(materialized.map(|word| word.wrapping_add(initial)), actual);
+        }
+    }
+    unsafe {
+        check::<true>();
+        check::<false>();
+    }
 }
 
 #[cfg(test)]

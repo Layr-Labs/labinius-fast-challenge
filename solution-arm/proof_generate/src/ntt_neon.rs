@@ -1258,7 +1258,9 @@ pub struct LazyInverse {
     l654_kc: [[i16; 8]; 24],
     /// Packed L3 twiddles (4 vectors = 8 half-vectors) for zero-spill `inv_l3210_odd_pair`.
     l3210_t3: [[i16; 8]; 4],
-    /// Packed `[v_t1, v_t2, v_kuv]` constants (48 bytes) for zero-spill `inv_l3210_odd_pair`.
+    /// Packed T1, T2 and common constants for the inverse that prepares phase words.
+    l3210_phase_c: [[i16; 8]; 3],
+    #[cfg(test)]
     l3210_c: [[i16; 8]; 3],
     /// Packed diagonal-input L5 twiddles (6 vectors = 24 twiddles per node) for `inv_l654_diag_nofpsr`.
     l654_diag_c: [[i16; 48]; 24],
@@ -1327,6 +1329,17 @@ impl LazyInverse {
             [r2[0][0], r2[0][1], r2[1][0], r2[1][1], r2[2][0], r2[2][1], r2[3][0], r2[3][1]],
             [p as i16, u[0], 2162, (2 * p) as i16, eps_inv[0], eps_inv[1], 0, 0],
         ];
+        let phase = sms::PHASE_EXACT_K as i16;
+        let mut l3210_phase_c = l3210_c;
+        let t1 = &mut l3210_phase_c[0];
+        t1[2] = phase.wrapping_mul(-(t1[2] / 2));
+        t1[3] = -t1[3];
+        t1[4] = phase.wrapping_mul(-(t1[4] / 2));
+        t1[5] = -t1[5];
+        l3210_phase_c[2] = [
+            p as i16, phase, 2162, -2, eps_inv[0], eps_inv[1],
+            phase.wrapping_mul(642), phase.wrapping_mul(-1283),
+        ];
         let mut l654_diag_c = [[0i16; 48]; 24];
         let mut l654_diag_fixed = [0i16; 8];
         if p == 9721 {
@@ -1350,7 +1363,11 @@ impl LazyInverse {
                 }
             }
         }
-        LazyInverse { r3, r2, u, l654_c, l654_kc, l3210_t3, l3210_c, l654_diag_c, l654_diag_fixed }
+        LazyInverse {
+            r3, r2, u, l654_c, l654_kc, l3210_t3, l3210_phase_c, l654_diag_c, l654_diag_fixed,
+            #[cfg(test)]
+            l3210_c,
+        }
     }
 }
 
@@ -1679,7 +1696,7 @@ pub(super) unsafe fn inverse_lazy_io2_mode<const DIGIT: bool>(
 }
 
 /// Zero-spill fused L6+L5+L4 + L3+L2+L1+unsplit inverse pair for `DIGIT && phase` (prime 9721),
-/// using algebraically fused L1+unsplit on both even and odd quads (`|out| <= 16384`).
+/// using algebraically fused L1+unsplit to prepare `-K*y` for the phase scan.
 #[inline(always)]
 pub(super) unsafe fn inverse_lazy_digit_phase_pair(
     narrowed: [&[int16x8_t; N]; 2],
@@ -1702,7 +1719,7 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair(
             }
         }
     }
-    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_phase_c.as_ptr());
 }
 
 /// Un-gauge one `narrowed` row (multiply by `KEY_RECIPROCAL[s % 9]`) for rare cold replay.
@@ -1749,7 +1766,7 @@ pub(super) unsafe fn inverse_lazy_digit_phase_pair_diag(
             inv_asm::inv_l654_exact(tmp.as_ptr(), xs[h], lc, lkc);
         }
     }
-    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_c.as_ptr());
+    inv_asm::inv_l3210_odd_pair_opt(xs[0], xs[1], inv.l3210_t3.as_ptr(), inv.l3210_phase_c.as_ptr());
 }
 
 /// The last inverse outputs reach the callback as four degree-324 pairs.
@@ -1980,6 +1997,30 @@ pub mod sms;
 #[cfg(test)]
 mod tests {
     #[test]
+    fn prepared_doubled_products_are_congruent_at_quotient_ties() {
+        let inv = lazy_inverse(1);
+        let t1 = &inv.l3210_c[0];
+        let prepared_t1 = &inv.l3210_phase_c[0];
+        let words = [-32768, -24576, -8192, -1, 1, 8192, 24576, 32767];
+        unsafe {
+            let x = vld1q_s16(words.as_ptr());
+            for i in [2, 4] {
+                let old_q = vqrdmulhq_n_s16(x, t1[i + 1]);
+                let neg_q = vqrdmulhq_n_s16(x, prepared_t1[i + 1]);
+                let prepared = vmlaq_n_s16(neg_q, x, prepared_t1[i]);
+                let old_q = lanes_of(old_q);
+                for (lane, word) in lanes_of(prepared).into_iter().enumerate() {
+                    let old = i32::from(t1[i] / 2) * i32::from(words[lane])
+                        - 9721 * i32::from(old_q[lane]);
+                    let new = i32::from(word.wrapping_mul(9721));
+                    assert!((old - new).rem_euclid(9721) == 0);
+                    assert!(2 * new.abs() <= 10893);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn inv_diag_and_l3210_opt_match_exact() {
         unsafe {
             let inv = lazy_inverse(1);
@@ -2016,7 +2057,8 @@ mod tests {
                 for (rx, ox) in [(&ref0, got[0]), (&ref1, got[1])] {
                     for s in 0..N {
                         let ra: [i16; 8] = core::mem::transmute(rx[s]);
-                        let oa: [i16; 8] = core::mem::transmute(ox[s]);
+                        let prepared: [i16; 8] = core::mem::transmute(ox[s]);
+                        let oa = prepared.map(|word| word.wrapping_mul(p as i16));
                         for l in 0..8 {
                             assert!(oa[l].unsigned_abs() <= 16384, "{label} bound: {}", oa[l]);
                             assert_eq!((i32::from(ra[l]) - i32::from(oa[l])).rem_euclid(p), 0,
@@ -2303,9 +2345,11 @@ mod tests {
             unsafe { inverse_lazy_digit_phase_pair([&in0, &in1], [&mut odd0, &mut odd1], inv); }
             for j in 0..N {
                 let r0: [i16; 8] = unsafe { core::mem::transmute(ref0[j]) };
-                let o0: [i16; 8] = unsafe { core::mem::transmute(odd0[j]) };
+                let prepared0: [i16; 8] = unsafe { core::mem::transmute(odd0[j]) };
+                let o0 = prepared0.map(|word| word.wrapping_mul(p as i16));
                 let r1: [i16; 8] = unsafe { core::mem::transmute(ref1[j]) };
-                let o1: [i16; 8] = unsafe { core::mem::transmute(odd1[j]) };
+                let prepared1: [i16; 8] = unsafe { core::mem::transmute(odd1[j]) };
+                let o1 = prepared1.map(|word| word.wrapping_mul(p as i16));
                 for l in 0..8 {
                     assert!(i32::from(o0[l]).abs() <= 16384, "odd0 bound case={case} j={j} l={l}: {}", o0[l]);
                     assert!(i32::from(o1[l]).abs() <= 16384, "odd1 bound case={case} j={j} l={l}: {}", o1[l]);

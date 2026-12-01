@@ -51,7 +51,7 @@ mod tests {
 /// The process's pool, `threads()` wide, made on first use. Never dropped: its workers park
 /// between dispatches and go away with the process.
 pub fn pool() -> &'static Pool {
-    POOL.get_or_init(|| Pool::new(threads()))
+    POOL.get_or_init(|| Pool::build(threads(), core::ptr::null_mut(), true))
 }
 
 static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
@@ -71,7 +71,7 @@ pub fn pool_with_idle<F: Fn(usize) + Send + Sync + 'static>(chunks: usize, f: F)
     let mut fresh = false;
     let pool = POOL.get_or_init(|| {
         fresh = true;
-        Pool::build(threads(), job as *const IdleJob as *mut IdleJob)
+        Pool::build(threads(), job as *const IdleJob as *mut IdleJob, true)
     });
     if !fresh {
         pool.install(job);
@@ -234,11 +234,12 @@ pub struct Pool {
 impl Pool {
     /// A pool of `width` runners: `width - 1` threads plus whoever calls [`run`](Self::run).
     pub fn new(width: usize) -> Pool {
-        Pool::build(width, core::ptr::null_mut())
+        Pool::build(width, core::ptr::null_mut(), false)
     }
 
-    /// [`new`](Self::new) with `idle` (or null) as the idle job the workers start with.
-    fn build(width: usize, idle: *mut IdleJob) -> Pool {
+    /// [`new`](Self::new) with `idle` (or null) as the idle job the workers start with;
+    /// `process` for the process's pool, which is never dropped (its workers are never joined).
+    fn build(width: usize, idle: *mut IdleJob, process: bool) -> Pool {
         let width = width.max(1);
         // One per pool, alive as long as any of its workers: the process's pool is never
         // dropped, and a test pool's few hundred bytes are not worth reclaiming.
@@ -265,7 +266,16 @@ impl Pool {
         // through it — measured as a commitment run by seven runners, 12-26 ms slower, in about
         // a third of the runs.
         let start = epoch_of(shared.claim.load(Ordering::Acquire));
-        let handles = (1..width)
+        // The process's pool starts its workers without `std::thread` ([`raw`]); any it could
+        // not start that way, and every other pool's, are started here.
+        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+        let made = if process { raw::spawn(width - 1, shared, start) } else { 0 };
+        #[cfg(not(all(target_os = "linux", target_arch = "x86_64")))]
+        let made = {
+            let _ = process;
+            0
+        };
+        let handles = (1 + made..width)
             .map(|_| std::thread::spawn(move || worker(shared, start)))
             .collect();
         Pool {
@@ -493,6 +503,99 @@ fn idle_chunk(s: &Shared) -> bool {
     }
     s.idle_running.fetch_sub(1, Ordering::SeqCst);
     ran
+}
+
+/// The process pool's workers, started with `pthread_create` on stacks cut from one mapping.
+/// `std::thread::spawn` maps each thread's stack and protects its guard page on the spawning
+/// thread, and `std` maps each new thread a signal stack (and protects its guard page) before
+/// the thread runs anything: calls that take the address-space lock in write mode, beside the
+/// idle chunks and first faults of the workers already up. Here the spawning thread maps all the
+/// stacks at once, before any worker exists, and a worker makes no such call as it starts.
+///
+/// A worker's stack is `std`'s default (2 MiB), one page apart from the next (glibc's stride with
+/// its guard page). The pages between are not protected: an `mprotect` each measured 0.03-0.07 ms
+/// on the spawning thread, and made by each worker as it started, it delayed the pre-commitment
+/// queue by 0.3 ms and more. Without a signal stack a fault still ends the process. The workers
+/// are never joined: the process's pool is never dropped.
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod raw {
+    use super::{worker, Shared};
+    use core::ffi::c_void;
+
+    const STACK: usize = 2 << 20;
+    /// The unused page below each stack.
+    const GUARD: usize = 4096;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_STACK: i32 = 0x20000;
+    const MADV_NOHUGEPAGE: i32 = 15;
+
+    /// `pthread_attr_t` (56 bytes on x86-64 glibc).
+    #[repr(C, align(8))]
+    struct Attr([u8; 64]);
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        fn pthread_attr_init(attr: *mut Attr) -> i32;
+        fn pthread_attr_setstack(attr: *mut Attr, stack: *mut c_void, size: usize) -> i32;
+        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+        fn pthread_create(
+            thread: *mut u64,
+            attr: *const Attr,
+            start: extern "C" fn(*mut c_void) -> *mut c_void,
+            arg: *mut c_void,
+        ) -> i32;
+    }
+
+    struct Start {
+        shared: &'static Shared,
+        epoch: u64,
+    }
+
+    extern "C" fn run(arg: *mut c_void) -> *mut c_void {
+        let start = unsafe { Box::from_raw(arg as *mut Start) };
+        let (shared, epoch) = (start.shared, start.epoch);
+        drop(start);
+        worker(shared, epoch);
+        core::ptr::null_mut()
+    }
+
+    /// Start up to `n` workers; how many started (the caller starts the others).
+    pub(super) fn spawn(n: usize, shared: &'static Shared, epoch: u64) -> usize {
+        // `std`'s stack size is set otherwise there: its threads, then.
+        if n == 0 || std::env::var_os("RUST_MIN_STACK").is_some() {
+            return 0;
+        }
+        let slot = GUARD + STACK;
+        let base = unsafe {
+            mmap(core::ptr::null_mut(), n * slot, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0)
+        };
+        if base as isize == -1 || base.is_null() {
+            return 0;
+        }
+        unsafe { madvise(base, n * slot, MADV_NOHUGEPAGE) };
+        let mut made = 0;
+        while made < n {
+            let guard = base as usize + made * slot;
+            let arg = Box::into_raw(Box::new(Start { shared, epoch }));
+            let mut attr = Attr([0; 64]);
+            let mut thread = 0u64;
+            let started = unsafe {
+                pthread_attr_init(&mut attr) == 0
+                    && pthread_attr_setstack(&mut attr, (guard + GUARD) as *mut c_void, STACK) == 0
+                    && pthread_create(&mut thread, &attr, run, arg as *mut c_void) == 0
+            };
+            unsafe { pthread_attr_destroy(&mut attr) };
+            if !started {
+                drop(unsafe { Box::from_raw(arg) });
+                break;
+            }
+            made += 1;
+        }
+        made
+    }
 }
 
 impl Drop for Pool {

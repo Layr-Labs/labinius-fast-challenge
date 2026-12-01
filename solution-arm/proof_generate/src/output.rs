@@ -318,26 +318,18 @@ impl Output {
             claimed,
             fallback_commitment: OnceLock::new(),
         });
-        let worker = Arc::downgrade(&state);
-        // Create and map the proof file while `main` maps the key and witness table so commit
-        // workers write directly into the mapped pages at `Layout::HEAD` (eliminating the
-        // 3.32 MiB intermediate commitment heap allocation, 810-page startup fault, 3.32 MiB copy,
-        // and final commitment madvise). Only when file mapping is unavailable do we allocate and
-        // prefault a fallback heap buffer.
-        let setup = std::thread::spawn(move || {
-            if let Some(state) = worker.upgrade() {
-                if state.mapped().is_none() {
-                    let bytes = state.layout.commitment;
-                    let mut commitment = vec![0u8; bytes];
-                    for offset in (0..bytes).step_by(4096) {
-                        unsafe { core::ptr::write_volatile(commitment.as_mut_ptr().add(offset), 0); }
-                    }
-                    let _ = state.fallback_commitment.set(Mutex::new(Some(commitment)));
-                }
-                state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+        // Create and map the proof file inline while the process is still single-threaded so
+        // there is no extra setup thread and no `mmap_lock` contention with key/table/pool setup.
+        if state.mapped().is_none() {
+            let bytes = state.layout.commitment;
+            let mut commitment = vec![0u8; bytes];
+            for offset in (0..bytes).step_by(4096) {
+                unsafe { core::ptr::write_volatile(commitment.as_mut_ptr().add(offset), 0); }
             }
-        });
-        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new() }
+            let _ = state.fallback_commitment.set(Mutex::new(Some(commitment)));
+        }
+        state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+        Self { state, setup: Mutex::new(None), populate: OnceLock::new() }
     }
     /// Waits until the output file mapping (or fallback commitment buffer) is ready.
     pub fn wait_setup(&self) {

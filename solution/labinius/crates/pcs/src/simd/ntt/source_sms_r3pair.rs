@@ -976,16 +976,15 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         let tail_blocks = core::hint::black_box(6usize);
         for j in 0..tail_blocks {
             let kk = 6 * k + j;
-            let (t4, t5, t6) = (
+            let (t4, t56) = (
                 SMS_BAND_T4.band_ptr(j),
-                SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
-                SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
+                SMS_TW56.block_ptr(kk),
             );
             // Block j of the H lockstep batches: H consecutive blocks, transformed in place by
             // one run of the block's leaf (Q == 9721 and SPARSE512 are asserted above).
             let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
             let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
-            tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
+            tail27_sms_run(bpj, H, kind, t4, t56, cv);
         }
         for j in 0..6 {
             let kk = 6 * k + j;
@@ -1006,14 +1005,13 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
 pub(crate) unsafe fn r3pair_tail_block<const H: usize>(wbuf: *mut i16, k: usize, j: usize) {
     let cv = tables::<9721>().cv.as_ptr() as *const i16;
     let kk = 6 * k + j;
-    let (t4, t5, t6) = (
+    let (t4, t56) = (
         SMS_BAND_T4.band_ptr(j),
-        SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
-        SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
+        SMS_TW56.block_ptr(kk),
     );
     let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
     let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
-    tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
+    tail27_sms_run(bpj, H, kind, t4, t56, cv);
 }
 
 #[cfg(test)]
@@ -1562,6 +1560,7 @@ mod r3pair_tail_interval_proof {
                 ptrs.insert("t4", SMS_BAND_T4.band_ptr(j).cast());
                 ptrs.insert("t5", SMS_TWIDDLES.t5.as_ptr().wrapping_add(12 * kk).cast());
                 ptrs.insert("t6", SMS_TWIDDLES.t6.as_ptr().wrapping_add(36 * kk).cast());
+                ptrs.insert("t56", SMS_TW56.block_ptr(kk).cast());
                 ptrs.insert("c", t.cv.as_ptr().cast());
                 let rows: [(i64, i64); 27] = core::array::from_fn(|r| {
                     let b = r / 9;

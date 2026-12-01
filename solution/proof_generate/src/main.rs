@@ -2784,33 +2784,7 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
-    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
-    // the challenges (the main thread used to issue them itself, before the sampling).
-    #[cfg(target_arch = "x86_64")]
-    let fold_prefetch = {
-        const PF_BLOCKS: usize = 16;
-        const PF_CHUNKS: usize = 16;
-        let at = values.as_ptr() as usize;
-        let col_words = COLUMN_LEN / 128;
-        let blocks = col_words / 512;
-        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
-            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
-            let lo = blocks.saturating_sub(PF_BLOCKS);
-            let per = (blocks - lo).div_ceil(PF_CHUNKS);
-            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
-            for b in b0..b1 {
-                for j in 0..32usize {
-                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
-                    for k in 0..128 {
-                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
-                    }
-                }
-            }
-        })
-    };
     let challenges = folding_challenges(&mut t, &row);
-    #[cfg(target_arch = "x86_64")]
-    labinius::par::pool().quiesce(fold_prefetch);
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
         FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
@@ -2873,15 +2847,12 @@ fn monotonic_ns() -> u128 {
     ts.sec as u128 * 1_000_000_000 + ts.nsec as u128
 }
 
-/// Run every thread of this process under `SCHED_BATCH`: the prover's own wakeups (a pool
-/// dispatch unparking a worker) never preempt another task, so a timer's wakeup, a kernel worker
-/// or the runner's agent is not pushed back by them; but each prover thread keeps a normal
-/// fair-share weight. Under `SCHED_IDLE` (weight 3 against 1024) a thread whose CPU also has a
-/// runnable normal task gets almost none of that CPU until the task sleeps, and every pool
-/// phase ends at a barrier, so the other seven threads spin waiting for it. Threads created
-/// later inherit the policy. Choosing `SCHED_BATCH` for oneself needs no privilege; a refusal
-/// changes nothing. `LABINIUS_NORMAL_SCHED` (any value) keeps the default policy, for A/B
-/// measurements.
+/// Run every thread of this process under `SCHED_IDLE`: on a CPU where another runnable task
+/// appears (a timer's wakeup, a kernel worker, the runner's agent) that task runs at once instead
+/// of waiting for one of the prover's threads to be preempted. The prover still has every CPU
+/// nothing else wants, which on an otherwise idle host is all of them. Threads created later
+/// inherit the policy. Lowering one's own policy needs no privilege; a refusal changes nothing.
+/// `LABINIUS_NORMAL_SCHED` (any value) keeps the default policy, for A/B measurements.
 #[cfg(target_os = "linux")]
 fn yield_to_everything_else() {
     #[repr(C)]
@@ -2891,8 +2862,8 @@ fn yield_to_everything_else() {
     extern "C" {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     }
-    const SCHED_BATCH: i32 = 3;
-    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) };
+    const SCHED_IDLE: i32 = 5;
+    unsafe { sched_setscheduler(0, SCHED_IDLE, &SchedParam { priority: 0 }) };
 }
 
 /// Grow the main thread's stack mapping by 1 MiB now, with one fault.

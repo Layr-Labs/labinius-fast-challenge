@@ -605,27 +605,53 @@ pub fn row_evaluate_words(words: &[F162Word], p0: &[F162], workers: usize) -> Ve
     if columns >= 4 && columns % 4 == 0 && wdim >= 8 && wdim % 8 == 0 {
         let eq = eq_packed2(p0, workers);
         let mut out = vec![F162::ZERO; columns];
-        let chunk = 4usize;
-        let chunks = columns / chunk;
         let out_addr = out.as_mut_ptr() as usize;
+        // Pairs of columns, each pair one pass over `eq`, two pairs per claim from a shared
+        // counter, except the last `tail` pairs: each of those is cut into `ROW_PIECES` ranges of
+        // rows, claimed one at a time, and the pieces' partial sums are added up after the pass.
+        // Field addition is exact and order-free (and the reduction in `finish_acc4` is linear),
+        // so the sums are the pairs' own values. With whole 4-column claims (~0.13 ms each on
+        // the prover's table) the runners ended ~40 us apart on average, idle meanwhile; a piece
+        // is ~16 us.
+        const ROW_PIECES: usize = 4;
+        let blocks = eq.len();
+        let pairs = columns / 2;
+        let tail = if blocks >= 8 * ROW_PIECES { (2 * workers.max(1)).min(pairs / 2) & !1 } else { 0 };
+        let head = (pairs - tail) / 2;
+        let claims = head + tail * ROW_PIECES;
+        let mut partial = vec![[F162::ZERO; 2]; tail * ROW_PIECES];
+        let partial_addr = partial.as_mut_ptr() as usize;
         let next = std::sync::atomic::AtomicUsize::new(0);
-        crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
+        crate::par::pool().run(workers.clamp(1, claims), |_| loop {
             let k = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            if k >= chunks {
+            if k >= claims {
                 break;
             }
             let base = words.as_ptr();
-            let mut j = k * chunk;
-            let end = j + chunk;
-            while j + 1 < end {
-                let [v0, v1] = unsafe { dot_words2_packed(&eq, base.add(j * wdim), base.add((j + 1) * wdim)) };
-                unsafe {
-                    (out_addr as *mut F162).add(j).write(v0);
-                    (out_addr as *mut F162).add(j + 1).write(v1);
+            if k < head {
+                for j in [4 * k, 4 * k + 2] {
+                    let [v0, v1] = unsafe { dot_words2_packed(&eq, base.add(j * wdim), base.add((j + 1) * wdim)) };
+                    unsafe {
+                        (out_addr as *mut F162).add(j).write(v0);
+                        (out_addr as *mut F162).add(j + 1).write(v1);
+                    }
                 }
-                j += 2;
+            } else {
+                let f = k - head;
+                let j = 2 * (pairs - tail + f / ROW_PIECES);
+                let h = f % ROW_PIECES;
+                let (a, b) = (blocks * h / ROW_PIECES, blocks * (h + 1) / ROW_PIECES);
+                let v = unsafe {
+                    dot_words2_packed(&eq[a..b], base.add(j * wdim + 8 * a), base.add((j + 1) * wdim + 8 * a))
+                };
+                unsafe { (partial_addr as *mut [F162; 2]).add(f).write(v) };
             }
         });
+        for (q, pieces) in partial.chunks_exact(ROW_PIECES).enumerate() {
+            let j = 2 * (pairs - tail + q);
+            out[j] = pieces.iter().fold(F162::ZERO, |a, p| a + p[0]);
+            out[j + 1] = pieces.iter().fold(F162::ZERO, |a, p| a + p[1]);
+        }
         #[cfg(not(test))]
         if eq.len() == 2048 {
             core::mem::forget(eq);
@@ -715,6 +741,26 @@ mod word_tests {
                 assert_eq!(row_evaluate_words(&words, &p, workers), expected, "log {log}, workers {workers}");
                 let poly = eq_poly(&p, workers);
                 assert_eq!((0..eq.len()).map(|i| poly.get(i)).collect::<Vec<_>>(), eq, "log {log}");
+            }
+        }
+    }
+
+    /// The packed path (a multiple of four columns), whose last pairs are summed from pieces
+    /// of rows: whole claims only, head and tail, and a tail of every pair.
+    #[test]
+    fn packed_rows_with_split_tail_match_scalar_products() {
+        let mut state = 0x0fedcba987654321u64;
+        let mut next = || {
+            state ^= state << 13; state ^= state >> 7; state ^= state << 17; state
+        };
+        for (log, columns) in [(3usize, 4usize), (6, 8), (10, 8), (10, 64), (14, 8)] {
+            let p: Vec<_> = (0..log).map(|_| F162([next(), next(), next() & ((1 << 34) - 1)])).collect();
+            let words: Vec<_> = (0..(columns << log)).map(|_| crate::fields::scalar::B128((next() as u128) | ((next() as u128) << 64))).collect();
+            let eq = eq_table(&p);
+            let expected: Vec<_> = words.chunks_exact(1 << log).map(|column|
+                eq.iter().zip(column).fold(F162::ZERO, |a, (&e, &w)| a + e * F162::from_b128(w))).collect();
+            for workers in [1usize, 3, 8] {
+                assert_eq!(row_evaluate_words(&words, &p, workers), expected, "log {log}, columns {columns}, workers {workers}");
             }
         }
     }

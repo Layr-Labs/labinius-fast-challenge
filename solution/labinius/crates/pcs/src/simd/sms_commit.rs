@@ -38,7 +38,16 @@ const _: () = {
     }
 };
 /// Pair batches per reconstruction chunk; the build checks the public matrix's margin.
-pub const CHUNK_PAIRS: usize = 208;
+pub const CHUNK_PAIRS: usize = 256;
+/// Joint recovery of each Eisenstein pair `(m, m + 324)` (their digit sums correlate at about
+/// -1/2): a pair is accepted when `x^2 + xy + y^2` of its centered residues is at most the
+/// certified threshold of its digit and chunk, which keeps every other representative
+/// `(x, y) + P k` at least this many standard deviations (Mahalanobis) from the public mean.
+pub const PAIR_SAFE: f64 = 8.0;
+/// `repair.limits` holds two rows of `DIGITS * chunks`: the per-coefficient limits (parity guard)
+/// and the pair thresholds, stored as `threshold >> PAIR_SHIFT`.
+pub const LIMIT_ROWS: usize = 2;
+pub const PAIR_SHIFT: u32 = 12;
 const FOLD_PAIRS:usize=80;
 fn folds_in_chunk(np:usize,c:usize)->usize{let r=chunk_range(np,c);(r.end-r.start).div_ceil(FOLD_PAIRS)}
 fn folds_in_range(np:usize,r:core::ops::Range<usize>)->usize{(chunk_at(np,r.start)..chunk_at(np,r.end)).map(|c|folds_in_chunk(np,c)).sum()}
@@ -226,7 +235,7 @@ pub fn digits_pair(x:u128,y:u128,_salt:usize)->([i8;DIGITS],[i8;DIGITS]){lattice
 /// `L[m - i] + L[m + 324 - i]`, for `m < 324` it is `L[m - i] - L[m + 648 - i] - L[m + 972 - i]`
 /// (`L` zero outside `0..648`): each a function of `x = m - i` alone, so both sums are windows of
 /// a prefix sum.
-fn moment_rows(l: &[i8; N], s1: &mut [i64; N], s2: &mut [i64; N]) {
+fn moment_rows(l: &[i8; N], s1: &mut [i64; N], s2: &mut [i64; N], cross: &mut [i64; N / 2]) {
     let at = |x: i64| -> i64 { if (0..N as i64).contains(&x) { l[x as usize] as i64 } else { 0 } };
     // x runs over -511 ..= 647; index x + 511.
     const W: usize = 512 + N - 1;
@@ -234,14 +243,19 @@ fn moment_rows(l: &[i8; N], s1: &mut [i64; N], s2: &mut [i64; N]) {
     let mut fh2 = [0i64; W + 1];
     let mut fl = [0i64; W + 1];
     let mut fl2 = [0i64; W + 1];
+    // Coefficient m + 324 (m < 324) of X^i L is `at(x + 324) + at(x + 648)` at the same x = m - i,
+    // so the pair's cross moment is a window of the prefix sum of g(x) times that.
+    let mut flh = [0i64; W + 1];
     for k in 0..W {
         let x = k as i64 - 511;
         let h = at(x) + at(x + 324);
         let g = at(x) - at(x + 648) - at(x + 972);
+        let mate = at(x + 324) + at(x + 648);
         fh[k + 1] = fh[k] + h;
         fh2[k + 1] = fh2[k] + h * h;
         fl[k + 1] = fl[k] + g;
         fl2[k + 1] = fl2[k] + g * g;
+        flh[k + 1] = flh[k] + g * mate;
     }
     for m in 0..N {
         // x from m - 511 to m: indices m .. m + 512
@@ -252,8 +266,46 @@ fn moment_rows(l: &[i8; N], s1: &mut [i64; N], s2: &mut [i64; N]) {
         } else {
             s1[m] += fl[b] - fl[a];
             s2[m] += fl2[b] - fl2[a];
+            cross[m] += flh[b] - flh[a];
         }
     }
+}
+
+/// The largest `T` with `x^2 + xy + y^2 <= T` implying that every other representative
+/// `(x, y) + P k`, `k != 0`, of a pair with second moments `(a, b)` and cross moment `c` (all
+/// four times the covariance, as [`moment_rows`] sums them) lies at least [`PAIR_SAFE`] from the
+/// mean in that pair's Mahalanobis norm. `None` if no such `T > 0` exists.
+fn pair_threshold(a: i64, b: i64, c: i64) -> Option<f64> {
+    // One unit added to both variances: a covariance that dominates the true one only makes the
+    // certificate conservative, and it keeps degenerate (zero-variance) pairs well defined.
+    let (va, vb, vc) = (a as f64 / 4.0 + 1.0, b as f64 / 4.0 + 1.0, c as f64 / 4.0);
+    let det = va * vb - vc * vc;
+    if !(va > 0.0 && vb > 0.0 && det > 0.0) {
+        return None;
+    }
+    // Inverse covariance.
+    let (ia, ib, ic) = (vb / det, va / det, -vc / det);
+    let q = |k1: f64, k2: f64| ia * k1 * k1 + 2.0 * ic * k1 * k2 + ib * k2 * k2;
+    let p = P as f64;
+    let mut amin2 = f64::INFINITY;
+    for k1 in -4i32..=4 {
+        for k2 in -4i32..=4 {
+            if (k1, k2) != (0, 0) {
+                amin2 = amin2.min(p * p * q(k1 as f64, k2 as f64));
+            }
+        }
+    }
+    let r = amin2.sqrt() - PAIR_SAFE;
+    if r <= 0.0 {
+        return None;
+    }
+    // lambda = max over v of v' S^-1 v / v' G v, G = [[1, 1/2], [1/2, 1]]: the larger root of
+    // det(S^-1 - lambda G) = 0, i.e. (3/4) l^2 - (ia + ib - ic) l + (ia ib - ic^2) = 0.
+    let (qa, qb, qc) = (0.75, -(ia + ib - ic), ia * ib - ic * ic);
+    let disc = (qb * qb - 4.0 * qa * qc).max(0.0);
+    let lambda = (-qb + disc.sqrt()) / (2.0 * qa);
+    // A relative safety factor covers the floating-point evaluation.
+    Some(r * r / lambda * (1.0 - 1e-9))
 }
 
 impl SmsKeyData {
@@ -306,7 +358,7 @@ impl SmsKeyData {
         let mut margin = f64::INFINITY;
         let mut margins = [(f64::INFINITY, 0usize, 0usize, 0i64); DIGITS];
         let half = ((P - 1) / 2) as f64;
-        let mut repair=RepairPublic{digits:vec![0i8;DIGITS*elements*N],means:vec![0i32;DIGITS*chunks*N],limits:vec![P as i16;DIGITS*chunks],margin:f64::INFINITY};
+        let mut repair=RepairPublic{digits:vec![0i8;DIGITS*elements*N],means:vec![0i32;DIGITS*chunks*N],limits:vec![P as i16;LIMIT_ROWS*DIGITS*chunks],margin:f64::INFINITY};
         for d in 0..DIGITS{for e in 0..elements{for m in 0..N{repair.digits[(d*elements+e)*N+m]=dig[e*N+m][d];}}}
 
         for d in 0..DIGITS {
@@ -314,14 +366,23 @@ impl SmsKeyData {
             for c in 0..nc {
                 let mut s1 = [0i64; N];
                 let mut s2 = [0i64; N];
+                let mut cross = [0i64; N / 2];
                 let ring = {
                     let r = chunk_range(elements / 2, c);
                     2 * r.start..2 * r.end
                 };
                 for j in ring {
                     let l: [i8; N] = core::array::from_fn(|m| dig[j * N + m][d]);
-                    moment_rows(&l, &mut s1, &mut s2);
+                    moment_rows(&l, &mut s1, &mut s2, &mut cross);
                 }
+                // The pair threshold of this digit and chunk: the smallest over its 324 pairs.
+                let mut t = f64::INFINITY;
+                for m in 0..N / 2 {
+                    t = t.min(pair_threshold(s2[m], s2[m + N / 2], cross[m]).expect("pair recovery window"));
+                }
+                let stored = ((t.floor() as i64) >> PAIR_SHIFT).min(i16::MAX as i64);
+                assert!(stored >= 1, "pair threshold out of range");
+                repair.limits[DIGITS * chunks + d * chunks + c] = stored as i16;
                 for m in 0..N {
                     // mean s1 / 2, variance s2 / 4
                     let mean = s1[m].div_euclid(2);
@@ -862,6 +923,28 @@ unsafe fn record_repair_flags_vec(vx: __m512i, vy: __m512i, m: usize, mut mx: u3
     }
 }
 
+/// Both coefficients of every pair whose `x^2 + xy + y^2` exceeds its bank's threshold, as the
+/// vector test of [`ipass_a_and_reconstruct_repair`] found them.
+#[cold]
+#[inline(never)]
+unsafe fn record_pair_flags(vx: __m512i, vy: __m512i, m: usize, t0: i32, t1: i32, d0: usize, g: usize, flags: &mut Vec<RepairFlag>) {
+    let mut ax = [0i16; 32];
+    let mut ay = [0i16; 32];
+    _mm512_storeu_si512(ax.as_mut_ptr().cast(), vx);
+    _mm512_storeu_si512(ay.as_mut_ptr().cast(), vy);
+    for lane in 0..32 {
+        let (bank, col) = (lane & 1, lane / 2);
+        let (x, y) = (ax[lane] as i64, ay[lane] as i64);
+        let t = if bank == 0 { t0 } else { t1 } as i64;
+        if col < g && x * (x + y) + y * y > t {
+            flags.push(RepairFlag { d: d0 + bank, m, col, residue: ax[lane] });
+            flags.push(RepairFlag { d: d0 + bank, m: m + N / 2, col, residue: ay[lane] });
+            #[cfg(test)]
+            crate::repair176_runtime::FLAGS.fetch_add(2, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
+
 /// Fused final inverse pass (`ipass_a_sms_scaled`) and Phi24 octet reconstruction with repair
 /// threshold checking: consumes the pre-interleaved `Batch32` directly in registers without
 /// storing or reloading the 41.5 KiB coefficient batch.
@@ -888,17 +971,26 @@ unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
     let (hu, hv) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)));
     let data = keys.repair.expect("repair public data required");
     let nc = chunk_count(keys.elements);
-    let packed = data.limits[d0 * nc + chunk] as u16 as u32 | ((data.limits[d1 * nc + chunk] as u16 as u32) << 16);
-    let threshold = _mm512_set1_epi32(packed as i32);
+    // Pair thresholds of the two banks: lane parity is the bank, in the i16 lanes and, after the
+    // in-block unpacks below, in the i32 lanes alike.
+    let pair_row = DIGITS * nc;
+    let t0 = (data.limits[pair_row + d0 * nc + chunk] as i32) << PAIR_SHIFT;
+    let t1 = (data.limits[pair_row + d1 * nc + chunk] as i32) << PAIR_SHIFT;
+    let threshold = _mm512_set_epi32(t1, t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, t0, t1, t0);
     for m in 0..81 {
         let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, m, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
         let (x1, x3, x5, x7) = gen_small::ipass_a_sms_scaled_4(p, m + 81, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
+        // Coefficients m + 81 k and m + 81 k + 324 are an Eisenstein pair: x (x + y) + y y, exact
+        // in i32 (|x|, |y| <= P / 2), against the pair threshold.
         macro_rules! flag {
             ($x:expr, $y:expr, $k:expr) => {{
-                let mx = _mm512_cmp_epi16_mask(_mm512_abs_epi16($x), threshold, _MM_CMPINT_NLT);
-                let my = _mm512_cmp_epi16_mask(_mm512_abs_epi16($y), threshold, _MM_CMPINT_NLT);
-                if _kortestz_mask32_u8(mx, my) == 0 {
-                    record_repair_flags_vec($x, $y, m + 81 * $k, mx, my, d0, g, flags);
+                let s = _mm512_add_epi16($x, $y);
+                let hl = _mm512_madd_epi16(_mm512_unpacklo_epi16($x, $y), _mm512_unpacklo_epi16(s, $y));
+                let hh = _mm512_madd_epi16(_mm512_unpackhi_epi16($x, $y), _mm512_unpackhi_epi16(s, $y));
+                let ml = _mm512_cmpgt_epi32_mask(hl, threshold);
+                let mh = _mm512_cmpgt_epi32_mask(hh, threshold);
+                if _kortestz_mask16_u8(ml, mh) == 0 {
+                    record_pair_flags($x, $y, m + 81 * $k, t0, t1, d0, g, flags);
                 }
             }};
         }
@@ -2845,9 +2937,11 @@ mod tests {
         let l: [i8; N] = core::array::from_fn(|_| ((xorshift(&mut s) % (2 * DIGIT_BOUND as u64 + 1)) as i64 - DIGIT_BOUND as i64) as i8);
         let mut s1 = [0i64; N];
         let mut s2 = [0i64; N];
-        moment_rows(&l, &mut s1, &mut s2);
+        let mut cr = [0i64; N / 2];
+        moment_rows(&l, &mut s1, &mut s2, &mut cr);
         let mut d1 = [0i64; N];
         let mut d2 = [0i64; N];
+        let mut dc = [0i64; N / 2];
         for i in 0..512 {
             let mut k = vec![0i64; 2 * N];
             for m in 0..N {
@@ -2862,9 +2956,13 @@ mod tests {
                 d1[m] += k[m];
                 d2[m] += k[m] * k[m];
             }
+            for m in 0..N / 2 {
+                dc[m] += k[m] * k[m + N / 2];
+            }
         }
         assert_eq!(s1, d1);
         assert_eq!(s2, d2);
+        assert_eq!(cr, dc);
     }
 
     #[test]
@@ -2932,7 +3030,7 @@ mod tests {
             assert!(ps.iter().all(|r| cuts.contains(&r.start)), "{np}: {ps:?}");
             assert_eq!(ps.iter().map(|r| folds_in_range(np, r.clone())).sum::<usize>(), folds_in_range(np, 0..np));
         }
-        assert_eq!(parts(2048, END_PARTS), vec![0..1024, 1024..1648, 1648..2048]);
+        assert_eq!(parts(2048, END_PARTS), vec![0..1024, 1024..1536, 1536..2048]);
         assert_eq!(parts(2048, &[]), vec![0..1024, 1024..2048]);
     }
 
@@ -3043,12 +3141,22 @@ mod tests {
     }
 
     #[test]fn rep176_forced_alias_matches_schoolbook(){
+      // A digit sum forced into the alias zone of its coefficient must be repaired exactly whenever
+      // its Eisenstein pair (with the mate's exact deviation) lies inside the certified pair window.
       let elements=1024;let mut seed=0x1765a9721u64;let a:Vec<u128>=(0..elements*N).map(|_|((xorshift(&mut seed)as u128)<<64|xorshift(&mut seed)as u128)%MODULUS).collect();let data=SmsKeyData::build(&a,elements);let keys=data.keys();let nc=chunk_count(elements);let range=chunk_range(elements/2,0);let(first,last)=(2*range.start,2*range.end);
-      for region in 0..8{for digit in 0..DIGITS{for sign in[-1i64,1]{let m=81*region+if digit%2==0{0}else{80};let bound=P as i64-data.repair.limits[digit*nc]as i64;assert!(bound>5625+64);let target=sign*(bound-64);let mean=data.repair.means[(digit*nc)*N+m]as i64;let mut actual=-mean;let mut words=vec![B128(0);4*elements];
+      let(mut ran,mut skipped)=(0usize,0usize);
+      for region in 0..8{for digit in 0..DIGITS{for sign in[-1i64,1]{for far in[true,false]{let m=81*region+if digit%2==0{0}else{80};let bound=P as i64-data.repair.limits[digit*nc]as i64;assert!(bound>5625+64);let target=sign*if far{bound-64}else{5700};let mean=data.repair.means[(digit*nc)*N+m]as i64;let mut actual=-mean;let mut words=vec![B128(0);4*elements];
        'choose:for i in 0..512{for e in first..last{let l=&data.repair.digits[(digit*elements+e)*N..(digit*elements+e+1)*N];let at=|x:i64|if(0..N as i64).contains(&x){l[x as usize]as i64}else{0};let x=m as i64-i as i64;let coefficient=if m<N/2{at(x)-at(x+648)-at(x+972)}else{at(x)+at(x+324)};if sign*coefficient>0{words[4*e+i%4].0|=1u128<<(i/4);actual+=coefficient;if sign*actual>=sign*target{break 'choose;}}}}
        assert!(actual.abs()>5625&&actual.abs()<=bound);let r=actual.rem_euclid(P as i64);let r=if r>P as i64/2{r-P as i64}else{r};assert!(r.abs()>=data.repair.limits[digit*nc]as i64);let scalar=unsafe{crate::repair176_runtime::dot(&data.repair.digits,elements,digit,m,first,last,words.as_ptr().cast())}-mean;assert_eq!(scalar,actual);
-       crate::repair176_runtime::reset();let got=commit_columns_rows(&keys,&[&words],1);let counts=crate::repair176_runtime::counts();assert!(counts.0>0&&counts.1>0,"forcedalias didnotrepair: {counts:?}");let got=column_coefficients(&got[0],&got[1]);let want=reference(&a,&words);assert_eq!(got,want,"region={region} digit={digit} sign={sign}");
-      }}}
+       let mate=if m<N/2{m+N/2}else{m-N/2};let mate_mean=data.repair.means[(digit*nc)*N+mate]as i64;let y=unsafe{crate::repair176_runtime::dot(&data.repair.digits,elements,digit,mate,first,last,words.as_ptr().cast())}-mate_mean;
+       let(lo,hi,xl,xh)=if m<N/2{(m,mate,actual,y)}else{(mate,m,y,actual)};
+       let(mut s1,mut s2,mut cr)=([0i64;N],[0i64;N],[0i64;N/2]);for e in first..last{let l:[i8;N]=core::array::from_fn(|k|data.repair.digits[(digit*elements+e)*N+k]);moment_rows(&l,&mut s1,&mut s2,&mut cr);}
+       let(va,vb,vc)=(s2[lo]as f64/4.0+1.0,s2[hi]as f64/4.0+1.0,cr[lo]as f64/4.0);let det=va*vb-vc*vc;let maha=((vb*(xl*xl)as f64-2.0*vc*(xl*xh)as f64+va*(xh*xh)as f64)/det).sqrt();
+       if maha>=PAIR_SAFE{skipped+=1;continue;}ran+=1;
+       crate::repair176_runtime::reset();let got=commit_columns_rows(&keys,&[&words],1);let counts=crate::repair176_runtime::counts();assert!(counts.0>0&&counts.1>0,"forcedalias didnotrepair: {counts:?} maha={maha}");let got=column_coefficients(&got[0],&got[1]);let want=reference(&a,&words);assert_eq!(got,want,"region={region} digit={digit} sign={sign} far={far}");
+      }}}}
+      eprintln!("forced aliases inside the pair window: ran {ran}, skipped {skipped}");
+      assert!(ran>=48,"too few forced aliases inside the pair window: ran {ran}, skipped {skipped}");
     }
 
 

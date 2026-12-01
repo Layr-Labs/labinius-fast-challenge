@@ -2176,11 +2176,31 @@ mod bitsliced {
                 _mm512_store_si512(out.add(8 * y + t), z[y]);
             }
         }
+        // An 8x8 qword transpose of rows `8y + t`, with its outer 256-bit exchange done by the
+        // loads (`vinserti64x4` from memory is not bound to port 5, `vshufi64x2` is).
+        let pick_lo = _mm512_setr_epi64(0, 1, 8, 9, 4, 5, 12, 13);
+        let pick_hi = _mm512_setr_epi64(2, 3, 10, 11, 6, 7, 14, 15);
         for y in 0..16 {
-            let rows = core::array::from_fn(|t| _mm512_load_si512(out.add(8 * y + t)));
-            let planes = transpose8x8_q(rows);
-            for x in 0..8 {
-                _mm512_store_si512(out.add(8 * y + x), planes[x]);
+            let row = out.add(8 * y);
+            // `m[h][t]` = qwords `4h..4h + 4` of row `t`, then of row `t + 4`. All of it is
+            // loaded before the first store, which overwrites the rows.
+            let m: [[__m512i; 4]; 2] = core::array::from_fn(|h| {
+                core::array::from_fn(|t| {
+                    let lo = _mm256_load_si256((row.add(t) as *const __m256i).add(h));
+                    let hi = (row.add(t + 4) as *const __m256i).add(h);
+                    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), _mm256_load_si256(hi))
+                })
+            });
+            for h in 0..2 {
+                let a = _mm512_unpacklo_epi64(m[h][0], m[h][1]);
+                let b = _mm512_unpacklo_epi64(m[h][2], m[h][3]);
+                let c = _mm512_unpackhi_epi64(m[h][0], m[h][1]);
+                let d = _mm512_unpackhi_epi64(m[h][2], m[h][3]);
+                let x = row.add(4 * h);
+                _mm512_store_si512(x, _mm512_permutex2var_epi64(a, pick_lo, b));
+                _mm512_store_si512(x.add(1), _mm512_permutex2var_epi64(c, pick_lo, d));
+                _mm512_store_si512(x.add(2), _mm512_permutex2var_epi64(a, pick_hi, b));
+                _mm512_store_si512(x.add(3), _mm512_permutex2var_epi64(c, pick_hi, d));
             }
         }
     }

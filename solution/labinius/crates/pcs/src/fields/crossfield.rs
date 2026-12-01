@@ -2281,7 +2281,7 @@ const MATERIALIZE_AHEAD: usize = 28;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
-const BIND_LEAD: usize = 96;
+const BIND_LEAD: usize = 128;
 
 #[inline(always)]
 unsafe fn bcast4(x: F162) -> [__m512i; 4] {

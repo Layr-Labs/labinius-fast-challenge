@@ -138,6 +138,10 @@ fn threads() -> usize {
 }
 
 /// The read-only file mapping avoids a 256 MiB copy. Other platforms retain the owned path.
+// SAFETY: the mapping is read-only and owned by the value; the set-up thread hands it to `main`.
+#[cfg(all(target_os = "linux", target_endian = "little"))]
+unsafe impl Send for Table {}
+
 enum Table {
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     Mapped { ptr: *mut u8, len: usize, span: usize },
@@ -998,14 +1002,43 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     }
 }
 
-/// Phase times on stderr, diagnostic only: each lap in microseconds.
-struct Timer(std::time::Instant, Vec<(&'static str, u64)>);
+/// Phase times on stderr, diagnostic only: each lap in microseconds, and the process's fault and
+/// context-switch counts at three points (the commit's start, its end, the end of the proof).
+struct Timer(std::time::Instant, Vec<(&'static str, u64)>, Vec<[i64; 4]>);
+
+/// Minor faults, major faults, voluntary and involuntary context switches of the whole process
+/// so far (`getrusage(RUSAGE_SELF)`), zeros where there is no such call.
+fn usage() -> [i64; 4] {
+    #[cfg(target_os = "linux")]
+    {
+        // `struct rusage` on 64-bit Linux: two `timeval`, then fourteen `long`.
+        #[repr(C)]
+        struct Rusage {
+            times: [i64; 4],
+            counts: [i64; 14],
+        }
+        extern "C" {
+            fn getrusage(who: i32, usage: *mut Rusage) -> i32;
+        }
+        let mut u = Rusage { times: [0; 4], counts: [0; 14] };
+        // SAFETY: the kernel writes one `struct rusage` into `u`.
+        if unsafe { getrusage(0, &mut u) } == 0 {
+            return [u.counts[4], u.counts[5], u.counts[12], u.counts[13]];
+        }
+    }
+    [0; 4]
+}
 
 impl Timer {
     fn lap(&mut self, phase: &'static str) {
         let now = std::time::Instant::now();
         self.1.push((phase, (now - self.0).as_micros() as u64));
-        self.0 = now;
+        if matches!(phase, "table" | "commit" | "write") {
+            self.2.push(usage());
+            self.0 = std::time::Instant::now();
+        } else {
+            self.0 = now;
+        }
     }
 
     /// The record's line (whole milliseconds per phase, `read` being the table and the pool
@@ -1021,6 +1054,10 @@ impl Timer {
         line.push_str("\nlabinius-arm-us");
         for &(phase, t) in &self.1 {
             line.push_str(&format!(" {phase}={t}"));
+        }
+        for (name, i) in [("minflt", 0), ("majflt", 1), ("nvcsw", 2), ("nivcsw", 3)] {
+            let at: Vec<String> = self.2.iter().map(|u| u[i].to_string()).collect();
+            line.push_str(&format!(" {name}={}", at.join("/")));
         }
         line.push('\n');
         line
@@ -1100,19 +1137,38 @@ fn run(args: Vec<String>) {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
+    // The set-up thread first: it creates and maps the proof file, then maps the key and the
+    // witness table, while this thread starts the worker pool. Starting the seven workers is the
+    // longest serial step before the commitment, and the mappings do not depend on it.
+    static EARLY: std::sync::Mutex<Option<Table>> = std::sync::Mutex::new(None);
+    static EARLY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let table_path = args[4].clone();
+    let certified = cfg!(target_arch = "aarch64") && modulus == MODULUS;
+    let output = Output::start(&args[2], modulus, move || {
+        #[cfg(target_arch = "aarch64")]
+        if certified {
+            ntt::neon::sms::map_key(&SMS_DATA.0);
+        }
+        *EARLY.lock().unwrap() = Some(read_table(&table_path));
+        EARLY_READY.store(true, std::sync::atomic::Ordering::Release);
+    });
+    #[cfg(target_arch = "aarch64")]
+    if certified {
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
-    let mut timer = Timer(entered, Vec::with_capacity(12));
+    let mut timer = Timer(entered, Vec::with_capacity(12), Vec::with_capacity(3));
     timer.lap("startup");
-    let values = read_table(&args[4]);
-    timer.lap("table");
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
+    // The worker pool: the commit runs on it.
     labinius::par::pool();
     timer.lap("pool");
+    // What is left of the set-up thread's work, if anything: the commit reads the key mapping
+    // and the table from its first instruction. A spin on the flag, not a join: the thread's own
+    // exit (its stack released, the wake-up of a joiner) is not something to wait for here.
+    while !EARLY_READY.load(std::sync::atomic::Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let values = EARLY.lock().unwrap().take().expect("the set-up thread maps the table");
+    timer.lap("table");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]
     {

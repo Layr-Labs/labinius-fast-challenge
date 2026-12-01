@@ -878,7 +878,6 @@ fn unpack_folded(bytes: &[u8], elements: usize) -> Result<FoldedWitness, String>
 /// evaluation absorbed, then one weight-28 signed subring element per column. The samples are
 /// independent derivations of the transcript, so they are drawn on every core; the result is
 /// the sequence `sample_short_challenge` would produce.
-#[cfg(test)]
 fn folding_challenges(t: &mut Transcript, row: &RowEvaluation) -> Vec<ShortChallenge> {
     row.absorb(t);
     sample_short_challenges_parallel(t, COLUMNS, DEFAULT_WEIGHT, DEFAULT_BOUND, threads())
@@ -1984,19 +1983,7 @@ impl OutputState {
         }
         let at = (i - 1) * POPULATE_CHUNK;
         let len = POPULATE_CHUNK.min(self.layout.len() - at);
-        // The file's last piece, where the file ends inside a huge page, when nothing has been
-        // written there yet (it lies beyond the commitment's region, and the rest of the proof
-        // is written after the population ends): its page-cache folios are made by writing
-        // zeros into it ([`zero_fill`]), and the population then maps them without touching
-        // them first (see [`populate`](Self::populate)).
-        #[cfg(target_os = "linux")]
-        let filled = len < POPULATE_CHUNK && at >= self.layout.commitment_at() + self.layout.commitment_bytes && {
-            use std::os::fd::AsRawFd;
-            zero_fill(m._file.as_raw_fd(), at, len)
-        };
-        #[cfg(not(target_os = "linux"))]
-        let filled = false;
-        if !Self::populate(m.addr + at, len, !filled) {
+        if !Self::populate(m.addr + at, len) {
             self.populate_failed.store(true, Ordering::Relaxed);
         }
     }
@@ -2018,15 +2005,9 @@ impl OutputState {
     /// Then `MADV_POPULATE_WRITE` over the range, [`POPULATE_STEP`] bytes per call: nothing to
     /// do where the touches mapped huge pages (a walk of an entry), and the population itself
     /// where the file is on 4 KB pages, a few of them per hold of the lock.
-    ///
-    /// Without the touches (`touch` false) for a range whose folios are in the page cache
-    /// already ([`zero_fill`]): where the folios are smaller than a huge page, a read maps a
-    /// folio read-only whole, and every small page of it then takes a write fault of its own,
-    /// each running the filesystem's `page_mkwrite` over every block of the folio, while the
-    /// population's write faults on pages not mapped yet map sixteen of them writable at a time.
-    fn populate(addr: usize, len: usize, touch: bool) -> bool {
+    fn populate(addr: usize, len: usize) -> bool {
         #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        for at in (0..if touch { len } else { 0 }).step_by(POPULATE_CHUNK) {
+        for at in (0..len).step_by(POPULATE_CHUNK) {
             unsafe {
                 let p = (addr + at) as *mut u8;
                 core::ptr::read_volatile(p);
@@ -2045,49 +2026,6 @@ impl OutputState {
         let _ = addr;
         true
     }
-}
-
-/// Write `len` (at most [`POPULATE_CHUNK`]) zero bytes into the file `fd` at `offset`, through the
-/// page cache, with one `pwritev` from a small zero buffer; whether all of them were written.
-///
-/// The write makes the range's page-cache folios (as large as the file's end allows), with
-/// their blocks mapped, and fills them by copying: nothing reads them in or clears them first.
-/// Measured on this host for the last 1.37 MB of this instance's proof file (alone): 0.24-0.34
-/// ms for the write and the population after it, against 1.0-1.2 ms for the read and write
-/// touches and the population (where the partials run: 0.4 ms against 2.3 ms). Folios made by
-/// a fault in the population instead, without the touches, cost as little to populate, but the
-/// writes into them later were ~4x slower (cold: 0.49 ms against 0.11 ms for the 1.37 MB; no
-/// faults taken).
-#[cfg(target_os = "linux")]
-fn zero_fill(fd: i32, offset: usize, len: usize) -> bool {
-    #[repr(C)]
-    struct IoVec {
-        base: *const u8,
-        len: usize,
-    }
-    extern "C" {
-        fn pwritev(fd: i32, iov: *const IoVec, iovcnt: i32, offset: i64) -> isize;
-    }
-    static ZEROS: [u8; 16 << 10] = [0; 16 << 10];
-    const PIECES: usize = POPULATE_CHUNK / (16 << 10);
-    if len > POPULATE_CHUNK {
-        return false;
-    }
-    let mut done = 0;
-    while done < len {
-        let left = len - done;
-        let n = left.div_ceil(ZEROS.len());
-        let iov: [IoVec; PIECES] = core::array::from_fn(|k| IoVec {
-            base: ZEROS.as_ptr(),
-            len: ZEROS.len().min(left.saturating_sub(k * ZEROS.len())),
-        });
-        let wrote = unsafe { pwritev(fd, iov.as_ptr(), n as i32, (offset + done) as i64) };
-        if wrote <= 0 {
-            return false;
-        }
-        done += wrote as usize;
-    }
-    true
 }
 
 impl Output {
@@ -2221,36 +2159,6 @@ impl Output {
         // stopped. The fold joins all workers before this exclusive borrow ends.
         let dst = unsafe { core::slice::from_raw_parts_mut(addr as *mut i32, layout.folded_bytes / FOLDED_BYTES) };
         if !labinius::fold::fold_witness_bitsliced_into(values, COLUMNS, challenges, COLUMN_LEN / 128, workers, dst) {
-            return None;
-        }
-        Some(FoldedData::Encoded(self.state.clone()))
-    }
-
-    /// Fused challenge sampling + exact integer fold directly into the proof's wire region,
-    /// eliminating the `challenges -> fold` pool barrier and intermediate challenge vector.
-    fn folded_from_transcript(&self, t: &mut Transcript, values: &[B128], workers: usize) -> Option<FoldedData> {
-        let layout = self.state.layout;
-        if layout.folded_bytes != FOLDED_BYTES * N * RING_ELEMENTS {
-            return None;
-        }
-        labinius::par::pool().quiesce(self.job);
-        if let Some(job) = self.populate.get() { labinius::par::pool().quiesce(job); }
-        let mapped = self.state.mapped()?;
-        let addr = mapped.addr.checked_add(layout.folded_at())?;
-        if addr % core::mem::align_of::<i32>() != 0 { return None; }
-        // No Rust references to this region exist, and the idle population work has
-        // stopped. The fold joins all workers before this exclusive borrow ends.
-        let dst = unsafe { core::slice::from_raw_parts_mut(addr as *mut i32, layout.folded_bytes / FOLDED_BYTES) };
-        if !labinius::fold::fold_witness_bitsliced_from_transcript_into(
-            values,
-            COLUMNS,
-            t,
-            DEFAULT_WEIGHT,
-            DEFAULT_BOUND,
-            COLUMN_LEN / 128,
-            workers,
-            dst,
-        ) {
             return None;
         }
         Some(FoldedData::Encoded(self.state.clone()))
@@ -2876,21 +2784,13 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
     labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
-    row.absorb(&mut t);
-    let absorb_time = clock.elapsed();
-    let (challenge_time, folded) = match output.and_then(|o| o.folded_from_transcript(&mut t, values, workers)) {
-        Some(f) => (absorb_time, f),
-        None => {
-            let challenges = sample_short_challenges_parallel(&mut t, COLUMNS, DEFAULT_WEIGHT, DEFAULT_BOUND, threads());
-            let challenge_time = clock.elapsed();
-            let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
-                FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
-                    values, COLUMNS, &challenges, COLUMN_LEN / 128, primes[0], workers,
-                )))
-            });
-            (challenge_time, folded)
-        }
-    };
+    let challenges = folding_challenges(&mut t, &row);
+    let challenge_time = clock.elapsed();
+    let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
+        FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
+            values, COLUMNS, &challenges, COLUMN_LEN / 128, primes[0], workers,
+        )))
+    });
     let fold_time = clock.elapsed();
     // The file-backed table is no longer read. Drop its page-table entries on every core now,
     // so process exit does not have to walk them on one CPU inside the timed window.
@@ -2947,22 +2847,15 @@ fn monotonic_ns() -> u128 {
     ts.sec as u128 * 1_000_000_000 + ts.nsec as u128
 }
 
-/// Run every thread of this process under `SCHED_IDLE`: on a CPU where another runnable task
-/// appears (a timer's wakeup, a kernel worker, the runner's agent) that task runs at once instead
-/// of waiting for one of the prover's threads to be preempted. The prover still has every CPU
-/// nothing else wants, which on an otherwise idle host is all of them. Lowering a thread's
-/// policy needs no privilege; a refusal changes nothing. `LABINIUS_NORMAL_SCHED` (any value)
-/// keeps the default policy, for A/B measurements.
-///
-/// Called once the pool's workers exist, for each of the process's threads (`/proc/self/task`;
-/// the calling thread alone where that cannot be read), and not before: a thread inherits the
-/// policy of the thread that creates it, and the kernel places a new thread on a CPU that runs
-/// only `SCHED_IDLE` tasks before it looks for an idle one (it expects the newcomer to preempt
-/// them, which a `SCHED_IDLE` newcomer does not). Created under the policy, a worker waited on
-/// a busy worker's CPU or displaced the thread creating it: event logs of six runs, one spawn
-/// held the main thread 0.6-0.9 ms in three of them, and one worker started 4.2 ms after its
-/// spawn and joined the commitment 3.4 ms late. With the workers created under the default
-/// policy, all of them were up within 0.7 ms of `main` in every run (eight runs).
+/// Run every thread of this process under `SCHED_BATCH`: the prover's own wakeups (a pool
+/// dispatch unparking a worker) never preempt another task, so a timer's wakeup, a kernel worker
+/// or the runner's agent is not pushed back by them; but each prover thread keeps a normal
+/// fair-share weight. Under `SCHED_IDLE` (weight 3 against 1024) a thread whose CPU also has a
+/// runnable normal task gets almost none of that CPU until the task sleeps, and every pool
+/// phase ends at a barrier, so the other seven threads spin waiting for it. Threads created
+/// later inherit the policy. Choosing `SCHED_BATCH` for oneself needs no privilege; a refusal
+/// changes nothing. `LABINIUS_NORMAL_SCHED` (any value) keeps the default policy, for A/B
+/// measurements.
 #[cfg(target_os = "linux")]
 fn yield_to_everything_else() {
     #[repr(C)]
@@ -2972,20 +2865,8 @@ fn yield_to_everything_else() {
     extern "C" {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     }
-    const SCHED_IDLE: i32 = 5;
-    let idle = |tid: i32| unsafe { sched_setscheduler(tid, SCHED_IDLE, &SchedParam { priority: 0 }) };
-    match std::fs::read_dir("/proc/self/task") {
-        Ok(tasks) => {
-            for task in tasks.flatten() {
-                if let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
-                    idle(tid);
-                }
-            }
-        }
-        Err(_) => {
-            idle(0);
-        }
-    }
+    const SCHED_BATCH: i32 = 3;
+    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) };
 }
 
 /// Grow the main thread's stack mapping by 1 MiB now, with one fault.
@@ -3025,6 +2906,10 @@ fn main() {
     extend_stack();
     #[cfg(target_os = "linux")]
     huge::reserve();
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        yield_to_everything_else();
+    }
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -3051,11 +2936,6 @@ fn main() {
     }
     let output_clock = std::time::Instant::now();
     let output = Output::start(&args[2], modulus);
-    // The pool's workers exist now (`Output::start` made the pool).
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        yield_to_everything_else();
-    }
     let proof = prove_table(&seed, modulus, table, load_time, Some(&output));
     let prove_return = output_clock.elapsed();
     output.write(proof);

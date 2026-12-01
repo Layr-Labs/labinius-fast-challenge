@@ -1172,7 +1172,6 @@ unsafe fn eq_expand_and_partials_blocks<const G: usize>(
 unsafe fn partials_blocks<const G: usize>(
     r: &[B128], pi0: &[B128], threads: usize,
 ) -> ([Vec<B128>; G], EqFactors) {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let n = r.len();
     assert!(n >= 18, "the prefix path wants a large table");
     assert_eq!(pi0.len(), 1 << n, "one word per eq entry");
@@ -1195,122 +1194,37 @@ unsafe fn partials_blocks<const G: usize>(
     let rows = high.len();
     let chunk = 2usize.min(rows).max(1);
     let chunks = rows.div_ceil(chunk);
-    let next = AtomicUsize::new(0);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     // Retain no more full accumulator buffers than the pool can use concurrently.
     let runners = threads.clamp(1, crate::par::pool().width()).min(chunks);
     let pi0_addr = pi0.as_ptr() as usize;
-    let aps_cap = (groups * chunk).min(PARTIALS_TILE_G);
-
-    if runners > 1 {
-        // Keep per-runner `G * RawAcc` buffers separate (`128 KiB` each at `G = 64`, staying in
-        // the allocator's recycled medium free list rather than a `1 MiB` mmap) and uninitialized:
-        // each runner zeroes its accumulators in registers on its first chunk.
-        let mut acc_bufs: Vec<Vec<RawAcc>> = (0..runners).map(|_| Vec::with_capacity(G)).collect();
-        let acc_ptrs: Vec<usize> = acc_bufs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
-        let used: Vec<AtomicBool> = (0..runners).map(|_| AtomicBool::new(false)).collect();
-        let chunks_done = AtomicUsize::new(0);
-        let merge_next = AtomicUsize::new(0);
-        let mut out: [core::mem::MaybeUninit<Vec<B128>>; G] =
-            [const { core::mem::MaybeUninit::uninit() }; G];
-        let out_addr = out.as_mut_ptr() as usize;
-        // Single fused dispatch: once all `chunks` row chunks complete (`chunks_done == chunks`),
-        // active runners immediately claim prefix blocks `0..G` to XOR-merge and transpose without
-        // returning through a second `pool().map` barrier, and without waiting on delayed workers.
-        let dispatched = crate::par::pool().try_run_parallel(runners, |runner| {
-            let pi0 = pi0_addr as *const B128;
-            let my_acc = acc_ptrs[runner] as *mut RawAcc;
-            let after = NextRows { next: &next, chunks, base: pi0, step: chunk << h };
-            let mut work: Option<(RowScratch, Vec<B128>)> = None;
-            let mut first = true;
-            loop {
-                let c = next.fetch_add(1, Ordering::Relaxed);
-                if c >= chunks {
-                    break;
-                }
-                let (scratch, row) = work.get_or_insert_with(|| (
-                    RowScratch::new_uninit(groups * chunk, aps_cap),
-                    Vec::with_capacity(low.len() * chunk),
-                ));
-                let start = c * chunk;
-                let end = (start + chunk).min(rows);
-                let nr = end - start;
-                for r in 0..nr {
-                    scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
-                }
-                partials_rows_chunk_init::<1>(
-                    my_acc, G, pi0.add(start << h), block_len, row.as_ptr(), groups, nr, scratch, &after, first,
-                );
-                if first {
-                    used[runner].store(true, Ordering::Relaxed);
-                    first = false;
-                }
-                chunks_done.fetch_add(1, Ordering::AcqRel);
+    let parts = crate::par::pool().map(runners, |_| {
+        let pi0 = pi0_addr as *const B128;
+        let mut acc = vec![[[_mm512_setzero_si512(); 16]; 2]; G];
+        let mut scratch = RowScratch::new(groups * chunk);
+        let mut row = vec![B128::ZERO; low.len() * chunk];
+        let after = NextRows { next: &next, chunks, base: pi0, step: chunk << h };
+        loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if c >= chunks {
+                break;
             }
-            while chunks_done.load(Ordering::Acquire) < chunks {
-                core::hint::spin_loop();
+            let start = c * chunk;
+            let end = (start + chunk).min(rows);
+            let nr = end - start;
+            for r in 0..nr {
+                scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
             }
-            let mut active_arr = [core::ptr::null::<RawAcc>(); 64];
-            let mut active_vec: Vec<*const RawAcc> = Vec::new();
-            let active: &[*const RawAcc] = if runners <= active_arr.len() {
-                let mut n = 0;
-                for r in 0..runners {
-                    if used[r].load(Ordering::Relaxed) {
-                        active_arr[n] = acc_ptrs[r] as *const RawAcc;
-                        n += 1;
-                    }
-                }
-                &active_arr[..n]
-            } else {
-                for r in 0..runners {
-                    if used[r].load(Ordering::Relaxed) {
-                        active_vec.push(acc_ptrs[r] as *const RawAcc);
-                    }
-                }
-                &active_vec
-            };
-            debug_assert!(!active.is_empty());
-            let out_ptr = out_addr as *mut core::mem::MaybeUninit<Vec<B128>>;
-            loop {
-                let q = merge_next.fetch_add(1, Ordering::Relaxed);
-                if q >= G {
-                    break;
-                }
-                out_ptr.add(q).write(core::mem::MaybeUninit::new(merge_finish_raw(active, q)));
-            }
-        });
-        if dispatched {
-            let v: [Vec<B128>; G] = core::array::from_fn(|q| out[q].assume_init_read());
-            drop(acc_bufs);
-            return (v, EqFactors { high, low, h });
+            partials_rows_chunk::<1>(&mut acc, pi0.add(start << h), block_len, row.as_ptr(), groups, nr, &mut scratch, &after);
         }
-    }
-
-    // Single-runner or nested-pool fallback: one uninitialized accumulator, zero merge pass.
-    let mut acc: Vec<RawAcc> = Vec::with_capacity(G);
-    let mut scratch = RowScratch::new_uninit(groups * chunk, aps_cap);
-    let mut row: Vec<B128> = Vec::with_capacity(low.len() * chunk);
-    let after = NextRows { next: &next, chunks, base: pi0.as_ptr(), step: chunk << h };
-    let mut first = true;
-    for c in 0..chunks {
-        next.store(c + 1, Ordering::Relaxed);
-        let start = c * chunk;
-        let end = (start + chunk).min(rows);
-        let nr = end - start;
-        for r in 0..nr {
-            scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
-        }
-        partials_rows_chunk_init::<1>(
-            acc.as_mut_ptr(), G, pi0.as_ptr().add(start << h), block_len, row.as_ptr(), groups, nr, &mut scratch, &after, first,
-        );
-        first = false;
-    }
-    let v: [Vec<B128>; G] = core::array::from_fn(|q| finish_raw(&*acc.as_ptr().add(q)));
+        acc
+    });
+    let v = finish_partial_blocks::<G>(&parts);
     (v, EqFactors { high, low, h })
 }
 
 /// Merge by prefix block after the row jobs join. Each block is transposed once,
 /// by the same job that XORs the runners' contributions for it.
-#[cfg(test)]
 unsafe fn finish_partial_blocks<const G: usize>(parts: &[Vec<RawAcc>]) -> [Vec<B128>; G] {
     let (first, rest) = parts.split_first().expect("at least one row job");
     if rest.is_empty() {
@@ -1407,8 +1321,6 @@ impl NextRows<'_> {
     }
 }
 
-const PARTIALS_TILE_G: usize = 32;
-
 /// Per-runner buffers of [`partials_row`]: the row's `eq` and one block's high-half words, sliced.
 struct RowScratch {
     xs: Vec<[__m512i; 2]>,
@@ -1416,20 +1328,9 @@ struct RowScratch {
 }
 
 impl RowScratch {
-    #[cfg(test)]
     fn new(groups: usize) -> Self {
         let z = unsafe { _mm512_setzero_si512() };
         RowScratch { xs: vec![[z; 2]; groups], aps: vec![z; groups] }
-    }
-
-    /// Uninitialized scratch sized to `xs_groups` sliced `eq` groups and `aps_groups` high-half
-    /// tile slots (`<= PARTIALS_TILE_G`): every slot is overwritten before being read.
-    unsafe fn new_uninit(xs_groups: usize, aps_groups: usize) -> Self {
-        let mut xs = Vec::with_capacity(xs_groups);
-        let mut aps = Vec::with_capacity(aps_groups);
-        xs.set_len(xs_groups);
-        aps.set_len(aps_groups);
-        RowScratch { xs, aps }
     }
 }
 
@@ -1449,25 +1350,15 @@ impl RowScratch {
 /// streams at half the pace, and the pass ~0.3 ms shorter). Past the chunk's last block the
 /// streams go on in `after`'s rows, so a chunk's first blocks are no longer read cold.
 
-#[cfg(test)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 unsafe fn partials_rows_chunk<const AHEAD: usize>(
     acc: &mut [RawAcc], words: *const B128, stride: usize, eqs: *const B128, groups: usize,
     nr: usize, scratch: &mut RowScratch, after: &NextRows<'_>,
 ) {
-    partials_rows_chunk_init::<AHEAD>(acc.as_mut_ptr(), acc.len(), words, stride, eqs, groups, nr, scratch, after, false);
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
-    acc: *mut RawAcc, blocks: usize, words: *const B128, stride: usize, eqs: *const B128, groups: usize,
-    nr: usize, scratch: &mut RowScratch, after: &NextRows<'_>, first: bool,
-) {
     const K: usize = 8;
-    const TILE_G: usize = PARTIALS_TILE_G;
-    debug_assert!(groups % 2 == 0 && scratch.xs.len() >= groups * nr && scratch.aps.len() >= (groups * nr).min(TILE_G));
+    const TILE_G: usize = 32;
+    debug_assert!(groups % 2 == 0 && scratch.xs.len() >= groups * nr && scratch.aps.len() >= groups * nr);
     if groups == 0 || nr == 0 {
         return;
     }
@@ -1479,9 +1370,10 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
     let xs_all = scratch.xs.as_mut_ptr();
     let total_groups = groups * nr;
     for g in 0..total_groups {
-        xs_all.add(g).write(slice_group(eqs.add(8 * g), &idx, ident));
+        *xs_all.add(g) = slice_group(eqs.add(8 * g), &idx, ident);
     }
     let aps_tile = scratch.aps.as_mut_ptr();
+    let blocks = acc.len();
     #[repr(C, align(64))]
     struct LoRing([[__m512i; 2]; 2]);
     let mut lo_ring = core::mem::MaybeUninit::<LoRing>::uninit();
@@ -1490,10 +1382,7 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
     // Words in half of a block's rows: what one look-ahead stream covers per block.
     let half_rows = 4 * total_groups;
 
-    for q in 0..blocks {
-        let acc_q = acc.add(q);
-        let acc0_ptr = acc_q.cast::<__m512i>();
-        let acc1_ptr = acc0_ptr.add(16);
+    for (q, acc_q) in acc.iter_mut().enumerate() {
         let w_blk = words.add(q * stride);
         // The words of the block `v - q` blocks on: in this chunk, else in the next one, else
         // (no next chunk in sight) this block's own, which are in cache already.
@@ -1516,32 +1405,24 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
             let len = (total_groups - g0).min(TILE_G);
             let w_tile = w_blk.add(8 * g0);
             let xs_tile = xs_all.add(g0);
-            let load_acc = !first || g0 != 0;
 
             // Bank 0 over this 32-group L1D tile (`4 KiB w + 4 KiB xs + 2 KiB aps_tile + 2 KiB acc_q`
             // = `12 KiB`/HT = `24 KiB`/core <= `48 KiB` L1D) so `aps_tile` (first 2 KiB of `scratch.aps`)
             // and `xs_tile` stay 100% L1D-resident for Bank 1 with zero L1D->L2 writebacks or reloads.
             {
-                let (mut a0, mut a1) = if load_acc {
-                    (
-                        [
-                            *acc0_ptr, *acc0_ptr.add(1), *acc0_ptr.add(2), *acc0_ptr.add(3),
-                            *acc0_ptr.add(4), *acc0_ptr.add(5), *acc0_ptr.add(6), *acc0_ptr.add(7),
-                        ],
-                        [
-                            *acc1_ptr, *acc1_ptr.add(1), *acc1_ptr.add(2), *acc1_ptr.add(3),
-                            *acc1_ptr.add(4), *acc1_ptr.add(5), *acc1_ptr.add(6), *acc1_ptr.add(7),
-                        ],
-                    )
-                } else {
-                    let z = _mm512_setzero_si512();
-                    ([z; K], [z; K])
-                };
+                let mut a0 = [
+                    acc_q[0][0], acc_q[0][1], acc_q[0][2], acc_q[0][3],
+                    acc_q[0][4], acc_q[0][5], acc_q[0][6], acc_q[0][7],
+                ];
+                let mut a1 = [
+                    acc_q[1][0], acc_q[1][1], acc_q[1][2], acc_q[1][3],
+                    acc_q[1][4], acc_q[1][5], acc_q[1][6], acc_q[1][7],
+                ];
                 let s0 = slice_group(w_tile, &idx, ident);
                 let s1 = slice_group(w_tile.add(8), &idx, ident);
-                lo_base.write([s0[0], s1[0]]);
-                aps_tile.write(s0[1]);
-                aps_tile.add(1).write(s1[1]);
+                *lo_base = [s0[0], s1[0]];
+                *aps_tile = s0[1];
+                *aps_tile.add(1) = s1[1];
                 let mut slot = 0usize;
                 let mut t = 0usize;
                 while t + 2 < len {
@@ -1552,9 +1433,9 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
                     let nslot = slot ^ 1;
                     let ns0 = slice_group(w_tile.add(8 * (t + 2)), &idx, ident);
                     let ns1 = slice_group(w_tile.add(8 * (t + 3)), &idx, ident);
-                    lo_base.add(nslot).write([ns0[0], ns1[0]]);
-                    aps_tile.add(t + 2).write(ns0[1]);
-                    aps_tile.add(t + 3).write(ns1[1]);
+                    *lo_base.add(nslot) = [ns0[0], ns1[0]];
+                    *aps_tile.add(t + 2) = ns0[1];
+                    *aps_tile.add(t + 3) = ns1[1];
 
                     let x0 = *xs_tile.add(t);
                     let x1 = *xs_tile.add(t + 1);
@@ -1584,10 +1465,8 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
                     a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
                     a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
                 }
-                for k in 0..K {
-                    acc0_ptr.add(k).write(a0[k]);
-                    acc1_ptr.add(k).write(a1[k]);
-                }
+                acc_q[0][0..K].copy_from_slice(&a0);
+                acc_q[1][0..K].copy_from_slice(&a1);
             }
             // Keep Bank 0 and Bank 1 accumulators from being hoisted simultaneously across `g0`
             // (which exceeds 32 ZMMs and causes stack spills).
@@ -1596,21 +1475,14 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
             // Bank 1 over the same L1D-hot 32-group tile, consuming `aps_tile` and `xs_tile`
             // while the two look-ahead streams go on.
             {
-                let (mut a0, mut a1) = if load_acc {
-                    (
-                        [
-                            *acc0_ptr.add(8), *acc0_ptr.add(9), *acc0_ptr.add(10), *acc0_ptr.add(11),
-                            *acc0_ptr.add(12), *acc0_ptr.add(13), *acc0_ptr.add(14), *acc0_ptr.add(15),
-                        ],
-                        [
-                            *acc1_ptr.add(8), *acc1_ptr.add(9), *acc1_ptr.add(10), *acc1_ptr.add(11),
-                            *acc1_ptr.add(12), *acc1_ptr.add(13), *acc1_ptr.add(14), *acc1_ptr.add(15),
-                        ],
-                    )
-                } else {
-                    let z = _mm512_setzero_si512();
-                    ([z; K], [z; K])
-                };
+                let mut a0 = [
+                    acc_q[0][8], acc_q[0][9], acc_q[0][10], acc_q[0][11],
+                    acc_q[0][12], acc_q[0][13], acc_q[0][14], acc_q[0][15],
+                ];
+                let mut a1 = [
+                    acc_q[1][8], acc_q[1][9], acc_q[1][10], acc_q[1][11],
+                    acc_q[1][12], acc_q[1][13], acc_q[1][14], acc_q[1][15],
+                ];
                 let mut t = 0usize;
                 while t < len {
                     _mm_prefetch::<_MM_HINT_T1>(pf[0]);
@@ -1629,10 +1501,8 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
                     }
                     t += 2;
                 }
-                for k in 0..K {
-                    acc0_ptr.add(8 + k).write(a0[k]);
-                    acc1_ptr.add(8 + k).write(a1[k]);
-                }
+                acc_q[0][8..16].copy_from_slice(&a0);
+                acc_q[1][8..16].copy_from_slice(&a1);
             }
             core::arch::asm!("", options(nostack, preserves_flags));
             g0 += len;
@@ -1833,80 +1703,43 @@ unsafe fn partials_row_reference(
     }
 }
 
-static FINISH_IDX: GroupIdx = GroupIdx({
-    // out_m.byte[16 w + b] = R[b >> 3].qword[b & 7].byte[7 - 4m - w]
-    let mut t = [[0u8; 64]; 2];
-    let mut m = 0;
-    while m < 2 {
-        let mut w = 0;
-        while w < 4 {
-            let mut b = 0;
-            while b < 16 {
-                t[m][16 * w + b] = (((b >> 3) << 6) | ((b & 7) << 3) | (7 - 4 * m - w)) as u8;
-                b += 1;
-            }
-            w += 1;
-        }
-        m += 1;
-    }
-    t
-});
-
-/// Fuse the cross-runner XOR merge of block `q` directly into [`finish_raw`]: for each `k` in
-/// `0..16`, XOR the two 64-byte lanes `acc[0][k]` and `acc[1][k]` across all active runners in
-/// registers, immediately transpose via GFNI + `vpermt2b`, and store directly into an uninitialized
-/// output buffer (eliminating both the `2 KiB` stack `RawAcc` round-trip/copy and `vec![ZERO]`).
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-unsafe fn merge_finish_raw(ptrs: &[*const RawAcc], q: usize) -> Vec<B128> {
-    debug_assert!(!ptrs.is_empty());
-    let mut v: Vec<B128> = Vec::with_capacity(PACK);
-    let out = v.as_mut_ptr();
-    let ident = _mm512_set1_epi64(GF_IDENT);
-    let idx = [
-        _mm512_load_si512(FINISH_IDX.0[0].as_ptr() as *const __m512i),
-        _mm512_load_si512(FINISH_IDX.0[1].as_ptr() as *const __m512i),
-    ];
-    let first = ptrs[0].add(q).cast::<__m512i>();
-    let rest = &ptrs[1..];
-    for k in 0..16 {
-        let mut a0 = _mm512_load_si512(first.add(k));
-        let mut a1 = _mm512_load_si512(first.add(16 + k));
-        for &p in rest {
-            let src = p.add(q).cast::<__m512i>();
-            a0 = _mm512_xor_si512(a0, _mm512_load_si512(src.add(k)));
-            a1 = _mm512_xor_si512(a1, _mm512_load_si512(src.add(16 + k)));
-        }
-        let r0 = affine(affine(ident, a0), ident);
-        let r1 = affine(affine(ident, a1), ident);
-        _mm512_storeu_si512(out.add(8 * k) as *mut __m512i, _mm512_permutex2var_epi8(r0, idx[0], r1));
-        _mm512_storeu_si512(out.add(8 * k + 4) as *mut __m512i, _mm512_permutex2var_epi8(r0, idx[1], r1));
-    }
-    v.set_len(PACK);
-    v
-}
-
 /// [`PartialAcc::finish`] on a raw accumulator, with bit transposes instead of bit loops:
 /// `affine(ident, a)` gives `qword[i].byte[j] = reverse(byte 8h + i of V[8k + 7 - j])`, a second
 /// affine reverses the bits back, and one byte permute per four words gathers each word's
 /// sixteen bytes from the two halves.
 fn finish_raw(acc: &RawAcc) -> Vec<B128> {
-    let mut v: Vec<B128> = Vec::with_capacity(PACK);
+    static IDX: GroupIdx = GroupIdx({
+        // out_m.byte[16 w + b] = R[b >> 3].qword[b & 7].byte[7 - 4m - w]
+        let mut t = [[0u8; 64]; 2];
+        let mut m = 0;
+        while m < 2 {
+            let mut w = 0;
+            while w < 4 {
+                let mut b = 0;
+                while b < 16 {
+                    t[m][16 * w + b] = (((b >> 3) << 6) | ((b & 7) << 3) | (7 - 4 * m - w)) as u8;
+                    b += 1;
+                }
+                w += 1;
+            }
+            m += 1;
+        }
+        t
+    });
+    let mut v = vec![B128::ZERO; PACK];
     unsafe {
-        let out = v.as_mut_ptr();
         let ident = _mm512_set1_epi64(GF_IDENT);
         let idx = [
-            _mm512_load_si512(FINISH_IDX.0[0].as_ptr() as *const __m512i),
-            _mm512_load_si512(FINISH_IDX.0[1].as_ptr() as *const __m512i),
+            _mm512_load_si512(IDX.0[0].as_ptr() as *const __m512i),
+            _mm512_load_si512(IDX.0[1].as_ptr() as *const __m512i),
         ];
         for k in 0..16 {
             let r: [__m512i; 2] = core::array::from_fn(|h| affine(affine(ident, acc[h][k]), ident));
             for m in 0..2 {
                 let o = _mm512_permutex2var_epi8(r[0], idx[m], r[1]);
-                _mm512_storeu_si512(out.add(8 * k + 4 * m) as *mut __m512i, o);
+                _mm512_storeu_si512(v.as_mut_ptr().add(8 * k + 4 * m) as *mut __m512i, o);
             }
         }
-        v.set_len(PACK);
     }
     v
 }
@@ -2134,42 +1967,25 @@ fn apply_images(images: &[F162], x: B128) -> F162 {
     acc
 }
 
-/// `L o (x -> d x)` as images: `L'(e_i) = L(d e_i)`, reusing a precomputed `m = eq_matrices(L)`
-/// and writing in place into `out` (`PACK` elements) with zero heap allocations.
-fn compose_scale_with_matrix(m: &[[u64; 16]; 24], d: B128, out: &mut [F162]) {
-    debug_assert_eq!(out.len(), PACK);
-    // `words[i] = x^i * d mod (x^128 + x^7 + x^2 + x + 1)` via sequential `xtime` shifts
-    // (3 integer ops per word instead of 128 GF(2^128) multiplications).
-    let mut words = core::mem::MaybeUninit::<[B128; PACK]>::uninit();
+/// `L o (x -> d x)` as images: `L'(e_i) = L(d e_i)`.
+fn compose_scale(images: &[F162], d: B128) -> Vec<F162> {
+    // Apply the same tiled linear map used by the long passes to the 128 scaled
+    // basis words. This avoids 128 unpredictable bit tests for every image.
+    let words: [B128; PACK] = core::array::from_fn(|i| B128(1u128 << i) * d);
+    let m = eq_matrices(images);
+    let mut out = vec![F162::ZERO; PACK];
     unsafe {
-        let wp = words.as_mut_ptr() as *mut B128;
-        let mut cur = d.0;
-        for i in 0..PACK {
-            wp.add(i).write(B128(cur));
-            cur = (cur << 1) ^ (0u128.wrapping_sub(cur >> 127) & 0x87);
-        }
-        let mut mapped = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
         for t in 0..PACK / TILE {
-            map_tile((wp as *const B128).add(TILE * t), m, &mut *mapped.as_mut_ptr());
-            let lanes = &*(mapped.as_ptr() as *const [[[u64; 8]; 8]; 3]);
+            let mut mapped = [[_mm512_setzero_si512(); 8]; 3];
+            map_tile(words.as_ptr().add(TILE * t), &m, &mut mapped);
+            let lanes: [[[u64; 8]; 8]; 3] = core::mem::transmute(mapped);
             for g in 0..8 {
                 for i in 0..8 {
-                    *out.get_unchecked_mut(TILE * t + 8 * g + i) = F162([
-                        lanes[0][g][i],
-                        lanes[1][g][i],
-                        lanes[2][g][i],
-                    ]);
+                    out[TILE * t + 8 * g + i] = F162(core::array::from_fn(|l| lanes[l][g][i]));
                 }
             }
         }
     }
-}
-
-/// `L o (x -> d x)` as images: `L'(e_i) = L(d e_i)`.
-fn compose_scale(images: &[F162], d: B128) -> Vec<F162> {
-    let m = eq_matrices(images);
-    let mut out = vec![F162::ZERO; PACK];
-    compose_scale_with_matrix(&m, d, &mut out);
     out
 }
 
@@ -2302,26 +2118,13 @@ unsafe fn map_row(xe: &[__m512i; 16], row: &[u64; 16]) -> __m512i {
 }
 
 #[inline(always)]
-unsafe fn map_xe(xe: &[__m512i; 16], m: &[[u64; 16]; 24], out: *mut [[__m512i; 8]; 3]) {
+unsafe fn map_xe(xe: &[__m512i; 16], m: &[[u64; 16]; 24], out: &mut [[__m512i; 8]; 3]) {
     debug_assert_eq!(F162_LIVE_BYTES, 21);
-    let out_limbs = out as *mut [__m512i; 8];
-    // Explicitly unroll the 8 row evaluations per limb so LLVM keeps the 8 plane vectors in
-    // registers for `untranspose_planes`, while keeping the 2-limb loop rolled for compact I-cache.
-    for l in 0..core::hint::black_box(2usize) {
-        let b = 8 * l;
-        out_limbs.add(l).write(untranspose_planes([
-            map_row(xe, m.get_unchecked(b)),
-            map_row(xe, m.get_unchecked(b + 1)),
-            map_row(xe, m.get_unchecked(b + 2)),
-            map_row(xe, m.get_unchecked(b + 3)),
-            map_row(xe, m.get_unchecked(b + 4)),
-            map_row(xe, m.get_unchecked(b + 5)),
-            map_row(xe, m.get_unchecked(b + 6)),
-            map_row(xe, m.get_unchecked(b + 7)),
-        ]));
+    for l in 0..2 {
+        out[l] = untranspose_planes(core::array::from_fn(|c| map_row(xe, &m[8 * l + c])));
     }
     let z = _mm512_setzero_si512();
-    out_limbs.add(2).write(untranspose_planes([
+    out[2] = untranspose_planes([
         map_row(xe, &m[16]),
         map_row(xe, &m[17]),
         map_row(xe, &m[18]),
@@ -2330,7 +2133,7 @@ unsafe fn map_xe(xe: &[__m512i; 16], m: &[[u64; 16]; 24], out: *mut [[__m512i; 8
         z,
         z,
         z,
-    ]));
+    ]);
 }
 
 /// The map `m` ([`eq_matrices`]) applied to the 64 words at `eq`, word-sliced: `out[l][g]` is
@@ -2338,9 +2141,9 @@ unsafe fn map_xe(xe: &[__m512i; 16], m: &[[u64; 16]; 24], out: *mut [[__m512i; 8
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,gfni")]
 unsafe fn map_tile(eq: *const B128, m: &[[u64; 16]; 24], out: &mut [[__m512i; 8]; 3]) {
-    let mut xe = core::mem::MaybeUninit::<[__m512i; 16]>::uninit();
-    transpose_tile(eq as *const u8, &mut *xe.as_mut_ptr());
-    map_xe(xe.assume_init_ref(), m, out as *mut [[__m512i; 8]; 3]);
+    let mut xe = [_mm512_setzero_si512(); 16];
+    transpose_tile(eq as *const u8, &mut xe);
+    map_xe(&xe, m, out);
 }
 
 /// [`map_tile`] for two maps of the same 64 words, transposing them once.
@@ -2350,17 +2153,13 @@ unsafe fn map_tile2(
     eq: *const B128,
     m: &[[u64; 16]; 24],
     mp: &[[u64; 16]; 24],
-    out: *mut [[__m512i; 8]; 3],
-    outp: *mut [[__m512i; 8]; 3],
+    out: &mut [[__m512i; 8]; 3],
+    outp: &mut [[__m512i; 8]; 3],
 ) {
-    let mut xe = core::mem::MaybeUninit::<[__m512i; 16]>::uninit();
-    transpose_tile(eq as *const u8, &mut *xe.as_mut_ptr());
-    let xe = xe.assume_init_ref();
-    let maps = [m as *const [[u64; 16]; 24], mp as *const [[u64; 16]; 24]];
-    let outs = [out, outp];
-    for pass in 0..core::hint::black_box(2usize) {
-        map_xe(xe, &**maps.get_unchecked(pass), *outs.get_unchecked(pass));
-    }
+    let mut xe = [_mm512_setzero_si512(); 16];
+    transpose_tile(eq as *const u8, &mut xe);
+    map_xe(&xe, m, out);
+    map_xe(&xe, mp, outp);
 }
 
 /// The first block of the `eq` expansion in factored form, as
@@ -2415,14 +2214,13 @@ struct EqTile([B128; TILE]);
 impl EqSrc {
     /// The 64 entries from `j0` (a multiple of 64): in place, or computed into `buf`.
     #[inline(always)]
-    unsafe fn tile(self, j0: usize, buf: &mut core::mem::MaybeUninit<EqTile>) -> *const B128 {
+    unsafe fn tile(self, j0: usize, buf: &mut EqTile) -> *const B128 {
         match self {
             EqSrc::Table(p) => p.add(j0),
             EqSrc::Factored { high, low, h } => {
                 let row = core::slice::from_raw_parts(low.add(j0 & ((1 << h) - 1)), TILE);
-                let out = buf.as_mut_ptr() as *mut B128;
-                scale_b128_row(row, *high.add(j0 >> h), out);
-                out as *const B128
+                scale_b128_row(row, *high.add(j0 >> h), buf.0.as_mut_ptr());
+                buf.0.as_ptr()
             }
         }
     }
@@ -2433,65 +2231,6 @@ impl EqSrc {
             EqSrc::Factored { high, low, h } => *high.add(j >> h) * *low.add(j & ((1 << h) - 1)),
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,gfni")]
-unsafe fn message_range_words(
-    eq: EqSrc,
-    src: Src,
-    half: usize,
-    ml: &[[u64; 16]; 24],
-    mlp: &[[u64; 16]; 24],
-    range: core::ops::Range<usize>,
-) -> [F162; 2] {
-    let mut acc0 = core::mem::MaybeUninit::<[__m512i; 12]>::uninit();
-    let mut acci = core::mem::MaybeUninit::<[__m512i; 12]>::uninit();
-    let mut av = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-    let mut apv = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-    let mut p0_tile = core::mem::MaybeUninit::<[[__m512i; 3]; 8]>::uninit();
-    let mut p01_tile = core::mem::MaybeUninit::<[[__m512i; 3]; 8]>::uninit();
-    let mut buf = core::mem::MaybeUninit::<EqTile>::uninit();
-    let mut first = true;
-    for j0 in range.step_by(TILE) {
-        map_tile2(eq.tile(j0, &mut buf), ml, mlp, av.as_mut_ptr(), apv.as_mut_ptr());
-        let p0_ptr = p0_tile.as_mut_ptr() as *mut [__m512i; 3];
-        let p01_ptr = p01_tile.as_mut_ptr() as *mut [__m512i; 3];
-        for g in 0..core::hint::black_box(8usize) {
-            let j = j0 + 8 * g;
-            let p0 = load_p(src, j);
-            let p1 = load_p(src, j + half);
-            p0_ptr.add(g).write(p0);
-            p01_ptr.add(g).write(xor3p(p0, p1));
-        }
-        let av_ref = av.assume_init_ref();
-        let apv_ref = apv.assume_init_ref();
-        let p0_ref = p0_tile.assume_init_ref();
-        let p01_ref = p01_tile.assume_init_ref();
-        let mut a0 = if first { [_mm512_setzero_si512(); 12] } else { acc0.assume_init() };
-        for g in 0..core::hint::black_box(8usize) {
-            super::f162::mac_soa8(
-                &mut a0,
-                [*av_ref[0].get_unchecked(g), *av_ref[1].get_unchecked(g), *av_ref[2].get_unchecked(g)],
-                *p0_ref.get_unchecked(g),
-            );
-        }
-        acc0.write(a0);
-        core::arch::asm!("", options(nostack, preserves_flags));
-        let mut ai = if first { [_mm512_setzero_si512(); 12] } else { acci.assume_init() };
-        for g in 0..core::hint::black_box(8usize) {
-            super::f162::mac_soa8(
-                &mut ai,
-                [*apv_ref[0].get_unchecked(g), *apv_ref[1].get_unchecked(g), *apv_ref[2].get_unchecked(g)],
-                *p01_ref.get_unchecked(g),
-            );
-        }
-        acci.write(ai);
-        core::arch::asm!("", options(nostack, preserves_flags));
-        first = false;
-    }
-    [horiz8(acc0.assume_init()), horiz8(acci.assume_init())]
 }
 
 /// The message of a round over `j` in `range`, `half` the round's half: `e0 = sum L(eq[j])
@@ -2506,62 +2245,26 @@ unsafe fn message_range(
     mlp: &[[u64; 16]; 24],
     range: core::ops::Range<usize>,
 ) -> [F162; 2] {
-    if range.is_empty() {
-        return [F162::ZERO; 2];
-    }
-    let Src::Planes(p) = src else {
-        return message_range_words(eq, src, half, ml, mlp, range);
-    };
-    let mut acc0 = core::mem::MaybeUninit::<[__m512i; 12]>::uninit();
-    let mut acci = core::mem::MaybeUninit::<[__m512i; 12]>::uninit();
-    let mut av = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-    let mut apv = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-    let mut buf = core::mem::MaybeUninit::<EqTile>::uninit();
-    let mut first = true;
+    let mut acc0 = [_mm512_setzero_si512(); 12];
+    let mut acci = [_mm512_setzero_si512(); 12];
+    let mut av = [[_mm512_setzero_si512(); 8]; 3];
+    let mut apv = [[_mm512_setzero_si512(); 8]; 3];
+    let mut p0_tile = [[_mm512_setzero_si512(); 3]; 8];
+    let mut p01_tile = [[_mm512_setzero_si512(); 3]; 8];
+    let mut buf = EqTile([B128::ZERO; TILE]);
     for j0 in range.step_by(TILE) {
-        map_tile2(eq.tile(j0, &mut buf), ml, mlp, av.as_mut_ptr(), apv.as_mut_ptr());
-        let av_ref = av.assume_init_ref();
-        let apv_ref = apv.assume_init_ref();
-        let mut a0 = if first { [_mm512_setzero_si512(); 12] } else { acc0.assume_init() };
-        for g in 0..core::hint::black_box(8usize) {
+        map_tile2(eq.tile(j0, &mut buf), ml, mlp, &mut av, &mut apv);
+        for g in 0..8 {
             let j = j0 + 8 * g;
-            let p0 = [
-                _mm512_loadu_si512(p[0].add(j) as *const __m512i),
-                _mm512_loadu_si512(p[1].add(j) as *const __m512i),
-                _mm512_loadu_si512(p[2].add(j) as *const __m512i),
-            ];
-            super::f162::mac_soa8(
-                &mut a0,
-                [*av_ref[0].get_unchecked(g), *av_ref[1].get_unchecked(g), *av_ref[2].get_unchecked(g)],
-                p0,
-            );
+            let p0 = load_p(src, j);
+            let p1 = load_p(src, j + half);
+            p0_tile[g] = p0;
+            p01_tile[g] = xor3p(p0, p1);
         }
-        acc0.write(a0);
-        core::arch::asm!("", options(nostack, preserves_flags));
-        let mut ai = if first { [_mm512_setzero_si512(); 12] } else { acci.assume_init() };
-        for g in 0..core::hint::black_box(8usize) {
-            let j = j0 + 8 * g;
-            let p0 = [
-                _mm512_loadu_si512(p[0].add(j) as *const __m512i),
-                _mm512_loadu_si512(p[1].add(j) as *const __m512i),
-                _mm512_loadu_si512(p[2].add(j) as *const __m512i),
-            ];
-            let p1 = [
-                _mm512_loadu_si512(p[0].add(j + half) as *const __m512i),
-                _mm512_loadu_si512(p[1].add(j + half) as *const __m512i),
-                _mm512_loadu_si512(p[2].add(j + half) as *const __m512i),
-            ];
-            super::f162::mac_soa8(
-                &mut ai,
-                [*apv_ref[0].get_unchecked(g), *apv_ref[1].get_unchecked(g), *apv_ref[2].get_unchecked(g)],
-                xor3p(p0, p1),
-            );
-        }
-        acci.write(ai);
-        core::arch::asm!("", options(nostack, preserves_flags));
-        first = false;
+        super::f162::mac_tile8(&mut acc0, &av, &p0_tile);
+        super::f162::mac_tile8(&mut acci, &apv, &p01_tile);
     }
-    [horiz8(acc0.assume_init()), horiz8(acci.assume_init())]
+    [horiz8(acc0), horiz8(acci)]
 }
 
 /// Bind all prefix coordinates directly. Polynomial products are XOR-accumulated
@@ -2574,298 +2277,102 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 29;
+const MATERIALIZE_AHEAD: usize = 24;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
-const BIND_LEAD: usize = 120;
+const BIND_LEAD: usize = 96;
 
-/// Broadcast an `F162` weight into two AOS-4-lane ZMM vectors (`[e01, e2]`):
-/// `e01` repeats `(w0, w1)` across all four 128-bit lanes and `e2` broadcasts `w2`.
-/// Four sweep weights occupy only 8 ZMMs (vs 16 for SoA `bcast4`), staying register-resident
-/// across the entire `BIND_STRETCH` loop with zero weight reloads and zero input shuffles.
 #[inline(always)]
-unsafe fn bcast_aos2(x: F162) -> [__m512i; 2] {
-    let w0 = x.0[0] as i64;
-    let w1 = x.0[1] as i64;
+unsafe fn bcast4(x: F162) -> [__m512i; 4] {
+    let w0 = _mm512_set1_epi64(x.0[0] as i64);
+    let w1 = _mm512_set1_epi64(x.0[1] as i64);
+    let w2 = _mm512_set1_epi64(x.0[2] as i64);
+    [w0, w1, w2, _mm512_xor_si512(w0, w1)]
+}
+
+#[inline(always)]
+unsafe fn prods_word10(a: [__m512i; 4], (b0, b1): (__m512i, __m512i)) -> [__m512i; 10] {
+    let sb = _mm512_xor_si512(b0, b1);
     [
-        _mm512_setr_epi64(w0, w1, w0, w1, w0, w1, w0, w1),
-        _mm512_set1_epi64(x.0[2] as i64),
+        _mm512_clmulepi64_epi128::<0x00>(a[0], b0),
+        _mm512_clmulepi64_epi128::<0x11>(a[0], b0),
+        _mm512_clmulepi64_epi128::<0x00>(a[1], b1),
+        _mm512_clmulepi64_epi128::<0x11>(a[1], b1),
+        _mm512_clmulepi64_epi128::<0x00>(a[3], sb),
+        _mm512_clmulepi64_epi128::<0x11>(a[3], sb),
+        _mm512_clmulepi64_epi128::<0x00>(a[2], b0),
+        _mm512_clmulepi64_epi128::<0x11>(a[2], b0),
+        _mm512_clmulepi64_epi128::<0x00>(a[2], b1),
+        _mm512_clmulepi64_epi128::<0x11>(a[2], b1),
     ]
 }
 
 #[inline(always)]
-unsafe fn prods_aos4(w: [__m512i; 2], v: __m512i) -> [__m512i; 4] {
-    let (e01, e2) = (w[0], w[1]);
-    [
-        _mm512_clmulepi64_epi128::<0x00>(e01, v),
-        _mm512_xor_si512(
-            _mm512_clmulepi64_epi128::<0x10>(e01, v),
-            _mm512_clmulepi64_epi128::<0x01>(e01, v),
-        ),
-        _mm512_xor_si512(
-            _mm512_clmulepi64_epi128::<0x11>(e01, v),
-            _mm512_clmulepi64_epi128::<0x00>(e2, v),
-        ),
-        _mm512_clmulepi64_epi128::<0x10>(e2, v),
-    ]
-}
-
-#[inline(always)]
-unsafe fn mac_aos4(acc: &mut [__m512i; 4], w: [__m512i; 2], v: __m512i) {
-    let (e01, e2) = (w[0], w[1]);
-    acc[0] = _mm512_xor_si512(acc[0], _mm512_clmulepi64_epi128::<0x00>(e01, v));
-    acc[1] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[1],
-        _mm512_clmulepi64_epi128::<0x10>(e01, v),
-        _mm512_clmulepi64_epi128::<0x01>(e01, v),
-    );
-    acc[2] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[2],
-        _mm512_clmulepi64_epi128::<0x11>(e01, v),
-        _mm512_clmulepi64_epi128::<0x00>(e2, v),
-    );
-    acc[3] = _mm512_xor_si512(acc[3], _mm512_clmulepi64_epi128::<0x10>(e2, v));
-}
-
-#[inline(always)]
-unsafe fn prods_aos4_pair(
-    w0: [__m512i; 2],
-    v0: __m512i,
-    w1: [__m512i; 2],
-    v1: __m512i,
-) -> [__m512i; 4] {
-    let mut acc = prods_aos4(w0, v0);
-    mac_aos4(&mut acc, w1, v1);
-    acc
-}
-
-#[inline(always)]
-unsafe fn mac_aos4_pair(
-    acc: &mut [__m512i; 4],
-    w0: [__m512i; 2],
-    v0: __m512i,
-    w1: [__m512i; 2],
-    v1: __m512i,
-) {
-    let (e01_0, e2_0) = (w0[0], w0[1]);
-    let (e01_1, e2_1) = (w1[0], w1[1]);
-    acc[0] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[0],
-        _mm512_clmulepi64_epi128::<0x00>(e01_0, v0),
-        _mm512_clmulepi64_epi128::<0x00>(e01_1, v1),
-    );
-    acc[1] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[1],
-        _mm512_clmulepi64_epi128::<0x10>(e01_0, v0),
-        _mm512_clmulepi64_epi128::<0x01>(e01_0, v0),
-    );
-    acc[1] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[1],
-        _mm512_clmulepi64_epi128::<0x10>(e01_1, v1),
-        _mm512_clmulepi64_epi128::<0x01>(e01_1, v1),
-    );
-    acc[2] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[2],
-        _mm512_clmulepi64_epi128::<0x11>(e01_0, v0),
-        _mm512_clmulepi64_epi128::<0x00>(e2_0, v0),
-    );
-    acc[2] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[2],
-        _mm512_clmulepi64_epi128::<0x11>(e01_1, v1),
-        _mm512_clmulepi64_epi128::<0x00>(e2_1, v1),
-    );
-    acc[3] = _mm512_ternarylogic_epi64::<0x96>(
-        acc[3],
-        _mm512_clmulepi64_epi128::<0x10>(e2_0, v0),
-        _mm512_clmulepi64_epi128::<0x10>(e2_1, v1),
-    );
-}
-
-/// Reduce two 4-word AOS-4-lane unreduced `F162 * B128` accumulators (`a` for words `0..3`,
-/// `b` for words `4..7`) directly into SoA `[r0, r1, r2]` modulo `x^162 + x^81 + 1`.
-/// Since `deg(F162 * B128) <= 161 + 127 = 288`, `p4 < 2^33` and `p5 == 0` (`h11 == 0`).
-#[inline(always)]
-unsafe fn reduce_aos4_pair(
-    a: [__m512i; 4],
-    b: [__m512i; 4],
-    idx_lo: __m512i,
-    idx_hi: __m512i,
-    m17: __m512i,
-    m34: __m512i,
-) -> [__m512i; 3] {
-    let p0 = _mm512_permutex2var_epi64(a[0], idx_lo, b[0]);
-    let p1 = _mm512_xor_si512(
-        _mm512_permutex2var_epi64(a[0], idx_hi, b[0]),
-        _mm512_permutex2var_epi64(a[1], idx_lo, b[1]),
-    );
-    let p2 = _mm512_xor_si512(
-        _mm512_permutex2var_epi64(a[1], idx_hi, b[1]),
-        _mm512_permutex2var_epi64(a[2], idx_lo, b[2]),
-    );
-    let p3 = _mm512_xor_si512(
-        _mm512_permutex2var_epi64(a[2], idx_hi, b[2]),
-        _mm512_permutex2var_epi64(a[3], idx_lo, b[3]),
-    );
-    let p4 = _mm512_permutex2var_epi64(a[3], idx_hi, b[3]);
-
-    let h00 = _mm512_shrdi_epi64::<34>(p2, p3);
-    let h01 = _mm512_and_si512(_mm512_srli_epi64::<34>(p3), m17);
-    let h10 = _mm512_shrdi_epi64::<51>(p3, p4);
-
-    let r0 = _mm512_ternarylogic_epi64::<0x96>(p0, h00, h10);
-    let r1 = _mm512_ternarylogic_epi64::<0x96>(p1, h01, _mm512_slli_epi64::<17>(h00));
-    let r2 = _mm512_xor_si512(
-        _mm512_and_si512(p2, m34),
-        _mm512_shldi_epi64::<17>(h01, h00),
-    );
-    [r0, r1, r2]
-}
-
-#[inline(always)]
-unsafe fn sweep_aos4_way4<const ACCUM: bool>(
-    words: *const B128,
-    len: usize,
-    q0: usize,
-    next_end: usize,
-    ws: [[__m512i; 2]; 4],
-    dst: [*mut u64; 3],
-    j0: usize,
-    j1: usize,
-    idx_lo: __m512i,
-    idx_hi: __m512i,
-    m17: __m512i,
-    m34: __m512i,
-) {
-    let last = j1.saturating_sub(8);
-    let p0 = words.add(q0 * len);
-    let p1 = p0.add(len);
-    let p2 = p1.add(len);
-    let p3 = p2.add(len);
-    let rem_next = next_end.saturating_sub(q0 + BIND_WAYS);
-    let lead_start = if rem_next != 0 { j1.saturating_sub(BIND_LEAD) } else { j1 };
-    let (w0, w1, w2, w3) = (ws[0], ws[1], ws[2], ws[3]);
-    let mut j = j0;
-    while j < j1 {
-        let ahead = (j + MATERIALIZE_AHEAD).min(last);
-        let pf0 = p0.wrapping_add(ahead) as *const i8;
-        let pf1 = p1.wrapping_add(ahead) as *const i8;
-        let pf2 = p2.wrapping_add(ahead) as *const i8;
-        let pf3 = p3.wrapping_add(ahead) as *const i8;
-        _mm_prefetch::<_MM_HINT_T1>(pf0);
-        _mm_prefetch::<_MM_HINT_T1>(pf0.wrapping_add(64));
-        _mm_prefetch::<_MM_HINT_T1>(pf1);
-        _mm_prefetch::<_MM_HINT_T1>(pf1.wrapping_add(64));
-        _mm_prefetch::<_MM_HINT_T1>(pf2);
-        _mm_prefetch::<_MM_HINT_T1>(pf2.wrapping_add(64));
-        _mm_prefetch::<_MM_HINT_T1>(pf3);
-        _mm_prefetch::<_MM_HINT_T1>(pf3.wrapping_add(64));
-        if j >= lead_start {
-            let lead = j0 + (j + BIND_LEAD - j1).min(last.saturating_sub(j0));
-            let step = len * core::mem::size_of::<B128>();
-            let n0 = p3.wrapping_add(len + lead) as *const i8;
-            if rem_next == BIND_WAYS {
-                let n1 = n0.wrapping_add(step);
-                let n2 = n1.wrapping_add(step);
-                let n3 = n2.wrapping_add(step);
-                _mm_prefetch::<_MM_HINT_T1>(n0);
-                _mm_prefetch::<_MM_HINT_T1>(n0.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(n1);
-                _mm_prefetch::<_MM_HINT_T1>(n1.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(n2);
-                _mm_prefetch::<_MM_HINT_T1>(n2.wrapping_add(64));
-                _mm_prefetch::<_MM_HINT_T1>(n3);
-                _mm_prefetch::<_MM_HINT_T1>(n3.wrapping_add(64));
-            } else {
-                _mm_prefetch::<_MM_HINT_T1>(n0);
-                _mm_prefetch::<_MM_HINT_T1>(n0.wrapping_add(64));
-                if rem_next >= 2 {
-                    let n1 = n0.wrapping_add(step);
-                    _mm_prefetch::<_MM_HINT_T1>(n1);
-                    _mm_prefetch::<_MM_HINT_T1>(n1.wrapping_add(64));
-                    if rem_next >= 3 {
-                        let n2 = n1.wrapping_add(step);
-                        _mm_prefetch::<_MM_HINT_T1>(n2);
-                        _mm_prefetch::<_MM_HINT_T1>(n2.wrapping_add(64));
-                    }
-                }
-            }
-        }
-        let va0 = _mm512_loadu_si512(p0.add(j) as *const __m512i);
-        let va1 = _mm512_loadu_si512(p1.add(j) as *const __m512i);
-        let mut a = prods_aos4_pair(w0, va0, w1, va1);
-        let va2 = _mm512_loadu_si512(p2.add(j) as *const __m512i);
-        let va3 = _mm512_loadu_si512(p3.add(j) as *const __m512i);
-        mac_aos4_pair(&mut a, w2, va2, w3, va3);
-
-        let vb0 = _mm512_loadu_si512(p0.add(j + 4) as *const __m512i);
-        let vb1 = _mm512_loadu_si512(p1.add(j + 4) as *const __m512i);
-        let mut b = prods_aos4_pair(w0, vb0, w1, vb1);
-        let vb2 = _mm512_loadu_si512(p2.add(j + 4) as *const __m512i);
-        let vb3 = _mm512_loadu_si512(p3.add(j + 4) as *const __m512i);
-        mac_aos4_pair(&mut b, w2, vb2, w3, vb3);
-
-        let mut v = reduce_aos4_pair(a, b, idx_lo, idx_hi, m17, m34);
-        if ACCUM {
-            v = xor3p(v, load_p(Src::Planes(dst.map(|p| p as *const u64)), j));
-        }
-        store_p(dst, j, v);
-        j += 8;
+unsafe fn mac_word10(acc: &mut [__m512i; 10], a: [__m512i; 4], b: (__m512i, __m512i)) {
+    let p = prods_word10(a, b);
+    for i in 0..10 {
+        acc[i] = _mm512_xor_si512(acc[i], p[i]);
     }
 }
 
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,vpclmulqdq")]
+#[inline(always)]
+unsafe fn reduce_word10(acc: [__m512i; 10]) -> [__m512i; 3] {
+    let z = _mm512_setzero_si512();
+    super::f162::reduce_soa8([
+        acc[0],
+        acc[1],
+        acc[2],
+        acc[3],
+        z,
+        z,
+        acc[4],
+        acc[5],
+        _mm512_xor_si512(acc[6], acc[0]),
+        _mm512_xor_si512(acc[7], acc[1]),
+        _mm512_xor_si512(acc[8], acc[2]),
+        _mm512_xor_si512(acc[9], acc[3]),
+    ])
+}
+
 unsafe fn materialize_prefix_range(
-    words: *const B128, len: usize, weights: &[[__m512i; 2]],
+    words: *const B128, len: usize, weights: &[[__m512i; 4]],
     dst: [*mut u64; 3], range: core::ops::Range<usize>,
 ) {
-    let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
-    let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
-    let m17 = _mm512_set1_epi64(((1u64 << 17) - 1) as i64);
-    let m34 = _mm512_set1_epi64(((1u64 << 34) - 1) as i64);
-    let full_sweeps = weights.len() / BIND_WAYS;
-    let rem_q0 = full_sweeps * BIND_WAYS;
-    let rem = &weights[rem_q0..];
     let mut j0 = range.start;
     while j0 < range.end {
         let j1 = (j0 + BIND_STRETCH).min(range.end);
-        for s in 0..full_sweeps {
+        // The look-ahead stays inside the stretch: past its end it would request the next
+        // stretch's first lines of the same blocks, which are read only after every other sweep
+        // of this stretch has streamed its blocks (and are evicted by then).
+        let last = j1.saturating_sub(8);
+        for (s, ws) in weights.chunks(BIND_WAYS).enumerate() {
             let q0 = s * BIND_WAYS;
-            let next_end = (q0 + 2 * BIND_WAYS).min(weights.len());
-            let ws = [
-                *weights.get_unchecked(q0),
-                *weights.get_unchecked(q0 + 1),
-                *weights.get_unchecked(q0 + 2),
-                *weights.get_unchecked(q0 + 3),
-            ];
-            if s == 0 {
-                sweep_aos4_way4::<false>(words, len, q0, next_end, ws, dst, j0, j1, idx_lo, idx_hi, m17, m34);
-            } else {
-                sweep_aos4_way4::<true>(words, len, q0, next_end, ws, dst, j0, j1, idx_lo, idx_hi, m17, m34);
-            }
-        }
-        if !rem.is_empty() {
-            let last = j1.saturating_sub(8);
-            let accum = full_sweeps > 0;
+            // The blocks of the sweep after this one over the same stretch.
+            let then = q0 + BIND_WAYS..(q0 + 2 * BIND_WAYS).min(weights.len());
             for j in (j0..j1).step_by(8) {
                 let ahead = (j + MATERIALIZE_AHEAD).min(last);
-                let a0 = words.wrapping_add(ahead + rem_q0 * len) as *const i8;
+                let a0 = words.wrapping_add(ahead + q0 * len) as *const i8;
                 _mm_prefetch::<_MM_HINT_T1>(a0);
                 _mm_prefetch::<_MM_HINT_T1>(a0.wrapping_add(64));
-                let p0 = words.add(j + rem_q0 * len);
-                let mut a = prods_aos4(rem[0], _mm512_loadu_si512(p0 as *const __m512i));
-                let mut b = prods_aos4(rem[0], _mm512_loadu_si512(p0.add(4) as *const __m512i));
-                for (i, &weight) in rem.iter().enumerate().skip(1) {
-                    let q = rem_q0 + i;
-                    let pf = words.wrapping_add(ahead + q * len) as *const i8;
-                    _mm_prefetch::<_MM_HINT_T1>(pf);
-                    _mm_prefetch::<_MM_HINT_T1>(pf.wrapping_add(64));
-                    let pq = words.add(j + q * len);
-                    mac_aos4(&mut a, weight, _mm512_loadu_si512(pq as *const __m512i));
-                    mac_aos4(&mut b, weight, _mm512_loadu_si512(pq.add(4) as *const __m512i));
+                if j + BIND_LEAD >= j1 {
+                    let lead = j0 + (j + BIND_LEAD - j1).min(last.saturating_sub(j0));
+                    for q in then.clone() {
+                        let a = words.wrapping_add(lead + q * len) as *const i8;
+                        _mm_prefetch::<_MM_HINT_T1>(a);
+                        _mm_prefetch::<_MM_HINT_T1>(a.wrapping_add(64));
+                    }
                 }
-                let mut v = reduce_aos4_pair(a, b, idx_lo, idx_hi, m17, m34);
-                if accum {
+                let mut acc = prods_word10(ws[0], split_words(words.add(j + q0 * len)));
+                for (i, &weight) in ws.iter().enumerate().skip(1) {
+                    let q = q0 + i;
+                    let a = words.wrapping_add(ahead + q * len) as *const i8;
+                    _mm_prefetch::<_MM_HINT_T1>(a);
+                    _mm_prefetch::<_MM_HINT_T1>(a.wrapping_add(64));
+                    mac_word10(&mut acc, weight, split_words(words.add(j + q * len)));
+                }
+                let mut v = reduce_word10(acc);
+                if s > 0 {
                     v = xor3p(v, load_p(Src::Planes(dst.map(|p| p as *const u64)), j));
                 }
                 store_p(dst, j, v);
@@ -2880,7 +2387,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
-const BIND_STRETCH: usize = 2176;
+const BIND_STRETCH: usize = 2048;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -2942,26 +2449,20 @@ unsafe fn fold_message_range(
     mlp: &[[u64; 16]; 24],
     range: core::ops::Range<usize>,
 ) -> [F162; 2] {
-    if range.is_empty() {
-        return [F162::ZERO; 2];
-    }
     let rb = bcast3(r);
-    let mut acc0 = core::mem::MaybeUninit::<[__m512i; 12]>::uninit();
-    let mut acci = core::mem::MaybeUninit::<[__m512i; 12]>::uninit();
-    let mut av = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-    let mut apv = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-    let mut q0_tile = core::mem::MaybeUninit::<[[__m512i; 3]; 8]>::uninit();
-    let mut q01_tile = core::mem::MaybeUninit::<[[__m512i; 3]; 8]>::uninit();
-    let mut buf = core::mem::MaybeUninit::<EqTile>::uninit();
+    let mut acc0 = [_mm512_setzero_si512(); 12];
+    let mut acci = [_mm512_setzero_si512(); 12];
+    let mut av = [[_mm512_setzero_si512(); 8]; 3];
+    let mut apv = [[_mm512_setzero_si512(); 8]; 3];
+    let mut q0_tile = [[_mm512_setzero_si512(); 3]; 8];
+    let mut q01_tile = [[_mm512_setzero_si512(); 3]; 8];
+    let mut buf = EqTile([B128::ZERO; TILE]);
     let stream = hh >= STREAM_FROM;
-    let mut first = true;
     // The twelve source streams (four rows, three planes) are sequential, 512 bytes per tile,
     // and come from L2/L3 (the previous round wrote them): left to the hardware prefetchers.
     for j0 in range.step_by(TILE) {
-        map_tile2(eq.tile(j0, &mut buf), ml, mlp, av.as_mut_ptr(), apv.as_mut_ptr());
-        let q0_ptr = q0_tile.as_mut_ptr() as *mut [__m512i; 3];
-        let q01_ptr = q01_tile.as_mut_ptr() as *mut [__m512i; 3];
-        for g in 0..core::hint::black_box(8usize) {
+        map_tile2(eq.tile(j0, &mut buf), ml, mlp, &mut av, &mut apv);
+        for g in 0..8 {
             let j = j0 + 8 * g;
             let q0 = fold8(rb, load_p(src, j), load_p(src, j + half));
             let q1 = fold8(rb, load_p(src, j + hh), load_p(src, j + hh + half));
@@ -2972,40 +2473,16 @@ unsafe fn fold_message_range(
                 store_p(dst, j, q0);
                 store_p(dst, j + hh, q1);
             }
-            q0_ptr.add(g).write(q0);
-            q01_ptr.add(g).write(xor3p(q0, q1));
+            q0_tile[g] = q0;
+            q01_tile[g] = xor3p(q0, q1);
         }
-        core::arch::asm!("", options(nostack, preserves_flags));
-        let av_ref = av.assume_init_ref();
-        let apv_ref = apv.assume_init_ref();
-        let q0_ref = q0_tile.assume_init_ref();
-        let q01_ref = q01_tile.assume_init_ref();
-        let mut a0 = if first { [_mm512_setzero_si512(); 12] } else { acc0.assume_init() };
-        for g in 0..core::hint::black_box(8usize) {
-            super::f162::mac_soa8(
-                &mut a0,
-                [*av_ref[0].get_unchecked(g), *av_ref[1].get_unchecked(g), *av_ref[2].get_unchecked(g)],
-                *q0_ref.get_unchecked(g),
-            );
-        }
-        acc0.write(a0);
-        core::arch::asm!("", options(nostack, preserves_flags));
-        let mut ai = if first { [_mm512_setzero_si512(); 12] } else { acci.assume_init() };
-        for g in 0..core::hint::black_box(8usize) {
-            super::f162::mac_soa8(
-                &mut ai,
-                [*apv_ref[0].get_unchecked(g), *apv_ref[1].get_unchecked(g), *apv_ref[2].get_unchecked(g)],
-                *q01_ref.get_unchecked(g),
-            );
-        }
-        acci.write(ai);
-        core::arch::asm!("", options(nostack, preserves_flags));
-        first = false;
+        super::f162::mac_tile8(&mut acc0, &av, &q0_tile);
+        super::f162::mac_tile8(&mut acci, &apv, &q01_tile);
     }
     if stream {
         _mm_sfence();
     }
-    [horiz8(acc0.assume_init()), horiz8(acci.assume_init())]
+    [horiz8(acc0), horiz8(acci)]
 }
 
 /// The `eq` a [`LeanSwitch`] reads: a stored table, or the factors of one.
@@ -3113,226 +2590,6 @@ mod prefix_weight_tests {
     }
 }
 
-/// `out[i] = a[i] ^ (factor * b[i])` for `i in 0..PACK` in `B128`, in one pass with no temp buffer.
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn xor_scale_b128_128(a: *const B128, b: *const B128, factor: B128, out: *mut B128) {
-    let f = _mm_set_epi64x((factor.0 >> 64) as i64, factor.0 as i64);
-    let poly128 = _mm_set_epi64x(0, 0x87);
-    let kh = _mm_clmulepi64_si128::<0x01>(f, poly128);
-    let k = _mm_xor_si128(kh, _mm_slli_si128::<8>(f));
-    let bv = _mm512_broadcast_i32x4(f);
-    let kv = _mm512_broadcast_i32x4(k);
-    let poly = _mm512_set1_epi64(0x87);
-    for i in (0..PACK).step_by(4) {
-        let x = _mm512_loadu_si512(b.add(i) as *const __m512i);
-        let y0 = _mm512_xor_si512(
-            _mm512_clmulepi64_epi128::<0x00>(x, bv),
-            _mm512_clmulepi64_epi128::<0x01>(x, kv),
-        );
-        let y1 = _mm512_xor_si512(
-            _mm512_clmulepi64_epi128::<0x10>(x, bv),
-            _mm512_clmulepi64_epi128::<0x11>(x, kv),
-        );
-        let lo = _mm512_xor_si512(y0, _mm512_bslli_epi128::<8>(y1));
-        let hi = _mm512_bsrli_epi128::<8>(y1);
-        let prod = _mm512_xor_si512(lo, _mm512_clmulepi64_epi128::<0x00>(hi, poly));
-        let av = _mm512_loadu_si512(a.add(i) as *const __m512i);
-        _mm512_storeu_si512(out.add(i) as *mut __m512i, _mm512_xor_si512(av, prod));
-    }
-}
-
-/// Build the suffix-folded binary tree over the `G = 2^prefix` prefix partial sets once:
-/// `U[m][z] = U[m + 1][2z] + (1 + inv[m]) * U[m + 1][2z + 1]` for `m = prefix - 1` down to `1`,
-/// stored flat at offset `(1 << m) - 2` (`G - 2` nodes total; level `prefix` stays in `sets`).
-fn build_prefix_tree(sets: &[Vec<B128>], inverse_denominators: &[B128]) -> Vec<[B128; PACK]> {
-    let g = sets.len();
-    debug_assert!(g.is_power_of_two() && g >= 2);
-    if g <= 2 {
-        return Vec::new();
-    }
-    let prefix = g.trailing_zeros() as usize;
-    let mut tree = Vec::<[B128; PACK]>::with_capacity(g - 2);
-    unsafe {
-        let base = tree.as_mut_ptr();
-        let top_m = prefix - 1;
-        let top_off = (1usize << top_m) - 2;
-        let c_top = B128::ONE + inverse_denominators[top_m];
-        for z in 0..(1usize << top_m) {
-            xor_scale_b128_128(
-                sets[2 * z].as_ptr(),
-                sets[2 * z + 1].as_ptr(),
-                c_top,
-                base.add(top_off + z).cast::<B128>(),
-            );
-        }
-        for m in (1..top_m).rev() {
-            let off = (1usize << m) - 2;
-            let child_off = (1usize << (m + 1)) - 2;
-            let c = B128::ONE + inverse_denominators[m];
-            for z in 0..(1usize << m) {
-                xor_scale_b128_128(
-                    base.add(child_off + 2 * z).cast::<B128>(),
-                    base.add(child_off + 2 * z + 1).cast::<B128>(),
-                    c,
-                    base.add(off + z).cast::<B128>(),
-                );
-            }
-        }
-        tree.set_len(g - 2);
-    }
-    tree
-}
-
-/// `vpermt2b` indices for an `8 x 128` strip of eight `B128` words `(z0, z1)`: qword `l` holds
-/// byte `8 * h + l` of words `7..=0` (reversed so `vgf2p8affineqb(GF_IDENT, ...)` produces
-/// bit `s` of word `s` directly with no bit reversal).
-static TR128_IDX: GroupIdx = GroupIdx({
-    let mut t = [[0u8; 64]; 2];
-    let mut h = 0;
-    while h < 2 {
-        let mut l = 0;
-        while l < 8 {
-            let p = 8 * h + l;
-            let mut j = 0;
-            while j < 8 {
-                let s = 7 - j;
-                t[h][8 * l + j] = if s < 4 {
-                    (16 * s + p) as u8
-                } else {
-                    (64 + 16 * (s - 4) + p) as u8
-                };
-                j += 1;
-            }
-            l += 1;
-        }
-        h += 1;
-    }
-    t
-});
-
-const REV4_LANE: [usize; 16] = [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
-
-/// Pack `128` `F162` basis images into 32 AoS-4 `[e01, e2]` pairs ordered as
-/// `64 * h + 16 * lane + REV4_LANE[row]` to match [`transpose_dot_128x128`]'s in-register output
-/// without cross-lane `vshufi64x2` shuffles.
-#[inline(never)]
-#[target_feature(enable = "avx512f")]
-unsafe fn pack_f162_laned(l: &[F162], out: *mut [[__m512i; 2]; 32]) {
-    debug_assert_eq!(l.len(), PACK);
-    let dst = out as *mut [__m512i; 2];
-    for h in 0..core::hint::black_box(2usize) {
-        let base = 64 * h;
-        for row in 0..core::hint::black_box(16usize) {
-            let r = *REV4_LANE.get_unchecked(row);
-            let a0 = *l.get_unchecked(base + r);
-            let a1 = *l.get_unchecked(base + 16 + r);
-            let a2 = *l.get_unchecked(base + 32 + r);
-            let a3 = *l.get_unchecked(base + 48 + r);
-            let e01 = _mm512_setr_epi64(
-                a0.0[0] as i64, a0.0[1] as i64,
-                a1.0[0] as i64, a1.0[1] as i64,
-                a2.0[0] as i64, a2.0[1] as i64,
-                a3.0[0] as i64, a3.0[1] as i64,
-            );
-            let e2 = _mm512_setr_epi64(
-                a0.0[2] as i64, 0,
-                a1.0[2] as i64, 0,
-                a2.0[2] as i64, 0,
-                a3.0[2] as i64, 0,
-            );
-            dst.add(16 * h + row).write([e01, e2]);
-        }
-    }
-}
-
-#[inline(always)]
-unsafe fn hxor128_prefix(v: __m512i) -> (u64, u64) {
-    let lo = _mm512_castsi512_si256(v);
-    let hi = _mm512_extracti64x4_epi64::<1>(v);
-    let x256 = _mm256_xor_si256(lo, hi);
-    let x128 = _mm_xor_si128(_mm256_castsi256_si128(x256), _mm256_extracti128_si256::<1>(x256));
-    (_mm_cvtsi128_si64(x128) as u64, _mm_extract_epi64::<1>(x128) as u64)
-}
-
-#[inline(always)]
-unsafe fn finish_acc4_prefix(acc: [__m512i; 4]) -> F162 {
-    let (p0l, p0h) = hxor128_prefix(acc[0]);
-    let (p1l, p1h) = hxor128_prefix(acc[1]);
-    let (p2l, p2h) = hxor128_prefix(acc[2]);
-    let (p3l, p3h) = hxor128_prefix(acc[3]);
-    let d0 = p0l;
-    let d1 = p0h ^ p1l;
-    let d2 = p1h ^ p2l;
-    let d3 = p2h ^ p3l;
-    let d4 = p3h;
-    let mask34: u64 = (1u64 << 34) - 1;
-    let h0 = (d2 >> 34) | (d3 << 30);
-    let h1 = (d3 >> 34) | (d4 << 30);
-    let mut r0 = d0 ^ h0;
-    let mut r1 = d1 ^ h1 ^ (h0 << 17);
-    let r2_full = (d2 & mask34) ^ (h0 >> 47) ^ (h1 << 17);
-    let ov = (r2_full >> 34) | ((h1 >> 47) << 30);
-    r0 ^= ov;
-    r1 ^= ov << 17;
-    let r2 = r2_full & mask34;
-    F162([r0, r1, r2])
-}
-
-/// Evaluates `sum_{b=0}^{127} L(w[b]) * 2^b` via the exact bit-transpose identity
-/// `sum_{a=0}^{127} L(e_a) * T(w)[a]` where `w[b] = u0[b]` (`XOR == false`) or `u0[b] ^ u1[b]`
-/// (`XOR == true`), keeping the 16-vector transpose half and 4-vector accumulator in registers.
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,gfni")]
-unsafe fn transpose_dot_128x128<const XOR: bool>(
-    u0: *const B128,
-    u1: *const B128,
-    packed: &[[__m512i; 2]; 32],
-) -> F162 {
-    let ident = _mm512_set1_epi64(GF_IDENT);
-    let mut acc = [_mm512_setzero_si512(); 4];
-    for h in 0..core::hint::black_box(2usize) {
-        // Keep `u0`/`u1` loads inside `h` so LLVM does not hoist all 32 vectors and spill 26 to stack.
-        let u0 = core::hint::black_box(u0);
-        let u1 = core::hint::black_box(u1);
-        let tr_idx = _mm512_load_si512(TR128_IDX.0.get_unchecked(h).as_ptr() as *const __m512i);
-        let mut r: [__m512i; 16] = core::array::from_fn(|q| {
-            let mut z0 = _mm512_loadu_si512(u0.add(8 * q) as *const __m512i);
-            let mut z1 = _mm512_loadu_si512(u0.add(8 * q + 4) as *const __m512i);
-            if XOR {
-                z0 = _mm512_xor_si512(z0, _mm512_loadu_si512(u1.add(8 * q) as *const __m512i));
-                z1 = _mm512_xor_si512(z1, _mm512_loadu_si512(u1.add(8 * q + 4) as *const __m512i));
-            }
-            affine(ident, _mm512_permutex2var_epi8(z0, tr_idx, z1))
-        });
-        macro_rules! stage {
-            ($step:literal, $lo:ident, $hi:ident) => {{
-                let mut base = 0;
-                while base < 16 {
-                    let mut k = 0;
-                    while k < $step {
-                        let x = r[base + k];
-                        let y = r[base + k + $step];
-                        r[base + k] = $lo(x, y);
-                        r[base + k + $step] = $hi(x, y);
-                        k += 1;
-                    }
-                    base += 2 * $step;
-                }
-            }};
-        }
-        stage!(1, _mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
-        stage!(2, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
-        stage!(4, _mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
-        stage!(8, _mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
-        let base_p = 16 * h;
-        for row in 0..16 {
-            mac_aos4(&mut acc, *packed.get_unchecked(base_p + row), r[row]);
-        }
-    }
-    finish_acc4_prefix(acc)
-}
-
 /// The most prefix coordinates the partial sets of a [`LeanSwitch`] may cover.
 pub const MAX_PREFIX: usize = 8;
 
@@ -3354,10 +2611,6 @@ pub struct LeanSwitch<'a> {
     /// Prefix-block partial sets: four, eight or sixteen blocks supply the first
     /// two, three or four messages, respectively; eq holds the first block only.
     blocks: Option<Vec<Vec<B128>>>,
-    /// Pre-folded suffix-combination binary tree of `blocks` (`levels 1..prefix`, flat layout
-    /// `off(m) = (1 << m) - 2`, length `blocks.len() - 2`). Level `k + 1` directly supplies
-    /// round `k`'s `sums0[z] = U[k+1][2z]` and `sums1[z] = U[k+1][2z] ^ U[k+1][2z+1]`.
-    prefix_tree: Vec<[B128; PACK]>,
     /// The current round's half, once `msg` has been called.
     half: usize,
     round: usize,
@@ -3478,10 +2731,6 @@ impl<'a> LeanSwitch<'a> {
             assert!(plane.len() >= need, "a plane is too short");
         }
         let inverse_denominators = inverse_denominators(r_hi)?;
-        let prefix_tree = match &blocks {
-            Some(sets) => build_prefix_tree(sets, &inverse_denominators),
-            None => Vec::new(),
-        };
         let l = batch.to_vec();
         let lp = compose_scale(&l, inverse_denominators[0]);
         Some(LeanSwitch {
@@ -3493,7 +2742,6 @@ impl<'a> LeanSwitch<'a> {
             p: planes,
             prefix_weights: vec![F162::ONE; blocks.as_ref().map_or(2, Vec::len)],
             blocks,
-            prefix_tree,
             half: n,
             round: 0,
             pending: None,
@@ -3505,7 +2753,6 @@ impl<'a> LeanSwitch<'a> {
     /// Message k before materialization: bind the first k word-group coordinates
     /// with F162 weights, combine the remaining groups using their GHASH eq ratios,
     /// then apply L_k (for e0) or L'_k (for einf) to the resulting bit partials.
-    #[cfg(test)]
     fn message_from_blocks(&self) -> [F162; 2] {
         static BASIS: [B128; PACK] = {
             let mut b = [B128::ZERO; PACK];
@@ -3577,47 +2824,98 @@ impl<'a> LeanSwitch<'a> {
         msg
     }
 
-    /// Prefix round `k < prefix` directly from the pre-folded suffix tree and `128 x 128`
-    /// GFNI bit-transpose identity: zero thread-pool dispatches, zero `eq_matrices`, zero
-    /// `map_tile`, and zero heap allocations per round.
-    fn message_from_prefix_tree(&self) -> [F162; 2] {
+    fn message_from_blocks_parallel(&self) -> [F162; 2] {
+        static BASIS: [B128; PACK] = {
+            let mut b = [B128::ZERO; PACK];
+            let mut i = 0;
+            while i < PACK {
+                b[i] = B128(1u128 << i);
+                i += 1;
+            }
+            b
+        };
         let sets = self.blocks.as_ref().expect("partial sets");
         let prefix = sets.len().trailing_zeros() as usize;
         let k = self.round;
-        let level = k + 1;
-        let count = 1usize << k;
-        let mut l_packed = core::mem::MaybeUninit::<[[__m512i; 2]; 32]>::uninit();
-        let mut lp_packed = core::mem::MaybeUninit::<[[__m512i; 2]; 32]>::uninit();
-        unsafe {
-            pack_f162_laned(&self.l, l_packed.as_mut_ptr());
-            pack_f162_laned(&self.lp, lp_packed.as_mut_ptr());
-        }
-        let l_packed = unsafe { l_packed.assume_init_ref() };
-        let lp_packed = unsafe { lp_packed.assume_init_ref() };
-        let mut msg = [F162::ZERO; 2];
-        if level == prefix {
-            for z in 0..count {
-                let weight = self.prefix_weights[z];
-                let u0 = sets[2 * z].as_ptr();
-                let u1 = sets[2 * z + 1].as_ptr();
-                unsafe {
-                    msg[0] += weight * transpose_dot_128x128::<false>(u0, u1, &l_packed);
-                    msg[1] += weight * transpose_dot_128x128::<true>(u0, u1, &lp_packed);
-                }
-            }
+        let suffix = prefix - k - 1;
+        // In characteristic two, r/(1+r) = 1 + 1/(1+r).
+        let inverses = &self.inverse_denominators[k + 1..prefix];
+        let scales: Vec<_> = (0..1usize << suffix).map(|q| {
+            (0..suffix).filter(|&i| q & (1 << (suffix - 1 - i)) != 0)
+                .fold(B128::ONE, |a, i| a * (B128::ONE + inverses[i]))
+        }).collect();
+        let ml = eq_matrices(&self.l);
+        let mlp = eq_matrices(&self.lp);
+        let base_tasks = (1usize << k) * (PACK / TILE);
+        let splits = if base_tasks < self.threads && scales.len() >= 2 {
+            self.threads.div_ceil(base_tasks).min(scales.len())
         } else {
-            let off = (1usize << level) - 2;
-            for z in 0..count {
+            1
+        };
+        let ranges = crate::par::ranges(base_tasks * splits, self.threads, 1);
+        let parts = crate::par::pool().map(ranges.len(), |runner| {
+            let mut msg = [F162::ZERO; 2];
+            let mut sums0 = [B128::ZERO; TILE];
+            let mut sums1 = [B128::ZERO; TILE];
+            let mut tmp = [B128::ZERO; TILE];
+            for task in ranges[runner].clone() {
+                let sp = task % splits;
+                let base_task = task / splits;
+                let z = base_task / (PACK / TILE);
+                let tile = base_task % (PACK / TILE);
+                let start = TILE * tile;
+                let s0 = sp * scales.len() / splits;
+                let s1 = (sp + 1) * scales.len() / splits;
+                if s0 >= s1 { continue; }
                 let weight = self.prefix_weights[z];
-                let u0 = self.prefix_tree[off + 2 * z].as_ptr();
-                let u1 = self.prefix_tree[off + 2 * z + 1].as_ptr();
+                let g0 = z << (prefix - k);
+                let g1 = g0 | (1 << suffix);
                 unsafe {
-                    msg[0] += weight * transpose_dot_128x128::<false>(u0, u1, &l_packed);
-                    msg[1] += weight * transpose_dot_128x128::<true>(u0, u1, &lp_packed);
+                    if s0 == 0 {
+                        sums0.copy_from_slice(&sets[g0][start..start + TILE]);
+                        sums1.copy_from_slice(&sets[g1][start..start + TILE]);
+                    } else {
+                        scale_b128_row(&sets[g0 | s0][start..start + TILE], scales[s0], sums0.as_mut_ptr());
+                        scale_b128_row(&sets[g1 | s0][start..start + TILE], scales[s0], sums1.as_mut_ptr());
+                    }
+                    for s in (s0 + 1)..s1 {
+                        let scale = scales[s];
+                        scale_b128_row(&sets[g0 | s][start..start + TILE], scale, tmp.as_mut_ptr());
+                        for i in (0..TILE).step_by(4) {
+                            let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);
+                            let b = _mm512_loadu_si512(tmp.as_ptr().add(i) as *const __m512i);
+                            _mm512_storeu_si512(sums0.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
+                        }
+                        scale_b128_row(&sets[g1 | s][start..start + TILE], scale, tmp.as_mut_ptr());
+                        for i in (0..TILE).step_by(4) {
+                            let a = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
+                            let b = _mm512_loadu_si512(tmp.as_ptr().add(i) as *const __m512i);
+                            _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
+                        }
+                    }
+                    for i in (0..TILE).step_by(4) {
+                        let a = _mm512_loadu_si512(sums0.as_ptr().add(i) as *const __m512i);
+                        let b = _mm512_loadu_si512(sums1.as_ptr().add(i) as *const __m512i);
+                        _mm512_storeu_si512(sums1.as_mut_ptr().add(i) as *mut __m512i, _mm512_xor_si512(a, b));
+                    }
+                    for (t, (sums, m)) in [(&sums0, &ml), (&sums1, &mlp)].into_iter().enumerate() {
+                        let mut acc = [_mm512_setzero_si512(); 12];
+                        let mut av = [[_mm512_setzero_si512(); 8]; 3];
+                        map_tile(sums.as_ptr(), m, &mut av);
+                        for g in 0..8 {
+                            super::f162::mac_soa8_word(
+                                &mut acc,
+                                [av[0][g], av[1][g], av[2][g]],
+                                load_words(BASIS.as_ptr().add(start + 8 * g)),
+                            );
+                        }
+                        msg[t] += weight * horiz8(acc);
+                    }
                 }
             }
-        }
-        msg
+            msg
+        });
+        parts.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
     /// The buffers for a fresh switch over `n` words.
@@ -3674,7 +2972,7 @@ impl<'a> LeanSwitch<'a> {
             return m;
         }
         if self.blocks.as_ref().is_some_and(|v| self.round < v.len().trailing_zeros() as usize) {
-            return self.message_from_prefix_tree();
+            return self.message_from_blocks_parallel();
         }
         debug_assert_eq!(self.round, 0);
         self.message(self.src(), self.half)
@@ -3687,7 +2985,7 @@ impl<'a> LeanSwitch<'a> {
         let mut a = Poly::zero(n);
         let matrix = eq_matrices(&self.l);
         let eq = self.eq.src();
-        let mut buf = core::mem::MaybeUninit::<EqTile>::uninit();
+        let mut buf = EqTile([B128::ZERO; TILE]);
         unsafe {
             let dst = a.w.each_mut().map(|limb| limb.as_mut_ptr());
             for j in (0..n).step_by(TILE) {
@@ -3729,17 +3027,13 @@ impl<'a> LeanSwitch<'a> {
             self.round += 1;
             return;
         }
-        // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate (reusing `ml` below).
+        // L_{k+1} = L_k + r L'_k, then L'_{k+1} from the next coordinate.
         for i in 0..PACK {
             self.l[i] = self.l[i] + r * self.lp[i];
         }
-        let ml = if !last {
-            let m = eq_matrices(&self.l);
-            compose_scale_with_matrix(&m, self.inverse_denominators[self.round + 1], &mut self.lp);
-            Some(m)
-        } else {
-            None
-        };
+        if !last {
+            self.lp = compose_scale(&self.l, self.inverse_denominators[self.round + 1]);
+        }
         if last {
             debug_assert_eq!(half, 1);
             let (p0, p1) = unsafe { (get_p(src, 0), get_p(src, 1)) };
@@ -3774,7 +3068,7 @@ impl<'a> LeanSwitch<'a> {
                 self.round += 1;
                 return;
             }
-            let weights: Vec<_> = weights.iter().map(|&w| unsafe { bcast_aos2(w) }).collect();
+            let weights: Vec<_> = weights.iter().map(|&w| unsafe { bcast4(w) }).collect();
             let words = self.pi0.as_ptr() as usize;
             let dst = dst.map(|p| p as usize);
             // Handed out in chunks from a shared counter, like the partials' rows: a runner
@@ -3786,7 +3080,7 @@ impl<'a> LeanSwitch<'a> {
             // instead of a separate pass reading the 6 MB of planes back. F162 addition is exact
             // and order-free, so the message is the one the separate pass computes.
             if hh >= TILE && hh % chunk == 0 && chunk % TILE == 0 && hh >= PAR_FROM {
-                let ml = ml.expect("non-final round has eq_matrices");
+                let ml = eq_matrices(&self.l);
                 let mlp = eq_matrices(&self.lp);
                 let eq = self.eq.src();
                 let lo_chunks = hh / chunk;
@@ -3879,7 +3173,7 @@ impl<'a> LeanSwitch<'a> {
             self.round += 1;
             return;
         }
-        let ml = ml.expect("non-final round has eq_matrices");
+        let ml = eq_matrices(&self.l);
         let mlp = eq_matrices(&self.lp);
         let eq = self.eq.src();
         let dst = dst.map(|p| p as usize);
@@ -3955,95 +3249,6 @@ mod lean_tests {
         let expected = PartialAcc { acc: raw }.finish();
         assert_eq!(unsafe { finish_partial_blocks::<1>(&parts) }[0], expected);
         assert_eq!(unsafe { finish_partial_blocks::<1>(&parts[..4]) }[0], vec![B128::ZERO; PACK]);
-    }
-
-    #[test]
-    fn prefix_tree_transpose_matches_reference() {
-        let mut st = 0x517c_c1b7_2722_0a95_9e37_79b9_7f4a_7c15u128;
-        let next_f162 = |s: &mut u128| {
-            let a = next(s) as u64;
-            let b = next(s) as u64;
-            let c = (next(s) as u64) & ((1u64 << 34) - 1);
-            F162([a, b, c])
-        };
-        let l: Vec<F162> = (0..PACK).map(|_| next_f162(&mut st)).collect();
-        let lp: Vec<F162> = (0..PACK).map(|_| next_f162(&mut st)).collect();
-
-        // 1. Direct `transpose_dot_128x128::<false/true>` against scalar `apply_images`.
-        unsafe {
-            let mut l_packed = core::mem::MaybeUninit::<[[__m512i; 2]; 32]>::uninit();
-            let mut lp_packed = core::mem::MaybeUninit::<[[__m512i; 2]; 32]>::uninit();
-            pack_f162_laned(&l, l_packed.as_mut_ptr());
-            pack_f162_laned(&lp, lp_packed.as_mut_ptr());
-            let l_packed = l_packed.assume_init_ref();
-            let lp_packed = lp_packed.assume_init_ref();
-            for case in 0..132usize {
-                let mut u0 = [B128::ZERO; PACK];
-                let mut u1 = [B128::ZERO; PACK];
-                if case < 128 {
-                    // Single basis bit at (b = case, bit = (case * 7 + 3) % 128)
-                    u0[case] = B128(1u128 << ((case * 7 + 3) & 127));
-                    u1[(case * 5 + 1) & 127] = B128(1u128 << (case & 127));
-                } else if case == 128 {
-                    u0.fill(B128(u128::MAX));
-                } else if case == 129 {
-                    u1.fill(B128(u128::MAX));
-                } else {
-                    for b in 0..PACK {
-                        u0[b] = B128(next(&mut st));
-                        u1[b] = B128(next(&mut st));
-                    }
-                }
-                let got0 = transpose_dot_128x128::<false>(u0.as_ptr(), u1.as_ptr(), &l_packed);
-                let got1 = transpose_dot_128x128::<true>(u0.as_ptr(), u1.as_ptr(), &lp_packed);
-                let mut want0 = F162::ZERO;
-                let mut want1 = F162::ZERO;
-                for b in 0..PACK {
-                    let basis = F162::from_b128(B128(1u128 << b));
-                    want0 += apply_images(&l, u0[b]) * basis;
-                    want1 += apply_images(&lp, u0[b] + u1[b]) * basis;
-                }
-                assert_eq!(got0, want0, "transpose_dot false case={case}");
-                assert_eq!(got1, want1, "transpose_dot true case={case}");
-            }
-        }
-
-        // 2. `compose_scale_with_matrix` in-place check across edge and random scalars.
-        let m = eq_matrices(&l);
-        for d in [B128::ZERO, B128::ONE, B128(1u128 << 127), B128(u128::MAX), B128(next(&mut st))] {
-            let mut got = vec![F162::ONE; PACK];
-            compose_scale_with_matrix(&m, d, &mut got);
-            let want: Vec<F162> = (0..PACK).map(|i| apply_images(&l, B128(1u128 << i) * d)).collect();
-            assert_eq!(got, want, "compose_scale_with_matrix d={d:?}");
-        }
-
-        // 3. Full `LeanSwitch` prefix messages (`prefix = 1..=6`, `G = 2..=64`) vs `message_from_blocks`.
-        for prefix in 1..=6usize {
-            let g = 1usize << prefix;
-            let n_vars = prefix + 7; // 2^7 = 128 >= TILE so EqFactors fits
-            let n = 1usize << n_vars;
-            let r_hi: Vec<B128> = (0..n_vars).map(|_| B128(next(&mut st) | 2)).collect();
-            let sets: Vec<Vec<B128>> = (0..g).map(|_| (0..PACK).map(|_| B128(next(&mut st))).collect()).collect();
-            let eq = EqFactors {
-                high: vec![B128::ONE; 2],
-                low: vec![B128::ONE; TILE],
-                h: 6,
-            };
-            let pi0 = vec![B128::ZERO; n];
-            let planes = LeanSwitch::planes(n);
-            let mut sw = LeanSwitch::with_sets_factored(&pi0, eq, &r_hi, &l, 2, planes, sets).unwrap();
-            for k in 0..prefix {
-                let want = sw.message_from_blocks();
-                let got = sw.message_from_prefix_tree();
-                assert_eq!(got, want, "prefix={prefix} round={k}");
-                let r = next_f162(&mut st);
-                // Advance round state identically to `msg` + `fold` for rounds < prefix - 1.
-                sw.half /= 2;
-                if k + 1 < prefix {
-                    sw.fold(r);
-                }
-            }
-        }
     }
 
     /// The lean prover sends the messages `SwitchProver` sends and ends on the same value, at
@@ -4427,171 +3632,6 @@ mod live_byte_tests {
             }
         }
     }
-
-    #[test]
-    fn materialize_prefix_range_aos4_matches_scalar_all_shapes() {
-        let mut state = 0x243f_6a88_85a3_08d3u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mask34 = (1u64 << 34) - 1;
-        for &(nweights, len, start, end) in &[
-            (1usize, 16usize, 0usize, 16usize),
-            (2, 24, 0, 24),
-            (3, 32, 8, 24),
-            (4, 64, 0, 64),
-            (5, 48, 8, 48),
-            (7, 32, 0, 32),
-            (8, 128, 16, 112),
-            (12, BIND_STRETCH + 128, 16, BIND_STRETCH + 80),
-            (64, 128, 0, 128),
-            (64, BIND_STRETCH + 64, 8, BIND_STRETCH + 64),
-        ] {
-            let scalar_w: Vec<F162> = (0..nweights)
-                .map(|i| match i {
-                    0 => F162([u64::MAX, u64::MAX, mask34]),
-                    1 if nweights > 1 => F162::ONE,
-                    _ => F162([next(), next(), next() & mask34]),
-                })
-                .collect();
-            let bcast_w: Vec<_> = scalar_w.iter().map(|&w| unsafe { bcast_aos2(w) }).collect();
-            let words: Vec<B128> = (0..nweights * len)
-                .map(|i| match i % 17 {
-                    0 => B128(u128::MAX),
-                    1 => B128(0),
-                    2 => B128(1u128 << 127),
-                    _ => B128((next() as u128) | ((next() as u128) << 64)),
-                })
-                .collect();
-            let sentinel = 0xdead_beef_cafe_babeu64;
-            let mut p0 = vec![sentinel; len];
-            let mut p1 = vec![sentinel; len];
-            let mut p2 = vec![sentinel; len];
-            let dst = [p0.as_mut_ptr(), p1.as_mut_ptr(), p2.as_mut_ptr()];
-            unsafe {
-                materialize_prefix_range(words.as_ptr(), len, &bcast_w, dst, start..end);
-            }
-            for j in 0..len {
-                if j < start || j >= end {
-                    assert_eq!((p0[j], p1[j], p2[j]), (sentinel, sentinel, sentinel),
-                        "oob write nw={nweights} len={len} j={j}");
-                } else {
-                    let want = scalar_w.iter().enumerate().fold(F162::ZERO, |acc, (q, &w)| {
-                        acc + w * F162::from_b128(words[j + q * len])
-                    });
-                    let got = F162([p0[j], p1[j], p2[j]]);
-                    assert_eq!(got, want, "nw={nweights} len={len} range={start}..{end} j={j}");
-                    assert_eq!(got.0[2] & !mask34, 0);
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn switch_range_kernels_match_scalar_reference() {
-        let mut st = 0x5c3a_19e7_84b2_f601u64;
-        fn next_u64(st: &mut u64) -> u64 {
-            *st ^= *st << 13;
-            *st ^= *st >> 7;
-            *st ^= *st << 17;
-            *st
-        }
-        let mask34 = (1u64 << 34) - 1;
-        let next_f162 = |st: &mut u64| F162([next_u64(st), next_u64(st), next_u64(st) & mask34]);
-        let next_b128 = |st: &mut u64| B128((next_u64(st) as u128) | ((next_u64(st) as u128) << 64));
-
-        let l: Vec<F162> = (0..PACK).map(|_| next_f162(&mut st)).collect();
-        let lp: Vec<F162> = (0..PACK).map(|_| next_f162(&mut st)).collect();
-        let ml = eq_matrices(&l);
-        let mlp = eq_matrices(&lp);
-
-        // Factored eq table: h = 7 (128 entries per row, 4 rows = 512 entries total).
-        let h = 7usize;
-        let low: Vec<B128> = (0..1usize << h).map(|_| next_b128(&mut st)).collect();
-        let high: Vec<B128> = (0..4).map(|_| next_b128(&mut st)).collect();
-        let eq_tbl: Vec<B128> = (0..high.len() << h)
-            .map(|j| high[j >> h] * low[j & ((1 << h) - 1)])
-            .collect();
-        let eq_srcs = [
-            EqSrc::Table(eq_tbl.as_ptr()),
-            EqSrc::Factored { high: high.as_ptr(), low: low.as_ptr(), h },
-        ];
-
-        // 1. `map_tile2` direct check against scalar `apply_images`.
-        unsafe {
-            let mut av = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-            let mut apv = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
-            map_tile2(eq_tbl.as_ptr().add(TILE), &ml, &mlp, av.as_mut_ptr(), apv.as_mut_ptr());
-            let av_l: [[[u64; 8]; 8]; 3] = core::mem::transmute(av.assume_init());
-            let apv_l: [[[u64; 8]; 8]; 3] = core::mem::transmute(apv.assume_init());
-            for g in 0..8 {
-                for lane in 0..8 {
-                    let e = eq_tbl[TILE + 8 * g + lane];
-                    let got_a = F162([av_l[0][g][lane], av_l[1][g][lane], av_l[2][g][lane]]);
-                    let got_ap = F162([apv_l[0][g][lane], apv_l[1][g][lane], apv_l[2][g][lane]]);
-                    assert_eq!(got_a, apply_images(&l, e));
-                    assert_eq!(got_ap, apply_images(&lp, e));
-                }
-            }
-        }
-
-        // 2. `message_range` across empty, single-tile, and multi-tile ranges for all Src & EqSrc.
-        let half = 256usize;
-        let p_elems: Vec<F162> = (0..2 * half).map(|_| next_f162(&mut st)).collect();
-        let p0_v: Vec<u64> = p_elems.iter().map(|x| x.0[0]).collect();
-        let p1_v: Vec<u64> = p_elems.iter().map(|x| x.0[1]).collect();
-        let p2_v: Vec<u64> = p_elems.iter().map(|x| x.0[2]).collect();
-        let words: Vec<B128> = (0..4 * half).map(|_| next_b128(&mut st)).collect();
-        let rf = next_f162(&mut st);
-        let srcs = [
-            Src::Planes([p0_v.as_ptr(), p1_v.as_ptr(), p2_v.as_ptr()]),
-            Src::Words(words.as_ptr()),
-            Src::WordsFolded { words: words.as_ptr(), half: 2 * half, r: rf },
-        ];
-        for &eq in &eq_srcs {
-            for &src in &srcs {
-                for range in [0..0usize, 0..TILE, TILE..2 * TILE, 0..half, TILE..3 * TILE] {
-                    let got = unsafe { message_range(eq, src, half, &ml, &mlp, range.clone()) };
-                    let mut want = [F162::ZERO; 2];
-                    for j in range.clone() {
-                        let e = unsafe { eq.at(j) };
-                        let (p0, p1) = unsafe { (get_p(src, j), get_p(src, j + half)) };
-                        want[0] += apply_images(&l, e) * p0;
-                        want[1] += apply_images(&lp, e) * (p0 + p1);
-                    }
-                    assert_eq!(got, want, "message_range mismatch range={range:?}");
-                }
-            }
-        }
-
-        // 3. `fold_message_range` in-place on `Src::Planes` across empty, single-tile, and multi-tile.
-        let hh = half / 2;
-        let r = next_f162(&mut st);
-        for &eq in &eq_srcs {
-            for range in [0..0usize, 0..TILE, 0..hh, TILE..hh] {
-                let mut d0 = p0_v.clone();
-                let mut d1 = p1_v.clone();
-                let mut d2 = p2_v.clone();
-                let src = Src::Planes([d0.as_ptr(), d1.as_ptr(), d2.as_ptr()]);
-                let dst = [d0.as_mut_ptr(), d1.as_mut_ptr(), d2.as_mut_ptr()];
-                let got = unsafe { fold_message_range(eq, src, dst, half, hh, r, &ml, &mlp, range.clone()) };
-                let mut want = [F162::ZERO; 2];
-                for j in range.clone() {
-                    let q0 = p_elems[j] + r * (p_elems[j] + p_elems[j + half]);
-                    let q1 = p_elems[j + hh] + r * (p_elems[j + hh] + p_elems[j + hh + half]);
-                    assert_eq!(F162([d0[j], d1[j], d2[j]]), q0, "fold dst q0 j={j}");
-                    assert_eq!(F162([d0[j + hh], d1[j + hh], d2[j + hh]]), q1, "fold dst q1 j={j}");
-                    let e = unsafe { eq.at(j) };
-                    want[0] += apply_images(&l, e) * q0;
-                    want[1] += apply_images(&lp, e) * (q0 + q1);
-                }
-                assert_eq!(got, want, "fold_message_range mismatch range={range:?}");
-            }
-        }
-    }
 }
 
 #[cfg(test)]mod partial_halves_regression {
@@ -4636,73 +3676,6 @@ use super::*;
   }}}
  }}}
 }}
-#[test]
-fn partials_first_chunk_and_fused_merge_match_reference() {
- unsafe {
-  let mut state = 0x9e37_79b9_7f4a_7c15u64;
-  let mut next = || {
-   state ^= state << 13;
-   state ^= state >> 7;
-   state ^= state << 17;
-   state
-  };
-  let poison = _mm512_set1_epi8(0x5au8 as i8);
-  // 1. Poisoned `acc` + compact `aps` (`min(groups*nr, PARTIALS_TILE_G)`) with `first = true`,
-  //    followed by a second chunk with `first = false`, across single- and multi-tile shapes.
-  for groups in [2usize, 16, 32, 34, 64] {
-   for nr in [1usize, 2] {
-    for blocks in [1usize, 3, 7] {
-     let row_words = 8 * groups;
-     let stride = row_words * nr + 16;
-     let w0: Vec<B128> = (0..stride * blocks).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let w1: Vec<B128> = (0..stride * blocks).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let e0: Vec<B128> = (0..row_words * nr).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let e1: Vec<B128> = (0..row_words * nr).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let mut a: Vec<RawAcc> = vec![[[poison; 16]; 2]; blocks];
-     let mut b: Vec<RawAcc> = vec![[[_mm512_setzero_si512(); 16]; 2]; blocks];
-     let mut sa = RowScratch::new_uninit(groups * nr, (groups * nr).min(PARTIALS_TILE_G));
-     for x in &mut sa.xs { *x = [poison; 2]; }
-     for x in &mut sa.aps { *x = poison; }
-     let mut sb = RowScratch::new(groups);
-     let none = std::sync::atomic::AtomicUsize::new(1);
-     let after = NextRows { next: &none, chunks: 1, base: w0.as_ptr(), step: 0 };
-     partials_rows_chunk_init::<1>(a.as_mut_ptr(), blocks, w0.as_ptr(), stride, e0.as_ptr(), groups, nr, &mut sa, &after, true);
-     partials_rows_chunk_init::<1>(a.as_mut_ptr(), blocks, w1.as_ptr(), stride, e1.as_ptr(), groups, nr, &mut sa, &after, false);
-     for r in 0..nr {
-      partials_row_reference(&mut b, w0.as_ptr().add(r * row_words), stride, e0.as_ptr().add(r * row_words), groups, &mut sb, core::ptr::null());
-      partials_row_reference(&mut b, w1.as_ptr().add(r * row_words), stride, e1.as_ptr().add(r * row_words), groups, &mut sb, core::ptr::null());
-     }
-     for q in 0..blocks {
-      for h in 0..2 {
-       for k in 0..16 {
-        assert_eq!(_mm512_cmpeq_epi64_mask(a[q][h][k], b[q][h][k]), 255, "poisoned first+second mismatch groups={groups} nr={nr} blocks={blocks} q={q} h={h} k={k}");
-       }
-      }
-     }
-    }
-   }
-  }
-  // 2. End-to-end fused `partials_blocks::<64>` across threads = 1, 2, 4, 8 and nested busy-pool fallback.
-  let coords: Vec<B128> = (0..18).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-  let words: Vec<B128> = (0..1usize << 18).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-  let (ref_sets, ref_eq) = eq_expand_and_partials_factored_blocks::<64>(&coords, &words, 1);
-  for threads in [2usize, 4, 8] {
-   let (got, eq) = eq_expand_and_partials_factored_blocks::<64>(&coords, &words, threads);
-   assert_eq!(got, ref_sets, "fused partials_blocks threads={threads}");
-   assert_eq!(eq.high, ref_eq.high);
-   assert_eq!(eq.low, ref_eq.low);
-  }
-  // Nested dispatch inside an active `pool().run` exercises the non-deadlocking fallback path.
-  let nested = crate::par::pool().map(2, |idx| {
-   if idx == 0 {
-    Some(eq_expand_and_partials_factored_blocks::<64>(&coords, &words, 4).0)
-   } else {
-    None
-   }
-  });
-  assert_eq!(nested[0].as_ref().unwrap(), &ref_sets, "nested busy-pool fallback");
- }
-}
 }
 
 /// Layout probe: a used static of fixed size.
@@ -4716,23 +3689,3 @@ static MAIN_PROBE_3129_39: [u8; 3129] = [0u8; 3129];
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_2936_52: [u8; 2936] = [0u8; 2936];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_434_72: [u8; 434] = [0u8; 434];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1845_6: [u8; 1845] = [0u8; 1845];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1772_6: [u8; 1772] = [0u8; 1772];
-
-/// Layout-only padding: an unused static of fixed size (no executable code path changes).
-#[used]
-static LAYOUT_PAD_1600: [u8; 1600] = [0u8; 1600];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_3686_25: [u8; 3686] = [0u8; 3686];

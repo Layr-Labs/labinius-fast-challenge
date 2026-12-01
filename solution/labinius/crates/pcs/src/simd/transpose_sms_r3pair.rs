@@ -22,6 +22,23 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_into(
 ) {
     slice_b128_cols16_sms_r3pair_compact_pair_second_into(cols, prev, out);
 }
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_r3pair_unroll_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_r3pair_compact_unroll_into(cols, out);
+}
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_unroll_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    prev: &mut SmsR3PairIndex32,
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_r3pair_compact_pair_second_unroll_into(cols, prev, out);
+}
 #[cfg(test)]
 mod r3pair_index_guard {
     use super::*;

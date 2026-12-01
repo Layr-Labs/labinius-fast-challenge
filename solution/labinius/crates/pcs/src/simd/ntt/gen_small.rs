@@ -1367,6 +1367,52 @@ pub unsafe fn intt_sms_scaled_blk_9721(b: &mut Batch32, blk: usize) {
     ipass_b::<9721, true>(p, blk);
 }
 
+/// Same as `ipass_a_sms_scaled_4` but replaces `sms_sum_reduce` (`vpermw`, slow on SPR) with
+/// `barrett` (`vpmulhrsw + vpmullw + vpsubw`, 2/cy on p0+p5 and tighter |r| <= 4860 <= 5625).
+#[inline(always)]
+pub unsafe fn ipass_a_sms_scaled_4_barrett(
+    p: *const __m512i,
+    i: usize,
+    q: __m512i,
+    half: __m512i,
+    nhalf: __m512i,
+    bv: __m512i,
+    zap: __m512i,
+    za: __m512i,
+    zbp: __m512i,
+    zb: __m512i,
+    kp: __m512i,
+    k: __m512i,
+) -> (__m512i, __m512i, __m512i, __m512i) {
+    let (c0, c1) = ir2(ld(p, i), ld(p, i + 162), zap, za, q);
+    let (c2, c3) = ir2(ld(p, i + 324), ld(p, i + 486), zbp, zb, q);
+    let c0 = barrett(c0, bv, q);
+    let c2 = barrett(c2, bv, q);
+    let a0 = add(c0, c2);
+    let a1 = sub(mont(sub(c2, c0), kp, k, q), c2);
+    let b0 = add(c1, c3);
+    let b1 = sub(mont(sub(c3, c1), kp, k, q), c3);
+    (
+        center(a0, q, half, nhalf),
+        center(b0, q, half, nhalf),
+        center(a1, q, half, nhalf),
+        center(b1, q, half, nhalf),
+    )
+}
+
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+pub unsafe fn ipass_a_sms_consts_barrett() -> (__m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i, __m512i) {
+    let q = _mm512_set1_epi32(Tw::<9721>::QD as i32);
+    let half = _mm512_set1_epi32(TwI::<9721, true>::HALF as i32);
+    let nhalf = _mm512_set1_epi32(TwI::<9721, true>::NHALF as i32);
+    let bv = _mm512_set1_epi32(Tw::<9721>::BV as i32);
+    let l1 = TwI::<9721, true>::IL1.as_ptr();
+    let (zap, za) = (bc(l1), bc(l1.add(1)));
+    let (zbp, zb) = (bc(l1.add(2)), bc(l1.add(3)));
+    let (kp, k) = (bc(SMS_KAPPA.as_ptr()), bc(SMS_KAPPA.as_ptr().add(1)));
+    (q, half, nhalf, bv, zap, za, zbp, zb, kp, k)
+}
+
 #[inline(always)]
 pub unsafe fn ipass_a_sms_scaled_4(
     p: *const __m512i,

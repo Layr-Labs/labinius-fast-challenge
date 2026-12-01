@@ -783,6 +783,143 @@ unsafe fn wide_sink_rows_drain(kp: *const u32, accp: *mut i32, pendp: *const i32
     );
 }
 
+#[inline(always)]
+unsafe fn wide_sink_rows_pf_body<const RED: bool, const FIRST: bool, const W16_MODE: u8>(
+    kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize,
+) {
+    let cnt = r1.saturating_sub(r0);
+    if cnt == 0 { return; }
+    let fold_m = if RED { _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i) } else { _mm512_setzero_si512() };
+    let fold_x = if RED { _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i) } else { _mm512_setzero_si512() };
+    let j0 = 27 * blk + r0;
+    let a = accp.add(j0 * STREAMS * 16);
+    let k = kp.add(j0 * STREAMS * LOCK);
+    let k2 = k.add(N * STREAMS * LOCK);
+    let wl = w0.add(32 * r0 + 4 * 27 * 32);
+    let wh = w0.add(32 * r0 + 12 * 27 * 32);
+    macro_rules! dispatch_pf {
+        ($apf:literal, $kpf:literal) => {{
+            if RED && FIRST {
+                core::arch::asm!(
+                    sms_wide16!(reduce_first, $apf, $kpf),
+                    a = inout(reg) a => _, k = inout(reg) k => _, k2 = inout(reg) k2 => _,
+                    wl = inout(reg) wl => _, wh = inout(reg) wh => _, cnt = inout(reg) cnt => _,
+                    b = inout(reg) bias.add(j0 * DIGITS) => _,
+                    in("zmm27") fold_m, in("zmm28") fold_x,
+                    out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                    out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                    out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                    out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                    out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                    out("zmm20") _, out("zmm21") _, options(nostack)
+                );
+            } else if FIRST {
+                core::arch::asm!(
+                    sms_wide16!(plain_first, $apf, $kpf),
+                    a = inout(reg) a => _, k = inout(reg) k => _, k2 = inout(reg) k2 => _,
+                    wl = inout(reg) wl => _, wh = inout(reg) wh => _, cnt = inout(reg) cnt => _,
+                    b = inout(reg) bias.add(j0 * DIGITS) => _,
+                    out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                    out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                    out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                    out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                    out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                    out("zmm20") _, out("zmm21") _, options(nostack)
+                );
+            } else if RED {
+                core::arch::asm!(
+                    sms_wide16!(reduce, $apf, $kpf),
+                    a = inout(reg) a => _, k = inout(reg) k => _, k2 = inout(reg) k2 => _,
+                    wl = inout(reg) wl => _, wh = inout(reg) wh => _, cnt = inout(reg) cnt => _,
+                    in("zmm27") fold_m, in("zmm28") fold_x,
+                    out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                    out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                    out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                    out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                    out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                    out("zmm20") _, out("zmm21") _, options(nostack)
+                );
+            } else {
+                core::arch::asm!(
+                    sms_wide16!(plain, $apf, $kpf),
+                    a = inout(reg) a => _, k = inout(reg) k => _, k2 = inout(reg) k2 => _,
+                    wl = inout(reg) wl => _, wh = inout(reg) wh => _, cnt = inout(reg) cnt => _,
+                    out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                    out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                    out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                    out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                    out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                    out("zmm20") _, out("zmm21") _, options(nostack)
+                );
+            }
+        }};
+    }
+    match W16_MODE {
+        0 => dispatch_pf!("prefetchw", "prefetcht0"),
+        1 => dispatch_pf!("prefetcht0", "prefetcht1"),
+        2 => dispatch_pf!("prefetcht0", "prefetcht0"),
+        _ => dispatch_pf!("prefetchw", "prefetcht1"),
+    }
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_pf<const RED: bool, const FIRST: bool, const W16_MODE: u8>(
+    kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize,
+) {
+    wide_sink_rows_pf_body::<RED, FIRST, W16_MODE>(kp, accp, bias, blk, w0, r0, r1);
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vnni")]
+unsafe fn wide_sink_rows_drain_pf<const W16_MODE: u8>(
+    kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize,
+) {
+    let cnt = r1.saturating_sub(r0);
+    if cnt == 0 { return; }
+    let pend = pendp as *mut Batch32;
+    let j0 = 27 * blk + r0;
+    let p0 = ((*pend.add(0)).v.as_mut_ptr() as *mut __m512i).add(j0);
+    let p1 = ((*pend.add(1)).v.as_mut_ptr() as *mut __m512i).add(j0);
+    let p2 = ((*pend.add(2)).v.as_mut_ptr() as *mut __m512i).add(j0);
+    let fold_m = _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i);
+    let fold_x = _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i);
+    let recip = _mm512_set1_epi16(FOLDED_RECIP);
+    let q16 = _mm512_set1_epi16(P as i16);
+    let k0 = kp.add(j0 * STREAMS * LOCK);
+    let k20 = k0.add(N * STREAMS * LOCK);
+    let a0 = accp.add(j0 * STREAMS * 16);
+    let wl = w0.add(32 * r0 + 4 * 27 * 32);
+    let wh = w0.add(32 * r0 + 12 * 27 * 32);
+    let mask_val: u32 = 0xAAAA_AAAA;
+    macro_rules! call_drain {
+        ($apf:literal, $kpf:literal) => {
+            core::arch::asm!(
+                concat!("kmovd k1, {m:e}\n", sms_wide16!(drain, $apf, $kpf)),
+                m = in(reg) mask_val,
+                a = inout(reg) a0 => _, k = inout(reg) k0 => _, k2 = inout(reg) k20 => _,
+                wl = inout(reg) wl => _, wh = inout(reg) wh => _,
+                p0 = inout(reg) p0 => _, p1 = inout(reg) p1 => _, p2 = inout(reg) p2 => _,
+                cnt = inout(reg) cnt => _,
+                in("zmm27") fold_m, in("zmm28") fold_x, in("zmm29") recip, in("zmm30") q16,
+                out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+                out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+                out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+                out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+                out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+                out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+                out("zmm24") _, out("zmm25") _, out("zmm26") _, out("k1") _, options(nostack)
+            )
+        };
+    }
+    match W16_MODE {
+        0 => call_drain!("prefetchw", "prefetcht0"),
+        1 => call_drain!("prefetcht0", "prefetcht1"),
+        2 => call_drain!("prefetcht0", "prefetcht0"),
+        _ => call_drain!("prefetchw", "prefetcht1"),
+    }
+}
+
 const PAIR_PACK_PERM: [i64; 8] = [0, 2, 4, 6, 1, 3, 5, 7];
 
 /// Stream `s` of the accumulators modulo 9721 as `i16` representatives (`|r| < 2q`) into lanes
@@ -906,6 +1043,95 @@ unsafe fn ipass_a_and_reconstruct_repair<const HIGH: bool>(
         flag!(x1, x5, 1);
         flag!(x2, x6, 2);
         flag!(x3, x7, 3);
+        macro_rules! emit {
+            ($k:expr, $a:expr, $b:expr, $op:ident, $wvb:expr) => {{
+                let j = m + 81 * $k;
+                let pt = total.t[j].as_mut_ptr().cast::<__m512i>();
+                if HIGH {
+                    let low = $op(_mm512_madd_epi16($a, wu), _mm512_madd_epi16($b, wv));
+                    let high = $op(_mm512_madd_epi16($a, hu), _mm512_madd_epi16($b, hv));
+                    let ph = total.hi[j].as_mut_ptr().cast::<__m512i>();
+                    let (lo, hi) = split_add(_mm512_load_si512(pt), _mm512_load_si512(ph), low, high);
+                    _mm512_store_si512(pt, lo);
+                    _mm512_store_si512(ph, hi);
+                } else {
+                    let t = _mm512_dpwssd_epi32(_mm512_load_si512(pt), $a, wu);
+                    let t = _mm512_dpwssd_epi32(t, $b, $wvb);
+                    _mm512_store_si512(pt, t);
+                }
+            }};
+        }
+        emit!(0, x0, x7, _mm512_sub_epi32, wv_neg);
+        emit!(1, x1, x0, _mm512_add_epi32, wv);
+        emit!(2, x2, x1, _mm512_add_epi32, wv);
+        emit!(3, x3, x2, _mm512_add_epi32, wv);
+        emit!(4, x4, _mm512_add_epi16(x3, x7), _mm512_add_epi32, wv);
+        emit!(5, x5, x4, _mm512_add_epi32, wv);
+        emit!(6, x6, x5, _mm512_add_epi32, wv);
+        emit!(7, x7, x6, _mm512_add_epi32, wv);
+    }
+}
+
+#[cold]
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
+unsafe fn record_repair_flags_8(
+    xs: [__m512i; 8],
+    m: usize,
+    threshold: __m512i,
+    d0: usize,
+    g: usize,
+    flags: &mut Vec<RepairFlag>,
+) {
+    for k in 0..4usize {
+        let vx = xs[k];
+        let vy = xs[k + 4];
+        let mx = _mm512_cmp_epi16_mask(_mm512_abs_epi16(vx), threshold, _MM_CMPINT_NLT);
+        let my = _mm512_cmp_epi16_mask(_mm512_abs_epi16(vy), threshold, _MM_CMPINT_NLT);
+        if _kortestz_mask32_u8(mx, my) == 0 {
+            record_repair_flags_vec(vx, vy, m + 81 * k, mx, my, d0, g, flags);
+        }
+    }
+}
+
+/// Optimized `ipass_a_and_reconstruct_repair`: single-branch `vpmaxsw` threshold check
+/// (1 branch instead of 4) + `barrett` replacing slow SPR `vpermw` in `ipass_a`.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn ipass_a_and_reconstruct_repair_opt<const HIGH: bool>(
+    b: &Batch32,
+    d0: usize,
+    chunk: usize,
+    d1: usize,
+    keys: &SmsKeys,
+    total: &mut Total,
+    g: usize,
+    flags: &mut Vec<RepairFlag>,
+) {
+    let (q, half, nhalf, bv, zap, za, zbp, zb, kp, k) = gen_small::ipass_a_sms_consts_barrett();
+    let p = b.v.as_ptr() as *const __m512i;
+    let (u0, v0) = digit_weight(d0);
+    let (u1, v1) = digit_weight(d1);
+    let pack = |a: i32, b: i32| _mm512_set1_epi32((a as u16 as u32 | ((b as u16 as u32) << 16)) as i32);
+    let (wu, wv) = (pack(u0, u1), pack(v0, v1));
+    debug_assert!(v0 as i16 != i16::MIN && v1 as i16 != i16::MIN);
+    let wv_neg = pack(-(v0 as i16 as i32), -(v1 as i16 as i32));
+    let high = |v: i32| (v - v as i16 as i32) / 65536;
+    let (hu, hv) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)));
+    let data = keys.repair.expect("repair public data required");
+    let nc = chunk_count(keys.elements);
+    let packed = data.limits[d0 * nc + chunk] as u16 as u32 | ((data.limits[d1 * nc + chunk] as u16 as u32) << 16);
+    let threshold = _mm512_set1_epi32(packed as i32);
+    for m in 0..81 {
+        let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4_barrett(p, m, q, half, nhalf, bv, zap, za, zbp, zb, kp, k);
+        let (x1, x3, x5, x7) = gen_small::ipass_a_sms_scaled_4_barrett(p, m + 81, q, half, nhalf, bv, zap, za, zbp, zb, kp, k);
+        let m01 = _mm512_max_epi16(_mm512_abs_epi16(x0), _mm512_abs_epi16(x1));
+        let m23 = _mm512_max_epi16(_mm512_abs_epi16(x2), _mm512_abs_epi16(x3));
+        let m45 = _mm512_max_epi16(_mm512_abs_epi16(x4), _mm512_abs_epi16(x5));
+        let m67 = _mm512_max_epi16(_mm512_abs_epi16(x6), _mm512_abs_epi16(x7));
+        let m_all = _mm512_max_epi16(_mm512_max_epi16(m01, m23), _mm512_max_epi16(m45, m67));
+        if _mm512_cmp_epi16_mask(m_all, threshold, _MM_CMPINT_NLT) != 0 {
+            record_repair_flags_8([x0, x1, x2, x3, x4, x5, x6, x7], m, threshold, d0, g, flags);
+        }
         macro_rules! emit {
             ($k:expr, $a:expr, $b:expr, $op:ident, $wvb:expr) => {{
                 let j = m + 81 * $k;
@@ -1218,7 +1444,7 @@ fn parts(np: usize, end_parts: &[usize]) -> Vec<core::ops::Range<usize>> {
 /// lock, which counts the pair batches already written.
 enum RowsOut<'a> {
     Full,
-    Part(&'a std::sync::Mutex<usize>),
+    Part(&'a std::sync::Mutex<usize>, usize),
 }
 
 /// Commits a group of up to 16 columns across the pair batches `range` and writes its `2 g` rows
@@ -1226,8 +1452,13 @@ enum RowsOut<'a> {
 /// the key stream in L2. `claim(b)` is called at every chunk boundary `b` inside the range before
 /// that chunk starts: `false` ends the group there (another runner took the rest). Returns the
 /// end reached.
+#[inline(always)]
+unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, sync: F, claim: C) -> usize {
+    group_cfg::<1, true, false, _, _>(cols, keys, np, range, out, ws, dst, slot, sync, claim)
+}
+
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, mut sync: F, mut claim: C) -> usize {
+unsafe fn group_cfg<const W16_MODE: u8, const IPASSA_OPT: bool, const UNROLL_SLICE: bool, F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, mut sync: F, mut claim: C) -> usize {
     let g = cols.len();
     let mut repair_flags=Vec::<RepairFlag>::new();
     assert!(g >= 1 && g <= 16 && (np / 2) % LOCK == 0 && ((np / 2) % CHUNK_PAIRS) % LOCK == 0 && 2 * np == keys.elements);
@@ -1317,7 +1548,13 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 }
             }
             if _h & 1 == 1 {
-                crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
+                if UNROLL_SLICE {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_unroll_into(&cols16, &mut *out.sub(1), &mut *out);
+                } else {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
+                }
+            } else if UNROLL_SLICE {
+                crate::simd::transpose_f162::slice_b128_cols16_r3pair_unroll_into(&cols16, &mut *out);
             } else {
                 crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
             }
@@ -1346,20 +1583,28 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             // its digit pairs (dadon f6db96fd), instead of storing the streams and finishing them.
             let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
             let drain_step = !first && mode != 3 && (local_chk % CHUNK_PAIRS == 0 || local_chk == hl);
-            if drain_step {
-                // This step drains into the rows the previous chunk's reconstruction reads.
-                if let Some(s) = slot {
-                    s.f_settle();
-                }
-            }
             let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize), *const i32) = if drain_step {
-                (wide_sink_rows_drain, ws.pend.as_mut_ptr() as *const i32)
+                let fd = if W16_MODE == 1 {
+                    wide_sink_rows_drain as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize)
+                } else {
+                    wide_sink_rows_drain_pf::<W16_MODE> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize)
+                };
+                (fd, ws.pend.as_mut_ptr() as *const i32)
             } else {
-                let ff = match (fold_now, first) {
-                    (true, true) => wide_sink_rows::<true, true>,
-                    (false, true) => wide_sink_rows::<false, true>,
-                    (true, false) => wide_sink_rows::<true, false>,
-                    (false, false) => wide_sink_rows::<false, false>,
+                let ff = if W16_MODE == 1 {
+                    match (fold_now, first) {
+                        (true, true) => wide_sink_rows::<true, true> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                        (false, true) => wide_sink_rows::<false, true> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                        (true, false) => wide_sink_rows::<true, false> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                        (false, false) => wide_sink_rows::<false, false> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                    }
+                } else {
+                    match (fold_now, first) {
+                        (true, true) => wide_sink_rows_pf::<true, true, W16_MODE> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                        (false, true) => wide_sink_rows_pf::<false, true, W16_MODE> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                        (true, false) => wide_sink_rows_pf::<true, false, W16_MODE> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                        (false, false) => wide_sink_rows_pf::<false, false, W16_MODE> as unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize),
+                    }
                 };
                 (ff, bias)
             };
@@ -1386,32 +1631,6 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let drained = step == 16 && !first;
             let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
-            // A unit in a slot that goes on with another chunk leaves this chunk's reconstruction
-            // to its core as background work (`Slot::f_post`): it reads only the drained rows and
-            // adds only into the totals, which the unit touches again at its next drain and at its
-            // rows, where it settles the work first. The claim comes first then.
-            if let Some(s) = slot.filter(|_| drained && e < end) {
-                if claim(e) {
-                    s.f_post(FJob {
-                        chunk,
-                        g,
-                        pend: ws.pend.as_mut_ptr(),
-                        total: ws.total.as_mut_ptr(),
-                        keys: keys as *const SmsKeys as *const SmsKeys<'static>,
-                        cols: cols.as_ptr() as *const &'static [B128],
-                        ncols: cols.len(),
-                        flags: Vec::new(),
-                    });
-                    b += step;
-                    continue;
-                }
-                end = e;
-            }
-            if let Some(s) = slot {
-                // (A chunk's drain step settles the previous chunk's work; this covers any chunk
-                // without one.)
-                s.f_settle();
-            }
             for d in (0..CHUNKED-1).step_by(2) {
                 let pd = if drained { &mut ws.pend[d / 2] } else { &mut ws.pend[0] };
                 for blk in 0..4 {
@@ -1420,7 +1639,13 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                     }
                     gen_small::intt_sms_scaled_blk_9721(pd, blk);
                 }
-                if d < 4 {
+                if IPASSA_OPT {
+                    if d < 4 {
+                        ipass_a_and_reconstruct_repair_opt::<false>(pd, d, chunk, d + 1, keys, &mut ws.total[0], g, &mut repair_flags);
+                    } else {
+                        ipass_a_and_reconstruct_repair_opt::<true>(pd, d, chunk, d + 1, keys, &mut ws.total[0], g, &mut repair_flags);
+                    }
+                } else if d < 4 {
                     ipass_a_and_reconstruct_repair::<false>(pd, d, chunk, d + 1, keys, &mut ws.total[0], g, &mut repair_flags);
                 } else {
                     ipass_a_and_reconstruct_repair::<true>(pd, d, chunk, d + 1, keys, &mut ws.total[0], g, &mut repair_flags);
@@ -1433,18 +1658,23 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         }
         b+=step;
     }
-    if let Some(s) = slot {
-        s.f_settle();
-    }
     // Stream 0 started from the bias of the whole range's folds; a range cut short took fewer.
     let corr = (P as i32 - fold_bias(folds_in_range(np, end..range.end))) % P as i32;
     match out {
         RowsOut::Full => write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, RowsMode::Full, corr),
-        RowsOut::Part(state) => {
+        RowsOut::Part(state, target) => {
             let mut done = state.lock().unwrap();
             let len = end - range.start;
-            let mode = if *done == 0 { RowsMode::First } else if *done + len < np { RowsMode::Middle } else { RowsMode::Second };
-            assert!(*done + len <= np && (*done, len) != (0, np));
+            let mode = if *done == 0 && len == target {
+                RowsMode::Full
+            } else if *done == 0 {
+                RowsMode::First
+            } else if *done + len < target {
+                RowsMode::Middle
+            } else {
+                RowsMode::Second
+            };
+            assert!(*done + len <= target);
             write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, mode, corr);
             *done += len;
         }
@@ -1735,7 +1965,7 @@ fn commit_paired(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize,
                 span.store(span_pack(gi, tags.fetch_add(1, Ordering::Relaxed), first, range.end), Ordering::Release);
             }
             let end = unsafe {
-                group(&columns[lo..lo + n], keys, np, range.clone(), RowsOut::Part(&locks[gi]), ws, (dst as *mut [u32; N]).add(2 * lo), None, |b| sync(b), |e| {
+                group(&columns[lo..lo + n], keys, np, range.clone(), RowsOut::Part(&locks[gi], np), ws, (dst as *mut [u32; N]).add(2 * lo), None, |b| sync(b), |e| {
                     // Chunk boundary `e` = the span's next: start the chunk after it unless a
                     // thief has cut the range there.
                     if !steal {
@@ -2046,6 +2276,7 @@ struct UnitShared<'a> {
     keys: &'a SmsKeys<'a>,
     columns: &'a [&'a [B128]],
     np: usize,
+    target_pairs: usize,
     dst: usize,
     locks: &'a [std::sync::Mutex<usize>],
     spans: &'a [std::sync::atomic::AtomicU64],
@@ -2077,54 +2308,6 @@ impl CoreEvents {
     fn count(&self, me: usize) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
         self.0[me].store(self.0[me].load(Relaxed).wrapping_add(1), Release);
-    }
-}
-
-/// A posted chunk reconstruction: no job; its next piece (low bits) is ready / running; done.
-const FJ_NONE: u32 = 0;
-const FJ_READY: u32 = 0x10;
-const FJ_BUSY: u32 = 0x20;
-const FJ_DONE: u32 = 0x40;
-const FJ_PIECE: u32 = 0xf;
-
-/// What a chunk's reconstruction needs once its unit has gone on: the drained rows of its three
-/// digit pairs, the unit's totals, and what the repair of flagged coefficients reads.
-struct FJob {
-    chunk: usize,
-    g: usize,
-    pend: *mut Batch32,
-    total: *mut Total,
-    keys: *const SmsKeys<'static>,
-    cols: *const &'static [B128],
-    ncols: usize,
-    flags: Vec<RepairFlag>,
-}
-
-impl FJob {
-    fn none() -> Self {
-        FJob { chunk: 0, g: 0, pend: core::ptr::null_mut(), total: core::ptr::null_mut(), keys: core::ptr::null(), cols: core::ptr::null(), ncols: 0, flags: Vec::new() }
-    }
-}
-
-/// Piece `piece` of a chunk's reconstruction: digit pair `2 piece`, exactly as `group` runs it
-/// inline (the inverse blocks, then the pass that adds into the totals), and after the last
-/// piece the repair of the flagged coefficients. The pieces run one at a time, in order.
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn f_piece(j: &mut FJob, piece: usize) {
-    let d = 2 * piece;
-    let pd = &mut *j.pend.add(piece);
-    for blk in 0..4 {
-        gen_small::intt_sms_scaled_blk_9721(pd, blk);
-    }
-    let keys = &*j.keys;
-    if d < 4 {
-        ipass_a_and_reconstruct_repair::<false>(pd, d, j.chunk, d + 1, keys, &mut *j.total, j.g, &mut j.flags);
-    } else {
-        ipass_a_and_reconstruct_repair::<true>(pd, d, j.chunk, d + 1, keys, &mut *j.total, j.g, &mut j.flags);
-    }
-    if piece == 2 && !j.flags.is_empty() {
-        let cols = core::slice::from_raw_parts(j.cols, j.ncols);
-        apply_repair_flags(&mut j.flags, keys, cols, j.chunk, &mut *j.total);
     }
 }
 
@@ -2184,6 +2367,26 @@ impl TailJob {
         events.count(me);
         true
     }
+
+    #[inline]
+    unsafe fn run_mode<const TAIL_MODE: u8>(&self, me: usize, want: u32, events: &CoreEvents) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        if self.next.load(Acquire) >= TAIL_BLOCKS {
+            return false;
+        }
+        let n = self.next.fetch_add(want, AcqRel);
+        if n >= TAIL_BLOCKS {
+            return false;
+        }
+        let end = (n + want).min(TAIL_BLOCKS);
+        let (wbuf, k) = (self.blocks.load(Relaxed), self.quarter.load(Relaxed));
+        for j in n..end {
+            vb::r3pair_tail_block_mode::<16, TAIL_MODE>(wbuf, k, j as usize);
+        }
+        self.done[me].store(self.done[me].load(Relaxed) + (end - n), Release);
+        events.count(me);
+        true
+    }
 }
 
 /// One of a core's two units and its posted jobs. Only the thread that moved `state` to
@@ -2198,10 +2401,6 @@ struct Slot {
     /// The hyperthread (0 or 1 of its core) inside the unit, and the core's event counters.
     on: std::sync::atomic::AtomicU32,
     events: *const CoreEvents,
-    /// The unit's posted chunk reconstruction ([`FJob`]): [`FJ_NONE`], [`FJ_READY`] or
-    /// [`FJ_BUSY`] with the piece (digit pair) to run or running in the low bits, or [`FJ_DONE`].
-    fj: std::sync::atomic::AtomicU32,
-    fj_args: core::cell::UnsafeCell<FJob>,
     stack: core::cell::UnsafeCell<UnitStack>,
     top: *mut u8,
     unit: core::cell::UnsafeCell<Option<UnitArgs>>,
@@ -2221,8 +2420,6 @@ impl Slot {
             jobs: [TailJob::new(), TailJob::new()],
             on: std::sync::atomic::AtomicU32::new(0),
             events,
-            fj: std::sync::atomic::AtomicU32::new(FJ_NONE),
-            fj_args: core::cell::UnsafeCell::new(FJob::none()),
             stack: core::cell::UnsafeCell::new(UnitStack { unit: core::ptr::null_mut(), runner: core::ptr::null_mut(), finished: true }),
             top,
             unit: core::cell::UnsafeCell::new(None),
@@ -2269,55 +2466,6 @@ impl Slot {
         labinius_sms_unit_switch(&mut (*st).unit, (*st).runner);
     }
 
-    /// Called on the unit's stack at a chunk end: the chunk's reconstruction (three pieces, one
-    /// per digit pair, in order) becomes background work for either thread of the core.
-    unsafe fn f_post(&self, job: FJob) {
-        use std::sync::atomic::Ordering::{Relaxed, Release};
-        debug_assert_eq!(self.fj.load(Relaxed), FJ_NONE);
-        *self.fj_args.get() = job;
-        self.fj.store(FJ_READY, Release);
-        (*self.events).count(self.on.load(Relaxed) as usize);
-    }
-
-    /// Runs the posted reconstruction's next piece, if one is ready, on the calling thread
-    /// (hyperthread `me` of the core); returns whether it ran one.
-    unsafe fn f_step(&self, me: usize) -> bool {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
-        let s = self.fj.load(Acquire);
-        if s & FJ_READY == 0 || self.fj.compare_exchange(s, (s & FJ_PIECE) | FJ_BUSY, AcqRel, Acquire).is_err() {
-            return false;
-        }
-        let piece = (s & FJ_PIECE) as usize;
-        f_piece(&mut *self.fj_args.get(), piece);
-        self.fj.store(if piece + 1 < 3 { FJ_READY | (piece as u32 + 1) } else { FJ_DONE }, Release);
-        (*self.events).count(me);
-        true
-    }
-
-    /// Called on the unit's stack before it drains into the rows the reconstruction reads, and
-    /// before its own rows: runs what is left of the posted reconstruction, or waits for the
-    /// piece the sibling is running.
-    unsafe fn f_settle(&self) {
-        use std::sync::atomic::Ordering::{Acquire, Relaxed};
-        loop {
-            let s = self.fj.load(Acquire);
-            if s == FJ_NONE {
-                return;
-            }
-            if s == FJ_DONE {
-                self.fj.store(FJ_NONE, Relaxed);
-                return;
-            }
-            if s & FJ_READY != 0 {
-                self.f_step(self.on.load(Relaxed) as usize);
-            } else if has_waitpkg() {
-                umwait_on(&self.fj as *const std::sync::atomic::AtomicU32 as *const u8, || self.fj.load(Acquire) & FJ_BUSY == 0);
-            } else {
-                core::hint::spin_loop();
-            }
-        }
-    }
-
     /// Whether the suspended unit's awaited job is complete (settled only for the slot's holder).
     #[inline]
     fn ready(&self) -> bool {
@@ -2327,13 +2475,18 @@ impl Slot {
     /// Puts a unit on the slot's stack; the caller holds the slot ([`SLOT_RUNNING`]).
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     unsafe fn load(&self, args: UnitArgs) {
+        self.load_with(args, unit_main);
+    }
+
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    unsafe fn load_with(&self, args: UnitArgs, entry: unsafe extern "C" fn(*mut u8) -> !) {
         *self.unit.get() = Some(args);
         // Six popped registers (r12: the slot, r13: the entry), the boot address, a pad.
         let sp = self.top.sub(64) as *mut usize;
         for i in 0..8 {
             *sp.add(i) = 0;
         }
-        *sp.add(2) = unit_main as usize;
+        *sp.add(2) = entry as usize;
         *sp.add(3) = self as *const Slot as usize;
         *sp.add(6) = labinius_sms_unit_boot as usize;
         let st = self.stack.get();
@@ -2360,6 +2513,11 @@ impl Slot {
 /// and never returns.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 unsafe extern "C" fn unit_main(arg: *mut u8) -> ! {
+    unit_main_cfg::<1, true, false>(arg)
+}
+
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+unsafe extern "C" fn unit_main_cfg<const W16_MODE: u8, const IPASSA_OPT: bool, const UNROLL_SLICE: bool>(arg: *mut u8) -> ! {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
     let slot = &*(arg as *const Slot);
     let u = (*slot.unit.get()).take().expect("a unit to run");
@@ -2369,7 +2527,7 @@ unsafe extern "C" fn unit_main(arg: *mut u8) -> ! {
     let n = g.min(sh.columns.len() - lo);
     let span = &sh.spans[u.index];
     let ws = (*slot.ws.get()).get_or_insert_with(SmsWorker::new);
-    group(&sh.columns[lo..lo + n], sh.keys, np, u.range.clone(), RowsOut::Part(&sh.locks[u.gi]), ws, (sh.dst as *mut [u32; N]).add(2 * lo), Some(slot), |_| {}, |e| {
+    group_cfg::<W16_MODE, IPASSA_OPT, UNROLL_SLICE, _, _>(&sh.columns[lo..lo + n], sh.keys, np, u.range.clone(), RowsOut::Part(&sh.locks[u.gi], sh.target_pairs), ws, (sh.dst as *mut [u32; N]).add(2 * lo), Some(slot), |_| {}, |e| {
         // Chunk boundary `e` = the span's next: start the chunk after it unless a thief has
         // cut the range there.
         let mut s = span.load(Acquire);
@@ -2387,7 +2545,7 @@ unsafe extern "C" fn unit_main(arg: *mut u8) -> ! {
         }
     });
     span.store(0, Release);
-    if *sh.locks[u.gi].lock().unwrap() == np {
+    if *sh.locks[u.gi].lock().unwrap() == sh.target_pairs {
         sh.complete[u.gi].store(true, Release);
     }
     let st = slot.stack.get();
@@ -2439,7 +2597,7 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
     let tags = AtomicU64::new(1);
     let events: Vec<CoreEvents> = (0..cores).map(|_| CoreEvents([AtomicUsize::new(1), AtomicUsize::new(1)])).collect();
     let slots: Vec<Slot> = (0..2 * cores).map(|s| Slot::new(&events[s / 2], (map as usize + (s + 1) * per) as *mut u8)).collect();
-    let shared = UnitShared { keys, columns, np, dst, locks: &locks, spans: &spans, complete: &complete };
+    let shared = UnitShared { keys, columns, np, target_pairs: np, dst, locks: &locks, spans: &spans, complete: &complete };
     let shared_ptr = &shared as *const UnitShared as *const UnitShared<'static> as usize;
     let next = AtomicUsize::new(0);
     // Per core: the unit its last claim left for its other slot.
@@ -2591,10 +2749,7 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
         let mut out_of_work: Option<u32> = None;
         loop {
             let before = event.load(Acquire);
-            // A posted reconstruction piece: before single tail blocks for the thread that takes
-            // unit work first, after tails and unit work for the other.
-            let fjob = || mine.iter().any(|s| unsafe { s.f_step(me) });
-            let did = if tails_first { tail() || advance(&mut ran) || fjob() } else { advance(&mut ran) || fjob() || tail() };
+            let did = if tails_first { tail() || advance(&mut ran) } else { advance(&mut ran) || tail() };
             if did {
                 out_of_work = None;
                 continue;
@@ -2653,6 +2808,211 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
     unsafe { munmap(map, 2 * cores * per) };
     // A busy or single-thread pool ran nothing: the caller's other path has the fallback.
     dispatched
+}
+
+/// Diagnostic runner exercising the exact production `commit_roles` fiber/SMT scheduler on a
+/// configurable chunk slice and monomorphized kernel configuration (for Wave 8 cold-turbo sweeps).
+#[cfg(target_os = "linux")]
+pub fn commit_roles_diag<const TAIL_MODE: u8, const W16_MODE: u8, const IPASSA_OPT: bool, const UNROLL_SLICE: bool>(
+    keys: &SmsKeys,
+    columns: &[&[B128]],
+    workers: usize,
+    half0_chunks: usize,
+    half1_chunks: usize,
+    tail_groups: usize,
+    sub_chunks: usize,
+) -> Vec<[u32; N]> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+    unsafe extern "C" {
+        fn mmap(addr: *mut core::ffi::c_void, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut core::ffi::c_void;
+        fn munmap(addr: *mut core::ffi::c_void, len: usize) -> i32;
+        fn mprotect(addr: *mut core::ffi::c_void, len: usize, prot: i32) -> i32;
+    }
+    let len = columns[0].len();
+    let np = len / 8;
+    let hl = np / 2;
+    let cph = chunks_per_half(np);
+    assert!(half0_chunks <= cph && half1_chunks <= cph && (half0_chunks + half1_chunks) > 0);
+    let cores = workers / 2;
+    let groups = columns.len().div_ceil(16);
+    let placement = crate::par::CorePlacement::for_sibling_pairs(workers).expect("sibling pairs required");
+    let mut schedule: Vec<(usize, core::ops::Range<usize>)> = Vec::new();
+    if half0_chunks > 0 {
+        let r0 = 0..(half0_chunks * CHUNK_PAIRS).min(hl);
+        for gi in 0..groups {
+            schedule.push((gi, r0.clone()));
+        }
+    }
+    if half1_chunks > 0 {
+        let head = groups.saturating_sub(tail_groups);
+        let r1 = hl..(hl + (half1_chunks * CHUNK_PAIRS).min(hl));
+        for gi in 0..head {
+            schedule.push((gi, r1.clone()));
+        }
+        let mut c = 0usize;
+        let sc = sub_chunks.max(1);
+        while c < half1_chunks {
+            let nc = (c + sc).min(half1_chunks);
+            let r = (hl + (c * CHUNK_PAIRS).min(hl))..(hl + (nc * CHUNK_PAIRS).min(hl));
+            for gi in head..groups {
+                schedule.push((gi, r.clone()));
+            }
+            c = nc;
+        }
+    }
+    let target_pairs = (half0_chunks * CHUNK_PAIRS).min(hl) + (half1_chunks * CHUNK_PAIRS).min(hl);
+    let units = schedule.len();
+    let mut rows: Vec<[u32; N]> = vec![[0u32; N]; columns.len() * 2];
+    let dst = rows.as_mut_ptr() as usize;
+    let per = UNIT_GUARD + UNIT_STACK;
+    let map = unsafe { mmap(core::ptr::null_mut(), 2 * cores * per, 3, 0x2 | 0x20 | 0x4000, -1, 0) };
+    assert!(map as isize != -1 && !map.is_null());
+    for s in 0..2 * cores {
+        unsafe { mprotect((map as usize + s * per) as *mut core::ffi::c_void, UNIT_GUARD, 0) };
+    }
+    let locks: Vec<std::sync::Mutex<usize>> = (0..groups).map(|_| std::sync::Mutex::new(0)).collect();
+    let complete: Vec<AtomicBool> = (0..groups).map(|_| AtomicBool::new(false)).collect();
+    let spans: Vec<AtomicU64> = (0..2 * cores).map(|_| AtomicU64::new(0)).collect();
+    let tags = AtomicU64::new(1);
+    let events: Vec<CoreEvents> = (0..cores).map(|_| CoreEvents([AtomicUsize::new(1), AtomicUsize::new(1)])).collect();
+    let slots: Vec<Slot> = (0..2 * cores).map(|s| Slot::new(&events[s / 2], (map as usize + (s + 1) * per) as *mut u8)).collect();
+    let shared = UnitShared { keys, columns, np, target_pairs, dst, locks: &locks, spans: &spans, complete: &complete };
+    let shared_ptr = &shared as *const UnitShared as *const UnitShared<'static> as usize;
+    let next = AtomicUsize::new(0);
+    let pending: Vec<std::sync::Mutex<Option<usize>>> = (0..cores).map(|_| std::sync::Mutex::new(None)).collect();
+    let waitpkg = has_waitpkg();
+    let taken: Vec<AtomicBool> = (0..2 * cores).map(|_| AtomicBool::new(false)).collect();
+    let started = AtomicUsize::new(0);
+    let ok = crate::par::pool().try_run_parallel(2 * cores, |_| {
+        let worker = placement.claim(&taken);
+        let _guard = placement.pin(worker);
+        started.fetch_add(1, AcqRel);
+        for _ in 0..4 {
+            if started.load(Acquire) == 2 * cores { break; }
+            std::thread::yield_now();
+        }
+        let (core, me) = (worker / 2, worker & 1);
+        let tails_first = me == 1;
+        let want = if tails_first { TAILS_FIRST_TAKES } else { UNITS_FIRST_TAKES };
+        let mine = &slots[2 * core..2 * core + 2];
+        let events = &events[core];
+        let event = &events.0[me ^ 1];
+        let acquire = || -> Option<(usize, core::ops::Range<usize>)> {
+            let unit = {
+                let mut left = pending[core].lock().unwrap();
+                match left.take() {
+                    Some(u) => Some(u),
+                    None if next.load(Relaxed) < units => {
+                        let u = next.fetch_add(2, Relaxed);
+                        if u + 1 < units { *left = Some(u + 1); }
+                        (u < units).then_some(u)
+                    }
+                    None => None,
+                }
+            };
+            if let Some(u) = unit.or_else(|| pending.iter().find_map(|p| p.lock().unwrap().take())) {
+                let (gi, ref range) = schedule[u];
+                return Some((gi, range.clone()));
+            }
+            let mut best: Option<(usize, usize, u64)> = None;
+            for (w, sp) in spans.iter().enumerate() {
+                let s = sp.load(Acquire);
+                let (_, nx, limit) = span_unpack(s);
+                if nx < limit && best.map_or(true, |(left, _, _)| limit - nx > left) {
+                    best = Some((limit - nx, w, s));
+                }
+            }
+            let (_, w, s) = best?;
+            let (gi, nx, limit) = span_unpack(s);
+            let mut cuts = vec![nx];
+            while *cuts.last().unwrap() < limit {
+                cuts.push(chunk_range(np, chunk_at(np, *cuts.last().unwrap())).end);
+            }
+            let split = cuts[(cuts.len() - 1) / 2];
+            if spans[w].compare_exchange(s, (s & !0xFFFF) | split as u64, AcqRel, Relaxed).is_ok() {
+                Some((gi, split..limit))
+            } else {
+                None
+            }
+        };
+        let tail = || -> bool {
+            let mut best: Option<(&TailJob, usize)> = None;
+            for s in mine {
+                for job in &s.jobs {
+                    if job.next.load(Acquire) < TAIL_BLOCKS {
+                        let q = job.seq.load(Relaxed);
+                        if best.map_or(true, |(_, b)| q < b) {
+                            best = Some((job, q));
+                        }
+                    }
+                }
+            }
+            best.is_some_and(|(job, _)| unsafe { job.run_mode::<TAIL_MODE>(me, want, events) })
+        };
+        let advance = || -> bool {
+            let mut pick: Option<(usize, usize)> = None;
+            for (i, s) in mine.iter().enumerate() {
+                if s.state.load(Acquire) == SLOT_WAITING && s.ready() {
+                    let q = s.jobs[s.waits_on.load(Relaxed) as usize & 1].seq.load(Relaxed);
+                    if pick.map_or(true, |(_, b)| q < b) {
+                        pick = Some((i, q));
+                    }
+                }
+            }
+            if let Some((i, _)) = pick {
+                let s = &mine[i];
+                if s.state.compare_exchange(SLOT_WAITING, SLOT_RUNNING, AcqRel, Acquire).is_ok() {
+                    if s.ready() {
+                        unsafe { s.run(me) };
+                    } else {
+                        s.state.store(SLOT_WAITING, Release);
+                    }
+                }
+                return true;
+            }
+            for i in 0..2 {
+                let s = &mine[i];
+                if s.state.load(Acquire) == SLOT_EMPTY && s.state.compare_exchange(SLOT_EMPTY, SLOT_RUNNING, AcqRel, Acquire).is_ok() {
+                    let Some((gi, range)) = acquire() else {
+                        s.state.store(SLOT_EMPTY, Release);
+                        events.count(me);
+                        return false;
+                    };
+                    let index = 2 * core + i;
+                    let first = chunk_range(np, chunk_at(np, range.start)).end;
+                    spans[index].store(span_pack(gi, tags.fetch_add(1, Relaxed), first, range.end), Release);
+                    unsafe {
+                        s.load_with(
+                            UnitArgs { shared: shared_ptr as *const UnitShared<'static>, index, gi, range },
+                            unit_main_cfg::<W16_MODE, IPASSA_OPT, UNROLL_SLICE>,
+                        );
+                        s.run(me);
+                    }
+                    return true;
+                }
+            }
+            false
+        };
+        loop {
+            let before = event.load(Acquire);
+            let did = if tails_first { tail() || advance() } else { advance() || tail() };
+            if did { continue; }
+            if mine.iter().any(|s| s.state.load(Acquire) != SLOT_EMPTY) {
+                if waitpkg {
+                    unsafe { umwait_on(event as *const AtomicUsize as *const u8, || event.load(Acquire) != before) };
+                } else {
+                    core::hint::spin_loop();
+                }
+                continue;
+            }
+            break;
+        }
+    });
+    assert!(ok, "commit_roles_diag dispatch failed");
+    drop(slots);
+    unsafe { munmap(map, 2 * cores * per) };
+    rows
 }
 
 /// The commitment's rows: `rows[2c]` is column `c` modulo 9721 in the NTT domain (canonical),
@@ -2989,7 +3349,7 @@ mod tests {
                 let pieces = [(h0.clone(), cut), (cut..h0.end, np), (h1.clone(), np)];
                 for i in 0..3 {
                     let (r, stop) = pieces[(i + order) % 3].clone();
-                    let end = unsafe { group(&cols, &keys, np, r.clone(), RowsOut::Part(&lock), &mut ws, got.as_mut_ptr(), None, |_| {}, |e| e < stop) };
+                    let end = unsafe { group(&cols, &keys, np, r.clone(), RowsOut::Part(&lock, np), &mut ws, got.as_mut_ptr(), None, |_| {}, |e| e < stop) };
                     assert_eq!(end, if stop < r.end { stop } else { r.end });
                 }
                 for c in 0..g {

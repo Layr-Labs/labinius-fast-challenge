@@ -173,7 +173,7 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
     cols: &[*const crate::fields::scalar::B128; 16],
     out: &mut SmsR3PairIndex32,
 ) {
-    slice_b128_cols16_sms_body_compact::<false>(cols, core::ptr::null_mut(), out);
+    slice_b128_cols16_sms_body_compact::<false, false>(cols, core::ptr::null_mut(), out);
 }
 
 /// Fused second-of-pair compact emitter: interleaves `(prev.r12, out.r12)` in-place using the
@@ -186,7 +186,26 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_pair_second_into(
     prev: &mut SmsR3PairIndex32,
     out: &mut SmsR3PairIndex32,
 ) {
-    slice_b128_cols16_sms_body_compact::<true>(cols, prev as *mut SmsR3PairIndex32, out);
+    slice_b128_cols16_sms_body_compact::<true, false>(cols, prev as *mut SmsR3PairIndex32, out);
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_unroll_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_body_compact::<false, true>(cols, core::ptr::null_mut(), out);
+}
+
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_pair_second_unroll_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    prev: &mut SmsR3PairIndex32,
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_body_compact::<true, true>(cols, prev as *mut SmsR3PairIndex32, out);
 }
 
 #[inline(always)]
@@ -420,7 +439,7 @@ unsafe fn uv_b128_to_sms_rows<const R3: bool>(u: *const u64, v: *const u64, out:
     uv_sms_step::<3, 16, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
 }
 #[inline(always)]
-unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
+unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool, const UNROLL_R12: bool>(
     cols: &[*const crate::fields::scalar::B128; 16],
     prev: *mut SmsR3PairIndex32,
     out: &mut SmsR3PairIndex32,
@@ -498,7 +517,8 @@ unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
     let swap = _mm256_set1_epi64x(0x0201080420108040u64 as i64);
     let iq_lo = if PAIR_SECOND { _mm512_load_si512(SMS_PAIR_Q_LO.0.as_ptr().cast()) } else { _mm512_setzero_si512() };
     let iq_hi = if PAIR_SECOND { _mm512_load_si512(SMS_PAIR_Q_HI.0.as_ptr().cast()) } else { _mm512_setzero_si512() };
-    for g in 0..core::hint::black_box(9usize) {
+    let n_groups = if UNROLL_R12 { 9usize } else { core::hint::black_box(9usize) };
+    for g in 0..n_groups {
         let base = 3 * g;
         for d in 0..3 {
             let slot = base + d;

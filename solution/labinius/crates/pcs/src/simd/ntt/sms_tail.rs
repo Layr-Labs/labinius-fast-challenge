@@ -740,9 +740,16 @@ macro_rules! bfly_ip {
 }
 
 macro_rules! pfw1 {
-    ($off:literal) => {
-        concat!("prefetchw [{i}+", $off, "]\n")
-    };
+    (t0, $off:literal) => { concat!("prefetcht0 [{i}+", $off, "]\n") };
+    (w, $off:literal) => { concat!("prefetchw [{i}+", $off, "]\n") };
+    (none, $off:literal) => { "" };
+    (t0_even, $off:literal) => { "" };
+}
+macro_rules! pfw1_even {
+    (t0, $off:literal) => { concat!("prefetcht0 [{i}+", $off, "]\n") };
+    (w, $off:literal) => { concat!("prefetchw [{i}+", $off, "]\n") };
+    (none, $off:literal) => { "" };
+    (t0_even, $off:literal) => { concat!("prefetcht0 [{i}+", $off, "]\n") };
 }
 
 /// Level 4 for scaled bands (`j = 1, 2, 3, 5`).
@@ -875,75 +882,75 @@ macro_rules! tail27_l4_band4_renamed {
     };
 }
 
-/// Shared Level 5 + Level 6 body for all six bands, with the 27 `disp32` `prefetchw` hints spread
-/// singly across Level 5 and early Level 6 (avoiding 3-4 consecutive `disp32` in one 64B DSB window).
+/// Shared Level 5 + Level 6 body for all six bands, parameterized by prefetch hint mode.
 macro_rules! tail27_l56_shared {
-    () => {
+    () => { tail27_l56_shared!(t0) };
+    ($pf:ident) => {
         concat!(
             bar_a0!(0),
             mont_mem!("t5", "", 3, 6, 28, "zmm31"),
-            pfw1!(1728),
+            pfw1_even!($pf, 1728),
             bar_a0!(18),
             mont_mem!("t5", "+16", 21, 24, 29, "zmm31"),
-            pfw1!(2304),
+            pfw1!($pf, 2304),
             bfly!(0, 3, 6, 28),
-            pfw1!(2880),
+            pfw1_even!($pf, 2880),
             bar_a0!(9),
             mont_mem!("t5", "+32", 12, 15, 28, "zmm31"),
-            pfw1!(1920),
+            pfw1!($pf, 1920),
             bfly!(18, 21, 24, 29),
-            pfw1!(2496),
+            pfw1_even!($pf, 2496),
             mont_mem!("t5", "", 4, 7, 29, "zmm31"),
-            pfw1!(3072),
+            pfw1!($pf, 3072),
             bfly!(9, 12, 15, 28),
-            pfw1!(2112),
+            pfw1_even!($pf, 2112),
             mont_mem!("t5", "+16", 22, 25, 28, "zmm31"),
-            pfw1!(2688),
+            pfw1!($pf, 2688),
             bfly!(1, 4, 7, 29),
-            pfw1!(3264),
+            pfw1_even!($pf, 3264),
             mont_mem!("t5", "+32", 13, 16, 29, "zmm31"),
-            pfw1!(1792),
+            pfw1!($pf, 1792),
             bfly!(19, 22, 25, 28),
-            pfw1!(2368),
+            pfw1_even!($pf, 2368),
             mont_mem!("t5", "", 5, 8, 28, "zmm31"),
-            pfw1!(2944),
+            pfw1!($pf, 2944),
             bfly!(10, 13, 16, 29),
-            pfw1!(1984),
+            pfw1_even!($pf, 1984),
             mont_mem!("t5", "+16", 23, 26, 29, "zmm31"),
-            pfw1!(2560),
+            pfw1!($pf, 2560),
             bfly!(2, 5, 8, 28),
-            pfw1!(3136),
+            pfw1_even!($pf, 3136),
             mont_mem!("t5", "+32", 14, 17, 28, "zmm31"),
-            pfw1!(2176),
+            pfw1!($pf, 2176),
             bfly!(20, 23, 26, 29),
-            pfw1!(2752),
+            pfw1_even!($pf, 2752),
             bfly!(11, 14, 17, 28),
-            pfw1!(3328),
+            pfw1!($pf, 3328),
             level6_mem!(plain "", 0, 1, 2, 28, "zmm31"),
-            pfw1!(1856),
+            pfw1_even!($pf, 1856),
             level6_mem!(plain "+16", 6, 7, 8, 29, "zmm31"),
-            pfw1!(2432),
+            pfw1!($pf, 2432),
             bfly_ip!(0, 1, 2, 28, 0, 64, 128),
             level6_mem!(plain "+32", 3, 4, 5, 28, "zmm31"),
-            pfw1!(3008),
+            pfw1_even!($pf, 3008),
             bfly_ip!(6, 7, 8, 29, 192, 256, 320),
             level6_mem!(plain "+48", 18, 19, 20, 29, "zmm31"),
-            pfw1!(2048),
+            pfw1!($pf, 2048),
             bfly_ip!(3, 4, 5, 28, 384, 448, 512),
             level6_mem!(plain "+64", 24, 25, 26, 28, "zmm31"),
-            pfw1!(2624),
+            pfw1_even!($pf, 2624),
             bfly_ip!(18, 19, 20, 29, 576, 640, 704),
             level6_mem!(plain "+80", 21, 22, 23, 29, "zmm31"),
-            pfw1!(3200),
+            pfw1!($pf, 3200),
             bfly_ip!(24, 25, 26, 28, 768, 832, 896),
             level6_mem!(plain "+96", 9, 10, 11, 28, "zmm31"),
-            pfw1!(2240),
+            pfw1_even!($pf, 2240),
             bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
             level6_mem!(plain "+112", 15, 16, 17, 29, "zmm31"),
-            pfw1!(2816),
+            pfw1!($pf, 2816),
             bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
             level6_mem!(plain "+128", 12, 13, 14, 28, "zmm31"),
-            pfw1!(3392),
+            pfw1_even!($pf, 3392),
             bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
             bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
         )
@@ -951,11 +958,63 @@ macro_rules! tail27_l56_shared {
 }
 
 /// Unified run of all three SMS tail bands (`kind`: `0` = scaled, `1` = band 0, `2` = band 4).
-/// Shares one ~2.5 KB Level 5 + Level 6 body across all 6 bands (halving total tail27 code
-/// footprint from 10.9 KB to ~5.6 KB so DSB lines remain warm across all 96 blocks/quarter).
+/// Uses `prefetcht0` (matching our Wave 2d verified `-0.52 ms` win) and direct branches (no `jmp {kind}`).
 #[inline(never)]
 #[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
 unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+    debug_assert!(n > 0);
+    core::arch::asm!(
+        "vmovdqa64 zmm27, [{c}]",
+        "vmovdqa64 zmm31, [{c}+128]",
+        "test {kind}, {kind}",
+        "jz 2f",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
+        ".p2align 6",
+        "2:",
+        tail27_l4_scaled!(),
+        "5:",
+        tail27_l56_shared!(t0),
+        "add {i}, 1728",
+        "dec {n}",
+        "jz 6f",
+        "test {kind}, {kind}",
+        "jz 2b",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
+        ".p2align 6",
+        "3:",
+        tail27_l4_band0!(),
+        "jmp 5b",
+        ".p2align 6",
+        "4:",
+        tail27_l4_band4_renamed!(),
+        "jmp 5b",
+        "6:",
+        i = inout(reg) bp => _,
+        n = inout(reg) n => _,
+        kind = in(reg) kind,
+        t4 = in(reg) t4,
+        t5 = in(reg) t5,
+        t6 = in(reg) t6,
+        c = in(reg) cv,
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        options(nostack)
+    );
+}
+
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn tail27_sms_run_orig(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
     debug_assert!(n > 0);
     core::arch::asm!(
         "vmovdqa64 zmm27, [{c}]",
@@ -975,7 +1034,7 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "2:",
         tail27_l4_scaled!(),
         "5:",
-        tail27_l56_shared!(),
+        tail27_l56_shared!(w),
         "add {i}, 1728",
         "dec {n}",
         "jz 6f",
@@ -996,40 +1055,132 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         t5 = in(reg) t5,
         t6 = in(reg) t6,
         c = in(reg) cv,
-        out("zmm0") _,
-        out("zmm1") _,
-        out("zmm2") _,
-        out("zmm3") _,
-        out("zmm4") _,
-        out("zmm5") _,
-        out("zmm6") _,
-        out("zmm7") _,
-        out("zmm8") _,
-        out("zmm9") _,
-        out("zmm10") _,
-        out("zmm11") _,
-        out("zmm12") _,
-        out("zmm13") _,
-        out("zmm14") _,
-        out("zmm15") _,
-        out("zmm16") _,
-        out("zmm17") _,
-        out("zmm18") _,
-        out("zmm19") _,
-        out("zmm20") _,
-        out("zmm21") _,
-        out("zmm22") _,
-        out("zmm23") _,
-        out("zmm24") _,
-        out("zmm25") _,
-        out("zmm26") _,
-        out("zmm27") _,
-        out("zmm28") _,
-        out("zmm29") _,
-        out("zmm30") _,
-        out("zmm31") _,
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
         options(nostack)
     );
+}
+
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn tail27_sms_run_nopf(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+    debug_assert!(n > 0);
+    core::arch::asm!(
+        "vmovdqa64 zmm27, [{c}]",
+        "vmovdqa64 zmm31, [{c}+128]",
+        "test {kind}, {kind}",
+        "jz 2f",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
+        ".p2align 6",
+        "2:",
+        tail27_l4_scaled!(),
+        "5:",
+        tail27_l56_shared!(none),
+        "add {i}, 1728",
+        "dec {n}",
+        "jz 6f",
+        "test {kind}, {kind}",
+        "jz 2b",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
+        ".p2align 6",
+        "3:",
+        tail27_l4_band0!(),
+        "jmp 5b",
+        ".p2align 6",
+        "4:",
+        tail27_l4_band4_renamed!(),
+        "jmp 5b",
+        "6:",
+        i = inout(reg) bp => _,
+        n = inout(reg) n => _,
+        kind = in(reg) kind,
+        t4 = in(reg) t4,
+        t5 = in(reg) t5,
+        t6 = in(reg) t6,
+        c = in(reg) cv,
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        options(nostack)
+    );
+}
+
+#[inline(never)]
+#[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn tail27_sms_run_pf14(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+    debug_assert!(n > 0);
+    core::arch::asm!(
+        "vmovdqa64 zmm27, [{c}]",
+        "vmovdqa64 zmm31, [{c}+128]",
+        "test {kind}, {kind}",
+        "jz 2f",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
+        ".p2align 6",
+        "2:",
+        tail27_l4_scaled!(),
+        "5:",
+        tail27_l56_shared!(t0_even),
+        "add {i}, 1728",
+        "dec {n}",
+        "jz 6f",
+        "test {kind}, {kind}",
+        "jz 2b",
+        "cmp {kind}, 1",
+        "je 3f",
+        "jmp 4f",
+        ".p2align 6",
+        "3:",
+        tail27_l4_band0!(),
+        "jmp 5b",
+        ".p2align 6",
+        "4:",
+        tail27_l4_band4_renamed!(),
+        "jmp 5b",
+        "6:",
+        i = inout(reg) bp => _,
+        n = inout(reg) n => _,
+        kind = in(reg) kind,
+        t4 = in(reg) t4,
+        t5 = in(reg) t5,
+        t6 = in(reg) t6,
+        c = in(reg) cv,
+        out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+        out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+        out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+        out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+        out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+        out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+        out("zmm24") _, out("zmm25") _, out("zmm26") _, out("zmm27") _,
+        out("zmm28") _, out("zmm29") _, out("zmm30") _, out("zmm31") _,
+        options(nostack)
+    );
+}
+
+#[inline(always)]
+unsafe fn tail27_sms_run_mode<const MODE: u8>(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5: *const u32, t6: *const u32, cv: *const i16) {
+    match MODE {
+        0 => tail27_sms_run_orig(bp, n, kind, t4, t5, t6, cv),
+        1 => tail27_sms_run(bp, n, kind, t4, t5, t6, cv),
+        2 => tail27_sms_run_nopf(bp, n, kind, t4, t5, t6, cv),
+        _ => tail27_sms_run_pf14(bp, n, kind, t4, t5, t6, cv),
+    }
 }
 
 #[inline(always)]

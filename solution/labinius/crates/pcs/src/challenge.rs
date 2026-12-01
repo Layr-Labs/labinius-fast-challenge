@@ -674,17 +674,42 @@ const SCREEN_SLACK: f64 = 0.0625;
 
 /// Signed `f32` phase table: row `(sign * N162 + p)` holds `(-1)^sign exp(2 pi i p u_k / 243)`
 /// as `LANES32` real parts followed by `LANES32` imaginary parts (pad lanes zero).
+/// Built directly from the 243 primitive roots so [`warm`] never forces the 228 KiB `f64` [`PHASE`] table.
 static PHASE32: LazyLock<Vec<f32>> = LazyLock::new(|| {
-    let (re, im) = &*PHASE;
+    let units = &*UNITS;
+    let roots: [(f32, f32); CONDUCTOR243] = core::array::from_fn(|m| {
+        let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
+        (angle.cos() as f32, angle.sin() as f32)
+    });
     let mut t = vec![0.0f32; 2 * N162 * 2 * LANES32];
-    for sign in 0..2 {
-        for p in 0..N162 {
-            let row = &mut t[(sign * N162 + p) * 2 * LANES32..][..2 * LANES32];
-            for k in 0..HALF {
-                let (r, i) = (re[p * LANES + k] as f32, im[p * LANES + k] as f32);
-                row[k] = if sign == 0 { r } else { -r };
-                row[LANES32 + k] = if sign == 0 { i } else { -i };
-            }
+    for p in 0..N162 {
+        let pos_row = p * 2 * LANES32;
+        let neg_row = (N162 + p) * 2 * LANES32;
+        for k in 0..HALF {
+            let (r, i) = roots[(p * units[k] as usize) % CONDUCTOR243];
+            t[pos_row + k] = r;
+            t[pos_row + LANES32 + k] = i;
+            t[neg_row + k] = -r;
+            t[neg_row + LANES32 + k] = -i;
+        }
+    }
+    t
+});
+
+/// Unsigned `f32` phase table (124 KiB, half the L2 footprint of [`PHASE32`]): sign flipped via XOR.
+static PHASE32_UNSIGNED: LazyLock<Vec<f32>> = LazyLock::new(|| {
+    let units = &*UNITS;
+    let roots: [(f32, f32); CONDUCTOR243] = core::array::from_fn(|m| {
+        let angle = 2.0 * PI * (m as f64) / (CONDUCTOR243 as f64);
+        (angle.cos() as f32, angle.sin() as f32)
+    });
+    let mut t = vec![0.0f32; N162 * 2 * LANES32];
+    for p in 0..N162 {
+        let row = &mut t[p * 2 * LANES32..][..2 * LANES32];
+        for k in 0..HALF {
+            let (r, i) = roots[(p * units[k] as usize) % CONDUCTOR243];
+            row[k] = r;
+            row[LANES32 + k] = i;
         }
     }
     t
@@ -692,9 +717,14 @@ static PHASE32: LazyLock<Vec<f32>> = LazyLock::new(|| {
 
 pub fn warm() {
     LazyLock::force(&UNITS);
-    LazyLock::force(&PHASE);
     LazyLock::force(&PHASE32);
     LazyLock::force(&SIGN_KEY);
+}
+
+pub fn warm_diag() {
+    warm();
+    LazyLock::force(&PHASE32_UNSIGNED);
+    LazyLock::force(&PHASE);
 }
 
 #[target_feature(enable = "avx512f,fma")]
@@ -741,6 +771,116 @@ unsafe fn screen_f32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
     } else {
         None
     }
+}
+
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn screen_f32_unsigned_2x48(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
+    let t = PHASE32_UNSIGNED.as_ptr();
+    let hi = _mm512_set1_ps((bound_sq + SCREEN_SLACK) as f32);
+    let lo = _mm512_set1_ps((bound_sq - SCREEN_SLACK) as f32);
+    let mut unsure = 0u16;
+    for blk in 0..2usize {
+        let off = blk * 48;
+        let z = _mm512_setzero_ps();
+        let (mut r0, mut r1, mut r2) = (z, z, z);
+        let (mut i0, mut i1, mut i2) = (z, z, z);
+        for k in 0..c.weight {
+            let row = t.add(c.positions[k] as usize * 2 * LANES32);
+            let s = _mm512_castsi512_ps(_mm512_set1_epi32((((c.signs >> k) & 1) as i32) << 31));
+            let pr = row.add(off);
+            let pi = row.add(LANES32 + off);
+            r0 = _mm512_add_ps(r0, _mm512_xor_ps(s, _mm512_loadu_ps(pr)));
+            r1 = _mm512_add_ps(r1, _mm512_xor_ps(s, _mm512_loadu_ps(pr.add(16))));
+            r2 = _mm512_add_ps(r2, _mm512_xor_ps(s, _mm512_loadu_ps(pr.add(32))));
+            i0 = _mm512_add_ps(i0, _mm512_xor_ps(s, _mm512_loadu_ps(pi)));
+            i1 = _mm512_add_ps(i1, _mm512_xor_ps(s, _mm512_loadu_ps(pi.add(16))));
+            i2 = _mm512_add_ps(i2, _mm512_xor_ps(s, _mm512_loadu_ps(pi.add(32))));
+        }
+        let s0 = _mm512_fmadd_ps(r0, r0, _mm512_mul_ps(i0, i0));
+        let s1 = _mm512_fmadd_ps(r1, r1, _mm512_mul_ps(i1, i1));
+        let s2 = _mm512_fmadd_ps(r2, r2, _mm512_mul_ps(i2, i2));
+        let over = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s2, hi);
+        if over != 0 {
+            return Some(false);
+        }
+        unsure |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, lo)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, lo)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s2, lo);
+    }
+    if unsure == 0 { Some(true) } else { None }
+}
+
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn screen_f32_unsigned_3x32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
+    let t = PHASE32_UNSIGNED.as_ptr();
+    let hi = _mm512_set1_ps((bound_sq + SCREEN_SLACK) as f32);
+    let lo = _mm512_set1_ps((bound_sq - SCREEN_SLACK) as f32);
+    let mut unsure = 0u16;
+    for blk in 0..3usize {
+        let off = blk * 32;
+        let z = _mm512_setzero_ps();
+        let (mut r0, mut r1) = (z, z);
+        let (mut i0, mut i1) = (z, z);
+        for k in 0..c.weight {
+            let row = t.add(c.positions[k] as usize * 2 * LANES32);
+            let s = _mm512_castsi512_ps(_mm512_set1_epi32((((c.signs >> k) & 1) as i32) << 31));
+            let pr = row.add(off);
+            let pi = row.add(LANES32 + off);
+            r0 = _mm512_add_ps(r0, _mm512_xor_ps(s, _mm512_loadu_ps(pr)));
+            r1 = _mm512_add_ps(r1, _mm512_xor_ps(s, _mm512_loadu_ps(pr.add(16))));
+            i0 = _mm512_add_ps(i0, _mm512_xor_ps(s, _mm512_loadu_ps(pi)));
+            i1 = _mm512_add_ps(i1, _mm512_xor_ps(s, _mm512_loadu_ps(pi.add(16))));
+        }
+        let s0 = _mm512_fmadd_ps(r0, r0, _mm512_mul_ps(i0, i0));
+        let s1 = _mm512_fmadd_ps(r1, r1, _mm512_mul_ps(i1, i1));
+        let over = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, hi);
+        if over != 0 {
+            return Some(false);
+        }
+        unsure |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, lo)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, lo);
+    }
+    if unsure == 0 { Some(true) } else { None }
+}
+
+#[target_feature(enable = "avx512f,fma")]
+unsafe fn screen_f32_signed_3x32(c: &ShortChallenge, bound_sq: f64) -> Option<bool> {
+    let t = PHASE32.as_ptr();
+    let hi = _mm512_set1_ps((bound_sq + SCREEN_SLACK) as f32);
+    let lo = _mm512_set1_ps((bound_sq - SCREEN_SLACK) as f32);
+    let mut rows = [t; MAX_WEIGHT];
+    for i in 0..c.weight {
+        let sign = ((c.signs >> i) & 1) as usize;
+        rows[i] = t.add((sign * N162 + c.positions[i] as usize) * 2 * LANES32);
+    }
+    let mut unsure = 0u16;
+    for blk in 0..3usize {
+        let off = blk * 32;
+        let z = _mm512_setzero_ps();
+        let (mut r0, mut r1) = (z, z);
+        let (mut i0, mut i1) = (z, z);
+        for &row in &rows[..c.weight] {
+            let pr = row.add(off);
+            let pi = row.add(LANES32 + off);
+            r0 = _mm512_add_ps(r0, _mm512_loadu_ps(pr));
+            r1 = _mm512_add_ps(r1, _mm512_loadu_ps(pr.add(16)));
+            i0 = _mm512_add_ps(i0, _mm512_loadu_ps(pi));
+            i1 = _mm512_add_ps(i1, _mm512_loadu_ps(pi.add(16)));
+        }
+        let s0 = _mm512_fmadd_ps(r0, r0, _mm512_mul_ps(i0, i0));
+        let s1 = _mm512_fmadd_ps(r1, r1, _mm512_mul_ps(i1, i1));
+        let over = _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, hi)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, hi);
+        if over != 0 {
+            return Some(false);
+        }
+        unsure |= _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s0, lo)
+            | _mm512_cmp_ps_mask::<_CMP_GT_OQ>(s1, lo);
+    }
+    if unsure == 0 { Some(true) } else { None }
 }
 
 #[inline(always)]
@@ -949,27 +1089,8 @@ impl Transcript {
     }
 
     /// Advance the sample counter by `n`, as `n` derivations would have.
-    pub(crate) fn skip(&mut self, n: u64) {
+    fn skip(&mut self, n: u64) {
         self.counter += n;
-    }
-
-    /// Draw the short challenge at sample offset `offset` without mutating `self`: bit-for-bit
-    /// identical to the `offset`-th sequential [`sample_short_challenge`] call.
-    pub(crate) fn sample_short_challenge_at(
-        &self,
-        offset: u64,
-        weight: usize,
-        bound: f64,
-    ) -> ShortChallenge {
-        let bound_sq = bound * bound + 1e-12;
-        let mut x = Xof::new(self.reader_at(b"short-challenge", offset));
-        let mut perm = [0u8; N162];
-        loop {
-            let c = attempt(&mut x, weight, &mut perm).signed();
-            if within(&c, bound_sq) {
-                return c;
-            }
-        }
     }
 }
 
@@ -1020,6 +1141,48 @@ pub fn sample_short_challenges_parallel(
             for i in runs[w].clone() {
                 let reader = t_ref.reader_at(b"short-challenge", i as u64);
                 let c = sample_short_challenge_from(reader, weight, bound);
+                unsafe { (out_addr as *mut ShortChallenge).add(i).write(c) };
+            }
+        });
+    }
+    t.skip(n as u64);
+    out
+}
+
+pub fn sample_short_challenges_parallel_diag<const MODE: u8>(
+    t: &mut Transcript,
+    n: usize,
+    weight: usize,
+    bound: f64,
+    threads: usize,
+) -> Vec<ShortChallenge> {
+    let threads = threads.clamp(1, n.max(1));
+    let mut out = vec![ShortChallenge::zero(); n];
+    if n > 0 {
+        let runs = crate::par::ranges(n, threads * SAMPLE_RUNS_PER_THREAD, 1);
+        let t_ref = &*t;
+        let out_addr = out.as_mut_ptr() as usize;
+        let bound_sq = bound * bound + 1e-12;
+        crate::par::pool().run(runs.len(), |w| {
+            let mut perm = [0u8; N162];
+            for i in runs[w].clone() {
+                let reader = t_ref.reader_at(b"short-challenge", i as u64);
+                let mut x = Xof::new(reader);
+                let c = loop {
+                    let cand = attempt(&mut x, weight, &mut perm).signed();
+                    let ok = unsafe {
+                        let screen = match MODE {
+                            0 => screen_f32(&cand, bound_sq),
+                            1 => screen_f32_unsigned_2x48(&cand, bound_sq),
+                            2 => screen_f32_unsigned_3x32(&cand, bound_sq),
+                            _ => screen_f32_signed_3x32(&cand, bound_sq),
+                        };
+                        screen.unwrap_or_else(|| within_blocks(&cand, bound_sq))
+                    };
+                    if ok {
+                        break cand;
+                    }
+                };
                 unsafe { (out_addr as *mut ShortChallenge).add(i).write(c) };
             }
         });

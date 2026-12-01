@@ -1016,6 +1016,21 @@ pub(crate) unsafe fn r3pair_tail_block<const H: usize>(wbuf: *mut i16, k: usize,
     tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
 }
 
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+pub(crate) unsafe fn r3pair_tail_block_mode<const H: usize, const MODE: u8>(wbuf: *mut i16, k: usize, j: usize) {
+    let cv = tables::<9721>().cv.as_ptr() as *const i16;
+    let kk = 6 * k + j;
+    let (t4, t5, t6) = (
+        SMS_BAND_T4.band_ptr(j),
+        SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
+        SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
+    );
+    let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
+    let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
+    tail27_sms_run_mode::<MODE>(bpj, H, kind, t4, t5, t6, cv);
+}
+
 #[cfg(test)]
 mod sms_r3pair_source_guards {
     use super::*;

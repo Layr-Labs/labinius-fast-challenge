@@ -1506,83 +1506,34 @@ mod bitsliced {
         /// binary tail trees of sizes 32, 16, 8.
         offsets: [usize; PAIRS + 1],
         mid: [usize; PAIRS],
-        /// Precomputed `Stream::per` for each slot pair `q` when a team member slices `GROUP / 2`
-        /// columns during this group's accumulation (even `q` for `h = 0`, odd `q` for `h = 1`).
-        stream_per: [u8; PAIRS],
         terms: Vec<u16>,
-    }
-
-    /// Precompute the exact `Stream::per` sequence used by [`run_team`] when a member slices
-    /// `columns` columns alongside accumulating this group's schedule.
-    fn compute_stream_per(
-        offsets: &[usize; PAIRS + 1],
-        mid: &[usize; PAIRS],
-        columns: usize,
-    ) -> [u8; PAIRS] {
-        let mut out = [0u8; PAIRS];
-        if columns == 0 {
-            return out;
-        }
-        let chunks_of = |q: usize| (mid[q] - offsets[q]) / 32 + (offsets[q + 1] - mid[q]) / 32;
-        let lines = (LANES / 4) * columns;
-        for h in 0..2 {
-            let pairs = (h..PAIRS).step_by(2);
-            let chunks: usize = pairs.clone().map(chunks_of).sum();
-            if chunks == 0 {
-                continue;
-            }
-            let (mut sliced, mut requested) = (0usize, 0usize);
-            let mut stream_rem = 0usize;
-            let mut per = 0usize;
-            let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-            for q in pairs {
-                let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                if sliced < columns && stream_rem == 0 && (requested == columns || requested >= sliced + ahead) {
-                    sliced = requested;
-                }
-                if stream_rem == 0 && requested < columns && requested < sliced + STREAM_AHEAD {
-                    stream_rem = LANES / 4;
-                    requested += 1;
-                }
-                let here = chunks_of(q);
-                if here != 0 {
-                    let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                    per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                    chunks_done += here;
-                }
-                out[q] = per as u8;
-                let used = stream_rem.min(here * per);
-                stream_rem -= used;
-                lines_done += used;
-            }
-        }
-        out
     }
 
     /// In `R_162 = Z[Y]/(Y^162 - Y^81 + 1)`, `1 - Y^81 = -Y^162`, so a pair of positions
     /// `(p, p + 81)` with opposite effective signs (equal challenge sign bits, since their
     /// parities differ) collapses into one negated term at `p + 162`.
+    ///
+    /// Without data-dependent branches (the positions' halves are random, and every branch on
+    /// them mispredicted half the time): slot 81 of `upper` takes the writes of the terms below
+    /// 81 and the reads of the terms above it, and holds no term.
     #[inline]
     fn lag81_pairs(c: &ShortChallenge) -> (u32, u32) {
-        let mut upper = [u8::MAX; 81];
+        let mut upper = [u8::MAX; 82];
         for t in 0..c.weight {
             let p = c.positions[t] as usize;
             assert!(p < 162);
-            if p >= 81 {
-                upper[p - 81] = t as u8;
-            }
+            upper[if p >= 81 { p - 81 } else { 81 }] = t as u8;
         }
+        upper[81] = u8::MAX;
         let (mut moved, mut removed) = (0u32, 0u32);
         for t in 0..c.weight {
             let p = c.positions[t] as usize;
-            if p < 81 {
-                let j = upper[p];
-                if j != u8::MAX && ((c.signs >> t) ^ (c.signs >> j)) & 1 == 0 {
-                    moved |= 1 << t;
-                    removed |= 1 << j;
-                    upper[p] = u8::MAX;
-                }
-            }
+            let at = if p < 81 { p } else { 81 };
+            let j = upper[at];
+            let hit = j != u8::MAX && ((c.signs >> t) ^ (c.signs >> (j & 31))) & 1 == 0;
+            moved |= (hit as u32) << t;
+            removed |= (hit as u32) << (j & 31);
+            upper[at] = if hit { u8::MAX } else { j };
         }
         (moved, removed)
     }
@@ -1593,28 +1544,21 @@ mod bitsliced {
         // A term's run `[m, end)` of slots meets slot pair `q` when `2q <= end - 1` and
         // `2q + 1 >= m`, i.e. `q` in `[m / 2, (end - 1) / 2]`; the wrapped run `[0, wrap)`
         // meets pairs `[0, (wrap - 1) / 2]`, with the opposite sign (`Y^243 = -1`).
-        // `count_diff[negative]`: the entries of each sign per pair, as range differences.
-        let mut count_diff = [[0i32; PAIRS + 1]; 2];
+        // The runs of the group's terms ([`group_runs`]), and from them `count_diff[negative]`,
+        // the entries of each sign per pair as range differences.
         let mut paired = [(0u32, 0u32); GROUP];
         for (j, c) in cs.iter().enumerate() {
             assert!(c.weight <= c.positions.len());
-            let (moved, removed) = lag81_pairs(c);
-            paired[j] = (moved, removed);
-            for t in 0..c.weight {
-                if (removed >> t) & 1 != 0 {
-                    continue;
-                }
-                let is_moved = (moved >> t) & 1 != 0;
-                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
-                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
-                let end = (m + 128).min(SLOTS);
-                count_diff[negative as usize][m / 2] += 1;
-                count_diff[negative as usize][(end + 1) / 2] -= 1;
-                let wrap = (m + 128).saturating_sub(SLOTS);
-                if wrap != 0 {
-                    count_diff[!negative as usize][0] += 1;
-                    count_diff[!negative as usize][(wrap + 1) / 2] -= 1;
-                }
+            paired[j] = lag81_pairs(c);
+        }
+        let mut space = RunSpace::new(cs);
+        let runs = space.runs();
+        group_runs(cs, &paired[..cs.len()], &runs);
+        let mut count_diff = [[0i32; PAIRS + 1]; 2];
+        for (s, diff) in count_diff.iter_mut().enumerate() {
+            for i in 0..runs.len.get()[s] {
+                diff[*runs.qa[s].add(i) as usize] += 1;
+                diff[*runs.qb[s].add(i) as usize] -= 1;
             }
         }
         let mut group = Group {
@@ -1622,7 +1566,6 @@ mod bitsliced {
             columns: cs.len(),
             offsets: [0; PAIRS + 1],
             mid: [0; PAIRS],
-            stream_per: [0; PAIRS],
             terms: Vec::new(),
         };
         let mut negatives = [0i32; PAIRS];
@@ -1637,7 +1580,6 @@ mod bitsliced {
             group.offsets[q + 1] = group.mid[q] + neg;
             negatives[q] = neg as i32;
         }
-        group.stream_per = compute_stream_per(&group.offsets, &group.mid, GROUP / 2);
         // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane. Only
         // the last entries of a sign range can be padding (fewer than `PAD_TO`): the fill
         // zeroes those, not the whole schedule vector.
@@ -1649,7 +1591,7 @@ mod bitsliced {
         // [`FILL_SLACK`] more: the pair-major fill stores whole vectors past each range's end.
         group.terms = Vec::with_capacity(cap + FILL_SLACK);
         let terms_ptr = group.terms.as_mut_ptr();
-        fill_pair_major(cs, &paired[..cs.len()], &group.offsets, &group.mid, terms_ptr);
+        fill_runs(&runs, &group.offsets, &group.mid, terms_ptr);
         core::ptr::write_bytes(terms_ptr.add(total_terms), 0, PF_AHEAD);
         group.terms.set_len(total_terms + PF_AHEAD);
         (group, negatives)
@@ -1658,15 +1600,135 @@ mod bitsliced {
     /// Entries the pair-major fill may store past the schedule's end: one vector of offsets.
     const FILL_SLACK: usize = 32;
 
-    /// The schedule's entries written pair by pair instead of term by term. Every term's run (and
-    /// its wrap) is a range `[qa, qb)` of slot pairs with entry `c + 16 q` (mod 2^16) at pair `q`:
-    /// per pair and sign, the runs meeting it are selected by two compares, packed by a compress
-    /// and stored as a whole vector at the range's next free entry. A store's tail past the
-    /// range lands where a later range (written later, in address order) or the slack goes, and
-    /// a range's padding entries are written after it. Each range holds exactly the entries the
-    /// term-by-term fill puts there, in another order; the accumulation only counts them. (The
-    /// term-by-term fill spent ~65 us per group on its scattered per-pair cursor updates.)
+    /// Run tables of a column group, per sign: run `i` of sign `s` meets the slot pairs
+    /// `qa[s][i] .. qb[s][i]`, with entry `cc[s][i] + 16 q` (mod 2^16) at pair `q`; `len` runs.
+    struct Runs {
+        qa: [*mut u16; 2],
+        qb: [*mut u16; 2],
+        cc: [*mut u16; 2],
+        len: core::cell::Cell<[usize; 2]>,
+    }
+
+    /// Where [`Runs`] live: on the stack for every group of up to 32 columns of weight up to 32
+    /// (`STACK_CAP` entries per table), else on the heap.
+    struct RunSpace {
+        stack: core::mem::MaybeUninit<[[[u16; RunSpace::STACK_CAP]; 2]; 3]>,
+        heap: Vec<u16>,
+        cap: usize,
+    }
+
+    impl RunSpace {
+        // Each challenge term writes one run to each sign's next slot, so `len[s] <= n`, and the
+        // tables' last vector is read whole: `cap = n.next_multiple_of(32) + 32`. `STACK_CAP =
+        // 1088` covers `GROUP <= 32, weight <= 32` (`32 * 32 = 1024`, `cap <= 1056`).
+        const STACK_CAP: usize = 1088;
+
+        fn new(cs: &[ShortChallenge]) -> RunSpace {
+            let n: usize = cs.iter().map(|c| c.weight).sum();
+            let cap = n.next_multiple_of(32) + 32;
+            let heap = if cap <= Self::STACK_CAP { Vec::new() } else { vec![0u16; 6 * cap] };
+            RunSpace { stack: core::mem::MaybeUninit::uninit(), heap, cap }
+        }
+
+        fn runs(&mut self) -> Runs {
+            let (base, stride) = if self.heap.is_empty() {
+                (self.stack.as_mut_ptr() as *mut u16, Self::STACK_CAP)
+            } else {
+                (self.heap.as_mut_ptr(), self.cap)
+            };
+            let at = |k: usize| unsafe { base.add(k * stride) };
+            Runs { qa: [at(0), at(1)], qb: [at(2), at(3)], cc: [at(4), at(5)], len: core::cell::Cell::new([0; 2]) }
+        }
+    }
+
+    /// The runs of the terms of columns `cs` (their lag-81 pairs `paired`): each term's main run
+    /// and, when it wraps, its wrap run with the opposite sign. Without data-dependent branches:
+    /// a term writes a run to both signs' next slots and counts only the ones it has (a term
+    /// removed by its lag-81 pairing has none, a term that does not wrap no wrap run); then the
+    /// tables are zero past their ends for a whole vector (`qa == qb == 0` meets no pair).
+    /// Taken branch by branch, the signs, removals and wraps mispredicted about half the time.
+    #[target_feature(enable = "avx512f")]
+    unsafe fn group_runs(cs: &[ShortChallenge], paired: &[(u32, u32)], runs: &Runs) {
+        let mut len = [0usize; 2];
+        for (j, c) in cs.iter().enumerate() {
+            let column = GUARD + j * STRIDE;
+            let (moved, removed) = paired[j];
+            for t in 0..c.weight {
+                let keep = (removed >> t & 1 ^ 1) as usize;
+                let mv = (moved >> t & 1) as usize;
+                let m = c.positions[t] as usize + 162 * mv;
+                let neg = ((c.signs >> t) as usize ^ m ^ mv) & 1;
+                let end = (m + 128).min(SLOTS);
+                let wrap = (m + 128).saturating_sub(SLOTS);
+                // Pair `q` of the run reads plane `column + 2q - m`, offset `8 (column + 2q - m)`.
+                let i = len[neg];
+                *runs.qa[neg].add(i) = (m / 2) as u16;
+                *runs.qb[neg].add(i) = ((end + 1) / 2) as u16;
+                *runs.cc[neg].add(i) = (8 * column).wrapping_sub(8 * m) as u16;
+                len[neg] = i + keep;
+                let w = neg ^ 1;
+                let i = len[w];
+                *runs.qa[w].add(i) = 0;
+                *runs.qb[w].add(i) = ((wrap + 1) / 2) as u16;
+                *runs.cc[w].add(i) = (8 * (column + (end - m))) as u16;
+                len[w] = i + (keep & (wrap != 0) as usize);
+            }
+        }
+        let zero512 = _mm512_setzero_si512();
+        for s in 0..2 {
+            _mm512_storeu_si512(runs.qa[s].add(len[s]) as *mut __m512i, zero512);
+            _mm512_storeu_si512(runs.qb[s].add(len[s]) as *mut __m512i, zero512);
+            _mm512_storeu_si512(runs.cc[s].add(len[s]) as *mut __m512i, zero512);
+        }
+        runs.len.set(len);
+    }
+
+    /// The schedule's entries written pair by pair instead of term by term: per pair and sign,
+    /// the runs meeting it are selected by two compares, packed by a compress and stored as
+    /// whole vectors from the range's first entry. A store's tail past the range lands where a
+    /// later range (written later, in address order) or the slack goes, and a range's padding
+    /// entries are written after it. Each range holds exactly the entries the term-by-term fill
+    /// puts there, in another order; the accumulation only counts them. (The term-by-term fill
+    /// spent ~65 us per group on its scattered per-pair cursor updates.) The masks of a range
+    /// are all formed before its stores, which then have their addresses from a running sum of
+    /// the masks' counts: each store waited for the previous mask's count before.
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
+    unsafe fn fill_runs(runs: &Runs, offsets: &[usize; PAIRS + 1], mid: &[usize; PAIRS], terms: *mut u16) {
+        const _: () = assert!(PAD_TO <= 8 && FILL_SLACK >= 8);
+        const MAX_VECS: usize = 64;
+        let len = runs.len.get();
+        let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
+        assert!(vecs[0] <= MAX_VECS && vecs[1] <= MAX_VECS, "a column group's runs exceed the fill's masks");
+        let zero128 = _mm_setzero_si128();
+        let mut hits = [0u32; MAX_VECS];
+        for q in 0..PAIRS {
+            let qv = _mm512_set1_epi16(q as i16);
+            let add = _mm512_set1_epi16((16 * q) as i16);
+            for s in 0..2 {
+                let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
+                let (pa, pb, pc) = (runs.qa[s] as *const u16, runs.qb[s] as *const u16, runs.cc[s] as *const u16);
+                for k in 0..vecs[s] {
+                    let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
+                    let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
+                    hits[k] = _mm512_mask_cmplt_epu16_mask(_mm512_cmple_epu16_mask(a, qv), qv, b);
+                }
+                let mut at = start;
+                for k in 0..vecs[s] {
+                    let v = _mm512_add_epi16(_mm512_loadu_si512(pc.add(32 * k) as *const __m512i), add);
+                    _mm512_storeu_si512(terms.add(at) as *mut __m512i, _mm512_maskz_compress_epi16(hits[k], v));
+                    at += hits[k].count_ones() as usize;
+                }
+                let filled = at - start;
+                assert!(filled <= limit - start && filled + PAD_TO > limit - start, "the schedule's counts disagree");
+                // Zero the `0..PAD_TO-1` (<= 7) trailing padding entries in one 128-bit store;
+                // excess zero bytes past `limit` are overwritten by the next range or live in `FILL_SLACK`.
+                _mm_storeu_si128(terms.add(at) as *mut __m128i, zero128);
+            }
+        }
+    }
+
+    /// [`group_runs`] and [`fill_runs`] in one, for the tests.
+    #[cfg(test)]
     unsafe fn fill_pair_major(
         cs: &[ShortChallenge],
         paired: &[(u32, u32)],
@@ -1674,96 +1736,10 @@ mod bitsliced {
         mid: &[usize; PAIRS],
         terms: *mut u16,
     ) {
-        // Each challenge term pushes at most one run per sign (the main run has sign `negative`,
-        // any wrap run has `!negative`), so `len[s] <= n`. `STACK_CAP = 1088` covers every
-        // `GROUP <= 32, weight <= 32` without heap allocation (`32 * 32 = 1024`, `cap <= 1056`).
-        const STACK_CAP: usize = 1088;
-        const _: () = assert!(PAD_TO <= 8 && FILL_SLACK >= 8);
-        let n: usize = cs.iter().map(|c| c.weight).sum();
-        let cap = n.next_multiple_of(32) + 32;
-        let mut stack_qa = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
-        let mut stack_qb = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
-        let mut stack_cc = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
-        let (mut heap_qa, mut heap_qb, mut heap_cc);
-        let (qa_ptr, qb_ptr, cc_ptr): ([*mut u16; 2], [*mut u16; 2], [*mut u16; 2]) = if cap <= STACK_CAP {
-            let qa0 = stack_qa.as_mut_ptr() as *mut u16;
-            let qb0 = stack_qb.as_mut_ptr() as *mut u16;
-            let cc0 = stack_cc.as_mut_ptr() as *mut u16;
-            ([qa0, qa0.add(STACK_CAP)], [qb0, qb0.add(STACK_CAP)], [cc0, cc0.add(STACK_CAP)])
-        } else {
-            heap_qa = [vec![0u16; cap], vec![0u16; cap]];
-            heap_qb = [vec![0u16; cap], vec![0u16; cap]];
-            heap_cc = [vec![0u16; cap], vec![0u16; cap]];
-            (
-                [heap_qa[0].as_mut_ptr(), heap_qa[1].as_mut_ptr()],
-                [heap_qb[0].as_mut_ptr(), heap_qb[1].as_mut_ptr()],
-                [heap_cc[0].as_mut_ptr(), heap_cc[1].as_mut_ptr()],
-            )
-        };
-        let mut len = [0usize; 2];
-        let mut push = |sign: bool, a: usize, b: usize, c: u16| {
-            let s = sign as usize;
-            let i = len[s];
-            debug_assert!(i < cap - 32);
-            *qa_ptr[s].add(i) = a as u16;
-            *qb_ptr[s].add(i) = b as u16;
-            *cc_ptr[s].add(i) = c;
-            len[s] = i + 1;
-        };
-        for (j, c) in cs.iter().enumerate() {
-            let column = GUARD + j * STRIDE;
-            let (moved, removed) = paired[j];
-            for t in 0..c.weight {
-                if (removed >> t) & 1 != 0 {
-                    continue;
-                }
-                let is_moved = (moved >> t) & 1 != 0;
-                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
-                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
-                let end = (m + 128).min(SLOTS);
-                // Pair `q` of the run reads plane `column + 2q - m`, offset `8 (column + 2q - m)`.
-                push(negative, m / 2, (end + 1) / 2, (8 * column).wrapping_sub(8 * m) as u16);
-                let wrap = (m + 128).saturating_sub(SLOTS);
-                if wrap != 0 {
-                    push(!negative, 0, (wrap + 1) / 2, (8 * (column + (end - m))) as u16);
-                }
-            }
-        }
-        // Zero only the trailing lanes past `len[s]` (`<= 32` u16s) so inactive padding has
-        // `qa == qb == 0` (always fails `a <= q && q < b`).
-        let zero512 = _mm512_setzero_si512();
-        for s in 0..2 {
-            _mm512_storeu_si512(qa_ptr[s].add(len[s]) as *mut __m512i, zero512);
-            _mm512_storeu_si512(qb_ptr[s].add(len[s]) as *mut __m512i, zero512);
-            _mm512_storeu_si512(cc_ptr[s].add(len[s]) as *mut __m512i, zero512);
-        }
-        let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
-        let zero128 = _mm_setzero_si128();
-        for q in 0..PAIRS {
-            let qv = _mm512_set1_epi16(q as i16);
-            let add = _mm512_set1_epi16((16 * q) as i16);
-            for s in 0..2 {
-                let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
-                let mut dst = terms.add(start);
-                let (pa, pb, pc) = (qa_ptr[s] as *const u16, qb_ptr[s] as *const u16, cc_ptr[s] as *const u16);
-                for k in 0..vecs[s] {
-                    let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
-                    let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
-                    let hit = _mm512_mask_cmplt_epu16_mask(_mm512_cmple_epu16_mask(a, qv), qv, b);
-                    if hit == 0 {
-                        continue;
-                    }
-                    let v = _mm512_add_epi16(_mm512_loadu_si512(pc.add(32 * k) as *const __m512i), add);
-                    _mm512_storeu_si512(dst as *mut __m512i, _mm512_maskz_compress_epi16(hit, v));
-                    dst = dst.add(hit.count_ones() as usize);
-                }
-                let filled = dst.offset_from(terms.add(start)) as usize;
-                assert!(filled <= limit - start && filled + PAD_TO > limit - start, "the schedule's counts disagree");
-                // Zero the `0..PAD_TO-1` (<= 7) trailing padding entries in one 128-bit store;
-                // excess zero bytes past `limit` are overwritten by the next range or live in `FILL_SLACK`.
-                _mm_storeu_si128(dst as *mut __m128i, zero128);
-            }
-        }
+        let mut space = RunSpace::new(cs);
+        let runs = space.runs();
+        group_runs(cs, paired, &runs);
+        fill_runs(&runs, offsets, mid, terms);
     }
 
     fn plan<const GROUP: usize>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
@@ -1998,18 +1974,42 @@ mod bitsliced {
     }
 
     /// Table lines a team member requests while it accumulates: the lines `at .. end` of a
-    /// column it slices later, `per` of them per 32-entry chunk of the accumulation.
+    /// column it slices later, `rate / 256` of them per 32-entry chunk of the accumulation.
     struct Stream {
         at: *const i8,
         end: *const i8,
-        /// Lines requested per chunk, at most [`STREAM_MAX`]: the member sets it before every
-        /// slot pair so that the requests keep pace with its chunks (see [`run_team`]).
-        per: usize,
+        /// Lines per chunk in 256ths, at most [`STREAM_MAX`] whole lines: set once per phase so
+        /// that the requests keep pace with the member's chunks (see [`run_team`]).
+        rate: u32,
+        /// The fraction of a line carried to the next chunk, in 256ths.
+        frac: u32,
     }
 
     impl Stream {
         const fn none() -> Stream {
-            Stream { at: core::ptr::null(), end: core::ptr::null(), per: 0 }
+            Stream { at: core::ptr::null(), end: core::ptr::null(), rate: 0, frac: 0 }
+        }
+
+        /// One chunk's requests: its whole lines, the fraction carried to the next chunk. The
+        /// usual one to three lines are requested without a loop (a request repeated for a
+        /// smaller count is the same line again), and a loop takes a fourth and more: a loop
+        /// for every count mispredicted its exit wherever the count changed.
+        #[inline(always)]
+        unsafe fn step(&mut self) {
+            if self.at < self.end {
+                let x = self.frac + self.rate;
+                self.frac = x & 255;
+                let n = ((x >> 8) as usize).min((self.end as usize - self.at as usize) / 64);
+                if n != 0 {
+                    _mm_prefetch::<_MM_HINT_T1>(self.at);
+                    _mm_prefetch::<_MM_HINT_T1>(self.at.add(64 * 1usize.min(n - 1)));
+                    _mm_prefetch::<_MM_HINT_T1>(self.at.add(64 * 2usize.min(n - 1)));
+                    for k in 3..n {
+                        _mm_prefetch::<_MM_HINT_T1>(self.at.add(64 * k));
+                    }
+                }
+                self.at = self.at.add(64 * n);
+            }
         }
     }
 
@@ -2140,13 +2140,7 @@ mod bitsliced {
                 let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
                 for input in terms.chunks_exact(32) {
                     t = input.as_ptr();
-                    if stream.at < stream.end {
-                        let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                        for k in 0..n {
-                            _mm_prefetch::<_MM_HINT_T1>(stream.at.add(64 * k));
-                        }
-                        stream.at = stream.at.add(64 * n);
-                    }
+                    stream.step();
                     let (y0, y1) = thirty_two!(0, $leaf);
                     if !has32 {
                         p32_0 = y0;
@@ -2304,23 +2298,7 @@ mod bitsliced {
                 let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
                 for input in terms.chunks_exact(32) {
                     t = input.as_ptr();
-                    if stream.at < stream.end {
-                        let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                        if n != 0 {
-                            let mut p = stream.at;
-                            core::arch::asm!(
-                                "2:",
-                                "prefetcht1 [{p}]",
-                                "add {p}, 64",
-                                "dec {rem}",
-                                "jnz 2b",
-                                p = inout(reg) p,
-                                rem = inout(reg) n => _,
-                                options(nostack, readonly),
-                            );
-                            stream.at = p;
-                        }
-                    }
+                    stream.step();
                     let (y0, y1) = thirty_two!(0, $leaf);
                     if !has32 {
                         p32_0 = y0;
@@ -2929,6 +2907,11 @@ mod bitsliced {
         }
     }
 
+    /// Steps of a block's write, eight output slots each.
+    const WRITE_STEPS: usize = OUT_SLOTS.div_ceil(8);
+    /// The last phases of a task over which a member requests the lines it writes after them.
+    const OUT_AHEAD: usize = 8;
+
     /// Columns a member's [`Stream`] may run ahead of its slicing (see [`Team`]): with 2, the
     /// two members hold at most four columns' slices in the L2 sets they share; 3 measured the
     /// same and 4 measured 0.3 ms slower.
@@ -2969,67 +2952,6 @@ mod bitsliced {
     #[inline(always)]
     fn team_unpack(s: u64) -> (u32, usize, u64, u64) {
         ((s >> 32) as u32, ((s >> 8) & 0xFF_FFFF) as usize, s & 3, (s >> 2) & 3)
-    }
-
-    /// Fallback for partial column groups where `columns` differs from `GROUP / 2` and `0`.
-    #[cold]
-    #[inline(never)]
-    #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-    #[allow(clippy::too_many_arguments)]
-    unsafe fn run_team_phase_dynamic(
-        words: &[B128],
-        column_words: usize,
-        group: &Group,
-        cur: *const __m512i,
-        next: *mut __m512i,
-        acc: *mut __m512i,
-        first_phase: bool,
-        h: usize,
-        next_block: usize,
-        first: usize,
-        c0: usize,
-        columns: usize,
-    ) -> usize {
-        let pairs = (h..PAIRS).step_by(2);
-        let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
-        let (mut sliced, mut requested) = (0usize, 0usize);
-        let mut stream = Stream::none();
-        let chunks_of = |q: usize| (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32;
-        let chunks: usize = pairs.clone().map(chunks_of).sum();
-        let lines = (LANES / 4) * columns;
-        let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-        for q in pairs {
-            let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-            if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                while sliced < requested {
-                    let src = column(c0 + sliced);
-                    slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                    sliced += 1;
-                }
-            }
-            if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                let at = column(c0 + requested) as *const i8;
-                stream.at = at;
-                stream.end = at.add(LANES * core::mem::size_of::<B128>());
-                requested += 1;
-            }
-            let here = chunks_of(q);
-            if here != 0 {
-                let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                chunks_done += here;
-            }
-            let before = stream.at as usize;
-            let pos = &group.terms[group.offsets[q]..group.mid[q]];
-            let neg = &group.terms[group.mid[q]..group.offsets[q + 1]];
-            if first_phase {
-                accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-            } else {
-                accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-            }
-            lines_done += (stream.at as usize - before) / 64;
-        }
-        sliced
     }
 
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
@@ -3159,48 +3081,77 @@ mod bitsliced {
                 };
                 let columns = c1 - c0;
                 let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
-                let mut sliced = if columns == GROUP / 2 || columns == 0 {
-                    let (mut sliced, mut requested) = (0usize, 0usize);
-                    let mut stream = Stream::none();
-                    let terms_ptr = group.terms.as_ptr();
-                    for q in pairs {
-                        // The requested columns are sliced, together, once the stream has gone
-                        // through `STREAM_AHEAD` of them (or through the last): for the second
-                        // member the first time through one, which keeps its slices between its
-                        // sibling's.
-                        let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                        if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                            while sliced < requested {
-                                let src = column(c0 + sliced);
-                                slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                                sliced += 1;
-                            }
-                        }
-                        if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                            let at = column(c0 + requested) as *const i8;
-                            stream.at = at;
-                            stream.end = at.add(LANES * core::mem::size_of::<B128>());
-                            requested += 1;
-                        }
-                        stream.per = *group.stream_per.get_unchecked(q) as usize;
-                        let off0 = *group.offsets.get_unchecked(q);
-                        let mid0 = *group.mid.get_unchecked(q);
-                        let off1 = *group.offsets.get_unchecked(q + 1);
-                        debug_assert!(off0 <= mid0 && mid0 <= off1 && off1 <= group.terms.len());
-                        let pos = core::slice::from_raw_parts(terms_ptr.add(off0), mid0 - off0);
-                        let neg = core::slice::from_raw_parts(terms_ptr.add(mid0), off1 - mid0);
-                        if p == 1 {
-                            accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-                        } else {
-                            accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                // The lines this half writes in phase `n + 1` (the slots below or from
+                // `slot_split`, 128 bytes of every element per step of eight), requested into L2
+                // over the task's last `OUT_AHEAD` phases, three elements' lines per slot pair.
+                // Written by both members of every team at about the same time, the blocks'
+                // output lines (cold since the proof file's pages were faulted in, early in the
+                // run) otherwise all come from DRAM at once, and the members wait for them.
+                let (out_steps, out_first) = if h == 0 { (slot_split / 8, 0) } else { (WRITE_STEPS - slot_split / 8, slot_split) };
+                let window = OUT_AHEAD.min(n);
+                let (mut out_i, out_end) = if WIRE && p + window > n {
+                    let k = p + window - n - 1;
+                    let total = out_steps * (LANES / 4);
+                    (total * k / window, total * (k + 1) / window)
+                } else {
+                    (0, 0)
+                };
+                let out_base = (sh.out_addr + block * (LANES / 4) * crate::params::N * core::mem::size_of::<i32>()) as *const i8;
+                let (mut sliced, mut requested) = (0usize, 0usize);
+                let mut stream = Stream::none();
+                // The stream is spread evenly over the member's chunks, an eighth faster, so
+                // that it is through before the last pairs: one rate for the phase, in 256ths of
+                // a line per chunk, the fraction carried from chunk to chunk ([`Stream::step`]).
+                // (Recomputed before every pair, from the lines and chunks so far with two
+                // divisions, and requested by a loop of that varying count, the same pacing
+                // cost 2 % of the fold.)
+                let chunks_of = |q: usize| (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32;
+                let chunks: usize = pairs.clone().map(chunks_of).sum();
+                let lines = (LANES / 4) * columns;
+                stream.rate = if chunks == 0 { 0 } else { (lines * 9 * 256).div_ceil(chunks * 8).min(256 * STREAM_MAX) as u32 };
+                let terms_ptr = group.terms.as_ptr();
+                for q in pairs {
+                    // The requested columns are sliced, together, once the stream has gone
+                    // through `STREAM_AHEAD` of them (or through the last): for the second
+                    // member the first time through one, which keeps its slices between its
+                    // sibling's.
+                    let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
+                    if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
+                        while sliced < requested {
+                            let src = column(c0 + sliced);
+                            slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
+                            sliced += 1;
                         }
                     }
-                    sliced
-                } else {
-                    run_team_phase_dynamic(
-                        words, column_words, group, cur, next, acc, p == 1, h, next_block, first, c0, columns,
-                    )
-                };
+                    if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
+                        let at = column(c0 + requested) as *const i8;
+                        stream.at = at;
+                        stream.end = at.add(LANES * core::mem::size_of::<B128>());
+                        requested += 1;
+                    }
+                    for _ in 0..3 {
+                        if out_i < out_end {
+                            let s0 = out_first + 8 * (out_i / (LANES / 4));
+                            let len = 16 * (OUT_SLOTS - s0).min(8);
+                            let dst = out_base.add(4 * (crate::params::N * (out_i % (LANES / 4)) + 4 * s0));
+                            _mm_prefetch::<_MM_HINT_T1>(dst);
+                            _mm_prefetch::<_MM_HINT_T1>(dst.add(64.min(len - 1)));
+                            _mm_prefetch::<_MM_HINT_T1>(dst.add(len - 1));
+                            out_i += 1;
+                        }
+                    }
+                    let off0 = *group.offsets.get_unchecked(q);
+                    let mid0 = *group.mid.get_unchecked(q);
+                    let off1 = *group.offsets.get_unchecked(q + 1);
+                    debug_assert!(off0 <= mid0 && mid0 <= off1 && off1 <= group.terms.len());
+                    let pos = core::slice::from_raw_parts(terms_ptr.add(off0), mid0 - off0);
+                    let neg = core::slice::from_raw_parts(terms_ptr.add(mid0), off1 - mid0);
+                    if p == 1 {
+                        accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                    } else {
+                        accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+                    }
+                }
                 // The columns the pairs did not reach.
                 while sliced < columns {
                     let src = column(c0 + sliced);
@@ -3666,7 +3617,8 @@ mod bitsliced {
                         let mut stream = Stream {
                             at: buf.as_ptr() as *const i8,
                             end: buf.as_ptr().add(buf.len()) as *const i8,
-                            per,
+                            rate: 256 * per as u32,
+                            frac: 0,
                         };
                         let expect_lines = ((n_pos / 32 + n_neg / 32) * per).min(buf.len() / 64);
                         if first {
@@ -3986,64 +3938,6 @@ mod bitsliced {
                         g.sort_unstable();
                         w.sort_unstable();
                         assert_eq!(g, w, "ncols={ncols} q={q} s={s}");
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn precomputed_stream_per_matches_online_recurrence() {
-            // Verify across 64 full groups (1024 challenges) plus sparse groups with zero-chunk
-            // slot pairs that `group.stream_per` matches `run_team`'s exact online recurrence.
-            let cs = challenges(64 * COL_GROUP);
-            let (groups, _) = plan::<COL_GROUP>(&cs, 1);
-            let mut extra = vec![ShortChallenge::zero(); COL_GROUP];
-            extra[0].weight = 1;
-            extra[0].positions[0] = 0;
-            let (sparse_group, _) = plan_group::<COL_GROUP>(0, &extra);
-
-            for (gi, group) in groups.iter().chain(core::iter::once(&sparse_group)).enumerate() {
-                let columns = COL_GROUP / 2;
-                let lines = (LANES / 4) * columns;
-                let chunks_of = |q: usize| {
-                    (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32
-                };
-                // Simulate the exact pointer-based `Stream` advance that `accumulate_pair` performs.
-                let dummy = vec![0u8; LANES * core::mem::size_of::<B128>()];
-                for h in 0..2 {
-                    let pairs = (h..PAIRS).step_by(2);
-                    let chunks: usize = pairs.clone().map(chunks_of).sum();
-                    let (mut sliced, mut requested) = (0usize, 0usize);
-                    let mut stream = Stream::none();
-                    let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-                    for q in pairs {
-                        let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                        if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                            sliced = requested;
-                        }
-                        if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                            stream.at = dummy.as_ptr() as *const i8;
-                            stream.end = unsafe { stream.at.add(LANES * core::mem::size_of::<B128>()) };
-                            requested += 1;
-                        }
-                        let here = chunks_of(q);
-                        if here != 0 {
-                            let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                            stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                            chunks_done += here;
-                        }
-                        assert_eq!(
-                            group.stream_per[q] as usize, stream.per,
-                            "group={gi} h={h} q={q} here={here}"
-                        );
-                        let before = stream.at as usize;
-                        for _ in 0..here {
-                            if stream.at < stream.end {
-                                let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                                stream.at = unsafe { stream.at.add(64 * n) };
-                            }
-                        }
-                        lines_done += (stream.at as usize - before) / 64;
                     }
                 }
             }

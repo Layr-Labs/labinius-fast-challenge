@@ -13,8 +13,8 @@ name = "labinius-fast"
 path = "src/main.rs"
 
 [[bin]]
-name = "labinius-rebuild-phi24-public"
-path = "../tools/rebuild_phi24_public.rs"
+name = "labinius-rebuild-pair-public"
+path = "../tools/rebuild_pair_public.rs"
 
 [dependencies]
 labinius = { path = "../labinius/crates/pcs" }

@@ -8,7 +8,7 @@
 //! It is not a guarantee for arbitrary adversarial Boolean tables.
 #![allow(dead_code)]
 use std::arch::x86_64::*;
-const N:usize=648;const D:usize=6;const P:i64=9721;const M:i64=55*65536;
+const N:usize=648;const P:i64=9721;const M:i64=55*65536;
 #[derive(Clone,Copy)]struct Term{base:usize,mask:u64,perm:__m512i,negative:bool}
 #[derive(Clone,Copy)]struct Segment{terms:[Term;2],n:usize}
 unsafe fn plans(m:usize)->[Segment;8]{
@@ -29,7 +29,7 @@ unsafe fn plans(m:usize)->[Segment;8]{
 }
 #[inline(never)]#[target_feature(enable="avx512f,avx512bw,avx512vbmi,avx512vnni,bmi2")]
 pub unsafe fn dot(raw:&[i8],elements:usize,d:usize,m:usize,first:usize,last:usize,words:*const u64)->i64{
- assert_eq!(raw.len(),D*elements*N);assert!(d<D&&m<N&&first<=last&&last<=elements);let plan=plans(m);let mut sum=_mm512_setzero_si512();let bank=raw.as_ptr().add(d*elements*N);
+ assert!(elements>0&&raw.len()%(elements*N)==0);assert!(d<raw.len()/(elements*N)&&m<N&&first<=last&&last<=elements);let plan=plans(m);let mut sum=_mm512_setzero_si512();let bank=raw.as_ptr().add(d*elements*N);
  for seg in 0..8{let p=plan[seg];let x=if p.n==1{segment::<false>(bank,words,first,last,seg,p)}else{segment::<true>(bank,words,first,last,seg,p)};sum=_mm512_add_epi32(sum,x);}
  let lanes:[i32;16]=core::mem::transmute(sum);lanes.iter().map(|&x|x as i64).sum()
 }

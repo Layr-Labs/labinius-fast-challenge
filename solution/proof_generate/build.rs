@@ -33,6 +33,20 @@ fn main() {
     // A fixed-address executable: the loader has no relative relocations to apply before `main`
     // (the segments keep the 2 MiB alignment above).
     println!("cargo:rustc-link-arg-bins=-no-pie");
+    // The commitment's code in an output section of its own ahead of `.text`: the library's
+    // `simd::commit`, `simd::ntt` and `simd::transpose_f162` modules, their closures and generic
+    // instances included, and the copies the compiler deems cold (`.text.unlikely.*`, among them
+    // `commit_paired` and `commit_roles` themselves, which the default script puts first in
+    // `.text`), in name order, every function on a 64-byte boundary. By default these functions
+    // lay spread over ~500 KB of `.text` between the fold's and the partials' code, so an edit
+    // there moved them relative to one another (a 13.8 KB function added to the fold moved 39 of
+    // the 68, the fold steal 60): pinned, their addresses depend only on their own code.
+    std::fs::write(
+        dir.join("commit-text.ld"),
+        "SECTIONS\n{\n  .text.labinius.commit : SUBALIGN(64)\n  {\n    *(SORT_BY_NAME(.text.*8labinius4simd6commit*))\n    *(SORT_BY_NAME(.text.*8labinius4simd3ntt*))\n    *(SORT_BY_NAME(.text.*8labinius4simd14transpose_f162*))\n  }\n}\nINSERT BEFORE .text;\n",
+    )
+    .expect("write the commitment's linker script");
+    println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", dir.join("commit-text.ld").display());
     static_link(&dir);
     println!("cargo:rerun-if-changed=../native_diagnostics");
     let (image, tail, hybrid, pairs) = images();
@@ -94,7 +108,23 @@ fn static_link(out: &std::path::Path) {
     println!("cargo:warning=static link against {}", path("libc.a").display());
 }
 
-/// For the single-transform modulus: the seven streams' keys in the lockstep layout, the digit
+/// The pair codec's recovery certificate: every lane-class's wrong-accept bound, from the exact
+/// class covariances of the public digits and the exact count of zero-syndrome patterns, summed
+/// over every digit, chunk, class and column, must not exceed the bound of the per-pair rule it
+/// replaces (`side_decode::PAIR_RULE_RISK`).
+#[cfg(target_arch = "x86_64")]
+fn sms_pair_certificate(data: &labinius::simd::commit::sms::SmsKeyData) {
+    use labinius::simd::commit::sms::{chunk_count, side_decode, CHUNK_PAIRS};
+    let chunks = chunk_count(parameters::RING_ELEMENTS);
+    let risk = data.risk_per_column * parameters::COLUMNS as f64;
+    println!(
+        "cargo:warning=zero-syndrome certificate: {CHUNK_PAIRS}-pair chunks ({chunks} per column), margin {}/32 P^2, mass limit {}, sigma {:.0}..{:.0}, wrong-accept bound {risk:.3e} per proof ({:.3} of the pair rule's)",
+        side_decode::MARGIN_32NDS, side_decode::MASS_LIMIT, data.sigma_range.0, data.sigma_range.1, risk / side_decode::PAIR_RULE_RISK
+    );
+    assert!(risk.is_finite() && risk <= side_decode::PAIR_RULE_RISK, "zero-syndrome recovery certificate");
+}
+
+/// For the single-transform modulus: the six streams' keys in the lockstep layout, the digit
 /// chunks' mean residues and the means' total (`labinius::simd::commit::sms::SmsKeyData`), with
 /// the reconstruction margin checked here, at build time, from the public matrix alone.
 #[cfg(target_arch = "x86_64")]
@@ -108,13 +138,9 @@ fn sms_images() -> (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8
     for (d, m) in data.margins.iter().enumerate() {
         println!("cargo:warning=digit {d}: margin {:.3} at chunk {} coefficient {} |mean| {}", m.0, m.1, m.2, m.3);
     }
-    // Public lattice coefficient banks: certify every public chunk, digit and coefficient.
-    // No instance data enters the key image or this reconstruction-margin check.
-    // The ordinary centered interval is narrower for these larger chunks.
-    // Ambiguous residues trigger exact dot products; certify the extended
-    // recovery interval rather than claiming the old centering bound holds.
-    println!("cargo:warning=exact-repair recovery margin {:.6} sigma", data.repair.margin);
-    assert!(data.repair.margin >= 7.75, "insufficient public recovery window");
+    // Public digit banks: certify the recovery of every public chunk, digit and class.
+    // No instance data enters the key image or this certificate.
+    sms_pair_certificate(&data);
     (
         data.pairs.iter().flat_map(|w| w.to_le_bytes()).collect(),
         data.mur.iter().flat_map(|w| w.to_le_bytes()).collect(),

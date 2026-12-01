@@ -1172,7 +1172,6 @@ unsafe fn eq_expand_and_partials_blocks<const G: usize>(
 unsafe fn partials_blocks<const G: usize>(
     r: &[B128], pi0: &[B128], threads: usize,
 ) -> ([Vec<B128>; G], EqFactors) {
-    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     let n = r.len();
     assert!(n >= 18, "the prefix path wants a large table");
     assert_eq!(pi0.len(), 1 << n, "one word per eq entry");
@@ -1195,122 +1194,37 @@ unsafe fn partials_blocks<const G: usize>(
     let rows = high.len();
     let chunk = 2usize.min(rows).max(1);
     let chunks = rows.div_ceil(chunk);
-    let next = AtomicUsize::new(0);
+    let next = std::sync::atomic::AtomicUsize::new(0);
     // Retain no more full accumulator buffers than the pool can use concurrently.
     let runners = threads.clamp(1, crate::par::pool().width()).min(chunks);
     let pi0_addr = pi0.as_ptr() as usize;
-    let aps_cap = (groups * chunk).min(PARTIALS_TILE_G);
-
-    if runners > 1 {
-        // Keep per-runner `G * RawAcc` buffers separate (`128 KiB` each at `G = 64`, staying in
-        // the allocator's recycled medium free list rather than a `1 MiB` mmap) and uninitialized:
-        // each runner zeroes its accumulators in registers on its first chunk.
-        let mut acc_bufs: Vec<Vec<RawAcc>> = (0..runners).map(|_| Vec::with_capacity(G)).collect();
-        let acc_ptrs: Vec<usize> = acc_bufs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
-        let used: Vec<AtomicBool> = (0..runners).map(|_| AtomicBool::new(false)).collect();
-        let chunks_done = AtomicUsize::new(0);
-        let merge_next = AtomicUsize::new(0);
-        let mut out: [core::mem::MaybeUninit<Vec<B128>>; G] =
-            [const { core::mem::MaybeUninit::uninit() }; G];
-        let out_addr = out.as_mut_ptr() as usize;
-        // Single fused dispatch: once all `chunks` row chunks complete (`chunks_done == chunks`),
-        // active runners immediately claim prefix blocks `0..G` to XOR-merge and transpose without
-        // returning through a second `pool().map` barrier, and without waiting on delayed workers.
-        let dispatched = crate::par::pool().try_run_parallel(runners, |runner| {
-            let pi0 = pi0_addr as *const B128;
-            let my_acc = acc_ptrs[runner] as *mut RawAcc;
-            let after = NextRows { next: &next, chunks, base: pi0, step: chunk << h };
-            let mut work: Option<(RowScratch, Vec<B128>)> = None;
-            let mut first = true;
-            loop {
-                let c = next.fetch_add(1, Ordering::Relaxed);
-                if c >= chunks {
-                    break;
-                }
-                let (scratch, row) = work.get_or_insert_with(|| (
-                    RowScratch::new_uninit(groups * chunk, aps_cap),
-                    Vec::with_capacity(low.len() * chunk),
-                ));
-                let start = c * chunk;
-                let end = (start + chunk).min(rows);
-                let nr = end - start;
-                for r in 0..nr {
-                    scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
-                }
-                partials_rows_chunk_init::<1>(
-                    my_acc, G, pi0.add(start << h), block_len, row.as_ptr(), groups, nr, scratch, &after, first,
-                );
-                if first {
-                    used[runner].store(true, Ordering::Relaxed);
-                    first = false;
-                }
-                chunks_done.fetch_add(1, Ordering::AcqRel);
+    let parts = crate::par::pool().map(runners, |_| {
+        let pi0 = pi0_addr as *const B128;
+        let mut acc = vec![[[_mm512_setzero_si512(); 16]; 2]; G];
+        let mut scratch = RowScratch::new(groups * chunk);
+        let mut row = vec![B128::ZERO; low.len() * chunk];
+        let after = NextRows { next: &next, chunks, base: pi0, step: chunk << h };
+        loop {
+            let c = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if c >= chunks {
+                break;
             }
-            while chunks_done.load(Ordering::Acquire) < chunks {
-                core::hint::spin_loop();
+            let start = c * chunk;
+            let end = (start + chunk).min(rows);
+            let nr = end - start;
+            for r in 0..nr {
+                scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
             }
-            let mut active_arr = [core::ptr::null::<RawAcc>(); 64];
-            let mut active_vec: Vec<*const RawAcc> = Vec::new();
-            let active: &[*const RawAcc] = if runners <= active_arr.len() {
-                let mut n = 0;
-                for r in 0..runners {
-                    if used[r].load(Ordering::Relaxed) {
-                        active_arr[n] = acc_ptrs[r] as *const RawAcc;
-                        n += 1;
-                    }
-                }
-                &active_arr[..n]
-            } else {
-                for r in 0..runners {
-                    if used[r].load(Ordering::Relaxed) {
-                        active_vec.push(acc_ptrs[r] as *const RawAcc);
-                    }
-                }
-                &active_vec
-            };
-            debug_assert!(!active.is_empty());
-            let out_ptr = out_addr as *mut core::mem::MaybeUninit<Vec<B128>>;
-            loop {
-                let q = merge_next.fetch_add(1, Ordering::Relaxed);
-                if q >= G {
-                    break;
-                }
-                out_ptr.add(q).write(core::mem::MaybeUninit::new(merge_finish_raw(active, q)));
-            }
-        });
-        if dispatched {
-            let v: [Vec<B128>; G] = core::array::from_fn(|q| out[q].assume_init_read());
-            drop(acc_bufs);
-            return (v, EqFactors { high, low, h });
+            partials_rows_chunk::<1>(&mut acc, pi0.add(start << h), block_len, row.as_ptr(), groups, nr, &mut scratch, &after);
         }
-    }
-
-    // Single-runner or nested-pool fallback: one uninitialized accumulator, zero merge pass.
-    let mut acc: Vec<RawAcc> = Vec::with_capacity(G);
-    let mut scratch = RowScratch::new_uninit(groups * chunk, aps_cap);
-    let mut row: Vec<B128> = Vec::with_capacity(low.len() * chunk);
-    let after = NextRows { next: &next, chunks, base: pi0.as_ptr(), step: chunk << h };
-    let mut first = true;
-    for c in 0..chunks {
-        next.store(c + 1, Ordering::Relaxed);
-        let start = c * chunk;
-        let end = (start + chunk).min(rows);
-        let nr = end - start;
-        for r in 0..nr {
-            scale_b128_row(&low, high[start + r], row.as_mut_ptr().add(r * low.len()));
-        }
-        partials_rows_chunk_init::<1>(
-            acc.as_mut_ptr(), G, pi0.as_ptr().add(start << h), block_len, row.as_ptr(), groups, nr, &mut scratch, &after, first,
-        );
-        first = false;
-    }
-    let v: [Vec<B128>; G] = core::array::from_fn(|q| finish_raw(&*acc.as_ptr().add(q)));
+        acc
+    });
+    let v = finish_partial_blocks::<G>(&parts);
     (v, EqFactors { high, low, h })
 }
 
 /// Merge by prefix block after the row jobs join. Each block is transposed once,
 /// by the same job that XORs the runners' contributions for it.
-#[cfg(test)]
 unsafe fn finish_partial_blocks<const G: usize>(parts: &[Vec<RawAcc>]) -> [Vec<B128>; G] {
     let (first, rest) = parts.split_first().expect("at least one row job");
     if rest.is_empty() {
@@ -1407,8 +1321,6 @@ impl NextRows<'_> {
     }
 }
 
-const PARTIALS_TILE_G: usize = 32;
-
 /// Per-runner buffers of [`partials_row`]: the row's `eq` and one block's high-half words, sliced.
 struct RowScratch {
     xs: Vec<[__m512i; 2]>,
@@ -1416,20 +1328,9 @@ struct RowScratch {
 }
 
 impl RowScratch {
-    #[cfg(test)]
     fn new(groups: usize) -> Self {
         let z = unsafe { _mm512_setzero_si512() };
         RowScratch { xs: vec![[z; 2]; groups], aps: vec![z; groups] }
-    }
-
-    /// Uninitialized scratch sized to `xs_groups` sliced `eq` groups and `aps_groups` high-half
-    /// tile slots (`<= PARTIALS_TILE_G`): every slot is overwritten before being read.
-    unsafe fn new_uninit(xs_groups: usize, aps_groups: usize) -> Self {
-        let mut xs = Vec::with_capacity(xs_groups);
-        let mut aps = Vec::with_capacity(aps_groups);
-        xs.set_len(xs_groups);
-        aps.set_len(aps_groups);
-        RowScratch { xs, aps }
     }
 }
 
@@ -1449,25 +1350,15 @@ impl RowScratch {
 /// streams at half the pace, and the pass ~0.3 ms shorter). Past the chunk's last block the
 /// streams go on in `after`'s rows, so a chunk's first blocks are no longer read cold.
 
-#[cfg(test)]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 unsafe fn partials_rows_chunk<const AHEAD: usize>(
     acc: &mut [RawAcc], words: *const B128, stride: usize, eqs: *const B128, groups: usize,
     nr: usize, scratch: &mut RowScratch, after: &NextRows<'_>,
 ) {
-    partials_rows_chunk_init::<AHEAD>(acc.as_mut_ptr(), acc.len(), words, stride, eqs, groups, nr, scratch, after, false);
-}
-
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
-    acc: *mut RawAcc, blocks: usize, words: *const B128, stride: usize, eqs: *const B128, groups: usize,
-    nr: usize, scratch: &mut RowScratch, after: &NextRows<'_>, first: bool,
-) {
     const K: usize = 8;
-    const TILE_G: usize = PARTIALS_TILE_G;
-    debug_assert!(groups % 2 == 0 && scratch.xs.len() >= groups * nr && scratch.aps.len() >= (groups * nr).min(TILE_G));
+    const TILE_G: usize = 32;
+    debug_assert!(groups % 2 == 0 && scratch.xs.len() >= groups * nr && scratch.aps.len() >= groups * nr);
     if groups == 0 || nr == 0 {
         return;
     }
@@ -1479,9 +1370,10 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
     let xs_all = scratch.xs.as_mut_ptr();
     let total_groups = groups * nr;
     for g in 0..total_groups {
-        xs_all.add(g).write(slice_group(eqs.add(8 * g), &idx, ident));
+        *xs_all.add(g) = slice_group(eqs.add(8 * g), &idx, ident);
     }
     let aps_tile = scratch.aps.as_mut_ptr();
+    let blocks = acc.len();
     #[repr(C, align(64))]
     struct LoRing([[__m512i; 2]; 2]);
     let mut lo_ring = core::mem::MaybeUninit::<LoRing>::uninit();
@@ -1490,10 +1382,7 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
     // Words in half of a block's rows: what one look-ahead stream covers per block.
     let half_rows = 4 * total_groups;
 
-    for q in 0..blocks {
-        let acc_q = acc.add(q);
-        let acc0_ptr = acc_q.cast::<__m512i>();
-        let acc1_ptr = acc0_ptr.add(16);
+    for (q, acc_q) in acc.iter_mut().enumerate() {
         let w_blk = words.add(q * stride);
         // The words of the block `v - q` blocks on: in this chunk, else in the next one, else
         // (no next chunk in sight) this block's own, which are in cache already.
@@ -1516,32 +1405,24 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
             let len = (total_groups - g0).min(TILE_G);
             let w_tile = w_blk.add(8 * g0);
             let xs_tile = xs_all.add(g0);
-            let load_acc = !first || g0 != 0;
 
             // Bank 0 over this 32-group L1D tile (`4 KiB w + 4 KiB xs + 2 KiB aps_tile + 2 KiB acc_q`
             // = `12 KiB`/HT = `24 KiB`/core <= `48 KiB` L1D) so `aps_tile` (first 2 KiB of `scratch.aps`)
             // and `xs_tile` stay 100% L1D-resident for Bank 1 with zero L1D->L2 writebacks or reloads.
             {
-                let (mut a0, mut a1) = if load_acc {
-                    (
-                        [
-                            *acc0_ptr, *acc0_ptr.add(1), *acc0_ptr.add(2), *acc0_ptr.add(3),
-                            *acc0_ptr.add(4), *acc0_ptr.add(5), *acc0_ptr.add(6), *acc0_ptr.add(7),
-                        ],
-                        [
-                            *acc1_ptr, *acc1_ptr.add(1), *acc1_ptr.add(2), *acc1_ptr.add(3),
-                            *acc1_ptr.add(4), *acc1_ptr.add(5), *acc1_ptr.add(6), *acc1_ptr.add(7),
-                        ],
-                    )
-                } else {
-                    let z = _mm512_setzero_si512();
-                    ([z; K], [z; K])
-                };
+                let mut a0 = [
+                    acc_q[0][0], acc_q[0][1], acc_q[0][2], acc_q[0][3],
+                    acc_q[0][4], acc_q[0][5], acc_q[0][6], acc_q[0][7],
+                ];
+                let mut a1 = [
+                    acc_q[1][0], acc_q[1][1], acc_q[1][2], acc_q[1][3],
+                    acc_q[1][4], acc_q[1][5], acc_q[1][6], acc_q[1][7],
+                ];
                 let s0 = slice_group(w_tile, &idx, ident);
                 let s1 = slice_group(w_tile.add(8), &idx, ident);
-                lo_base.write([s0[0], s1[0]]);
-                aps_tile.write(s0[1]);
-                aps_tile.add(1).write(s1[1]);
+                *lo_base = [s0[0], s1[0]];
+                *aps_tile = s0[1];
+                *aps_tile.add(1) = s1[1];
                 let mut slot = 0usize;
                 let mut t = 0usize;
                 while t + 2 < len {
@@ -1552,9 +1433,9 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
                     let nslot = slot ^ 1;
                     let ns0 = slice_group(w_tile.add(8 * (t + 2)), &idx, ident);
                     let ns1 = slice_group(w_tile.add(8 * (t + 3)), &idx, ident);
-                    lo_base.add(nslot).write([ns0[0], ns1[0]]);
-                    aps_tile.add(t + 2).write(ns0[1]);
-                    aps_tile.add(t + 3).write(ns1[1]);
+                    *lo_base.add(nslot) = [ns0[0], ns1[0]];
+                    *aps_tile.add(t + 2) = ns0[1];
+                    *aps_tile.add(t + 3) = ns1[1];
 
                     let x0 = *xs_tile.add(t);
                     let x1 = *xs_tile.add(t + 1);
@@ -1584,10 +1465,8 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
                     a0[k] = xor3(a0[k], affine(x0[0], b0), affine(x1[0], b1));
                     a1[k] = xor3(a1[k], affine(x0[1], b0), affine(x1[1], b1));
                 }
-                for k in 0..K {
-                    acc0_ptr.add(k).write(a0[k]);
-                    acc1_ptr.add(k).write(a1[k]);
-                }
+                acc_q[0][0..K].copy_from_slice(&a0);
+                acc_q[1][0..K].copy_from_slice(&a1);
             }
             // Keep Bank 0 and Bank 1 accumulators from being hoisted simultaneously across `g0`
             // (which exceeds 32 ZMMs and causes stack spills).
@@ -1596,21 +1475,14 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
             // Bank 1 over the same L1D-hot 32-group tile, consuming `aps_tile` and `xs_tile`
             // while the two look-ahead streams go on.
             {
-                let (mut a0, mut a1) = if load_acc {
-                    (
-                        [
-                            *acc0_ptr.add(8), *acc0_ptr.add(9), *acc0_ptr.add(10), *acc0_ptr.add(11),
-                            *acc0_ptr.add(12), *acc0_ptr.add(13), *acc0_ptr.add(14), *acc0_ptr.add(15),
-                        ],
-                        [
-                            *acc1_ptr.add(8), *acc1_ptr.add(9), *acc1_ptr.add(10), *acc1_ptr.add(11),
-                            *acc1_ptr.add(12), *acc1_ptr.add(13), *acc1_ptr.add(14), *acc1_ptr.add(15),
-                        ],
-                    )
-                } else {
-                    let z = _mm512_setzero_si512();
-                    ([z; K], [z; K])
-                };
+                let mut a0 = [
+                    acc_q[0][8], acc_q[0][9], acc_q[0][10], acc_q[0][11],
+                    acc_q[0][12], acc_q[0][13], acc_q[0][14], acc_q[0][15],
+                ];
+                let mut a1 = [
+                    acc_q[1][8], acc_q[1][9], acc_q[1][10], acc_q[1][11],
+                    acc_q[1][12], acc_q[1][13], acc_q[1][14], acc_q[1][15],
+                ];
                 let mut t = 0usize;
                 while t < len {
                     _mm_prefetch::<_MM_HINT_T1>(pf[0]);
@@ -1629,10 +1501,8 @@ unsafe fn partials_rows_chunk_init<const AHEAD: usize>(
                     }
                     t += 2;
                 }
-                for k in 0..K {
-                    acc0_ptr.add(8 + k).write(a0[k]);
-                    acc1_ptr.add(8 + k).write(a1[k]);
-                }
+                acc_q[0][8..16].copy_from_slice(&a0);
+                acc_q[1][8..16].copy_from_slice(&a1);
             }
             core::arch::asm!("", options(nostack, preserves_flags));
             g0 += len;
@@ -1833,80 +1703,43 @@ unsafe fn partials_row_reference(
     }
 }
 
-static FINISH_IDX: GroupIdx = GroupIdx({
-    // out_m.byte[16 w + b] = R[b >> 3].qword[b & 7].byte[7 - 4m - w]
-    let mut t = [[0u8; 64]; 2];
-    let mut m = 0;
-    while m < 2 {
-        let mut w = 0;
-        while w < 4 {
-            let mut b = 0;
-            while b < 16 {
-                t[m][16 * w + b] = (((b >> 3) << 6) | ((b & 7) << 3) | (7 - 4 * m - w)) as u8;
-                b += 1;
-            }
-            w += 1;
-        }
-        m += 1;
-    }
-    t
-});
-
-/// Fuse the cross-runner XOR merge of block `q` directly into [`finish_raw`]: for each `k` in
-/// `0..16`, XOR the two 64-byte lanes `acc[0][k]` and `acc[1][k]` across all active runners in
-/// registers, immediately transpose via GFNI + `vpermt2b`, and store directly into an uninitialized
-/// output buffer (eliminating both the `2 KiB` stack `RawAcc` round-trip/copy and `vec![ZERO]`).
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-unsafe fn merge_finish_raw(ptrs: &[*const RawAcc], q: usize) -> Vec<B128> {
-    debug_assert!(!ptrs.is_empty());
-    let mut v: Vec<B128> = Vec::with_capacity(PACK);
-    let out = v.as_mut_ptr();
-    let ident = _mm512_set1_epi64(GF_IDENT);
-    let idx = [
-        _mm512_load_si512(FINISH_IDX.0[0].as_ptr() as *const __m512i),
-        _mm512_load_si512(FINISH_IDX.0[1].as_ptr() as *const __m512i),
-    ];
-    let first = ptrs[0].add(q).cast::<__m512i>();
-    let rest = &ptrs[1..];
-    for k in 0..16 {
-        let mut a0 = _mm512_load_si512(first.add(k));
-        let mut a1 = _mm512_load_si512(first.add(16 + k));
-        for &p in rest {
-            let src = p.add(q).cast::<__m512i>();
-            a0 = _mm512_xor_si512(a0, _mm512_load_si512(src.add(k)));
-            a1 = _mm512_xor_si512(a1, _mm512_load_si512(src.add(16 + k)));
-        }
-        let r0 = affine(affine(ident, a0), ident);
-        let r1 = affine(affine(ident, a1), ident);
-        _mm512_storeu_si512(out.add(8 * k) as *mut __m512i, _mm512_permutex2var_epi8(r0, idx[0], r1));
-        _mm512_storeu_si512(out.add(8 * k + 4) as *mut __m512i, _mm512_permutex2var_epi8(r0, idx[1], r1));
-    }
-    v.set_len(PACK);
-    v
-}
-
 /// [`PartialAcc::finish`] on a raw accumulator, with bit transposes instead of bit loops:
 /// `affine(ident, a)` gives `qword[i].byte[j] = reverse(byte 8h + i of V[8k + 7 - j])`, a second
 /// affine reverses the bits back, and one byte permute per four words gathers each word's
 /// sixteen bytes from the two halves.
 fn finish_raw(acc: &RawAcc) -> Vec<B128> {
-    let mut v: Vec<B128> = Vec::with_capacity(PACK);
+    static IDX: GroupIdx = GroupIdx({
+        // out_m.byte[16 w + b] = R[b >> 3].qword[b & 7].byte[7 - 4m - w]
+        let mut t = [[0u8; 64]; 2];
+        let mut m = 0;
+        while m < 2 {
+            let mut w = 0;
+            while w < 4 {
+                let mut b = 0;
+                while b < 16 {
+                    t[m][16 * w + b] = (((b >> 3) << 6) | ((b & 7) << 3) | (7 - 4 * m - w)) as u8;
+                    b += 1;
+                }
+                w += 1;
+            }
+            m += 1;
+        }
+        t
+    });
+    let mut v = vec![B128::ZERO; PACK];
     unsafe {
-        let out = v.as_mut_ptr();
         let ident = _mm512_set1_epi64(GF_IDENT);
         let idx = [
-            _mm512_load_si512(FINISH_IDX.0[0].as_ptr() as *const __m512i),
-            _mm512_load_si512(FINISH_IDX.0[1].as_ptr() as *const __m512i),
+            _mm512_load_si512(IDX.0[0].as_ptr() as *const __m512i),
+            _mm512_load_si512(IDX.0[1].as_ptr() as *const __m512i),
         ];
         for k in 0..16 {
             let r: [__m512i; 2] = core::array::from_fn(|h| affine(affine(ident, acc[h][k]), ident));
             for m in 0..2 {
                 let o = _mm512_permutex2var_epi8(r[0], idx[m], r[1]);
-                _mm512_storeu_si512(out.add(8 * k + 4 * m) as *mut __m512i, o);
+                _mm512_storeu_si512(v.as_mut_ptr().add(8 * k + 4 * m) as *mut __m512i, o);
             }
         }
-        v.set_len(PACK);
     }
     v
 }
@@ -2574,11 +2407,11 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 27;
+const MATERIALIZE_AHEAD: usize = 24;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
-const BIND_LEAD: usize = 120;
+const BIND_LEAD: usize = 96;
 
 /// Broadcast an `F162` weight into two AOS-4-lane ZMM vectors (`[e01, e2]`):
 /// `e01` repeats `(w0, w1)` across all four 128-bit lanes and `e2` broadcasts `w2`.
@@ -2880,7 +2713,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
-const BIND_STRETCH: usize = 2432;
+const BIND_STRETCH: usize = 2048;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -3929,7 +3762,28 @@ unsafe impl Sync for Src {}
 //   6. Row Evaluation reads ONLY `R` (24 MiB, L3-warm) against `eq(p0_lo)` (24 KiB), completely
 //      eliminating the 256 MiB witness pass of Row Evaluation with bit-for-bit identical proofs.
 
-const SPLIT_SUB_TILE_G: usize = PARTIALS_TILE_G;
+/// Tile slots of [`partials_subblock_acc`] (their tree's `PARTIALS_TILE_G`).
+const SPLIT_SUB_TILE_G: usize = 32;
+
+/// [`finish_raw`]'s byte gather, as a table of its own for the split-row path:
+/// `out_m.byte[16 w + b] = R[b >> 3].qword[b & 7].byte[7 - 4m - w]`.
+static FINISH_IDX: GroupIdx = GroupIdx({
+    let mut t = [[0u8; 64]; 2];
+    let mut m = 0;
+    while m < 2 {
+        let mut w = 0;
+        while w < 4 {
+            let mut b = 0;
+            while b < 16 {
+                t[m][16 * w + b] = (((b >> 3) << 6) | ((b & 7) << 3) | (7 - 4 * m - w)) as u8;
+                b += 1;
+            }
+            w += 1;
+        }
+        m += 1;
+    }
+    t
+});
 
 /// Bit-reversed identity matrix for `vgf2p8affineqb`: `byte[t] = 1 << (7 - t)`.
 /// Using `GF_REV` in `slice_group` for both `eq_sub` and `w` puts `bit (8*(8*h+l) + 7 - t)` of
@@ -4424,10 +4278,10 @@ pub unsafe fn split_row_partials_into_with_page0(
         }
     }
 
-    // Group columns in 4-column chunks (256 chunks at n_col=10, ~0.18 ms/chunk matching baseline
-    // `partials_blocks::<64>` granularity) to absorb Worker 1's `output.populate` absence without
-    // end-of-phase load imbalance while still building 75% of `col_tree` (levels 9..8) L1D-hot.
-    let g_bits = n_col.min(2);
+    // Group columns in 8-column chunks (128 chunks at n_col=10, measured 0.05 ms faster than 4-column
+    // chunks and 0.11 ms faster than 2-column ones) to absorb the output populate's late worker without
+    // end-of-phase load imbalance while still building most of `col_tree` (levels 9..7) L1D-hot.
+    let g_bits = n_col.min(3);
     let group_cols = 1usize << g_bits;
     let col_groups = columns >> g_bits;
     let next_group = AtomicUsize::new(0);
@@ -6542,68 +6396,6 @@ mod live_byte_tests {
     }
 
     #[test]
-    fn materialize_prefix_range_aos4_matches_scalar_all_shapes() {
-        let mut state = 0x243f_6a88_85a3_08d3u64;
-        let mut next = || {
-            state ^= state << 13;
-            state ^= state >> 7;
-            state ^= state << 17;
-            state
-        };
-        let mask34 = (1u64 << 34) - 1;
-        for &(nweights, len, start, end) in &[
-            (1usize, 16usize, 0usize, 16usize),
-            (2, 24, 0, 24),
-            (3, 32, 8, 24),
-            (4, 64, 0, 64),
-            (5, 48, 8, 48),
-            (7, 32, 0, 32),
-            (8, 128, 16, 112),
-            (12, BIND_STRETCH + 128, 16, BIND_STRETCH + 80),
-            (64, 128, 0, 128),
-            (64, BIND_STRETCH + 64, 8, BIND_STRETCH + 64),
-        ] {
-            let scalar_w: Vec<F162> = (0..nweights)
-                .map(|i| match i {
-                    0 => F162([u64::MAX, u64::MAX, mask34]),
-                    1 if nweights > 1 => F162::ONE,
-                    _ => F162([next(), next(), next() & mask34]),
-                })
-                .collect();
-            let bcast_w: Vec<_> = scalar_w.iter().map(|&w| unsafe { bcast_aos2(w) }).collect();
-            let words: Vec<B128> = (0..nweights * len)
-                .map(|i| match i % 17 {
-                    0 => B128(u128::MAX),
-                    1 => B128(0),
-                    2 => B128(1u128 << 127),
-                    _ => B128((next() as u128) | ((next() as u128) << 64)),
-                })
-                .collect();
-            let sentinel = 0xdead_beef_cafe_babeu64;
-            let mut p0 = vec![sentinel; len];
-            let mut p1 = vec![sentinel; len];
-            let mut p2 = vec![sentinel; len];
-            let dst = [p0.as_mut_ptr(), p1.as_mut_ptr(), p2.as_mut_ptr()];
-            unsafe {
-                materialize_prefix_range(words.as_ptr(), len, &bcast_w, dst, start..end);
-            }
-            for j in 0..len {
-                if j < start || j >= end {
-                    assert_eq!((p0[j], p1[j], p2[j]), (sentinel, sentinel, sentinel),
-                        "oob write nw={nweights} len={len} j={j}");
-                } else {
-                    let want = scalar_w.iter().enumerate().fold(F162::ZERO, |acc, (q, &w)| {
-                        acc + w * F162::from_b128(words[j + q * len])
-                    });
-                    let got = F162([p0[j], p1[j], p2[j]]);
-                    assert_eq!(got, want, "nw={nweights} len={len} range={start}..{end} j={j}");
-                    assert_eq!(got.0[2] & !mask34, 0);
-                }
-            }
-        }
-    }
-
-    #[test]
     fn switch_range_kernels_match_scalar_reference() {
         let mut st = 0x5c3a_19e7_84b2_f601u64;
         fn next_u64(st: &mut u64) -> u64 {
@@ -6705,6 +6497,68 @@ mod live_byte_tests {
             }
         }
     }
+
+    #[test]
+    fn materialize_prefix_range_aos4_matches_scalar_all_shapes() {
+        let mut state = 0x243f_6a88_85a3_08d3u64;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mask34 = (1u64 << 34) - 1;
+        for &(nweights, len, start, end) in &[
+            (1usize, 16usize, 0usize, 16usize),
+            (2, 24, 0, 24),
+            (3, 32, 8, 24),
+            (4, 64, 0, 64),
+            (5, 48, 8, 48),
+            (7, 32, 0, 32),
+            (8, 128, 16, 112),
+            (12, BIND_STRETCH + 128, 16, BIND_STRETCH + 80),
+            (64, 128, 0, 128),
+            (64, BIND_STRETCH + 64, 8, BIND_STRETCH + 64),
+        ] {
+            let scalar_w: Vec<F162> = (0..nweights)
+                .map(|i| match i {
+                    0 => F162([u64::MAX, u64::MAX, mask34]),
+                    1 if nweights > 1 => F162::ONE,
+                    _ => F162([next(), next(), next() & mask34]),
+                })
+                .collect();
+            let bcast_w: Vec<_> = scalar_w.iter().map(|&w| unsafe { bcast_aos2(w) }).collect();
+            let words: Vec<B128> = (0..nweights * len)
+                .map(|i| match i % 17 {
+                    0 => B128(u128::MAX),
+                    1 => B128(0),
+                    2 => B128(1u128 << 127),
+                    _ => B128((next() as u128) | ((next() as u128) << 64)),
+                })
+                .collect();
+            let sentinel = 0xdead_beef_cafe_babeu64;
+            let mut p0 = vec![sentinel; len];
+            let mut p1 = vec![sentinel; len];
+            let mut p2 = vec![sentinel; len];
+            let dst = [p0.as_mut_ptr(), p1.as_mut_ptr(), p2.as_mut_ptr()];
+            unsafe {
+                materialize_prefix_range(words.as_ptr(), len, &bcast_w, dst, start..end);
+            }
+            for j in 0..len {
+                if j < start || j >= end {
+                    assert_eq!((p0[j], p1[j], p2[j]), (sentinel, sentinel, sentinel),
+                        "oob write nw={nweights} len={len} j={j}");
+                } else {
+                    let want = scalar_w.iter().enumerate().fold(F162::ZERO, |acc, (q, &w)| {
+                        acc + w * F162::from_b128(words[j + q * len])
+                    });
+                    let got = F162([p0[j], p1[j], p2[j]]);
+                    assert_eq!(got, want, "nw={nweights} len={len} range={start}..{end} j={j}");
+                    assert_eq!(got.0[2] & !mask34, 0);
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]mod partial_halves_regression {
@@ -6749,73 +6603,6 @@ use super::*;
   }}}
  }}}
 }}
-#[test]
-fn partials_first_chunk_and_fused_merge_match_reference() {
- unsafe {
-  let mut state = 0x9e37_79b9_7f4a_7c15u64;
-  let mut next = || {
-   state ^= state << 13;
-   state ^= state >> 7;
-   state ^= state << 17;
-   state
-  };
-  let poison = _mm512_set1_epi8(0x5au8 as i8);
-  // 1. Poisoned `acc` + compact `aps` (`min(groups*nr, PARTIALS_TILE_G)`) with `first = true`,
-  //    followed by a second chunk with `first = false`, across single- and multi-tile shapes.
-  for groups in [2usize, 16, 32, 34, 64] {
-   for nr in [1usize, 2] {
-    for blocks in [1usize, 3, 7] {
-     let row_words = 8 * groups;
-     let stride = row_words * nr + 16;
-     let w0: Vec<B128> = (0..stride * blocks).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let w1: Vec<B128> = (0..stride * blocks).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let e0: Vec<B128> = (0..row_words * nr).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let e1: Vec<B128> = (0..row_words * nr).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-     let mut a: Vec<RawAcc> = vec![[[poison; 16]; 2]; blocks];
-     let mut b: Vec<RawAcc> = vec![[[_mm512_setzero_si512(); 16]; 2]; blocks];
-     let mut sa = RowScratch::new_uninit(groups * nr, (groups * nr).min(PARTIALS_TILE_G));
-     for x in &mut sa.xs { *x = [poison; 2]; }
-     for x in &mut sa.aps { *x = poison; }
-     let mut sb = RowScratch::new(groups);
-     let none = std::sync::atomic::AtomicUsize::new(1);
-     let after = NextRows { next: &none, chunks: 1, base: w0.as_ptr(), step: 0 };
-     partials_rows_chunk_init::<1>(a.as_mut_ptr(), blocks, w0.as_ptr(), stride, e0.as_ptr(), groups, nr, &mut sa, &after, true);
-     partials_rows_chunk_init::<1>(a.as_mut_ptr(), blocks, w1.as_ptr(), stride, e1.as_ptr(), groups, nr, &mut sa, &after, false);
-     for r in 0..nr {
-      partials_row_reference(&mut b, w0.as_ptr().add(r * row_words), stride, e0.as_ptr().add(r * row_words), groups, &mut sb, core::ptr::null());
-      partials_row_reference(&mut b, w1.as_ptr().add(r * row_words), stride, e1.as_ptr().add(r * row_words), groups, &mut sb, core::ptr::null());
-     }
-     for q in 0..blocks {
-      for h in 0..2 {
-       for k in 0..16 {
-        assert_eq!(_mm512_cmpeq_epi64_mask(a[q][h][k], b[q][h][k]), 255, "poisoned first+second mismatch groups={groups} nr={nr} blocks={blocks} q={q} h={h} k={k}");
-       }
-      }
-     }
-    }
-   }
-  }
-  // 2. End-to-end fused `partials_blocks::<64>` across threads = 1, 2, 4, 8 and nested busy-pool fallback.
-  let coords: Vec<B128> = (0..18).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-  let words: Vec<B128> = (0..1usize << 18).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-  let (ref_sets, ref_eq) = eq_expand_and_partials_factored_blocks::<64>(&coords, &words, 1);
-  for threads in [2usize, 4, 8] {
-   let (got, eq) = eq_expand_and_partials_factored_blocks::<64>(&coords, &words, threads);
-   assert_eq!(got, ref_sets, "fused partials_blocks threads={threads}");
-   assert_eq!(eq.high, ref_eq.high);
-   assert_eq!(eq.low, ref_eq.low);
-  }
-  // Nested dispatch inside an active `pool().run` exercises the non-deadlocking fallback path.
-  let nested = crate::par::pool().map(2, |idx| {
-   if idx == 0 {
-    Some(eq_expand_and_partials_factored_blocks::<64>(&coords, &words, 4).0)
-   } else {
-    None
-   }
-  });
-  assert_eq!(nested[0].as_ref().unwrap(), &ref_sets, "nested busy-pool fallback");
- }
-}
 
 #[test]
 fn split_row_v_tr_laned_and_v_col_match_reference() {
@@ -7206,43 +6993,3 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_3867_37: [u8; 3867] = [0u8; 3867];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_3129_39: [u8; 3129] = [0u8; 3129];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_2936_52: [u8; 2936] = [0u8; 2936];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_434_72: [u8; 434] = [0u8; 434];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1845_6: [u8; 1845] = [0u8; 1845];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1772_6: [u8; 1772] = [0u8; 1772];
-
-/// Layout-only padding: an unused static of fixed size (no executable code path changes).
-#[used]
-static LAYOUT_PAD_1600: [u8; 1600] = [0u8; 1600];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_3686_25: [u8; 3686] = [0u8; 3686];
-
-/// Layout-only padding: an unused static of fixed size (no executable code path changes).
-#[used]
-static LAYOUT_PAD_3584: [u8; 3584] = [0u8; 3584];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_3432_87: [u8; 3432] = [0u8; 3432];

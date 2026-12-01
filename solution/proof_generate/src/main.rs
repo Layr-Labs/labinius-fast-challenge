@@ -5,6 +5,8 @@
 //! the base residue and six auxiliary public coefficient banks. Exact public
 //! moments certify128-pair chunks. The prover consumes the fresh table, runs
 //! the GHASH-to-F162 switch and opening, and writes the unchanged proof format.
+// On Linux glibc's start-up calls the C `main` below directly: see there.
+#![cfg_attr(all(target_os = "linux", not(test)), no_main)]
 use bincode::Options;
 use labinius::challenge::{
     sample_short_challenges_parallel, ShortChallenge, DEFAULT_BOUND, DEFAULT_WEIGHT,
@@ -511,11 +513,11 @@ mod huge {
         #[inline]
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             if large(l.size(), l.align()) {
-                // Left mapped: a mid-run munmap takes the address-space lock for writing (the
-                // other workers' page faults wait on it) and sends a TLB shootdown to every CPU
-                // running the prover's threads. A later allocation maps fresh pages either way,
-                // and the prover exits through `_exit`, which tears the mappings down at once.
-                let _ = (p, span(l.size()) + ANCHOR);
+                // Left mapped in the prover: a mid-run munmap takes the address-space lock for writing
+                // and sends a TLB shootdown to every CPU running its threads; `_exit` tears it down.
+                // Unit tests run many full-size proves in one process: there the block is unmapped.
+                #[cfg(test)] sys::munmap(p as *mut _, span(l.size()) + ANCHOR);
+                #[cfg(not(test))] let _ = (p, span(l.size()) + ANCHOR);
             } else if medium(l.size(), l.align()) {
                 medium_free(p, l.size())
             } else {
@@ -882,7 +884,6 @@ fn unpack_folded(bytes: &[u8], elements: usize) -> Result<FoldedWitness, String>
 /// evaluation absorbed, then one weight-28 signed subring element per column. The samples are
 /// independent derivations of the transcript, so they are drawn on every core; the result is
 /// the sequence `sample_short_challenge` would produce.
-#[cfg(test)]
 fn folding_challenges(t: &mut Transcript, row: &RowEvaluation) -> Vec<ShortChallenge> {
     row.absorb(t);
     sample_short_challenges_parallel(t, COLUMNS, DEFAULT_WEIGHT, DEFAULT_BOUND, threads())
@@ -1295,7 +1296,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
         || SMS_DIGITS_LEN != sms::DIGITS * RING_ELEMENTS * N
         || SMS_MEANS_LEN != 4 * sms::mur_len(RING_ELEMENTS)
         || SMS_LIMITS_LEN != 2 * sms::LIMIT_ROWS * sms::DIGITS * sms::chunk_count(RING_ELEMENTS)
-        || SMS_PARITY_LEN != 8 * sms::DIGITS * RING_ELEMENTS * labinius::repair_class20_runtime::STRIDE {
+        || (SMS_PARITY_LEN != 0 && SMS_PARITY_LEN != 8 * sms::DIGITS * RING_ELEMENTS * labinius::repair_class20_runtime::STRIDE) {
         return None;
     }
     unsafe {
@@ -1309,7 +1310,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
                 means: std::slice::from_raw_parts(SMS_MEANS.0.as_ptr().cast::<i32>(), SMS_MEANS_LEN / 4),
                 limits: std::slice::from_raw_parts(SMS_LIMITS.0.as_ptr().cast::<i16>(), SMS_LIMITS_LEN / 2),
             }),
-            parity: Some(labinius::repair_class20_runtime::ParityKey {
+            parity: (SMS_PARITY_LEN != 0).then(|| labinius::repair_class20_runtime::ParityKey {
                 elements: RING_ELEMENTS,
                 words: std::slice::from_raw_parts(SMS_PARITY.0.as_ptr().cast::<u64>(), SMS_PARITY_LEN / 8),
             }),
@@ -1323,13 +1324,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
-fn commitment_into_sms(
-    rows: &[[u32; N]],
-    columns: usize,
-    workers: usize,
-    out: &mut [u8],
-    tail_lift: Option<&SmsTailLift<'_>>,
-) {
+fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8], done: &[std::sync::atomic::AtomicBool]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
     let width = rq::coefficient_bytes(sms::MODULUS);
@@ -1351,10 +1346,7 @@ fn commitment_into_sms(
             if blk >= blocks {
                 break;
             }
-            if tail_lift
-                .and_then(|tl| tl.done.get(blk))
-                .is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire))
-            {
+            if done.get(blk).is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire)) {
                 continue;
             }
             let c0 = blk * 32;
@@ -1377,12 +1369,6 @@ fn commitment_into_sms(
                     word.copy_from_slice(&value.to_le_bytes()[..5]);
                 }
             }
-            if let Some(tl) = tail_lift {
-                tl.mark_written_and_hash(out_addr, blk);
-            }
-        }
-        if let Some(tl) = tail_lift {
-            tl.drain_hashes(out_addr);
         }
     });
 }
@@ -1441,41 +1427,19 @@ unsafe fn lift_sms_block_wide(rows: *const [u32; N], columns: usize, blk: usize,
 }
 
 struct SmsTailLift<'a> {
-    output: Option<&'a Output>,
+    output: &'a Output,
     done: Vec<std::sync::atomic::AtomicBool>,
     written: Vec<std::sync::atomic::AtomicBool>,
     head: Transcript,
-    plan: Option<labinius::challenge::ParallelPiecePlan>,
     pieces: Vec<core::ops::Range<usize>>,
-    block_pieces: Vec<core::ops::Range<usize>>,
     claimed: Vec<std::sync::atomic::AtomicBool>,
     cvs: Vec<std::sync::OnceLock<[u8; 32]>>,
 }
 
-impl<'a> SmsTailLift<'a> {
-    fn new(output: &'a Output, head: Transcript) -> SmsTailLift<'a> {
-        Self::new_for(Some(output), head, COLUMNS, threads())
-    }
-
-    fn new_for(output: Option<&'a Output>, head: Transcript, columns: usize, workers: usize) -> SmsTailLift<'a> {
-        let blocks = columns.div_ceil(32);
-        let plan = head.parallel_piece_plan(columns * N * 5, workers);
-        let pieces = plan.as_ref().map_or_else(Vec::new, |p| p.byte_ranges());
-        let block_bytes = 32 * N * 5;
-        let mut block_pieces = vec![0..0; blocks];
-        for (i, r) in pieces.iter().enumerate() {
-            if r.is_empty() {
-                continue;
-            }
-            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
-            for b in b0..=b1 {
-                if block_pieces[b].is_empty() {
-                    block_pieces[b] = i..i + 1;
-                } else {
-                    block_pieces[b].end = i + 1;
-                }
-            }
-        }
+impl SmsTailLift<'_> {
+    fn new(output: &Output, head: Transcript) -> SmsTailLift<'_> {
+        let blocks = COLUMNS.div_ceil(32);
+        let pieces = head.parallel_pieces(COLUMNS * N * 5, threads());
         SmsTailLift {
             output,
             done: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
@@ -1483,69 +1447,31 @@ impl<'a> SmsTailLift<'a> {
             claimed: (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
             cvs: (0..pieces.len()).map(|_| std::sync::OnceLock::new()).collect(),
             head,
-            plan,
             pieces,
-            block_pieces,
-        }
-    }
-
-    fn try_hash_piece(&self, base: usize, i: usize) -> bool {
-        use std::sync::atomic::Ordering;
-        let Some(plan) = &self.plan else { return false };
-        let r = &self.pieces[i];
-        if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
-            return false;
-        }
-        let block_bytes = 32 * N * 5;
-        let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
-        if !(b0..=b1).all(|b| self.written[b].load(Ordering::SeqCst))
-            || self.claimed[i].swap(true, Ordering::AcqRel)
-        {
-            return false;
-        }
-        let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
-        let _ = self.cvs[i].set(plan.piece_cv(i, piece));
-        true
-    }
-
-    fn mark_written_and_hash(&self, base: usize, blk: usize) {
-        use std::sync::atomic::Ordering;
-        self.written[blk].store(true, Ordering::SeqCst);
-        if let Some(range) = self.block_pieces.get(blk) {
-            for i in range.clone() {
-                self.try_hash_piece(base, i);
-            }
-        }
-    }
-
-    fn drain_hashes(&self, base: usize) {
-        use std::sync::atomic::Ordering;
-        if self.plan.is_none() {
-            return;
-        }
-        for i in 0..self.pieces.len() {
-            if !self.claimed[i].load(Ordering::Relaxed) {
-                self.try_hash_piece(base, i);
-            }
         }
     }
 
     fn hash_step(&self, base: usize) -> bool {
-        if self.plan.is_none() {
-            return false;
-        }
-        for i in 0..self.pieces.len() {
-            if self.try_hash_piece(base, i) {
-                return true;
+        use std::sync::atomic::Ordering;
+        let block_bytes = 32 * N * 5;
+        for (i, r) in self.pieces.iter().enumerate() {
+            if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
+                continue;
             }
+            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
+            if !(b0..=b1).all(|b| self.written[b].load(Ordering::Acquire)) || self.claimed[i].swap(true, Ordering::AcqRel) {
+                continue;
+            }
+            let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
+            let _ = self.cvs[i].set(self.head.parallel_piece_cv(COLUMNS * N * 5, threads(), i, piece));
+            return true;
         }
         false
     }
 
     fn step(&self, rows: usize, complete: &[std::sync::atomic::AtomicBool]) -> bool {
         use std::sync::atomic::Ordering;
-        let Some(output) = self.output else { return false };
-        let state = &output.state;
+        let state = &self.output.state;
         if state.layout.commitment_bytes != COLUMNS * N * 5 || !lift_hybrid_wide_available() {
             return false;
         }
@@ -1560,7 +1486,7 @@ impl<'a> SmsTailLift<'a> {
             }
             let mut residues = [0i16; 32 * N];
             unsafe { lift_sms_block_wide(rows as *const [u32; N], COLUMNS, b, (mapped.addr + state.layout.commitment_at()) as *mut u8, &mut residues) };
-            self.written[b].store(true, Ordering::SeqCst);
+            self.written[b].store(true, Ordering::Release);
             return true;
         }
         self.hash_step(mapped.addr + state.layout.commitment_at())
@@ -2235,6 +2161,13 @@ impl Output {
         }
         labinius::par::pool().quiesce(self.job);
         if let Some(job) = self.populate.get() { labinius::par::pool().quiesce(job); }
+        #[cfg(target_os = "linux")]
+        if let Some((at, len)) = R_EARLY.lock().ok().and_then(|mut r| r.take()) {
+            let job = labinius::par::pool().idle(1, move |_| unsafe {
+                sys::madvise(at as *mut _, len, sys::MADV_DONTNEED);
+            });
+            let _ = R_JOB.set((job, at, len));
+        }
         let mapped = self.state.mapped()?;
         let addr = mapped.addr.checked_add(layout.folded_at())?;
         if addr % core::mem::align_of::<i32>() != 0 { return None; }
@@ -2242,36 +2175,6 @@ impl Output {
         // stopped. The fold joins all workers before this exclusive borrow ends.
         let dst = unsafe { core::slice::from_raw_parts_mut(addr as *mut i32, layout.folded_bytes / FOLDED_BYTES) };
         if !labinius::fold::fold_witness_bitsliced_into(values, COLUMNS, challenges, COLUMN_LEN / 128, workers, dst) {
-            return None;
-        }
-        Some(FoldedData::Encoded(self.state.clone()))
-    }
-
-    /// Fused challenge sampling + exact integer fold directly into the proof's wire region,
-    /// eliminating the `challenges -> fold` pool barrier and intermediate challenge vector.
-    fn folded_from_transcript(&self, t: &mut Transcript, values: &[B128], workers: usize) -> Option<FoldedData> {
-        let layout = self.state.layout;
-        if layout.folded_bytes != FOLDED_BYTES * N * RING_ELEMENTS {
-            return None;
-        }
-        labinius::par::pool().quiesce(self.job);
-        if let Some(job) = self.populate.get() { labinius::par::pool().quiesce(job); }
-        let mapped = self.state.mapped()?;
-        let addr = mapped.addr.checked_add(layout.folded_at())?;
-        if addr % core::mem::align_of::<i32>() != 0 { return None; }
-        // No Rust references to this region exist, and the idle population work has
-        // stopped. The fold joins all workers before this exclusive borrow ends.
-        let dst = unsafe { core::slice::from_raw_parts_mut(addr as *mut i32, layout.folded_bytes / FOLDED_BYTES) };
-        if !labinius::fold::fold_witness_bitsliced_from_transcript_into(
-            values,
-            COLUMNS,
-            t,
-            DEFAULT_WEIGHT,
-            DEFAULT_BOUND,
-            COLUMN_LEN / 128,
-            workers,
-            dst,
-        ) {
             return None;
         }
         Some(FoldedData::Encoded(self.state.clone()))
@@ -2331,6 +2234,16 @@ impl Output {
 /// (address and length): handed back to the kernel in the last dispatch ([`last_releases`]).
 #[cfg(target_os = "linux")]
 static SPENT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
+
+/// The split buffer's `R` part (address, bytes), dead once the rows are evaluated: handed back
+/// by one idle chunk that a waiting worker takes as the fold starts ([`Output::folded_into`]),
+/// beside the fold's work, instead of in the last dispatch. There, beside the dispatch's other
+/// releases, anonymous huge pages took 150-200 us each to free (~25 us alone, one call for all
+/// twelve). The worker that takes the chunk joins the fold ~0.3 ms late.
+#[cfg(target_os = "linux")]
+static R_EARLY: std::sync::Mutex<Option<(usize, usize)>> = std::sync::Mutex::new(None);
+#[cfg(target_os = "linux")]
+static R_JOB: std::sync::OnceLock<(&'static labinius::par::IdleJob, usize, usize)> = std::sync::OnceLock::new();
 
 #[cfg(target_os = "linux")]
 fn spend(addr: usize, len: usize) {
@@ -2507,6 +2420,25 @@ fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Outpu
 }
 
 /// [`prove`] over a table that is already mapped (in `load_time`).
+// Tests force the degenerate-coordinate fallback (a coordinate equal to one, probability about
+// 24 * 2^-128 per proof) on their own thread; the prover's build has no such switch.
+#[cfg(test)]
+thread_local! {
+    static FORCE_DEGENERATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[inline(always)]
+fn force_degenerate() -> bool {
+    #[cfg(test)]
+    {
+        FORCE_DEGENERATE.with(|f| f.get())
+    }
+    #[cfg(not(test))]
+    {
+        false
+    }
+}
+
 fn prove_table(
     seed: &[u8; 32],
     modulus: u128,
@@ -2776,13 +2708,13 @@ fn prove_table(
         // Nothing else refers to the commitment region until this exclusive borrow ends: the
         // output's idle jobs are quiesced or not yet started, and the fold and the encoding
         // run after it.
-        let active_lift = match (&tail_lift, &commitment) {
-            (Some(t), CommitmentData::Mapped(_)) => Some(t),
-            _ => None,
+        let lifted: &[std::sync::atomic::AtomicBool] = match (&tail_lift, &commitment) {
+            (Some(t), CommitmentData::Mapped(_)) => &t.done,
+            _ => &[],
         };
         let out = unsafe { commitment.bytes_mut() };
         if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out, active_lift)
+            commitment_into_sms(&rows, COLUMNS, workers, out, lifted)
         } else {
             commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
         }
@@ -2894,7 +2826,7 @@ fn prove_table(
     let (lo, hi) = point(&mut t);
     // A coordinate equal to one (probability 2^-128 per coordinate) has no half ratio: the
     // baseline's prover over its own full workspace takes over for the whole switch.
-    let degenerate = hi.iter().any(|&r| r == B128::ONE);
+    let degenerate = hi.iter().any(|&r| r == B128::ONE) || force_degenerate();
     let split_partials = if degenerate {
         if output.is_some() {
             #[cfg(target_os = "linux")]
@@ -2985,7 +2917,15 @@ fn prove_table(
             {
                 let (addr, bytes) = fr.region();
                 if let Some((base, len)) = huge::extent(addr, bytes) {
-                    spend(base, len);
+                    let r_bytes = (COLUMNS * (1usize << split_n_lo) * 3 * 8 + POPULATE_CHUNK - 1) & !(POPULATE_CHUNK - 1);
+                    if r_bytes < len {
+                        if let Ok(mut r) = R_EARLY.lock() {
+                            *r = Some((base, r_bytes));
+                        }
+                        spend(base + r_bytes, len - r_bytes);
+                    } else {
+                        spend(base, len);
+                    }
                 }
             }
             std::mem::forget(fr);
@@ -2994,21 +2934,53 @@ fn prove_table(
         }
     }
     let row_time = clock.elapsed();
-    row.absorb(&mut t);
-    let absorb_time = clock.elapsed();
-    let (challenge_time, folded) = match output.and_then(|o| o.folded_from_transcript(&mut t, values, workers)) {
-        Some(f) => (absorb_time, f),
-        None => {
-            let challenges = sample_short_challenges_parallel(&mut t, COLUMNS, DEFAULT_WEIGHT, DEFAULT_BOUND, threads());
-            let challenge_time = clock.elapsed();
-            let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
-                FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
-                    values, COLUMNS, &challenges, COLUMN_LEN / 128, primes[0], workers,
-                )))
-            });
-            (challenge_time, folded)
-        }
+    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
+    // the challenges (the main thread used to issue them itself, before the sampling).
+    #[cfg(target_arch = "x86_64")]
+    let fold_prefetch = {
+        const PF_BLOCKS: usize = 16;
+        const PF_CHUNKS: usize = 16;
+        let at = values.as_ptr() as usize;
+        let col_words = COLUMN_LEN / 128;
+        let blocks = col_words / 512;
+        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
+            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
+            let lo = blocks.saturating_sub(PF_BLOCKS);
+            let per = (blocks - lo).div_ceil(PF_CHUNKS);
+            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
+            for b in b0..b1 {
+                for j in 0..32usize {
+                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
+                    }
+                }
+            }
+        })
     };
+    let challenges = folding_challenges(&mut t, &row);
+    #[cfg(target_arch = "x86_64")]
+    labinius::par::pool().quiesce(fold_prefetch);
+    let challenge_time = clock.elapsed();
+    let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
+        FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
+            values, COLUMNS, &challenges, COLUMN_LEN / 128, primes[0], workers,
+        )))
+    });
+    // `R`'s chunk is over by now (quiesce waits for it if it is not); if no worker took it, `R`
+    // goes back to the last dispatch.
+    #[cfg(target_os = "linux")]
+    {
+        if let Some(&(job, at, len)) = R_JOB.get() {
+            labinius::par::pool().quiesce(job);
+            if job.done() == 0 {
+                spend(at, len);
+            }
+        }
+        if let Some((at, len)) = R_EARLY.lock().ok().and_then(|mut r| r.take()) {
+            spend(at, len);
+        }
+    }
     let fold_time = clock.elapsed();
     // The file-backed table is no longer read. Drop its page-table entries on every core now,
     // so process exit does not have to walk them on one CPU inside the timed window.
@@ -3089,21 +3061,25 @@ fn yield_to_everything_else() {
     }
     extern "C" {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
+        fn gettid() -> i32;
     }
     const SCHED_IDLE: i32 = 5;
     let idle = |tid: i32| unsafe { sched_setscheduler(tid, SCHED_IDLE, &SchedParam { priority: 0 }) };
-    match std::fs::read_dir("/proc/self/task") {
-        Ok(tasks) => {
-            for task in tasks.flatten() {
-                if let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
+    // The calling thread last: `/proc/self/task` lists it first, and once it is `SCHED_IDLE` a
+    // worker still under the default policy takes its CPU whenever the two meet there, until
+    // that worker parks. Traced: the main thread, idle after its first call, sat 0.48 ms behind a
+    // spinning worker before it could set the other seven.
+    let me = unsafe { gettid() };
+    if let Ok(tasks) = std::fs::read_dir("/proc/self/task") {
+        for task in tasks.flatten() {
+            if let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
+                if tid != me {
                     idle(tid);
                 }
             }
         }
-        Err(_) => {
-            idle(0);
-        }
     }
+    idle(0);
 }
 
 /// Grow the main thread's stack mapping by 1 MiB now, with one fault.
@@ -3137,13 +3113,45 @@ fn extend_stack() {
     }
 }
 
-fn main() {
+/// The process entry on Linux. With `#![no_main]` glibc's start-up calls this C `main` directly
+/// instead of the Rust runtime's `lang_start` wrapper, whose set-up the prover does not use and
+/// which sits between `execve` and the first phase: a `poll` of the standard descriptors, a read
+/// and parse of `/proc/self/maps` for the main thread's stack bounds, an alternate signal stack
+/// (a mapping, a guard page, two `sigaltstack`) and the `SIGSEGV`/`SIGBUS` stack-overflow
+/// handlers. Without those handlers the standard library gives no later thread an alternate
+/// stack either: a mapping, a guard page and two `sigaltstack` at each pool thread's start.
+/// `SIGPIPE` stays ignored, as the wrapper leaves it. The release profile aborts on panic, so
+/// nothing unwinds into the C caller. (From kshitij-hash's 1128d4d8 on the ARM track.)
+#[cfg(all(target_os = "linux", not(test)))]
+#[no_mangle]
+pub extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     let main_ns = monotonic_ns();
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGPIPE: i32 = 13;
+    const SIG_IGN: usize = 1;
+    // SAFETY: `argv` holds `argc` NUL-terminated strings for the life of the process.
+    let args: Vec<String> = unsafe {
+        signal(SIGPIPE, SIG_IGN);
+        (0..argc.max(0) as usize)
+            .map(|i| std::ffi::CStr::from_ptr(*argv.add(i)).to_string_lossy().into_owned())
+            .collect()
+    };
+    run(main_ns, args);
+    0
+}
+
+#[cfg(not(all(target_os = "linux", not(test))))]
+fn main() {
+    run(monotonic_ns(), std::env::args().collect());
+}
+
+fn run(main_ns: u128, args: Vec<String>) {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     extend_stack();
     #[cfg(target_os = "linux")]
     huge::reserve();
-    let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
         "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
@@ -3379,6 +3387,20 @@ mod tests {
         let decoded: Proof = codec().deserialize(&bytes).unwrap();
         verify(&seed, &decoded);
         assert!(std::panic::catch_unwind(|| verify(&[43; 32], &decoded)).is_err());
+    }
+
+    /// The fallback for a degenerate coordinate (the baseline's partials, `SwitchProver` and
+    /// `row_evaluate_words` in place of the split-row path) proves the same bytes.
+    #[test]
+    fn degenerate_coordinate_fallback_proves_the_same_bytes() {
+        let seed = [45; 32];
+        let table = table_file(&seed);
+        let fast = codec().serialize(&prove(&seed, MODULUS, table.path(), None).into_proof()).unwrap();
+        FORCE_DEGENERATE.with(|f| f.set(true));
+        let slow = prove(&seed, MODULUS, table.path(), None).into_proof();
+        FORCE_DEGENERATE.with(|f| f.set(false));
+        assert_eq!(codec().serialize(&slow).unwrap(), fast, "the fallback's proof differs");
+        verify(&seed, &slow);
     }
 
     #[test]
@@ -3863,93 +3885,6 @@ mod tests {
     }
 
     #[test]
-    fn commitment_into_sms_fuses_tail_lift_blake3_exact() {
-        use labinius::simd::commit::sms;
-        use std::sync::atomic::Ordering;
-        let mut x = 0x517c_c1b7_2722_0a95u64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let seed = [0x42u8; 32];
-        for &columns in &[128usize, 256] {
-            let mut rows = vec![[0u32; N]; 2 * columns];
-            for c in 0..columns {
-                for j in 0..N {
-                    rows[2 * c][j] = (next() % sms::P as u64) as u32;
-                    rows[2 * c + 1][j] = (next() % sms::TAIL_MODULUS as u64) as u32;
-                }
-            }
-            let total_bytes = columns * N * 5;
-            let mut ref_out = vec![0u8; total_bytes];
-            commitment_into_sms(&rows, columns, 4, &mut ref_out, None);
-            let mut ref_t = transcript(&seed, modulus_choice::SMS_MODULUS, &ref_out);
-            let mut ref_digest = [0u8; 64];
-            ref_t.fill(b"verify", &mut ref_digest);
-
-            let blocks = columns.div_ceil(32);
-            for pre_mode in 0..3 {
-                for &workers in &[4usize, 8] {
-                    let tl = SmsTailLift::new_for(
-                        None,
-                        transcript_head(&seed, modulus_choice::SMS_MODULUS),
-                        columns,
-                        workers,
-                    );
-                    assert!(!tl.pieces.is_empty(), "test shape must exercise parallel pieces");
-                    let mut out = vec![0u8; total_bytes];
-                    // Simulate blocks already lifted during `commit_roles`:
-                    // mode 0 = none, mode 1 = even blocks (+ opportunistic hash_step), mode 2 = all blocks (0 pre-hashed).
-                    let mut residues = [0i16; 32 * N];
-                    for b in 0..blocks {
-                        let pre = match pre_mode {
-                            0 => false,
-                            1 => b % 2 == 0,
-                            _ => true,
-                        };
-                        if pre {
-                            tl.done[b].store(true, Ordering::Release);
-                            if lift_hybrid_wide_available() {
-                                unsafe {
-                                    lift_sms_block_wide(
-                                        rows.as_ptr(),
-                                        columns,
-                                        b,
-                                        out.as_mut_ptr(),
-                                        &mut residues,
-                                    );
-                                }
-                            } else {
-                                let lo = b * 32 * N * 5;
-                                let hi = ((b + 1) * 32 * N * 5).min(total_bytes);
-                                out[lo..hi].copy_from_slice(&ref_out[lo..hi]);
-                            }
-                            tl.written[b].store(true, Ordering::SeqCst);
-                        }
-                    }
-                    if pre_mode == 1 {
-                        while tl.hash_step(out.as_ptr() as usize) {}
-                    }
-                    commitment_into_sms(&rows, columns, workers, &mut out, Some(&tl));
-                    assert_eq!(out, ref_out, "columns={columns} pre={pre_mode} workers={workers}");
-                    assert!(
-                        tl.cvs.iter().all(|c| c.get().is_some()),
-                        "all {} piece CVs must be populated during fused commitment_into_sms (columns={columns} pre={pre_mode} workers={workers})",
-                        tl.cvs.len()
-                    );
-                    let mut got_t = tl.head.clone();
-                    got_t.absorb_bytes_parallel_with(&out, workers, &|i| tl.cvs[i].get().copied());
-                    let mut got_digest = [0u8; 64];
-                    got_t.fill(b"verify", &mut got_digest);
-                    assert_eq!(got_digest, ref_digest, "transcript mismatch columns={columns} pre={pre_mode} workers={workers}");
-                }
-            }
-        }
-    }
-
-    #[test]
     fn split_row_switch_and_row_match_lean_switch_and_prefault() {
         // Exact production column count (`COLUMNS = 1024`, `n_col = 10`) and `SPLIT_ROW_K = 4`,
         // yielding the full `32 MiB` (`16` huge pages) `V_tr` scratch and full 10-level column
@@ -3999,8 +3934,6 @@ mod tests {
         let (ref_rounds, ref_coords, ref_opened) = run_rounds(&mut sw_ref, &mut t_ref);
         let ref_p0: Vec<F162> = ref_coords[n_col..].iter().rev().copied().collect();
         let ref_row = labinius::eval::row_evaluate_words(&values, &ref_p0, 4);
-        RowEvaluation::of(ref_row.clone()).absorb(&mut t_ref);
-        let ref_post = t_ref.sample_f162(b"post-row", 4);
 
         // Test both: (0) standalone 32 MiB scratch with paced prefaulting, and
         // (1) 30 MiB scratch + already-faulted 2 MiB `v_tr_page0` (exact CLI layout).
@@ -4053,8 +3986,6 @@ mod tests {
             let got_p0: Vec<F162> = got_coords[n_col..].iter().rev().copied().collect();
             let got_row = folded_rows.row_evaluate(&got_p0, 4);
             assert_eq!(got_row, ref_row, "row evaluation differs use_page0={use_page0}");
-            RowEvaluation::of(got_row).absorb(&mut t_got);
-            assert_eq!(t_got.sample_f162(b"post-row", 4), ref_post, "post-row transcript differs use_page0={use_page0}");
         }
     }
 

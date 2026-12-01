@@ -4736,3 +4736,7 @@ static LAYOUT_PAD_1600: [u8; 1600] = [0u8; 1600];
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_3686_25: [u8; 3686] = [0u8; 3686];
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_2174_57: [u8; 2174] = [0u8; 2174];

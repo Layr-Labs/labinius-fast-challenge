@@ -1346,6 +1346,12 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             // its digit pairs (dadon f6db96fd), instead of storing the streams and finishing them.
             let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
             let drain_step = !first && mode != 3 && (local_chk % CHUNK_PAIRS == 0 || local_chk == hl);
+            if drain_step {
+                // This step drains into the rows the previous chunk's reconstruction reads.
+                if let Some(s) = slot {
+                    s.f_settle();
+                }
+            }
             let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16, usize, usize), *const i32) = if drain_step {
                 (wide_sink_rows_drain, ws.pend.as_mut_ptr() as *const i32)
             } else {
@@ -1380,6 +1386,32 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let drained = step == 16 && !first;
             let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
+            // A unit in a slot that goes on with another chunk leaves this chunk's reconstruction
+            // to its core as background work (`Slot::f_post`): it reads only the drained rows and
+            // adds only into the totals, which the unit touches again at its next drain and at its
+            // rows, where it settles the work first. The claim comes first then.
+            if let Some(s) = slot.filter(|_| drained && e < end) {
+                if claim(e) {
+                    s.f_post(FJob {
+                        chunk,
+                        g,
+                        pend: ws.pend.as_mut_ptr(),
+                        total: ws.total.as_mut_ptr(),
+                        keys: keys as *const SmsKeys as *const SmsKeys<'static>,
+                        cols: cols.as_ptr() as *const &'static [B128],
+                        ncols: cols.len(),
+                        flags: Vec::new(),
+                    });
+                    b += step;
+                    continue;
+                }
+                end = e;
+            }
+            if let Some(s) = slot {
+                // (A chunk's drain step settles the previous chunk's work; this covers any chunk
+                // without one.)
+                s.f_settle();
+            }
             for d in (0..CHUNKED-1).step_by(2) {
                 let pd = if drained { &mut ws.pend[d / 2] } else { &mut ws.pend[0] };
                 for blk in 0..4 {
@@ -1400,6 +1432,9 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             }
         }
         b+=step;
+    }
+    if let Some(s) = slot {
+        s.f_settle();
     }
     // Stream 0 started from the bias of the whole range's folds; a range cut short took fewer.
     let corr = (P as i32 - fold_bias(folds_in_range(np, end..range.end))) % P as i32;
@@ -2045,6 +2080,54 @@ impl CoreEvents {
     }
 }
 
+/// A posted chunk reconstruction: no job; its next piece (low bits) is ready / running; done.
+const FJ_NONE: u32 = 0;
+const FJ_READY: u32 = 0x10;
+const FJ_BUSY: u32 = 0x20;
+const FJ_DONE: u32 = 0x40;
+const FJ_PIECE: u32 = 0xf;
+
+/// What a chunk's reconstruction needs once its unit has gone on: the drained rows of its three
+/// digit pairs, the unit's totals, and what the repair of flagged coefficients reads.
+struct FJob {
+    chunk: usize,
+    g: usize,
+    pend: *mut Batch32,
+    total: *mut Total,
+    keys: *const SmsKeys<'static>,
+    cols: *const &'static [B128],
+    ncols: usize,
+    flags: Vec<RepairFlag>,
+}
+
+impl FJob {
+    fn none() -> Self {
+        FJob { chunk: 0, g: 0, pend: core::ptr::null_mut(), total: core::ptr::null_mut(), keys: core::ptr::null(), cols: core::ptr::null(), ncols: 0, flags: Vec::new() }
+    }
+}
+
+/// Piece `piece` of a chunk's reconstruction: digit pair `2 piece`, exactly as `group` runs it
+/// inline (the inverse blocks, then the pass that adds into the totals), and after the last
+/// piece the repair of the flagged coefficients. The pieces run one at a time, in order.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn f_piece(j: &mut FJob, piece: usize) {
+    let d = 2 * piece;
+    let pd = &mut *j.pend.add(piece);
+    for blk in 0..4 {
+        gen_small::intt_sms_scaled_blk_9721(pd, blk);
+    }
+    let keys = &*j.keys;
+    if d < 4 {
+        ipass_a_and_reconstruct_repair::<false>(pd, d, j.chunk, d + 1, keys, &mut *j.total, j.g, &mut j.flags);
+    } else {
+        ipass_a_and_reconstruct_repair::<true>(pd, d, j.chunk, d + 1, keys, &mut *j.total, j.g, &mut j.flags);
+    }
+    if piece == 2 && !j.flags.is_empty() {
+        let cols = core::slice::from_raw_parts(j.cols, j.ncols);
+        apply_repair_flags(&mut j.flags, keys, cols, j.chunk, &mut *j.total);
+    }
+}
+
 /// A posted quarter of a unit: its six tail blocks, handed out in runs to either hyperthread of
 /// the unit's core.
 #[repr(align(64))]
@@ -2115,6 +2198,10 @@ struct Slot {
     /// The hyperthread (0 or 1 of its core) inside the unit, and the core's event counters.
     on: std::sync::atomic::AtomicU32,
     events: *const CoreEvents,
+    /// The unit's posted chunk reconstruction ([`FJob`]): [`FJ_NONE`], [`FJ_READY`] or
+    /// [`FJ_BUSY`] with the piece (digit pair) to run or running in the low bits, or [`FJ_DONE`].
+    fj: std::sync::atomic::AtomicU32,
+    fj_args: core::cell::UnsafeCell<FJob>,
     stack: core::cell::UnsafeCell<UnitStack>,
     top: *mut u8,
     unit: core::cell::UnsafeCell<Option<UnitArgs>>,
@@ -2134,6 +2221,8 @@ impl Slot {
             jobs: [TailJob::new(), TailJob::new()],
             on: std::sync::atomic::AtomicU32::new(0),
             events,
+            fj: std::sync::atomic::AtomicU32::new(FJ_NONE),
+            fj_args: core::cell::UnsafeCell::new(FJob::none()),
             stack: core::cell::UnsafeCell::new(UnitStack { unit: core::ptr::null_mut(), runner: core::ptr::null_mut(), finished: true }),
             top,
             unit: core::cell::UnsafeCell::new(None),
@@ -2178,6 +2267,55 @@ impl Slot {
         self.waits_on.store(job as u32, std::sync::atomic::Ordering::Relaxed);
         let st = self.stack.get();
         labinius_sms_unit_switch(&mut (*st).unit, (*st).runner);
+    }
+
+    /// Called on the unit's stack at a chunk end: the chunk's reconstruction (three pieces, one
+    /// per digit pair, in order) becomes background work for either thread of the core.
+    unsafe fn f_post(&self, job: FJob) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        debug_assert_eq!(self.fj.load(Relaxed), FJ_NONE);
+        *self.fj_args.get() = job;
+        self.fj.store(FJ_READY, Release);
+        (*self.events).count(self.on.load(Relaxed) as usize);
+    }
+
+    /// Runs the posted reconstruction's next piece, if one is ready, on the calling thread
+    /// (hyperthread `me` of the core); returns whether it ran one.
+    unsafe fn f_step(&self, me: usize) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
+        let s = self.fj.load(Acquire);
+        if s & FJ_READY == 0 || self.fj.compare_exchange(s, (s & FJ_PIECE) | FJ_BUSY, AcqRel, Acquire).is_err() {
+            return false;
+        }
+        let piece = (s & FJ_PIECE) as usize;
+        f_piece(&mut *self.fj_args.get(), piece);
+        self.fj.store(if piece + 1 < 3 { FJ_READY | (piece as u32 + 1) } else { FJ_DONE }, Release);
+        (*self.events).count(me);
+        true
+    }
+
+    /// Called on the unit's stack before it drains into the rows the reconstruction reads, and
+    /// before its own rows: runs what is left of the posted reconstruction, or waits for the
+    /// piece the sibling is running.
+    unsafe fn f_settle(&self) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        loop {
+            let s = self.fj.load(Acquire);
+            if s == FJ_NONE {
+                return;
+            }
+            if s == FJ_DONE {
+                self.fj.store(FJ_NONE, Relaxed);
+                return;
+            }
+            if s & FJ_READY != 0 {
+                self.f_step(self.on.load(Relaxed) as usize);
+            } else if has_waitpkg() {
+                umwait_on(&self.fj as *const std::sync::atomic::AtomicU32 as *const u8, || self.fj.load(Acquire) & FJ_BUSY == 0);
+            } else {
+                core::hint::spin_loop();
+            }
+        }
     }
 
     /// Whether the suspended unit's awaited job is complete (settled only for the slot's holder).
@@ -2453,7 +2591,10 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
         let mut out_of_work: Option<u32> = None;
         loop {
             let before = event.load(Acquire);
-            let did = if tails_first { tail() || advance(&mut ran) } else { advance(&mut ran) || tail() };
+            // A posted reconstruction piece: before single tail blocks for the thread that takes
+            // unit work first, after tails and unit work for the other.
+            let fjob = || mine.iter().any(|s| unsafe { s.f_step(me) });
+            let did = if tails_first { tail() || advance(&mut ran) || fjob() } else { advance(&mut ran) || fjob() || tail() };
             if did {
                 out_of_work = None;
                 continue;

@@ -949,8 +949,27 @@ impl Transcript {
     }
 
     /// Advance the sample counter by `n`, as `n` derivations would have.
-    fn skip(&mut self, n: u64) {
+    pub(crate) fn skip(&mut self, n: u64) {
         self.counter += n;
+    }
+
+    /// Draw the short challenge at sample offset `offset` without mutating `self`: bit-for-bit
+    /// identical to the `offset`-th sequential [`sample_short_challenge`] call.
+    pub(crate) fn sample_short_challenge_at(
+        &self,
+        offset: u64,
+        weight: usize,
+        bound: f64,
+    ) -> ShortChallenge {
+        let bound_sq = bound * bound + 1e-12;
+        let mut x = Xof::new(self.reader_at(b"short-challenge", offset));
+        let mut perm = [0u8; N162];
+        loop {
+            let c = attempt(&mut x, weight, &mut perm).signed();
+            if within(&c, bound_sq) {
+                return c;
+            }
+        }
     }
 }
 

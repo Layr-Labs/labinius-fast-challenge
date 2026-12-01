@@ -1640,6 +1640,77 @@ pub(super) unsafe fn fold_dense_message(
     out
 }
 
+/// Fill `out[i] = high[(start + i) >> shift] * low[(start + i) & mask]` in GF(2^128)
+/// (`x^128 + x^7 + x^2 + x + 1`) using pure NEON `pmull`/`pmull2` with hoisted
+/// `(h, h * x^64 mod P)` per contiguous `low` run: 5 `pmull` + 4 vector ALU ops per element,
+/// zero GPR<->FPR transfers, and zero inner-loop bounds checks.
+///
+/// # Safety
+/// The CPU must support PMULL (`aes`). `low.len()` must be a nonzero power of two, and
+/// `start + out.len() <= high.len() * low.len()`.
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn eq_fill(high: &[B128], low: &[B128], start: usize, out: &mut [B128]) {
+    let low_len = low.len();
+    assert!(low_len.is_power_of_two(), "low.len() must be a power of two");
+    let mask = low_len - 1;
+    let shift = low_len.trailing_zeros();
+    let n = out.len();
+    assert!(start.checked_add(n).is_some_and(|e| e <= high.len() * low_len));
+    let zero = whole(vdupq_n_u64(0));
+    let r = whole(vdupq_n_u64(0x87));
+    let mut done = 0usize;
+    while done < n {
+        let j = start + done;
+        let hi_idx = j >> shift;
+        let lo_idx = j & mask;
+        let run = (low_len - lo_idx).min(n - done);
+        let h = whole(vld1q_u64(high.as_ptr().add(hi_idx) as *const u64));
+        // g = h * x^64 mod (x^128 + 0x87) = (h0 << 64) ^ pmull(h1, 0x87).
+        let g = veorq_u64(vextq_u64::<1>(zero, h), pmul_hi(h, r));
+        // Pack v_lo = [h0, g0] and v_hi = [h1, g1] so pmul_lo reads lane 0 and pmul_hi lane 1.
+        let v_lo = whole(vtrn1q_u64(h, g));
+        let v_hi = whole(vtrn2q_u64(h, g));
+        let mut src = low.as_ptr().add(lo_idx) as *const u64;
+        let mut dst = out.as_mut_ptr().add(done) as *mut u64;
+        let mut rem = run;
+        macro_rules! mul_one {
+            ($b:expr) => {{
+                let b = whole($b);
+                let p0 = pmul_lo(v_lo, b);
+                let p1 = pmul_hi(v_lo, b);
+                let m0 = pmul_lo(v_hi, b);
+                let m1 = pmul_hi(v_hi, b);
+                let mid = veorq_u64(m0, m1);
+                let red = pmul_hi(mid, r);
+                let shift_mid = vextq_u64::<1>(zero, mid);
+                let t = {
+                    #[cfg(target_feature = "sha3")]
+                    { veor3q_u64(p0, p1, red) }
+                    #[cfg(not(target_feature = "sha3"))]
+                    { veorq_u64(veorq_u64(p0, p1), red) }
+                };
+                veorq_u64(t, shift_mid)
+            }};
+        }
+        while rem >= 2 {
+            let b0 = vld1q_u64(src);
+            let b1 = vld1q_u64(src.add(2));
+            let o0 = mul_one!(b0);
+            let o1 = mul_one!(b1);
+            vst1q_u64(dst, o0);
+            vst1q_u64(dst.add(2), o1);
+            src = src.add(4);
+            dst = dst.add(4);
+            rem -= 2;
+        }
+        if rem != 0 {
+            let b0 = vld1q_u64(src);
+            vst1q_u64(dst, mul_one!(b0));
+        }
+        done += run;
+    }
+}
+
 /// The explicit equality limbs of the current round: `lo[j] = l(eq[j])`, `hi[j] = l(eq[j]) + lp(eq[j])`.
 pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [u64]; 3], hi: [&mut [u64]; 3]) {
     let n = eq.len();
@@ -1925,6 +1996,51 @@ mod tests {
             assert_eq!(q1, want1, "upper n={n}");
             let want = unsafe { linear_message(&eq, view(&want0), view(&want1), &l, &lp) };
             assert_eq!(got, want, "message n={n}");
+        }
+    }
+
+    #[test]
+    fn eq_fill_matches_scalar_products() {
+        if !pmull() {
+            return;
+        }
+        let mut rng = Rng(0xE0F1_1128_9876_5432_10FE_DCBA_8765_4321);
+        for &(hi_n, lo_n) in &[(1usize, 1usize), (4, 4), (16, 16), (16, 256)] {
+            let mut high: Vec<B128> = (0..hi_n).map(|_| B128(rng.next())).collect();
+            let mut low: Vec<B128> = (0..lo_n).map(|_| B128(rng.next())).collect();
+            // Inject extreme bit patterns (0, 1, 2^63, 2^64-1, 2^127, 2^128-1).
+            let edges = [0u128, 1, 1 << 63, (1 << 64) - 1, 1 << 64, 1 << 127, u128::MAX];
+            for (i, &e) in edges.iter().enumerate() {
+                if i < high.len() { high[i] = B128(e); }
+                if i < low.len() { low[i] = B128(e); }
+            }
+            let total = hi_n * lo_n;
+            let mask = lo_n - 1;
+            let shift = lo_n.trailing_zeros();
+            for &(start, count) in &[
+                (0usize, 0usize),
+                (0, 1),
+                (0, 2),
+                (0, 3),
+                (1, 3),
+                (0, 64),
+                (0, 80),
+                (lo_n.saturating_sub(1), 5),
+                (lo_n.saturating_sub(3), 80),
+                (total.saturating_sub(7), 7),
+                (0, total.min(300)),
+            ] {
+                if start + count > total {
+                    continue;
+                }
+                let mut got = vec![B128::ZERO; count];
+                unsafe { eq_fill(&high, &low, start, &mut got) };
+                for i in 0..count {
+                    let j = start + i;
+                    let want = high[j >> shift] * low[j & mask];
+                    assert_eq!(got[i], want, "hi={hi_n} lo={lo_n} start={start} count={count} i={i}");
+                }
+            }
         }
     }
 

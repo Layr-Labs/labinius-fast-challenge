@@ -2847,15 +2847,22 @@ fn monotonic_ns() -> u128 {
     ts.sec as u128 * 1_000_000_000 + ts.nsec as u128
 }
 
-/// Run every thread of this process under `SCHED_BATCH`: the prover's own wakeups (a pool
-/// dispatch unparking a worker) never preempt another task, so a timer's wakeup, a kernel worker
-/// or the runner's agent is not pushed back by them; but each prover thread keeps a normal
-/// fair-share weight. Under `SCHED_IDLE` (weight 3 against 1024) a thread whose CPU also has a
-/// runnable normal task gets almost none of that CPU until the task sleeps, and every pool
-/// phase ends at a barrier, so the other seven threads spin waiting for it. Threads created
-/// later inherit the policy. Choosing `SCHED_BATCH` for oneself needs no privilege; a refusal
-/// changes nothing. `LABINIUS_NORMAL_SCHED` (any value) keeps the default policy, for A/B
-/// measurements.
+/// Run every thread of this process under `SCHED_IDLE`: on a CPU where another runnable task
+/// appears (a timer's wakeup, a kernel worker, the runner's agent) that task runs at once instead
+/// of waiting for one of the prover's threads to be preempted. The prover still has every CPU
+/// nothing else wants, which on an otherwise idle host is all of them. Lowering a thread's
+/// policy needs no privilege; a refusal changes nothing. `LABINIUS_NORMAL_SCHED` (any value)
+/// keeps the default policy, for A/B measurements.
+///
+/// Called once the pool's workers exist, for each of the process's threads (`/proc/self/task`;
+/// the calling thread alone where that cannot be read), and not before: a thread inherits the
+/// policy of the thread that creates it, and the kernel places a new thread on a CPU that runs
+/// only `SCHED_IDLE` tasks before it looks for an idle one (it expects the newcomer to preempt
+/// them, which a `SCHED_IDLE` newcomer does not). Created under the policy, a worker waited on
+/// a busy worker's CPU or displaced the thread creating it: event logs of six runs, one spawn
+/// held the main thread 0.6-0.9 ms in three of them, and one worker started 4.2 ms after its
+/// spawn and joined the commitment 3.4 ms late. With the workers created under the default
+/// policy, all of them were up within 0.7 ms of `main` in every run (eight runs).
 #[cfg(target_os = "linux")]
 fn yield_to_everything_else() {
     #[repr(C)]
@@ -2865,8 +2872,20 @@ fn yield_to_everything_else() {
     extern "C" {
         fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32;
     }
-    const SCHED_BATCH: i32 = 3;
-    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) };
+    const SCHED_IDLE: i32 = 5;
+    let idle = |tid: i32| unsafe { sched_setscheduler(tid, SCHED_IDLE, &SchedParam { priority: 0 }) };
+    match std::fs::read_dir("/proc/self/task") {
+        Ok(tasks) => {
+            for task in tasks.flatten() {
+                if let Some(tid) = task.file_name().to_str().and_then(|t| t.parse::<i32>().ok()) {
+                    idle(tid);
+                }
+            }
+        }
+        Err(_) => {
+            idle(0);
+        }
+    }
 }
 
 /// Grow the main thread's stack mapping by 1 MiB now, with one fault.
@@ -2906,10 +2925,6 @@ fn main() {
     extend_stack();
     #[cfg(target_os = "linux")]
     huge::reserve();
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        yield_to_everything_else();
-    }
     let args: Vec<_> = std::env::args().collect();
     assert!(
         args.len() == 5 || args.len() == 7,
@@ -2936,6 +2951,11 @@ fn main() {
     }
     let output_clock = std::time::Instant::now();
     let output = Output::start(&args[2], modulus);
+    // The pool's workers exist now (`Output::start` made the pool).
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        yield_to_everything_else();
+    }
     let proof = prove_table(&seed, modulus, table, load_time, Some(&output));
     let prove_return = output_clock.elapsed();
     output.write(proof);

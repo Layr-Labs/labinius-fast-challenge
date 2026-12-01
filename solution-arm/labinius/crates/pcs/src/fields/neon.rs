@@ -977,11 +977,21 @@ pub(super) fn reduce_sums_into(parts: &[Sums], g: usize, dst: &mut [B128; 128]) 
             let p6 = parts[6].block(g);
             let p7 = parts[7].block(g);
             for q in 0..128 {
-                let a = veorq_u8(*p0.add(q), *p1.add(q));
-                let b = veorq_u8(*p2.add(q), *p3.add(q));
-                let c = veorq_u8(*p4.add(q), *p5.add(q));
-                let d = veorq_u8(*p6.add(q), *p7.add(q));
-                let x = veorq_u8(veorq_u8(a, b), veorq_u8(c, d));
+                #[cfg(target_feature = "sha3")]
+                let x = {
+                    let a = veor3q_u8(*p0.add(q), *p1.add(q), *p2.add(q));
+                    let b = veor3q_u8(*p3.add(q), *p4.add(q), *p5.add(q));
+                    let c = veorq_u8(*p6.add(q), *p7.add(q));
+                    veor3q_u8(a, b, c)
+                };
+                #[cfg(not(target_feature = "sha3"))]
+                let x = {
+                    let a = veorq_u8(*p0.add(q), *p1.add(q));
+                    let b = veorq_u8(*p2.add(q), *p3.add(q));
+                    let c = veorq_u8(*p4.add(q), *p5.add(q));
+                    let d = veorq_u8(*p6.add(q), *p7.add(q));
+                    veorq_u8(veorq_u8(a, b), veorq_u8(c, d))
+                };
                 vst1q_u8(&mut (*out.add(8 * (q % 16) + q / 16)).0 as *mut u128 as *mut u8, x);
             }
             return;

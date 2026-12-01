@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub(super) struct ProofParts {
     pub modulus: u128,
     pub commitment: Vec<u8>,
+    pub published_commitment: Option<PublishedCommitment>,
     pub partials: Vec<u128>,
     pub rounds: Vec<[[u64; 3]; 2]>,
     pub opened: [u64; 3],
@@ -49,6 +50,32 @@ impl Layout {
         self.middle_at() + 8 + 16 * self.partials + 8 + 48 * self.rounds + 24 + 8 + self.row + 8
     }
     fn len(self) -> usize { self.folded_at() + self.folded }
+}
+
+/// Retains the identity of the file mapping that received every commitment byte.
+pub(super) struct PublishedCommitment(std::sync::Weak<State>);
+
+pub(super) struct CommitmentPublication<'a> {
+    state: &'a Arc<State>,
+    copied: std::sync::atomic::AtomicUsize,
+}
+
+impl CommitmentPublication<'_> {
+    /// The caller gives each completed, disjoint range to exactly one worker.
+    /// File setup may still be in flight. A missed range leaves the ordinary final copy active.
+    pub(super) unsafe fn copy_block(&self, start: usize, block: &[u8]) {
+        let Some(Some(map)) = self.state.map.get() else { return; };
+        let length = self.state.layout.commitment;
+        assert!(start <= length && block.len() <= length - start);
+        let dst = (map.addr as *mut u8).add(Layout::HEAD + start);
+        core::ptr::copy_nonoverlapping(block.as_ptr(), dst, block.len());
+        self.copied.fetch_add(block.len(), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub(super) fn finish(self) -> Option<PublishedCommitment> {
+        let complete = self.copied.into_inner() == self.state.layout.commitment;
+        complete.then(|| PublishedCommitment(Arc::downgrade(self.state)))
+    }
 }
 
 /// # Safety
@@ -109,7 +136,7 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_ranges: &[(usize, usize)]) {
+unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_ranges: &[(usize, usize)], commitment_present: bool) {
     assert_eq!(layout, Layout::parts(p));
     assert!(layout.len() as u64 <= LIMIT, "proof exceeds the size limit");
     let put = |at: &mut usize, bytes: &[u8]| {
@@ -140,7 +167,9 @@ unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_
         let out = addr as *mut u8;
         if comm_len > 0 {
             let (s, e) = par::block(comm_len, parts, part, 4096);
-            core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
+            if !commitment_present {
+                core::ptr::copy_nonoverlapping(p.commitment.as_ptr().add(s), out.add(Layout::HEAD + s), e - s);
+            }
             let lo = (comm_base + s + 4095) & !4095;
             let hi = (comm_base + e) & !4095;
             if hi > lo { sys::madvise(lo as *mut u8, hi - lo, 4); }
@@ -289,6 +318,9 @@ impl Output {
             thread.join().expect("output preparation thread panicked");
         }
     }
+    pub fn commitment_publication(&self) -> CommitmentPublication<'_> {
+        CommitmentPublication { state: &self.state, copied: 0.into() }
+    }
     pub fn commitment_buffer(&self) -> Vec<u8> {
         self.wait_setup();
         self.commitment.lock().unwrap().take().expect("commitment buffer used once")
@@ -333,7 +365,9 @@ impl Output {
         let layout = Layout::parts(p);
         if layout == self.state.layout {
             if let Some(map) = self.state.mapped() {
-                unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges); }
+                let commitment_present = p.published_commitment.as_ref()
+                    .is_some_and(|publication| publication.0.as_ptr() == Arc::as_ptr(&self.state));
+                unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges, commitment_present); }
                 return true;
             }
         }
@@ -431,6 +465,7 @@ mod tests {
         }
         let p = ProofParts {
             modulus: 35039150080,
+            published_commitment: None,
             commitment: (0..n * 648 + 3).map(|_| next() as u8).collect(),
             partials: (0..n + 2).map(|_| (next() as u128) << 64 | next() as u128).collect(),
             rounds: (0..n + 1).map(|_| [[next(), next(), next()], [next(), next(), next()]]).collect(),
@@ -482,6 +517,40 @@ mod tests {
             populate: OnceLock::new(),
             commitment: Mutex::new(None),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn early_commitment_copy_requires_full_coverage_in_the_same_mapping() {
+        let (mut proof, wire) = fixture(2);
+        let path = std::env::temp_dir().join(format!("labinius-published-{}", std::process::id()));
+        let other = path.with_extension("other");
+        let layout = Layout::parts(&proof);
+        let output = test_output(path.to_str().unwrap(), layout, false);
+        let map = output.state.mapped().unwrap();
+        let cut = proof.commitment.len() / 2;
+        let partial = output.commitment_publication();
+        unsafe { partial.copy_block(0, &proof.commitment[..cut]); }
+        assert!(partial.finish().is_none());
+
+        let complete = output.commitment_publication();
+        unsafe {
+            complete.copy_block(cut, &proof.commitment[cut..]);
+            complete.copy_block(0, &proof.commitment[..cut]);
+            let written = core::slice::from_raw_parts((map.addr + Layout::HEAD) as *const u8, proof.commitment.len());
+            assert_eq!(written, proof.commitment);
+        }
+        proof.published_commitment = complete.finish();
+        assert!(proof.published_commitment.is_some());
+        assert!(output.write_and_zap(&proof, &[]));
+        assert_eq!(std::fs::read(&path).unwrap(), wire);
+
+        let second = test_output(other.to_str().unwrap(), layout, false);
+        assert!(second.write_and_zap(&proof, &[]));
+        assert_eq!(std::fs::read(&other).unwrap(), wire);
+        drop((output, second));
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(other).unwrap();
     }
 
     #[test]

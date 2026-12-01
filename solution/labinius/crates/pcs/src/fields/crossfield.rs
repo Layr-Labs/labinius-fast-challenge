@@ -6993,3 +6993,7 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_507_104: [u8; 507] = [0u8; 507];

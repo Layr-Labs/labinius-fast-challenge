@@ -21,7 +21,7 @@ mod zero;
 /// The transform prime, by index into [`PRIMES`].
 const PB: usize = 1;
 const P1: u32 = PRIMES[PB];
-const PHASE_EXACT_K: u16 = 29623;
+pub(super) const PHASE_EXACT_K: u16 = 29623;
 const _: () = assert!((PHASE_EXACT_K as u32 * P1) & 0xffff == 0xffff);
 
 /// For an input in [-16384, 16384], this phase makes signed high
@@ -1384,7 +1384,7 @@ unsafe fn pass_words(words: &[(*const u8, usize); LANES], elements: usize, e: us
 /// Transforms ahead whose input words [`prefetch_words`] requests (into L2): four transforms span one
 /// element group, so this is `PF_T / 4` element groups (of four elements, eight columns) ahead,
 /// running into the next sweep's first elements at a sweep's end.
-const PF_T: usize = 17;
+const PF_T: usize = 16;
 
 /// Prefetches the input words of transform `t` of a pass starting at element `e` (the lines
 /// [`pass_words`] would address: four consecutive 64-byte elements of two columns). The table
@@ -1857,6 +1857,24 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
     }
 }
 
+/// Key-image lines of the *next* chunk requested (into L2) per forward transform. The key image is
+/// the one large stream of the commit with no software prefetch: a chunk's keys (13 groups of
+/// `N * ROWS * LOCK` `i16`, about 790 KiB) are read sixteen times, once per batch, and the first of
+/// those reads walks them cold. Spread over the chunk's 16 x 104 transforms, eight lines per
+/// transform cover the whole next chunk (16 * 104 * 8 * 64 B = 832 KiB) before its first sink.
+const KPF_LINES: usize = 8;
+
+#[inline(always)]
+unsafe fn prefetch_key_lines(p: *const u8) {
+    core::arch::asm!(
+        "prfm pldl2keep, [{p}]", "prfm pldl2keep, [{p}, #64]",
+        "prfm pldl2keep, [{p}, #128]", "prfm pldl2keep, [{p}, #192]",
+        "prfm pldl2keep, [{p}, #256]", "prfm pldl2keep, [{p}, #320]",
+        "prfm pldl2keep, [{p}, #384]", "prfm pldl2keep, [{p}, #448]",
+        p = in(reg) p, options(nostack, preserves_flags, readonly)
+    );
+}
+
 /// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
 /// Hoisted completely out of the generic `pass_words` path so LLVM emits zero bounds-check
 /// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
@@ -1872,12 +1890,18 @@ unsafe fn forward_batch_diagonal_full(
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
     kern: &Kernel,
+    kp: *const u8,
+    kend: *const u8,
 ) {
     core::arch::asm!("msr fpsr, xzr", options(nostack));
     if PF_L1_ON && count > 0 {
         prefetch_words_l1_s64(wt, e, 0);
     }
     for i in 0..count {
+        let kq = kp.wrapping_add(i * KPF_LINES * 64);
+        if kq < kend {
+            prefetch_key_lines(kq);
+        }
         if PF_L1_ON && i + PF_L1 < count {
             prefetch_words_l1_s64(wt, e, i + PF_L1);
         }
@@ -2004,7 +2028,15 @@ unsafe fn sums_k<const V: u8>(
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    // The next chunk's key lines, this batch's share of them; none after the last chunk.
+                    let (kp, kend) = if end < a.elements {
+                        let next_keys = a.data.as_ptr().add(end / LOCK * N * ROWS * LOCK) as *const u8;
+                        let next_bytes = (a.elements - end).min(CHUNK).div_ceil(LOCK) * N * ROWS * LOCK * 2;
+                        (next_keys.wrapping_add(t * count * KPF_LINES * 64), next_keys.wrapping_add(next_bytes))
+                    } else {
+                        (core::ptr::null(), core::ptr::null())
+                    };
+                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern, kp, kend);
                 } else {
                     forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }

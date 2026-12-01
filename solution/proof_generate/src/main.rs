@@ -511,7 +511,11 @@ mod huge {
         #[inline]
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             if large(l.size(), l.align()) {
-                sys::munmap(p as *mut _, span(l.size()) + ANCHOR);
+                // Left mapped: a mid-run munmap takes the address-space lock for writing (the
+                // other workers' page faults wait on it) and sends a TLB shootdown to every CPU
+                // running the prover's threads. A later allocation maps fresh pages either way,
+                // and the prover exits through `_exit`, which tears the mappings down at once.
+                let _ = (p, span(l.size()) + ANCHOR);
             } else if medium(l.size(), l.align()) {
                 medium_free(p, l.size())
             } else {

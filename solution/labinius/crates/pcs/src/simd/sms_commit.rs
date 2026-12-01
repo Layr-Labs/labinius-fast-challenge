@@ -2270,7 +2270,7 @@ impl TailJob {
         // Written before `next` went to zero for this posting, so read after the claim.
         let (wbuf, k) = (self.blocks.load(Relaxed), self.quarter.load(Relaxed));
         for j in n..end {
-            vb::r3pair_tail_block::<16>(wbuf, k, j as usize);
+            vb::r3pair_tail_block_next::<16>(wbuf, k, j as usize, j + 1 < end);
         }
         self.done[me].store(self.done[me].load(Relaxed) + (end - n), Release);
         events.count(me);

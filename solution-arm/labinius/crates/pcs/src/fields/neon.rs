@@ -1756,6 +1756,293 @@ pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [
     }
 }
 
+/// One 64-byte cache-line-aligned entry for `(byte, val)` combining both `l` and `lp`:
+/// `[l.lo0, l.lo1, lp.lo0, lp.lo1, l.top, lp.top, 0, 0]`.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct PairedEntry([u64; 8]);
+
+/// Cache-line-packed per-byte tables for a `(l, lp)` pair of `F162` linear maps.
+/// Stored as four 64 KiB (4-byte × 256 × 64 B) 64B-aligned chunks (`chunks[c]` holds bytes
+/// `4*c .. 4*c + 4`) so every allocation stays below glibc's 128 KiB mmap threshold while every
+/// `(byte, val)` lookup hits a single 64-byte cache line (4× fewer L2 cache lines than two
+/// split `ByteTables`).
+pub(super) struct PairedByteTables {
+    chunks: [Vec<PairedEntry>; 4],
+}
+
+impl PairedByteTables {
+    pub(super) fn new_par(l: &[F162], lp: &[F162]) -> Self {
+        assert_eq!(l.len(), 128);
+        assert_eq!(lp.len(), 128);
+        let mut chunks: [Vec<PairedEntry>; 4] = core::array::from_fn(|_| {
+            let mut v = Vec::with_capacity(4 * 256);
+            unsafe { v.set_len(4 * 256) };
+            v
+        });
+        let addrs: [usize; 4] = core::array::from_fn(|c| chunks[c].as_mut_ptr() as usize);
+        let workers = crate::par::workers(16, 2);
+        crate::par::for_blocks(16, workers, 1, |_, start_b, end_b| {
+            for b in start_b..end_b {
+                unsafe {
+                    let base = (addrs[b >> 2] as *mut u64).add((b & 3) * 256 * 8);
+                    let z = vdupq_n_u64(0);
+                    // Full 64B cache-line write for entry 0.
+                    vst1q_u64(base, z);
+                    vst1q_u64(base.add(2), z);
+                    vst1q_u64(base.add(4), z);
+                    vst1q_u64(base.add(6), z);
+                    // Entry 1 = bit 0 of byte `b`.
+                    let a0 = *l.get_unchecked(8 * b);
+                    let d0 = *lp.get_unchecked(8 * b);
+                    let va0 = vld1q_u64(a0.0.as_ptr());
+                    let vd0 = vld1q_u64(d0.0.as_ptr());
+                    let top0 = [a0.0[2], d0.0[2]];
+                    let vt0 = vld1q_u64(top0.as_ptr());
+                    vst1q_u64(base.add(8), va0);
+                    vst1q_u64(base.add(10), vd0);
+                    vst1q_u64(base.add(12), vt0);
+                    vst1q_u64(base.add(14), z);
+                    // Doubling steps `i = 1..8`: entry `(n + s) = entry s ^ bit_i`.
+                    for i in 1..8usize {
+                        let a = *l.get_unchecked(8 * b + i);
+                        let d = *lp.get_unchecked(8 * b + i);
+                        let va = vld1q_u64(a.0.as_ptr());
+                        let vd = vld1q_u64(d.0.as_ptr());
+                        let top = [a.0[2], d.0[2]];
+                        let vt = vld1q_u64(top.as_ptr());
+                        let n = 1usize << i;
+                        for s in 0..n {
+                            let src = base.add(8 * s);
+                            let dst = base.add(8 * (n + s));
+                            vst1q_u64(dst, veorq_u64(vld1q_u64(src), va));
+                            vst1q_u64(dst.add(2), veorq_u64(vld1q_u64(src.add(2)), vd));
+                            vst1q_u64(dst.add(4), veorq_u64(vld1q_u64(src.add(4)), vt));
+                            vst1q_u64(dst.add(6), z);
+                        }
+                    }
+                }
+            }
+        });
+        Self { chunks }
+    }
+
+    #[inline]
+    fn apply_pair_scalar(&self, x: B128) -> (F162, F162) {
+        let (mut a0, mut a1, mut a2) = (0u64, 0u64, 0u64);
+        let (mut d0, mut d1, mut d2) = (0u64, 0u64, 0u64);
+        let mut v = x.0;
+        for b in 0..16usize {
+            let s = (v & 0xff) as usize;
+            v >>= 8;
+            let e = self.chunks[b >> 2][((b & 3) << 8) | s].0;
+            a0 ^= e[0];
+            a1 ^= e[1];
+            a2 ^= e[4];
+            d0 ^= e[2];
+            d1 ^= e[3];
+            d2 ^= e[5];
+        }
+        (F162([a0, a1, a2]), F162([d0, d1, d2]))
+    }
+}
+
+/// Evaluate `(l(x).lo, lp(x).lo, [l(x).top, lp(x).top])` for one `B128` using cache-line-packed
+/// [`PairedByteTables`]: 16 single-line lookups (`ldp q, q` + `ldr q`), independent `ubfx`
+/// byte extractions, zero loop branches, and zero spills (`11` GPRs + `9` V-regs).
+#[inline(always)]
+unsafe fn apply_paired_one(x: B128, p: &[*const u8; 4]) -> (uint64x2_t, uint64x2_t, uint64x2_t) {
+    let alo: uint64x2_t;
+    let dlo: uint64x2_t;
+    let top: uint64x2_t;
+    let w0 = x.0 as u64;
+    let w1 = (x.0 >> 64) as u64;
+    macro_rules! pair01 {
+        ($p:literal, $w:literal, $s0:literal, $s1:literal) => {
+            concat!(
+                "ubfx {i0}, {", $w, "}, #", $s0, ", #8\n",
+                "ubfx {i1}, {", $w, "}, #", $s1, ", #8\n",
+                "add  {ptr0}, {", $p, "}, {i0}, lsl #6\n",
+                "add  {b}, {", $p, "}, #0x4000\n",
+                "add  {ptr1}, {b}, {i1}, lsl #6\n",
+                "ldp  {va0:q}, {vd0:q}, [{ptr0}]\n",
+                "ldr  {vt0:q}, [{ptr0}, #32]\n",
+                "ldp  {va1:q}, {vd1:q}, [{ptr1}]\n",
+                "ldr  {vt1:q}, [{ptr1}, #32]\n",
+            )
+        };
+    }
+    macro_rules! pair23 {
+        ($p:literal, $w:literal, $s2:literal, $s3:literal) => {
+            concat!(
+                "ubfx {i0}, {", $w, "}, #", $s2, ", #8\n",
+                "ubfx {i1}, {", $w, "}, #", $s3, ", #8\n",
+                "add  {b}, {", $p, "}, #0x8000\n",
+                "add  {ptr0}, {b}, {i0}, lsl #6\n",
+                "add  {b}, {", $p, "}, #0xc000\n",
+                "add  {ptr1}, {b}, {i1}, lsl #6\n",
+                "ldp  {va0:q}, {vd0:q}, [{ptr0}]\n",
+                "ldr  {vt0:q}, [{ptr0}, #32]\n",
+                "ldp  {va1:q}, {vd1:q}, [{ptr1}]\n",
+                "ldr  {vt1:q}, [{ptr1}, #32]\n",
+            )
+        };
+    }
+    macro_rules! run_asm {
+        ($xor_pair:expr) => {
+            core::arch::asm!(
+                concat!(
+                    pair01!("p0", "w0", "0", "8"),
+                    "eor  {alo:v}.16b, {va0:v}.16b, {va1:v}.16b\n",
+                    "eor  {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b\n",
+                    "eor  {top:v}.16b, {vt0:v}.16b, {vt1:v}.16b\n",
+                    pair23!("p0", "w0", "16", "24"),
+                    $xor_pair,
+                    pair01!("p1", "w0", "32", "40"),
+                    $xor_pair,
+                    pair23!("p1", "w0", "48", "56"),
+                    $xor_pair,
+                    pair01!("p2", "w1", "0", "8"),
+                    $xor_pair,
+                    pair23!("p2", "w1", "16", "24"),
+                    $xor_pair,
+                    pair01!("p3", "w1", "32", "40"),
+                    $xor_pair,
+                    pair23!("p3", "w1", "48", "56"),
+                    $xor_pair,
+                ),
+                p0 = in(reg) p[0],
+                p1 = in(reg) p[1],
+                p2 = in(reg) p[2],
+                p3 = in(reg) p[3],
+                w0 = in(reg) w0,
+                w1 = in(reg) w1,
+                alo = out(vreg) alo,
+                dlo = out(vreg) dlo,
+                top = out(vreg) top,
+                b = out(reg) _,
+                i0 = out(reg) _,
+                i1 = out(reg) _,
+                ptr0 = out(reg) _,
+                ptr1 = out(reg) _,
+                va0 = out(vreg) _,
+                vd0 = out(vreg) _,
+                vt0 = out(vreg) _,
+                va1 = out(vreg) _,
+                vd1 = out(vreg) _,
+                vt1 = out(vreg) _,
+                options(readonly, nostack, preserves_flags),
+            );
+        };
+    }
+    #[cfg(target_feature = "sha3")]
+    run_asm!(concat!(
+        "eor3 {alo:v}.16b, {alo:v}.16b, {va0:v}.16b, {va1:v}.16b\n",
+        "eor3 {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b, {vd1:v}.16b\n",
+        "eor  {vt0:v}.16b, {vt0:v}.16b, {vt1:v}.16b\n",
+        "eor  {top:v}.16b, {top:v}.16b, {vt0:v}.16b\n",
+    ));
+    #[cfg(not(target_feature = "sha3"))]
+    run_asm!(concat!(
+        "eor  {va0:v}.16b, {va0:v}.16b, {va1:v}.16b\n",
+        "eor  {vd0:v}.16b, {vd0:v}.16b, {vd1:v}.16b\n",
+        "eor  {vt0:v}.16b, {vt0:v}.16b, {vt1:v}.16b\n",
+        "eor  {alo:v}.16b, {alo:v}.16b, {va0:v}.16b\n",
+        "eor  {dlo:v}.16b, {dlo:v}.16b, {vd0:v}.16b\n",
+        "eor  {top:v}.16b, {top:v}.16b, {vt0:v}.16b\n",
+    ));
+    (alo, dlo, top)
+}
+
+/// Zero-spill paired tile evaluation writing word-sliced `e0 = l(eq)` and `e1 = l(eq) + lp(eq)`
+/// with six 128-bit `str q` stores per element pair and zero GPR<->FPR transfers.
+#[inline(never)]
+unsafe fn apply_paired_tile(
+    eq: *const B128,
+    count: usize,
+    paired: &PairedByteTables,
+    e0: [*mut u64; 3],
+    e1: [*mut u64; 3],
+) {
+    let ptrs: [*const u8; 4] = core::array::from_fn(|c| paired.chunks[c].as_ptr() as *const u8);
+    let even = count & !1;
+    let mut j = 0usize;
+    while j < even {
+        let (a0, d0, t0) = apply_paired_one(*eq.add(j), &ptrs);
+        let (a1, d1, t1) = apply_paired_one(*eq.add(j + 1), &ptrs);
+        let b0 = veorq_u64(a0, d0);
+        let b1 = veorq_u64(a1, d1);
+        let at = vtrn1q_u64(t0, t1);
+        let dt = vtrn2q_u64(t0, t1);
+        vst1q_u64(e0[0].add(j), vtrn1q_u64(a0, a1));
+        vst1q_u64(e0[1].add(j), vtrn2q_u64(a0, a1));
+        vst1q_u64(e0[2].add(j), at);
+        vst1q_u64(e1[0].add(j), vtrn1q_u64(b0, b1));
+        vst1q_u64(e1[1].add(j), vtrn2q_u64(b0, b1));
+        vst1q_u64(e1[2].add(j), veorq_u64(at, dt));
+        j += 2;
+    }
+    if even < count {
+        let (a, d) = paired.apply_pair_scalar(*eq.add(even));
+        let b = a + d;
+        for k in 0..3 {
+            *e0[k].add(even) = a.0[k];
+            *e1[k].add(even) = b.0[k];
+        }
+    }
+}
+
+/// Fused first dense round: materializes explicit equality halves
+/// `e0[j] = l(eq[j])`, `e1[j] = l(eq[j]) + lp(eq[j])` via cache-line-packed
+/// [`PairedByteTables`] and immediately accumulates `[sum e0 * p0, sum (e0 + e1) * (p0 + p1)]`
+/// while each tile is L1D-hot.
+///
+/// # Safety
+/// The CPU must have PMULL ([`pmull`]), and `e0[k]` / `e1[k]` must each be valid for `eq.len()`
+/// writable `u64`s disjoint from `p0`/`p1` and each other.
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn dense_eq_and_message(
+    eq: &[B128],
+    p0: [&[u64]; 3],
+    p1: [&[u64]; 3],
+    e0: [*mut u64; 3],
+    e1: [*mut u64; 3],
+    paired: &PairedByteTables,
+) -> [F162; 2] {
+    let n = eq.len();
+    assert!(p0.iter().chain(p1.iter()).all(|s| s.len() == n));
+    let mut acc0 = [vdupq_n_u64(0); 6];
+    let mut acci = acc0;
+    let even = n & !1;
+    let mut off = 0usize;
+    while off < even {
+        let cnt = (even - off).min(SWITCH_TILE);
+        let e0_mut = [e0[0].add(off), e0[1].add(off), e0[2].add(off)];
+        let e1_mut = [e1[0].add(off), e1[1].add(off), e1[2].add(off)];
+        apply_paired_tile(eq.as_ptr().add(off), cnt, paired, e0_mut, e1_mut);
+        let e0_ptr = [e0_mut[0] as *const u64, e0_mut[1] as *const u64, e0_mut[2] as *const u64];
+        let e1_ptr = [e1_mut[0] as *const u64, e1_mut[1] as *const u64, e1_mut[2] as *const u64];
+        let p0_ptr = [p0[0].as_ptr().add(off), p0[1].as_ptr().add(off), p0[2].as_ptr().add(off)];
+        let p1_ptr = [p1[0].as_ptr().add(off), p1[1].as_ptr().add(off), p1[2].as_ptr().add(off)];
+        mac_tile::<true>(&mut acc0, &mut acci, e0_ptr, e1_ptr, p0_ptr, p1_ptr, cnt / 2);
+        off += cnt;
+    }
+    let mut out = [reduce(assemble(acc0.map(|v| to_u128(v)))), reduce(assemble(acci.map(|v| to_u128(v))))];
+    if even < n {
+        let (a, d) = paired.apply_pair_scalar(eq[even]);
+        let b = a + d;
+        for k in 0..3 {
+            *e0[k].add(even) = a.0[k];
+            *e1[k].add(even) = b.0[k];
+        }
+        let w0 = F162(core::array::from_fn(|k| p0[k][even]));
+        let w1 = F162(core::array::from_fn(|k| p1[k][even]));
+        out[0] += a * w0;
+        out[1] += d * (w0 + w1);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2182,6 +2469,53 @@ mod tests {
                 let (x0, x1) = (get(&a0, j), get(&a1, j));
                 assert_eq!(get(&lo, j), x0 + r * (x0 + x1), "m {m} j {j}");
             }
+        }
+    }
+
+    #[test]
+    fn paired_byte_tables_and_dense_eq_and_message_match_reference() {
+        if !pmull() {
+            return;
+        }
+        let mut rng = Rng(0xD35E_E0A1_7123_4567_89AB_CDEF_0123_4567);
+        let l_map: Vec<F162> = (0..128).map(|_| rng.f162()).collect();
+        let lp_map: Vec<F162> = (0..128).map(|_| rng.f162()).collect();
+        let l_ref = ByteTables::new(&l_map);
+        let lp_ref = ByteTables::new(&lp_map);
+        let paired = PairedByteTables::new_par(&l_map, &lp_map);
+        for n in [0usize, 1, 2, 3, 17, 63, 64, 65, 130, 257] {
+            let mut eq: Vec<B128> = (0..n).map(|_| B128(rng.next())).collect();
+            if n >= 4 {
+                eq[0] = B128::ZERO;
+                eq[1] = B128(u128::MAX);
+                eq[2] = B128(0x0102_0304_0506_0708_090a_0b0c_0d0e_0f10);
+                eq[3] = B128(0x8040_2010_0804_0201_fffe_fdfc_fbfa_f9f8);
+            }
+            let p0: [Vec<u64>; 3] = core::array::from_fn(|k| (0..n).map(|_| rng.f162().0[k]).collect());
+            let p1: [Vec<u64>; 3] = core::array::from_fn(|k| (0..n).map(|_| rng.f162().0[k]).collect());
+            let mut want_e0 = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
+            let mut want_e1 = [vec![0u64; n], vec![0u64; n], vec![0u64; n]];
+            {
+                let [a0, a1, a2] = &mut want_e0;
+                let [b0, b1, b2] = &mut want_e1;
+                dense_eq(&eq, &l_ref, &lp_ref, [a0, a1, a2], [b0, b1, b2]);
+            }
+            let want_msg = unsafe { linear_message(&eq, view(&p0), view(&p1), &l_ref, &lp_ref) };
+            let mut got_e0 = [vec![0xdead_beefu64; n], vec![0xdead_beefu64; n], vec![0xdead_beefu64; n]];
+            let mut got_e1 = [vec![0xcafe_babeu64; n], vec![0xcafe_babeu64; n], vec![0xcafe_babeu64; n]];
+            let got_msg = unsafe {
+                dense_eq_and_message(
+                    &eq,
+                    view(&p0),
+                    view(&p1),
+                    [got_e0[0].as_mut_ptr(), got_e0[1].as_mut_ptr(), got_e0[2].as_mut_ptr()],
+                    [got_e1[0].as_mut_ptr(), got_e1[1].as_mut_ptr(), got_e1[2].as_mut_ptr()],
+                    &paired,
+                )
+            };
+            assert_eq!(got_e0, want_e0, "e0 n={n}");
+            assert_eq!(got_e1, want_e1, "e1 n={n}");
+            assert_eq!(got_msg, want_msg, "msg n={n}");
         }
     }
 }

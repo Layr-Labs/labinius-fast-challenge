@@ -1106,12 +1106,49 @@ pub mod neon {
     pub const GROUP: usize = 44;
     #[cfg(target_os = "linux")]
     core::arch::global_asm!(include_str!("fold_pass_h5.S"));
+    pub static DIAG_FL_SLICE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_PASS_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_FINISH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    #[inline(always)]
+    fn cntvct() -> u64 {
+        let v: u64;
+        unsafe { core::arch::asm!("mrs {}, cntvct_el0", out(reg) v, options(nomem, nostack, preserves_flags)); }
+        v
+    }
+
+    #[inline(always)]
+    fn diag_fl_mode() -> u8 {
+        static M: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *M.get_or_init(|| std::env::var("LABINIUS_DIAG_FLMODE").ok().and_then(|v| v.parse().ok()).unwrap_or(0))
+    }
+
     #[cfg(target_os = "linux")]
     extern "C" {
         fn labinius_fold_pass_h5_half(
             base: *const u8, pos: *const u16, neg: *const u16,
             win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
             lo: *mut V, hi: *mut V, pairs: usize,
+        );
+        fn labinius_fold_pass_h5_half_pf8x2(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize, pf_desc: *const [usize; 3],
+        );
+        fn labinius_fold_pass_h5_half_pf4x4(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize, pf_desc: *const [usize; 3],
+        );
+        fn labinius_fold_pass_h5_half_eor3(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize,
+        );
+        fn labinius_fold_pass_h5_half_eor3_pf8x2(
+            base: *const u8, pos: *const u16, neg: *const u16,
+            win: *const [u16; 4], tail: *const [[u16; SUB]; 2],
+            lo: *mut V, hi: *mut V, pairs: usize, pf_desc: *const [usize; 3],
         );
     }
     /// Four leading zero planes before column 0 (planes 1..=3 are column 0's 3 leading guards).
@@ -2652,32 +2689,78 @@ pub mod neon {
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut failed = z;
         let mut check_at = 0;
+        let fl_mode = diag_fl_mode();
+        let stream_pf = fl_mode == 1 || fl_mode == 2 || fl_mode == 4;
+        let mut prefetched = false;
+        let mut t_slice_acc = 0u64;
+        let mut t_pass_acc = 0u64;
         for (gi, g) in groups.iter().enumerate() {
+            let ts0 = cntvct();
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
-                for jl in 0..g.columns {
-                    let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
-                    } else {
+                if prefetched {
+                    for jl in 0..g.columns {
+                        let dst = planes.add(GUARD + jl * STRIDE);
                         slice(src(g.first + jl, block), dst, tmp);
+                    }
+                } else {
+                    pf_slice_l2strm(src(g.first, block));
+                    for jl in 0..g.columns {
+                        let dst = planes.add(GUARD + jl * STRIDE);
+                        if jl + 1 < g.columns {
+                            slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        } else {
+                            slice(src(g.first + jl, block), dst, tmp);
+                        }
                     }
                 }
             }
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
             for k in 4..8 { padding.add(k).write(u64::MAX); }
+            let ts1 = cntvct();
+            t_slice_acc += ts1.wrapping_sub(ts0);
             let base = halo.cast::<u8>();
             #[cfg(target_os = "linux")]
             let use_fasm = HIGH == 5 && g.fasm_ok;
             #[cfg(not(target_os = "linux"))]
             let use_fasm = false;
+            prefetched = false;
             if use_fasm {
                 #[cfg(target_os = "linux")]
-                labinius_fold_pass_h5_half(
-                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
-                    g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
-                );
+                {
+                    if stream_pf {
+                        let pf_desc: [usize; 3] = if gi + 1 < groups.len() && groups[gi + 1].columns > 0 {
+                            prefetched = true;
+                            [src(groups[gi + 1].first, block) as usize, groups[gi + 1].columns, column_words * 16]
+                        } else {
+                            [0, 0, 0]
+                        };
+                        match fl_mode {
+                            1 => labinius_fold_pass_h5_half_pf8x2(
+                                base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                                g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS, &pf_desc,
+                            ),
+                            2 => labinius_fold_pass_h5_half_pf4x4(
+                                base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                                g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS, &pf_desc,
+                            ),
+                            _ => labinius_fold_pass_h5_half_eor3_pf8x2(
+                                base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                                g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS, &pf_desc,
+                            ),
+                        }
+                    } else if fl_mode == 3 {
+                        labinius_fold_pass_h5_half_eor3(
+                            base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                            g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
+                        );
+                    } else {
+                        labinius_fold_pass_h5_half(
+                            base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                            g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
+                        );
+                    }
+                }
             } else {
                 pass_group_fallback::<HIGH>(base, g, lo, hi);
             }
@@ -2685,14 +2768,21 @@ pub mod neon {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
                 check_at += 1;
             }
+            let tp1 = cntvct();
+            t_pass_acc += tp1.wrapping_sub(ts1);
         }
+        DIAG_FL_SLICE_TICKS.fetch_add(t_slice_acc, core::sync::atomic::Ordering::Relaxed);
+        DIAG_FL_PASS_TICKS.fetch_add(t_pass_acc, core::sync::atomic::Ordering::Relaxed);
         if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
+        let tf0 = cntvct();
         if bounded {
             let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
             fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
+            DIAG_FL_FINISH_TICKS.fetch_add(cntvct().wrapping_sub(tf0), core::sync::atomic::Ordering::Relaxed);
             return true;
         }
         finish_unbounded_i32::<HIGH>(lo, hi, bias, checkpoints, ws, out_i32);
+        DIAG_FL_FINISH_TICKS.fetch_add(cntvct().wrapping_sub(tf0), core::sync::atomic::Ordering::Relaxed);
         true
     }
 

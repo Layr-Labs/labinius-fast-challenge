@@ -26,6 +26,7 @@ mod imp {
     // Never unmaps back to the OS: the prover exits via process::exit(0) after writing proof.
     const CAP: usize = 16;
     static LOCK: AtomicBool = AtomicBool::new(false);
+    pub static ANCHOR_FLAG: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(0);
     static mut COUNT: usize = 0;
     static mut FREE: [(*mut u8, usize); CAP] = [(core::ptr::null_mut(), 0); CAP];
 
@@ -133,8 +134,15 @@ mod imp {
         if head > 0 {
             munmap(raw, head);
         }
+        let mode = ANCHOR_FLAG.load(Ordering::Relaxed);
         let tail = HUGE - head;
-        if tail > 0 {
+        if mode == 1 && tail >= 4096 {
+            let extra = tail - 4096;
+            if extra > 0 {
+                munmap((aligned + len + 4096) as *mut u8, extra);
+            }
+            core::ptr::write_volatile((aligned + len) as *mut u8, 0);
+        } else if tail > 0 {
             munmap((aligned + len) as *mut u8, tail);
         }
         madvise(aligned as *mut u8, len, MADV_HUGEPAGE);
@@ -223,3 +231,8 @@ unsafe impl GlobalAlloc for Allocator {
 pub fn free_regions() -> Vec<(usize, usize)> { imp::free_regions() }
 #[cfg(not(target_os = "linux"))]
 pub fn free_regions() -> Vec<(usize, usize)> { Vec::new() }
+
+#[cfg(target_os = "linux")]
+pub fn set_anchor(on: bool) { imp::ANCHOR_FLAG.store(u8::from(on), core::sync::atomic::Ordering::Relaxed); }
+#[cfg(not(target_os = "linux"))]
+pub fn set_anchor(_on: bool) {}

@@ -902,9 +902,13 @@ impl Proof {
     }
 }
 
+static DIAG_SW_PRE_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static DIAG_SW_LIN_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
     #[cfg(target_arch = "aarch64")]
     if let Some(prepared) = labinius::fields::lean::Prepared::new(values, hi) {
+        let t_pre = std::time::Instant::now();
         let partials = prepared.partials();
         let value = partials.iter().zip(cf::eq_expand_b128(lo))
             .fold(B128::ZERO, |a, (&v, e)| a + v * e);
@@ -914,7 +918,13 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
         let mut switch = labinius::fields::lean::Switch::new(values, prepared, &batch);
         let mut rounds = Vec::with_capacity(LOG_PACKED);
         let mut coords = Vec::with_capacity(LOG_PACKED);
-        for _ in 0..LOG_PACKED {
+        let mut t_lin = None;
+        for round in 0..LOG_PACKED {
+            if round == 8 {
+                let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+                DIAG_SW_PRE_NS.store((t_pre.elapsed().as_nanos() as u64).saturating_sub(sw_m), std::sync::atomic::Ordering::Relaxed);
+                t_lin = Some(std::time::Instant::now());
+            }
             let msg = switch.msg();
             t.absorb_f162(&msg);
             let r = t.sample_f162(b"switch-round", 1)[0];
@@ -922,7 +932,11 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
             coords.push(r);
             switch.fold(r);
         }
-        return (partials, rounds, coords, switch.final_eval());
+        let opened = switch.final_eval();
+        if let Some(tl) = t_lin {
+            DIAG_SW_LIN_NS.store(tl.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        }
+        return (partials, rounds, coords, opened);
     }
     let mut ws = cf::Workspace::new(LOG_PACKED, 1);
     let partials = ws.partial_evals(0, values, hi);
@@ -972,6 +986,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let row = RowEvaluation::of(row_evaluate(values, &p0));
     timer.lap("row");
     let challenges = folding_challenges(&mut t, &row);
+    timer.lap("fold_chal");
     let mut folded_opt = None;
     #[cfg(target_arch = "aarch64")]
     if challenges.iter().map(|c| c.weight).sum::<usize>() < 1 << 15 {
@@ -1002,24 +1017,167 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
 }
 
 /// Phase times on stderr, diagnostic only.
-struct Timer(std::time::Instant, Vec<String>);
+struct Timer(std::time::Instant, Vec<String>, Vec<(String, u64)>);
 
 impl Timer {
     fn lap(&mut self, phase: &str) {
-        self.1
-            .push(format!("{phase}_ms={}", self.0.elapsed().as_millis()));
+        let d = self.0.elapsed();
+        self.1.push(format!("{phase}_ms={}", d.as_millis()));
+        self.2.push((phase.to_owned(), d.as_nanos() as u64));
         self.0 = std::time::Instant::now();
     }
 }
 
-fn main() {
-    let args: Vec<_> = std::env::args().collect();
-    assert!(
-        args.len() == 5 || args.len() == 7,
-        "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
-    );
-    assert_eq!(args[1], "--prove", "unknown command");
-    assert_eq!(args[3], "--table", "witness table path is required");
+#[cfg(target_os = "linux")]
+fn monotonic_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec { sec: i64, nsec: i64 }
+    extern "C" { fn clock_gettime(clock: i32, ts: *mut Timespec) -> i32; }
+    let mut ts = Timespec { sec: 0, nsec: 0 };
+    unsafe { clock_gettime(1, &mut ts) };
+    (ts.sec as u64).wrapping_mul(1_000_000_000).wrapping_add(ts.nsec as u64)
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_ns() -> u64 { 0 }
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+#[inline(never)]
+fn extend_stack() {
+    #[repr(C)]
+    struct Rlimit { cur: u64, max: u64 }
+    extern "C" { fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32; }
+    const RLIMIT_STACK: i32 = 3;
+    let mut limit = Rlimit { cur: 0, max: 0 };
+    if unsafe { getrlimit(RLIMIT_STACK, &mut limit) } != 0 || limit.cur < (4 << 20) {
+        return;
+    }
+    unsafe {
+        core::arch::asm!(
+            "sub sp, sp, #1048576",
+            "strb wzr, [sp]",
+            "add sp, sp, #1048576",
+            options(preserves_flags)
+        );
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn extend_stack() {}
+
+#[cfg(target_os = "linux")]
+fn set_sched_batch() {
+    #[repr(C)]
+    struct SchedParam { priority: i32 }
+    extern "C" { fn sched_setscheduler(pid: i32, policy: i32, param: *const SchedParam) -> i32; }
+    const SCHED_BATCH: i32 = 3;
+    unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) };
+}
+
+#[cfg(not(target_os = "linux"))]
+fn set_sched_batch() {}
+
+#[cfg(target_os = "linux")]
+fn populate_read(addr: usize, bytes: usize) {
+    const MADV_POPULATE_READ: i32 = 22;
+    let start = addr & !4095;
+    let len = bytes + (addr - start);
+    if unsafe { table_sys::madvise(start as *mut u8, len, MADV_POPULATE_READ) } == 0 {
+        return;
+    }
+    let mut off = 0usize;
+    let mut sink = 0u8;
+    while off < bytes {
+        sink ^= unsafe { core::ptr::read_volatile((addr as *const u8).add(off)) };
+        off += 4096;
+    }
+    std::hint::black_box(sink);
+}
+
+#[cfg(target_os = "linux")]
+fn populate_write(addr: usize, bytes: usize) {
+    const MADV_POPULATE_WRITE: i32 = 23;
+    let start = addr & !4095;
+    let len = bytes + (addr - start);
+    if unsafe { table_sys::madvise(start as *mut u8, len, MADV_POPULATE_WRITE) } == 0 {
+        return;
+    }
+    let mut off = 0usize;
+    while off < bytes {
+        unsafe { core::ptr::write_volatile((addr as *mut u8).add(off), 0) };
+        off += 4096;
+    }
+}
+
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn retire_workers() {
+    extern "C" { fn syscall(number: i64, ...) -> i64; }
+    const SYS_EXIT: i64 = 93;
+    let workers = threads().saturating_sub(1);
+    if workers == 0 {
+        return;
+    }
+    labinius::par::pool().idle(workers, move |_| unsafe {
+        syscall(SYS_EXIT, 0);
+    });
+}
+
+#[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+fn retire_workers() {}
+
+fn prepop_sms_and_buf(commit_buf: Option<(usize, usize)>) {
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        const CHUNK2M: usize = 2 << 20;
+        let (data_addr, data_len) = ntt::neon::sms::key_mapping()
+            .unwrap_or((SMS_DATA.0.as_ptr() as usize, SMS_DATA.0.len()));
+        let data_chunks = data_len.div_ceil(CHUNK2M);
+        let cbuf_chunks = commit_buf.map_or(0, |(_, l)| l.div_ceil(CHUNK2M));
+        // Jobs: [0..cbuf_chunks) = commit buffer write-pop;
+        //       [cbuf_chunks..cbuf_chunks+3) = SMS_MEANS, SMS_PHASE, SMS_SIDE+SMS_MU;
+        //       rest = SMS_DATA 2 MiB chunks.
+        let total = cbuf_chunks + 3 + data_chunks;
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let nth = threads().max(1);
+        labinius::par::pool().run(nth, |_| {
+            loop {
+                let j = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if j >= total {
+                    break;
+                }
+                if j < cbuf_chunks {
+                    let (ba, bl) = commit_buf.unwrap();
+                    let off = j * CHUNK2M;
+                    populate_write(ba + off, (bl - off).min(CHUNK2M));
+                } else if j == cbuf_chunks {
+                    populate_read(SMS_MEANS.0.as_ptr() as usize, SMS_MEANS.0.len());
+                } else if j == cbuf_chunks + 1 {
+                    populate_read(SMS_PHASE.0.as_ptr() as usize, SMS_PHASE.0.len());
+                } else if j == cbuf_chunks + 2 {
+                    populate_read(SMS_SIDE.0.as_ptr() as usize, SMS_SIDE.0.len());
+                    populate_read(SMS_MU.0.as_ptr() as usize, SMS_MU.0.len());
+                } else {
+                    let k = j - cbuf_chunks - 3;
+                    let off = k * CHUNK2M;
+                    populate_read(data_addr + off, (data_len - off).min(CHUNK2M));
+                }
+            }
+        });
+    }
+    #[cfg(not(all(target_os = "linux", target_arch = "aarch64")))]
+    let _ = commit_buf;
+}
+
+fn run_single_prove(args: &[String], child_mode: bool, main_ns: u64) {
+    let t_entry = std::time::Instant::now();
+    let prepop_mode: u8 = std::env::var("LABINIUS_DIAG_PREPOP")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    if prepop_mode == 2 {
+        extend_stack();
+        set_sched_batch();
+    }
     let seed = seed();
     let modulus = if args.len() == 7 {
         assert_eq!(args[5], "--modulus", "unknown prover option");
@@ -1027,17 +1185,60 @@ fn main() {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
-        let _ = ntt::neon::sms::BETWEEN.set(output.between());
-    }
-    let mut timer = Timer(std::time::Instant::now(), Vec::new());
-    let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
-    labinius::par::pool();
-    timer.lap("read");
+    let (output, values, startup_ns, read_ns, pre_pop_ns) = if prepop_mode == 2 {
+        // Single-threaded mapping order: map_key -> read_table -> Output::start_sync (zero mmap_lock contention!)
+        #[cfg(target_arch = "aarch64")]
+        if modulus == ntt::neon::sms::MODULUS {
+            ntt::neon::sms::map_key(&SMS_DATA.0);
+        }
+        let startup_ns = t_entry.elapsed().as_nanos() as u64;
+        let t_r = std::time::Instant::now();
+        let values = read_table(&args[4]);
+        let output = Output::start_sync(&args[2], modulus);
+        #[cfg(target_arch = "aarch64")]
+        if modulus == ntt::neon::sms::MODULUS {
+            let _ = ntt::neon::sms::BETWEEN.set(output.between());
+        }
+        labinius::par::pool();
+        let read_ns = t_r.elapsed().as_nanos() as u64;
+        let t_pp = std::time::Instant::now();
+        if modulus == ntt::neon::sms::MODULUS {
+            prepop_sms_and_buf(output.commitment_range());
+            output.mark_buffer_ready();
+        } else {
+            if let Some((ba, bl)) = output.commitment_range() {
+                #[cfg(target_os = "linux")]
+                populate_write(ba, bl);
+            }
+            output.mark_buffer_ready();
+        }
+        let pre_pop_ns = t_pp.elapsed().as_nanos() as u64;
+        (output, values, startup_ns, read_ns, pre_pop_ns)
+    } else {
+        // Exact promo-r42 order (R0, R1, R3..R6)
+        let output = Output::start(&args[2], modulus);
+        #[cfg(target_arch = "aarch64")]
+        if modulus == ntt::neon::sms::MODULUS {
+            ntt::neon::sms::map_key(&SMS_DATA.0);
+            let _ = ntt::neon::sms::BETWEEN.set(output.between());
+        }
+        let startup_ns = t_entry.elapsed().as_nanos() as u64;
+        let t_r = std::time::Instant::now();
+        let values = read_table(&args[4]);
+        labinius::par::pool();
+        let read_ns = t_r.elapsed().as_nanos() as u64;
+        let t_pp = std::time::Instant::now();
+        if prepop_mode == 1 && modulus == ntt::neon::sms::MODULUS {
+            prepop_sms_and_buf(None);
+        }
+        let pre_pop_ns = t_pp.elapsed().as_nanos() as u64;
+        (output, values, startup_ns, read_ns, pre_pop_ns)
+    };
+    let mut timer = Timer(
+        std::time::Instant::now(),
+        vec![format!("read_ms={}", read_ns / 1_000_000)],
+        vec![("read".to_owned(), read_ns), ("pre_pop".to_owned(), pre_pop_ns)],
+    );
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]
     {
@@ -1049,7 +1250,8 @@ fn main() {
         for r in hugealloc::free_regions() {
             ranges.push(r);
         }
-        if !output.write_and_zap(&proof, &ranges) {
+        let zap_proof = prepop_mode == 2;
+        if !output.write_and_zap(&proof, &ranges, zap_proof) {
             if proof.commitment.len() >= 65536 {
                 ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
             }
@@ -1066,23 +1268,137 @@ fn main() {
                 }
             });
         }
+        if prepop_mode == 2 {
+            retire_workers();
+        }
     }
     #[cfg(not(target_os = "linux"))]
     output.write(&proof);
     timer.lap("write");
-    eprintln!("labinius-arm {}", timer.1.join(" "));
-    // The proof file is complete. Let process teardown release the large allocations and
-    // mappings together, instead of walking their Rust destructors first.
+    let total_inner_ns = t_entry.elapsed().as_nanos() as u64;
+    let exit_ns = monotonic_ns();
+    if child_mode {
+        let mut parts: Vec<String> = timer.2.iter().map(|(k, v)| format!("{k}_ns={v}")).collect();
+        parts.push(format!("startup_ns={startup_ns}"));
+        parts.push(format!("inner_ns={total_inner_ns}"));
+        parts.push(format!("main_ns={main_ns}"));
+        parts.push(format!("exit_ns={exit_ns}"));
+        #[cfg(target_arch = "aarch64")]
+        {
+            let sw_p = labinius::fields::lean::DIAG_SW_P_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_p_blk = labinius::fields::lean::DIAG_SW_P_BLK_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_p_red = labinius::fields::lean::DIAG_SW_P_RED_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_pre = DIAG_SW_PRE_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_m = labinius::fields::lean::DIAG_SW_M_NS.load(std::sync::atomic::Ordering::Relaxed);
+            let sw_lin = DIAG_SW_LIN_NS.load(std::sync::atomic::Ordering::Relaxed);
+            parts.push(format!("sw_p_ns={sw_p} sw_p_blk_ns={sw_p_blk} sw_p_red_ns={sw_p_red} sw_pre_ns={sw_pre} sw_m_ns={sw_m} sw_lin_ns={sw_lin}"));
+            let frq = ntt::neon::sms::diag_cntfrq().max(1);
+            let cw = ntt::neon::sms::DIAG_COMMIT_WORKERS.load(std::sync::atomic::Ordering::Relaxed).max(1);
+            let fw = threads().max(1) as u64;
+            let to_ns = |t: u64| ((t as u128 * 1_000_000_000u128) / frq as u128) as u64;
+            let ainit = to_ns(ntt::neon::sms::DIAG_AVG_INIT_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let af = to_ns(ntt::neon::sms::DIAG_AVG_FWD_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let as_ = to_ns(ntt::neon::sms::DIAG_AVG_SINK_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let az = to_ns(ntt::neon::sms::DIAG_AVG_ZERO_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let afl = to_ns(ntt::neon::sms::DIAG_AVG_FLUSH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let abtw = to_ns(ntt::neon::sms::DIAG_AVG_BTW_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let aen = to_ns(ntt::neon::sms::DIAG_AVG_END_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let apub = to_ns(ntt::neon::sms::DIAG_AVG_PUB_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let ahash = to_ns(ntt::neon::sms::DIAG_AVG_HASH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / cw);
+            let wmax = to_ns(ntt::neon::sms::DIAG_MAX_W_TICKS.load(std::sync::atomic::Ordering::Relaxed));
+            let wmin_raw = ntt::neon::sms::DIAG_MIN_W_TICKS.load(std::sync::atomic::Ordering::Relaxed);
+            let wmin = if wmin_raw == u64::MAX { 0 } else { to_ns(wmin_raw) };
+            let fr = ntt::neon::sms::DIAG_FWD_REPLAYS.load(std::sync::atomic::Ordering::Relaxed);
+            let fls = to_ns(labinius::fold_bits::neon::DIAG_FL_SLICE_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            let flp = to_ns(labinius::fold_bits::neon::DIAG_FL_PASS_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            let flf = to_ns(labinius::fold_bits::neon::DIAG_FL_FINISH_TICKS.load(std::sync::atomic::Ordering::Relaxed) / fw);
+            parts.push(format!(
+                "avg_init_ns={ainit} avg_fwd_ns={af} avg_sink_ns={as_} avg_invz_ns={az} avg_flush_ns={afl} avg_btw_ns={abtw} avg_end_ns={aen} avg_pub_ns={apub} avg_hash_ns={ahash} w_max_ns={wmax} w_min_ns={wmin} fwd_replays={fr} fl_slice_ns={fls} fl_pass_ns={flp} fl_fin_ns={flf}"
+            ));
+        }
+        eprintln!("diag_child {}", parts.join(" "));
+    } else {
+        eprintln!("labinius-arm {}", timer.1.join(" "));
+    }
     std::mem::forget((values, proof, output));
     #[cfg(target_os = "linux")]
     unsafe {
-        extern "C" {
-            fn _exit(status: i32) -> !;
-        }
+        extern "C" { fn _exit(status: i32) -> !; }
         _exit(0);
     }
     #[cfg(not(target_os = "linux"))]
     std::process::exit(0);
+}
+
+fn main() {
+    let main_ns = monotonic_ns();
+    let args: Vec<_> = std::env::args().collect();
+    assert!(
+        args.len() == 5 || args.len() == 7,
+        "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
+    );
+    assert_eq!(args[1], "--prove", "unknown command");
+    assert_eq!(args[3], "--table", "witness table path is required");
+    if std::env::var_os("LABINIUS_DIAG_CHILD").is_some() {
+        run_single_prove(&args, true, main_ns);
+        return;
+    }
+    if std::env::var_os("LABINIUS_DIAG_DIRECT").is_some() {
+        run_single_prove(&args, false, main_ns);
+        return;
+    }
+    let exe = std::env::current_exe().expect("current_exe");
+    // (name, PREPOP, FLSLICE, SWP, SWDENSE)
+    let routes: [(&str, &str, &str, &str, &str); 8] = [
+        ("base_r42",         "0", "0", "0", "0"),
+        ("pre_pop_sms",      "1", "0", "0", "0"),
+        ("startup_exit_opt", "2", "0", "0", "0"),
+        ("fl_slice_pair",    "0", "1", "0", "0"),
+        ("sw_pb_spread_red", "0", "0", "1", "0"),
+        ("sw_dense16k",      "0", "0", "0", "1"),
+        ("sw_dense64k_fuse", "0", "0", "0", "2"),
+        ("combo_r43",        "2", "1", "1", "2"),
+    ];
+    let rounds: usize = std::env::var("LABINIUS_DIAG_ROUNDS").ok().and_then(|v| v.parse().ok()).unwrap_or(5);
+    let mut ref_proof: Option<Vec<u8>> = None;
+    for rnd in 0..rounds {
+        for step in 0..8 {
+            let r = (rnd * 3 + step) % 8;
+            let (name, prepop, flslice, swp, swdense) = routes[r];
+            let spawn_ns = monotonic_ns();
+            let t0 = std::time::Instant::now();
+            let out = std::process::Command::new(&exe)
+                .args(&args[1..])
+                .env("LABINIUS_DIAG_CHILD", "1")
+                .env("LABINIUS_DIAG_PREPOP", prepop)
+                .env("LABINIUS_DIAG_FLSLICE", flslice)
+                .env("LABINIUS_DIAG_SWP", swp)
+                .env("LABINIUS_DIAG_SWDENSE", swdense)
+                .output()
+                .expect("spawn diag child");
+            let proc_ns = t0.elapsed().as_nanos() as u64;
+            let reap_ns = monotonic_ns();
+            assert!(out.status.success(), "diag child failed route={r} ({name}): {}", String::from_utf8_lossy(&out.stderr));
+            let bytes = std::fs::read(&args[2]).expect("read child proof");
+            let equal = match &ref_proof {
+                Some(rp) => *rp == bytes,
+                None => { ref_proof = Some(bytes); true }
+            };
+            assert!(equal, "BIT-EXACT MISMATCH on route={r} ({name})!");
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let child_line = stderr.lines().find_map(|l| l.strip_prefix("diag_child ")).unwrap_or("");
+            let parse_u64 = |key: &str| -> u64 {
+                child_line.split_whitespace()
+                    .find_map(|tok| tok.strip_prefix(key)?.parse::<u64>().ok())
+                    .unwrap_or(0)
+            };
+            let c_main = parse_u64("main_ns=");
+            let c_exit = parse_u64("exit_ns=");
+            let pre_main_ns = c_main.saturating_sub(spawn_ns);
+            let post_exit_ns = reap_ns.saturating_sub(c_exit);
+            eprintln!("diag_trial round={rnd} route={r} name={name} proc_ns={proc_ns} pre_main_ns={pre_main_ns} post_exit_ns={post_exit_ns} equal={equal} {child_line}");
+        }
+    }
 }
 
 #[cfg(test)]

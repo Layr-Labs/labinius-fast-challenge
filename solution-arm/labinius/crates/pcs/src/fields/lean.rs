@@ -9,6 +9,22 @@ const PLANE_RESERVE: usize = 4 << 20;
 /// The live length at which the tail turns dense (see [`Switch::fold`]).
 const DENSE_HALF: usize = 2048;
 
+pub static DIAG_SW_P_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_P_BLK_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_P_RED_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static DIAG_SW_M_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+#[inline]
+fn diag_swdense_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("LABINIUS_DIAG_SWDENSE")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
+}
+
 fn inverse(x: B128) -> B128 {
     assert_ne!(x, B128::ZERO);
     let (mut a, mut b, mut e) = (B128::ONE, x, u128::MAX - 1);
@@ -160,6 +176,7 @@ impl Prepared {
         let parts = par::workers(words.len(), 1 << 16).min(eq.len() / 8);
         // Each worker sweeps its own contiguous rows of every block and keeps its own sums; the
         // sums are added up per block afterwards, on the workers.
+        let t_p0 = std::time::Instant::now();
         let step = 8 * neon::PASS;
         let parts = par::map_blocks(eq.len(), parts, 64.min(eq.len()), |_, start, end| {
             let mut at = start;
@@ -169,8 +186,27 @@ impl Prepared {
                 (base < end).then_some(base)
             }, |base, tile| eq.fill(base, tile))
         });
+        let t_blk = t_p0.elapsed();
+        let t_r0 = std::time::Instant::now();
         let parts = &parts;
-        let sets = par::map_each(0..1usize << prefix, |g| neon::reduce_sums(parts, g));
+        let n_sets = 1usize << prefix;
+        let sets = if neon::diag_swp_mode() == 1 && n_sets >= 8 {
+            let rw = par::threads().min(n_sets);
+            let chunks = par::map_blocks(n_sets, rw, 1, |_, start, end| {
+                neon::reduce_sums_range(parts, start, end)
+            });
+            let mut out = Vec::with_capacity(n_sets);
+            for mut c in chunks {
+                out.append(&mut c);
+            }
+            out
+        } else {
+            par::map_each(0..n_sets, |g| neon::reduce_sums(parts, g))
+        };
+        let t_red = t_r0.elapsed();
+        DIAG_SW_P_BLK_NS.store(t_blk.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DIAG_SW_P_RED_NS.store(t_red.as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        DIAG_SW_P_NS.store((t_blk + t_red).as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
         Some(Self { eq, sets, inverses, ratios, prefix })
     }
 
@@ -224,7 +260,12 @@ pub struct Switch<'a> {
 
 impl<'a> Switch<'a> {
     pub fn new(words: &'a [B128], prepared: Prepared, batch: &[F162]) -> Self {
-        Self::with_dense_half(words, prepared, batch, DENSE_HALF)
+        let dh = match diag_swdense_mode() {
+            1 => 16384,
+            2 => 65536,
+            _ => DENSE_HALF,
+        };
+        Self::with_dense_half(words, prepared, batch, dh)
     }
 
     #[doc(hidden)]
@@ -566,7 +607,17 @@ impl<'a> Switch<'a> {
         let parts = par::workers(half, 1 << 12);
         let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
         let [p0, p1, p2] = &mut self.planes;
-        let (e0, e1, e2) = (&mut p0[n..], &mut p1[n..], &mut p2[n..]);
+        let need = n + 2 * half;
+        debug_assert!(p0.capacity() >= need && p1.capacity() >= need && p2.capacity() >= need);
+        // SAFETY: `p[k]` has capacity >= `n + 2 * half`; every element in `[n .. n + 2 * half)`
+        // is written by `neon::dense_eq` before any read or return.
+        let (e0, e1, e2) = unsafe {
+            (
+                core::slice::from_raw_parts_mut(p0.as_mut_ptr().add(n), 2 * half),
+                core::slice::from_raw_parts_mut(p1.as_mut_ptr().add(n), 2 * half),
+                core::slice::from_raw_parts_mut(p2.as_mut_ptr().add(n), 2 * half),
+            )
+        };
         let (a0, b0) = e0.split_at_mut(half);
         let (a1, b1) = e1.split_at_mut(half);
         let (a2, b2) = e2.split_at_mut(half);
@@ -585,9 +636,74 @@ impl<'a> Switch<'a> {
                 );
             }
         });
+        unsafe {
+            if p0.len() < need { p0.set_len(need); }
+            if p1.len() < need { p1.set_len(need); }
+            if p2.len() < need { p2.set_len(need); }
+        }
+    }
+
+    /// Fused first dense round right at `materialize()`: builds `e[0..live]` AND computes
+    /// the round message over `p[0..live]` in one L1-hot pass, skipping all linear rounds.
+    fn build_dense_eq_and_message(&mut self, live: usize) -> [F162; 2] {
+        let n = self.eoff;
+        let half = live / 2;
+        assert!(half > 0 && 2 * half <= n);
+        let (l, lp) = (self.lt.as_ref().unwrap(), &ByteTables::new(&self.lp));
+        let eq = &self.prepared.eq;
+        let parts = par::workers(half, 1 << 9);
+        let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
+        let [p0, p1, p2] = &mut self.planes;
+        let need = n + 2 * half;
+        debug_assert!(p0.capacity() >= need && p1.capacity() >= need && p2.capacity() >= need);
+        let (w0, e0) = unsafe {
+            let ptr = p0.as_mut_ptr();
+            (core::slice::from_raw_parts(ptr, n), core::slice::from_raw_parts_mut(ptr.add(n), 2 * half))
+        };
+        let (w1, e1) = unsafe {
+            let ptr = p1.as_mut_ptr();
+            (core::slice::from_raw_parts(ptr, n), core::slice::from_raw_parts_mut(ptr.add(n), 2 * half))
+        };
+        let (w2, e2) = unsafe {
+            let ptr = p2.as_mut_ptr();
+            (core::slice::from_raw_parts(ptr, n), core::slice::from_raw_parts_mut(ptr.add(n), 2 * half))
+        };
+        let (a0, b0) = e0.split_at_mut(half);
+        let (a1, b1) = e1.split_at_mut(half);
+        let (a2, b2) = e2.split_at_mut(half);
+        let chunks = par::split_mut(a0, &edges).into_iter().zip(par::split_mut(a1, &edges)).zip(par::split_mut(a2, &edges))
+            .zip(par::split_mut(b0, &edges)).zip(par::split_mut(b1, &edges)).zip(par::split_mut(b2, &edges));
+        let sums = par::map_each(chunks.zip(&edges), |((((((x0, x1), x2), y0), y1), y2), &(start, end))| unsafe {
+            let mut out = [F162::ZERO; 2];
+            let mut tile = [B128::ZERO; 64];
+            for base in (start..end).step_by(64) {
+                let count = (end - base).min(64);
+                eq.fill(base, &mut tile[..count]);
+                let o = base - start;
+                let m = neon::dense_eq_and_message(
+                    &tile[..count], l, lp,
+                    [&mut x0[o..o + count], &mut x1[o..o + count], &mut x2[o..o + count]],
+                    [&mut y0[o..o + count], &mut y1[o..o + count], &mut y2[o..o + count]],
+                    [&w0[base..base + count], &w1[base..base + count], &w2[base..base + count]],
+                    [&w0[half + base..half + base + count], &w1[half + base..half + base + count], &w2[half + base..half + base + count]],
+                );
+                out[0] += m[0];
+                out[1] += m[1];
+            }
+            out
+        });
+        unsafe {
+            if p0.len() < need { p0.set_len(need); }
+            if p1.len() < need { p1.set_len(need); }
+            if p2.len() < need { p2.set_len(need); }
+        }
+        sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
     fn materialize(&mut self) {
+        let t_m0 = std::time::Instant::now();
+        self.tail = false;
+        self.pending = None;
         let n = self.words.len() >> self.prepared.prefix;
         let len = if self.dense { n + n.min(self.dense_half) } else { n };
         let reserve = len;
@@ -607,10 +723,16 @@ impl<'a> Switch<'a> {
         par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
             neon::materialize_prefix(words, weights, start, [a, b, c])
         });
-        if len != n {
+        let mode = diag_swdense_mode();
+        if mode == 0 && len != n {
             self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
         }
         self.eoff = n;
+        DIAG_SW_M_NS.store(t_m0.elapsed().as_nanos() as u64, std::sync::atomic::Ordering::Relaxed);
+        if mode == 2 && self.dense && n >= 2 && n <= self.dense_half {
+            self.pending = Some(self.build_dense_eq_and_message(n));
+            self.tail = true;
+        }
     }
 
     pub fn final_eval(&self) -> F162 {

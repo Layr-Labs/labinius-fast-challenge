@@ -1373,6 +1373,28 @@ pub mod neon {
         c
     }
 
+    pub static DIAG_FL_SLICE_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_PASS_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+    pub static DIAG_FL_FINISH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+    #[inline(always)]
+    fn diag_cntvct() -> u64 {
+        let t: u64;
+        unsafe { core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+        t
+    }
+
+    #[inline]
+    fn diag_flslice_mode() -> u8 {
+        static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+        *MODE.get_or_init(|| {
+            std::env::var("LABINIUS_DIAG_FLSLICE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        })
+    }
+
     #[inline(always)]
     unsafe fn pf_slice_l2strm(p: *const u8) {
         core::arch::asm!(
@@ -1466,6 +1488,93 @@ pub mod neon {
                 let u = vreinterpretq_u64_u8(x);
                 *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
                 *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn slice_pf_pair(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        for g in 0..8 {
+            let pp = pf.wrapping_add(128 * g);
+            core::arch::asm!(
+                "prfm pldl2strm, [{p}]",
+                "prfm pldl2strm, [{p}, #64]",
+                p = in(reg) pp,
+                options(nostack, preserves_flags, readonly)
+            );
+            let p = src.add(128 * g);
+            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+            for i in 0..4 {
+                let (x, y) = (a[i], a[i + 4]);
+                a[i] = vsliq_n_u8::<4>(x, y);
+                a[i + 4] = vsriq_n_u8::<4>(y, x);
+            }
+            for i in [0, 1, 4, 5] {
+                let (x, y) = (a[i], a[i + 2]);
+                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
+                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
+            }
+            for i in [0, 2, 4, 6] {
+                let (x, y) = (a[i], a[i + 1]);
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
+                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
+            }
+            for (i, &x) in a.iter().enumerate() {
+                *tmp.add(8 * i + g) = x;
+            }
+        }
+        for p in 0..4 {
+            let i0 = 2 * p;
+            let i1 = i0 + 1;
+            let c0 = t8(core::array::from_fn(|g| *tmp.add(8 * i0 + g)));
+            let c1 = t8(core::array::from_fn(|g| *tmp.add(8 * i1 + g)));
+            for k in 0..8 {
+                let u0 = vreinterpretq_u64_u8(c0[k]);
+                let u1 = vreinterpretq_u64_u8(c1[k]);
+                vst1q_u64(dst.add(8 * k + i0), vtrn1q_u64(u0, u1));
+                vst1q_u64(dst.add(8 * (k + 8) + i0), vtrn2q_u64(u0, u1));
+            }
+        }
+    }
+
+    #[inline(always)]
+    unsafe fn slice_pair(src: *const u8, dst: *mut u64, tmp: *mut V) {
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        for g in 0..8 {
+            let p = src.add(128 * g);
+            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
+            for i in 0..4 {
+                let (x, y) = (a[i], a[i + 4]);
+                a[i] = vsliq_n_u8::<4>(x, y);
+                a[i + 4] = vsriq_n_u8::<4>(y, x);
+            }
+            for i in [0, 1, 4, 5] {
+                let (x, y) = (a[i], a[i + 2]);
+                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
+                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
+            }
+            for i in [0, 2, 4, 6] {
+                let (x, y) = (a[i], a[i + 1]);
+                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
+                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
+            }
+            for (i, &x) in a.iter().enumerate() {
+                *tmp.add(8 * i + g) = x;
+            }
+        }
+        for p in 0..4 {
+            let i0 = 2 * p;
+            let i1 = i0 + 1;
+            let c0 = t8(core::array::from_fn(|g| *tmp.add(8 * i0 + g)));
+            let c1 = t8(core::array::from_fn(|g| *tmp.add(8 * i1 + g)));
+            for k in 0..8 {
+                let u0 = vreinterpretq_u64_u8(c0[k]);
+                let u1 = vreinterpretq_u64_u8(c1[k]);
+                vst1q_u64(dst.add(8 * k + i0), vtrn1q_u64(u0, u1));
+                vst1q_u64(dst.add(8 * (k + 8) + i0), vtrn2q_u64(u0, u1));
             }
         }
     }
@@ -2638,35 +2747,57 @@ pub mod neon {
     }
 
     #[inline(never)]
-    unsafe fn fold_block_static_i32<const HIGH: usize, const WIDTH: i32>(
+    unsafe fn fold_block_static_i32_impl<const HIGH: usize, const WIDTH: i32, const PAIR_SLICE: bool>(
         words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
         checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
     ) -> bool {
         let z = vdupq_n_u8(0);
         ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
+        if !PAIR_SLICE {
+            if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
+        }
         ws.hi[..PAIRS * HIGH].fill(z);
         let halo = ws.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
         let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
+        let col_bytes = column_words * 16;
         let mut failed = z;
         let mut check_at = 0;
+        let mut t_sl = 0u64;
+        let mut t_pa = 0u64;
         for (gi, g) in groups.iter().enumerate() {
+            let t0 = diag_cntvct();
             if g.columns > 0 {
-                pf_slice_l2strm(src(g.first, block));
-                for jl in 0..g.columns {
-                    let dst = planes.add(GUARD + jl * STRIDE);
-                    if jl + 1 < g.columns {
-                        slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
-                    } else {
-                        slice(src(g.first + jl, block), dst, tmp);
+                if PAIR_SLICE {
+                    let mut sp = src(g.first, block);
+                    let mut dst = planes.add(GUARD);
+                    pf_slice_l2strm(sp);
+                    let last = g.columns - 1;
+                    for _ in 0..last {
+                        let next_sp = sp.add(col_bytes);
+                        slice_pf_pair(sp, next_sp, dst, tmp);
+                        sp = next_sp;
+                        dst = dst.add(STRIDE);
+                    }
+                    slice_pair(sp, dst, tmp);
+                } else {
+                    pf_slice_l2strm(src(g.first, block));
+                    for jl in 0..g.columns {
+                        let dst = planes.add(GUARD + jl * STRIDE);
+                        if jl + 1 < g.columns {
+                            slice_pf(src(g.first + jl, block), src(g.first + jl + 1, block), dst, tmp);
+                        } else {
+                            slice(src(g.first + jl, block), dst, tmp);
+                        }
                     }
                 }
             }
             let padding = planes.add(pad_zero(g.columns));
             for k in 0..4 { padding.add(k).write(0u64); }
             for k in 4..8 { padding.add(k).write(u64::MAX); }
+            let t1 = diag_cntvct();
+            t_sl = t_sl.wrapping_add(t1.wrapping_sub(t0));
             let base = halo.cast::<u8>();
             #[cfg(target_os = "linux")]
             let use_fasm = HIGH == 5 && g.fasm_ok;
@@ -2685,15 +2816,35 @@ pub mod neon {
                 failed = vorrq_u8(failed, check::<HIGH, WIDTH>(hi, &checkpoints[check_at]));
                 check_at += 1;
             }
+            let t2 = diag_cntvct();
+            t_pa = t_pa.wrapping_add(t2.wrapping_sub(t1));
         }
+        DIAG_FL_SLICE_TICKS.fetch_add(t_sl, core::sync::atomic::Ordering::Relaxed);
+        DIAG_FL_PASS_TICKS.fetch_add(t_pa, core::sync::atomic::Ordering::Relaxed);
         if HIGH != HI && vmaxvq_u8(failed) != 0 { return false; }
+        let tf0 = diag_cntvct();
         if bounded {
             let lower = if HIGH == HI { &[0; SLOTS] } else { &checkpoints.last().unwrap().lower };
             fold_finish_two_i32::<HIGH>(lo, hi, bias, lower, out_i32);
+            DIAG_FL_FINISH_TICKS.fetch_add(diag_cntvct().wrapping_sub(tf0), core::sync::atomic::Ordering::Relaxed);
             return true;
         }
         finish_unbounded_i32::<HIGH>(lo, hi, bias, checkpoints, ws, out_i32);
+        DIAG_FL_FINISH_TICKS.fetch_add(diag_cntvct().wrapping_sub(tf0), core::sync::atomic::Ordering::Relaxed);
         true
+    }
+
+    #[inline(always)]
+    unsafe fn fold_block_static_i32<const HIGH: usize, const WIDTH: i32>(
+        words: *const u128, column_words: usize, groups: &[&Group], bias: &[i32; SLOTS + 1],
+        checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
+    ) -> bool {
+        if diag_flslice_mode() == 1 {
+            if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, vdupq_n_u8(0)); }
+            fold_block_static_i32_impl::<HIGH, WIDTH, true>(words, column_words, groups, bias, checkpoints, bounded, block, ws, out_i32)
+        } else {
+            fold_block_static_i32_impl::<HIGH, WIDTH, false>(words, column_words, groups, bias, checkpoints, bounded, block, ws, out_i32)
+        }
     }
 
     pub unsafe fn fold_into_i32(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize, out_i32: *mut i32) {

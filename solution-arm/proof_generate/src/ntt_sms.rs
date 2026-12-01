@@ -1538,6 +1538,7 @@ const _: () = assert!(FLUSH * 6480 <= i16::MAX as usize);
 unsafe fn chunk_row2_fallback(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
+    logs: [*mut zero::PatchLog; 2],
 ) {
     let [y0, y1] = y;
     super::inverse_lazy_io2_blocks::<true>([&mut *y0, &mut *y1], ctx.a.phase.is_some(), ctx.a.phase.is_some().then_some(narrowed),
@@ -1551,7 +1552,7 @@ unsafe fn chunk_row2_fallback(
         let row = d + h;
         let means = ctx.a.mean_residues(ctx.c, row);
         let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC);
+        zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], zero::ROW_ACC, &mut *logs[h]);
     }
 }
 
@@ -1560,7 +1561,7 @@ unsafe fn chunk_row2_fallback(
 unsafe fn chunk_row2(
     narrowed: [&[int16x8_t; N]; 2], d: usize, dev: [*mut int32x4_t; 2],
     dev16: [*mut int16x8_t; 2], y: [&mut [int16x8_t; N]; 2], ctx: &Repair,
-    inv: &super::LazyInverse, mode: u8,
+    inv: &super::LazyInverse, mode: u8, logs: [*mut zero::PatchLog; 2],
 ) {
     if ctx.a.phase.is_some() {
         let [y0, y1] = y;
@@ -1573,10 +1574,10 @@ unsafe fn chunk_row2(
             let row = d + h;
             let means = ctx.a.mean_residues(ctx.c, row);
             let side = ctx.a.certified.then(|| &ctx.a.mean_side[ctx.c * DIGITS + row]);
-            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode);
+            zero::linear_row(raw, means, dev16[h], side, row, ctx, dev[h], mode, &mut *logs[h]);
         }
     } else {
-        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx);
+        chunk_row2_fallback(narrowed, d, dev, dev16, y, ctx, logs);
     }
 }
 
@@ -1809,6 +1810,7 @@ unsafe fn replay_tail(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel
 #[cold]
 #[inline(never)]
 unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern: &Kernel) {
+    DIAG_FWD_REPLAYS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
     pass_tail_band_exact_diagonal(sc, x, kern);
     core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
@@ -1816,6 +1818,35 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
 /// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
 const K: usize = 16;
+
+pub static DIAG_COMMIT_WORKERS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_INIT_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_FWD_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_SINK_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_INV_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_ZERO_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_FLUSH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_BTW_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_END_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_PUB_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_AVG_HASH_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_MAX_W_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+pub static DIAG_MIN_W_TICKS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+pub static DIAG_FWD_REPLAYS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+#[inline(always)]
+pub fn diag_cntfrq() -> u64 {
+    let f: u64;
+    unsafe { core::arch::asm!("mrs {f}, cntfrq_el0", f = out(reg) f, options(nomem, nostack, preserves_flags)) };
+    f
+}
+
+#[inline(always)]
+fn diag_cntvct() -> u64 {
+    let t: u64;
+    unsafe { core::arch::asm!("mrs {t}, cntvct_el0", t = out(reg) t, options(nomem, nostack, preserves_flags)) };
+    t
+}
 
 /// Single-sweep commitment over `k <= K` batches using compact 64-byte-stride base accumulators
 /// and immediate L1-hot per-batch chunk-end inversion.
@@ -1973,6 +2004,7 @@ unsafe fn sums_k<const V: u8>(
     narrowed: &mut NarrowedDigits,
     devs: &mut [[int32x4_t; DIGITS * 2 * N]; K],
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
+    patches: &mut [[zero::PatchLog; DIGITS]; K],
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
@@ -1989,6 +2021,7 @@ unsafe fn sums_k<const V: u8>(
             ptr_table[t] = core::array::from_fn(|c| words[t][c].0);
         }
     }
+    let (mut t_fwd, mut t_sink, mut t_inv_z, mut t_flush, mut t_btw) = (0u64, 0u64, 0u64, 0u64, 0u64);
     let mut e = 0usize;
     while e < a.elements {
         let end = ((e / CHUNK + 1) * CHUNK).min(a.elements);
@@ -2002,6 +2035,7 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
+            let s0 = diag_cntvct();
             if V == 18 {
                 if all_s64 && e + count <= a.elements {
                     forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
@@ -2026,14 +2060,19 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
+            let s1 = diag_cntvct();
+            t_fwd = t_fwd.wrapping_add(s1.wrapping_sub(s0));
             if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
             }
+            let s2 = diag_cntvct();
+            t_sink = t_sink.wrapping_add(s2.wrapping_sub(s1));
             let ctx = Repair { words: wt, a, c };
             let dv = devs[t].as_mut_ptr();
             let dv16 = dev16[t].as_mut_ptr();
+            let p_ptr = patches[t].as_mut_ptr();
             let first = skip_dev16 && (c % FLUSH == 0);
             let fused_flush = skip_dev16 && a.certified && do_flush && !first;
             let mode = if first {
@@ -2053,26 +2092,40 @@ unsafe fn sums_k<const V: u8>(
                     &ctx,
                     inv,
                     mode,
+                    [p_ptr.add(d), p_ptr.add(d + 1)],
                 );
             }
+            let s3 = diag_cntvct();
+            t_inv_z = t_inv_z.wrapping_add(s3.wrapping_sub(s2));
             if do_flush && !fused_flush {
                 if skip_dev16 {
                     flush16_nozero(&mut devs[t], &dev16[t]);
                 } else {
                     flush16(&mut devs[t], &mut dev16[t]);
                 }
+                for d in 0..DIGITS {
+                    (*p_ptr.add(d)).drain(dv.add(d * 2 * N).cast::<i32>());
+                }
+                t_flush = t_flush.wrapping_add(diag_cntvct().wrapping_sub(s3));
             }
         }
         if hook && (c + 1) % 4 == 0 {
             let step = (c + 1) / 4;
             if step <= 8 {
                 if let Some(between) = BETWEEN.get() {
+                    let b0 = diag_cntvct();
                     between(worker, step);
+                    t_btw = t_btw.wrapping_add(diag_cntvct().wrapping_sub(b0));
                 }
             }
         }
         e = end;
     }
+    DIAG_AVG_FWD_TICKS.fetch_add(t_fwd, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_SINK_TICKS.fetch_add(t_sink, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_ZERO_TICKS.fetch_add(t_inv_z, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_FLUSH_TICKS.fetch_add(t_flush, core::sync::atomic::Ordering::Relaxed);
+    DIAG_AVG_BTW_TICKS.fetch_add(t_btw, core::sync::atomic::Ordering::Relaxed);
 }
 
 #[cfg(test)]
@@ -2165,8 +2218,7 @@ struct Scratch {
     narrowed: NarrowedDigits,
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
-    #[allow(dead_code)]
-    tail: [[i64; LANES]; N],
+    patches: [[zero::PatchLog; DIGITS]; K],
 }
 
 const ARENA: usize = 4 << 20;
@@ -2321,9 +2373,11 @@ fn commit_v_with<const V: u8>(
     let slab = Slab { ptr: slab_ptr, layout: slab_layout };
     let slab_base = slab.ptr as usize;
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
+        let tw0 = diag_cntvct();
+        DIAG_COMMIT_WORKERS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
         let worker = first * workers / columns;
         pin_worker(worker);
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, .. } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
+        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, patches } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -2344,16 +2398,23 @@ fn commit_v_with<const V: u8>(
             let k = K.min(batches - b0);
             for t in 0..k {
                 words[t] = batch_words(b0 + t);
-                // The worker slab is allocated with `alloc_zeroed`, so `devs` is zero on `b0 == 0`.
+                // The worker slab is allocated with `alloc_zeroed`, so `devs` and `patches` are zero on `b0 == 0`.
                 if b0 != 0 {
                     devs[t].fill(vdupq_n_s32(0));
+                    for p in &mut patches[t] {
+                        p.len = 0;
+                    }
                 }
                 seed_base_compact(&mut base_accs[t], &base_seed);
             }
+            if b0 == 0 {
+                DIAG_AVG_INIT_TICKS.fetch_add(diag_cntvct().wrapping_sub(tw0), core::sync::atomic::Ordering::Relaxed);
+            }
             sums_k::<V>(
                 &words, k, a, worker, hook && b0 == 0,
-                nib, xs, sc, base_accs, narrowed, devs, dev16,
+                nib, xs, sc, base_accs, narrowed, devs, dev16, patches,
             );
+            let tend0 = diag_cntvct();
             let pv = vdupq_n_s16(p);
             assert!(a.mu.len() >= N);
             let mu_ptr = a.mu.as_ptr();
@@ -2457,15 +2518,24 @@ fn commit_v_with<const V: u8>(
                     finalize_batch::<false>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), cols, pv);
                 }
             }
+            DIAG_AVG_END_TICKS.fetch_add(diag_cntvct().wrapping_sub(tend0), core::sync::atomic::Ordering::Relaxed);
         }
         drop(targets);
+        let tpub0 = diag_cntvct();
         if let Some(publication) = publication {
             // for_blocks partitions every column exactly once. The block is now final.
             publication(first * N * width, block);
         }
+        let tpub1 = diag_cntvct();
+        DIAG_AVG_PUB_TICKS.fetch_add(tpub1.wrapping_sub(tpub0), core::sync::atomic::Ordering::Relaxed);
         if let Some(job) = prehash {
             job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
         }
+        let tend = diag_cntvct();
+        DIAG_AVG_HASH_TICKS.fetch_add(tend.wrapping_sub(tpub1), core::sync::atomic::Ordering::Relaxed);
+        let wtot = tend.wrapping_sub(tw0);
+        DIAG_MAX_W_TICKS.fetch_max(wtot, core::sync::atomic::Ordering::Relaxed);
+        DIAG_MIN_W_TICKS.fetch_min(wtot, core::sync::atomic::Ordering::Relaxed);
     });
 }
 

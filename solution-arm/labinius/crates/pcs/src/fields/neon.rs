@@ -936,6 +936,19 @@ extern "C" {
     /// pattern tables of its 64 rows and the 128 x 8 lookups into its sums.
     fn labinius_partials_blocks_v1(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
         end: usize, blocks: usize, sums: *mut uint8x16_t);
+    fn labinius_partials_blocks_v1_spread(tabs: *const uint8x16_t, words: *const u8, stride: usize, base: usize,
+        end: usize, blocks: usize, sums: *mut uint8x16_t);
+}
+
+#[inline]
+pub(super) fn diag_swp_mode() -> u8 {
+    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *MODE.get_or_init(|| {
+        std::env::var("LABINIUS_DIAG_SWP")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0)
+    })
 }
 
 pub(super) fn partial_evals_sets_tiled(
@@ -985,6 +998,47 @@ pub(super) fn reduce_sums(parts: &[Sums], g: usize) -> Vec<B128> {
     out
 }
 
+/// Fast zero-scratch-alloc block-range reduction using 8-way EOR3 tree on 8 workers.
+pub(super) fn reduce_sums_range(parts: &[Sums], start: usize, end: usize) -> Vec<Vec<B128>> {
+    let mut res = Vec::with_capacity(end - start);
+    if parts.len() == 8 {
+        for g in start..end {
+            let mut out = vec![B128::ZERO; 128];
+            unsafe {
+                let p0 = parts[0].block(g);
+                let p1 = parts[1].block(g);
+                let p2 = parts[2].block(g);
+                let p3 = parts[3].block(g);
+                let p4 = parts[4].block(g);
+                let p5 = parts[5].block(g);
+                let p6 = parts[6].block(g);
+                let p7 = parts[7].block(g);
+                for q in 0..128 {
+                    #[cfg(target_feature = "sha3")]
+                    let x = {
+                        let a = veor3q_u8(*p0.add(q), *p1.add(q), *p2.add(q));
+                        let b = veor3q_u8(*p3.add(q), *p4.add(q), *p5.add(q));
+                        let c = veorq_u8(*p6.add(q), *p7.add(q));
+                        veor3q_u8(a, b, c)
+                    };
+                    #[cfg(not(target_feature = "sha3"))]
+                    let x = veorq_u8(
+                        veorq_u8(veorq_u8(*p0.add(q), *p1.add(q)), veorq_u8(*p2.add(q), *p3.add(q))),
+                        veorq_u8(veorq_u8(*p4.add(q), *p5.add(q)), veorq_u8(*p6.add(q), *p7.add(q))),
+                    );
+                    vst1q_u8(&mut out[8 * (q % 16) + q / 16].0 as *mut u128 as *mut u8, x);
+                }
+            }
+            res.push(out);
+        }
+    } else {
+        for g in start..end {
+            res.push(reduce_sums(parts, g));
+        }
+    }
+    res
+}
+
 /// The partial sums of the tiles that `next` hands out (the first row of each, a multiple of
 /// [`GROUP`]; a tile covers `GROUP * PASS` rows or up to `end`), for every block.
 pub(super) fn partial_evals_sums(
@@ -1014,10 +1068,13 @@ pub(super) fn partial_evals_sums(
             }
             #[cfg(target_os = "linux")]
             if count == PASS {
-                // The same block loop as below (prefetch, patterns, lookup pass), compiled by GCC:
-                // its schedule runs this pass about 4% faster on Neoverse V2.
-                labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
-                    stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                if diag_swp_mode() == 1 {
+                    labinius_partials_blocks_v1_spread(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                } else {
+                    labinius_partials_blocks_v1(tabs.as_ptr() as *const uint8x16_t, words.as_ptr() as *const u8,
+                        stride, base, end, blocks, sums.as_mut_ptr() as *mut uint8x16_t);
+                }
                 continue;
             }
             for (q, sum) in sums.iter_mut().enumerate() {
@@ -1654,6 +1711,56 @@ pub(super) fn dense_eq(eq: &[B128], l: &ByteTables, lp: &ByteTables, lo: [&mut [
             [hi[0].as_mut_ptr(), hi[1].as_mut_ptr(), hi[2].as_mut_ptr()],
         );
     }
+}
+
+/// Fused dense-equality build + round message in one L1-hot pass over `eq`:
+/// writes `lo[j] = l(eq[j])`, `hi[j] = l(eq[j]) ^ lp(eq[j])`, and returns
+/// `[sum_j lo[j] * p0[j], sum_j (lo[j] ^ hi[j]) * (p0[j] ^ p1[j])]`.
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn dense_eq_and_message(
+    eq: &[B128],
+    l: &ByteTables,
+    lp: &ByteTables,
+    lo: [&mut [u64]; 3],
+    hi: [&mut [u64]; 3],
+    p0: [&[u64]; 3],
+    p1: [&[u64]; 3],
+) -> [F162; 2] {
+    let n = eq.len();
+    assert!(lo.iter().chain(hi.iter()).all(|s| s.len() == n));
+    assert!(p0.iter().chain(p1.iter()).all(|s| s.len() == n));
+    let mut acc0 = [vdupq_n_u64(0); 6];
+    let mut acci = acc0;
+    let even = n & !1;
+    let mut off = 0usize;
+    while off < even {
+        let cnt = (even - off).min(SWITCH_TILE);
+        let lo_mut = [lo[0].as_mut_ptr().add(off), lo[1].as_mut_ptr().add(off), lo[2].as_mut_ptr().add(off)];
+        let hi_mut = [hi[0].as_mut_ptr().add(off), hi[1].as_mut_ptr().add(off), hi[2].as_mut_ptr().add(off)];
+        apply_pair_tile::<true>(eq.as_ptr().add(off), cnt, l, lp, lo_mut, hi_mut);
+        let lo_ptr = [lo_mut[0] as *const u64, lo_mut[1] as *const u64, lo_mut[2] as *const u64];
+        let hi_ptr = [hi_mut[0] as *const u64, hi_mut[1] as *const u64, hi_mut[2] as *const u64];
+        let p0_ptr = [p0[0].as_ptr().add(off), p0[1].as_ptr().add(off), p0[2].as_ptr().add(off)];
+        let p1_ptr = [p1[0].as_ptr().add(off), p1[1].as_ptr().add(off), p1[2].as_ptr().add(off)];
+        mac_tile::<true>(&mut acc0, &mut acci, lo_ptr, hi_ptr, p0_ptr, p1_ptr, cnt / 2);
+        off += cnt;
+    }
+    let mut out = [reduce(assemble(acc0.map(|v| to_u128(v)))), reduce(assemble(acci.map(|v| to_u128(v))))];
+    if n % 2 != 0 {
+        let j = n - 1;
+        let a = l.apply(eq[j]);
+        let d = lp.apply(eq[j]);
+        let b = a + d;
+        for k in 0..3 {
+            lo[k][j] = a.0[k];
+            hi[k][j] = b.0[k];
+        }
+        let v0 = F162(core::array::from_fn(|k| p0[k][j]));
+        let v1 = F162(core::array::from_fn(|k| p1[k][j]));
+        out[0] += a * v0;
+        out[1] += d * (v0 + v1);
+    }
+    out
 }
 
 #[cfg(test)]

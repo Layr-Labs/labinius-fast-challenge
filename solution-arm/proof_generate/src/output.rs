@@ -136,7 +136,7 @@ unsafe fn encode_into(p: &ProofParts, layout: Layout, out: *mut u8) {
 }
 
 #[cfg(target_os = "linux")]
-unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_ranges: &[(usize, usize)], commitment_present: bool) {
+unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_ranges: &[(usize, usize)], commitment_present: bool, zap_proof: bool) {
     assert_eq!(layout, Layout::parts(p));
     assert!(layout.len() as u64 <= LIMIT, "proof exceeds the size limit");
     let put = |at: &mut usize, bytes: &[u8]| {
@@ -197,7 +197,22 @@ unsafe fn encode_into_and_zap(p: &ProofParts, layout: Layout, out: *mut u8, zap_
             let b = lo + 4096 * (pages * (part + 1) / parts);
             if b > a { sys::madvise(a as *mut u8, b - a, 4); }
         }
+        if zap_proof && commitment_present && elements.is_empty() {
+            // Every byte of proof.bin (HEAD, commitment, middle, folded) was written before this dispatch.
+            // On Linux MAP_SHARED, MADV_DONTNEED preserves dirty page-cache data while dropping PTEs in parallel.
+            let lo = addr & !4095;
+            let hi = (addr + layout.len() + 4095) & !4095;
+            let pages = (hi - lo) / 4096;
+            let a = lo + 4096 * (pages * part / parts);
+            let b = lo + 4096 * (pages * (part + 1) / parts);
+            if b > a { sys::madvise(a as *mut u8, b - a, 4); }
+        }
     });
+    if zap_proof && (!commitment_present || !elements.is_empty()) {
+        let lo = addr & !4095;
+        let hi = (addr + layout.len() + 4095) & !4095;
+        if hi > lo { sys::madvise(lo as *mut u8, hi - lo, 4); }
+    }
 }
 
 #[cfg(target_os = "linux")]
@@ -306,6 +321,29 @@ impl Output {
         });
         Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
     }
+    /// Single-threaded start: maps `proof.bin` synchronously (zero mmap_lock contention, zero extra thread)
+    /// and leaves `commitment` ready to be faulted in parallel by the pool alongside SMS_DATA.
+    pub fn start_sync(path: &str, q: u128) -> Self {
+        let layout = Layout::instance(q);
+        let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
+        let state = Arc::new(State {
+            buffer_ready: std::sync::atomic::AtomicBool::new(false),
+            path: path.to_owned(),
+            layout,
+            map: OnceLock::new(),
+            claimed,
+        });
+        let commitment = vec![0u8; layout.commitment];
+        let _ = state.mapped();
+        Self { state, setup: Mutex::new(None), populate: OnceLock::new(), commitment: Mutex::new(Some(commitment)) }
+    }
+    pub fn commitment_range(&self) -> Option<(usize, usize)> {
+        let g = self.commitment.lock().unwrap();
+        g.as_ref().map(|v| (v.as_ptr() as usize, v.len()))
+    }
+    pub fn mark_buffer_ready(&self) {
+        self.state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+    }
     /// Waits until the commitment buffer is faulted in; the proof file may still be in the works.
     pub fn wait_setup(&self) {
         while !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
@@ -359,7 +397,7 @@ impl Output {
         ((ptr as usize) % 4 == 0).then_some(ptr)
     }
     #[cfg(target_os = "linux")]
-    pub fn write_and_zap(&self, p: &ProofParts, zap_ranges: &[(usize, usize)]) -> bool {
+    pub fn write_and_zap(&self, p: &ProofParts, zap_ranges: &[(usize, usize)], zap_proof: bool) -> bool {
         self.quiesce();
         for i in 0..self.state.claimed.len() { self.state.populate_once(i); }
         let layout = Layout::parts(p);
@@ -367,7 +405,7 @@ impl Output {
             if let Some(map) = self.state.mapped() {
                 let commitment_present = p.published_commitment.as_ref()
                     .is_some_and(|publication| publication.0.as_ptr() == Arc::as_ptr(&self.state));
-                unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges, commitment_present); }
+                unsafe { encode_into_and_zap(p, layout, map.addr as *mut u8, zap_ranges, commitment_present, zap_proof); }
                 return true;
             }
         }
@@ -542,11 +580,11 @@ mod tests {
         }
         proof.published_commitment = complete.finish();
         assert!(proof.published_commitment.is_some());
-        assert!(output.write_and_zap(&proof, &[]));
+        assert!(output.write_and_zap(&proof, &[], false));
         assert_eq!(std::fs::read(&path).unwrap(), wire);
 
         let second = test_output(other.to_str().unwrap(), layout, false);
-        assert!(second.write_and_zap(&proof, &[]));
+        assert!(second.write_and_zap(&proof, &[], true));
         assert_eq!(std::fs::read(&other).unwrap(), wire);
         drop((output, second));
         std::fs::remove_file(path).unwrap();

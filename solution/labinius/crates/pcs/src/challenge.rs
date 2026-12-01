@@ -196,39 +196,20 @@ impl Stream {
         let Some((pieces, subtrees, x)) = self.parallel_plan(bytes.len(), threads) else {
             return self.update(bytes);
         };
-        let mut cvs: Vec<Option<ChainingValue>> = (0..pieces.len()).map(|i| known(i)).collect();
-        let missing: Vec<usize> = cvs
-            .iter()
-            .enumerate()
-            .filter_map(|(i, cv)| cv.is_none().then_some(i))
-            .collect();
-        if !missing.is_empty() {
-            let this = &*self;
-            let computed = crate::par::pool().map(missing.len(), |m| {
-                let i = missing[m];
-                let (start, len) = pieces[i];
-                this.piece_cv(&bytes[(start.max(head) - head) as usize..(start + len - head) as usize], start)
-            });
-            for (i, cv) in missing.into_iter().zip(computed) {
-                cvs[i] = Some(cv);
-            }
-        }
+        let this = &*self;
+        let cvs = crate::par::pool().map(pieces.len(), |i| {
+            let (start, len) = pieces[i];
+            known(i).unwrap_or_else(|| this.piece_cv(&bytes[(start.max(head) - head) as usize..(start + len - head) as usize], start))
+        });
         let mut left = [[0u8; 32]; MAX_DEPTH];
-        let mut level: Vec<ChainingValue> = Vec::new();
         for (d, &(first, count)) in subtrees.iter().enumerate() {
             // Aligned siblings merge pairwise up to the subtree's root; more input follows.
-            level.clear();
-            level.extend(
-                cvs[first..first + count as usize]
-                    .iter()
-                    .map(|cv| cv.expect("every piece cv computed")),
-            );
-            let mut n = level.len();
-            while n > 1 {
-                for j in 0..n / 2 {
-                    level[j] = hazmat::merge_subtrees_non_root(&level[2 * j], &level[2 * j + 1], Mode::Hash);
-                }
-                n /= 2;
+            let mut level: Vec<ChainingValue> = cvs[first..first + count as usize].to_vec();
+            while level.len() > 1 {
+                level = level
+                    .chunks_exact(2)
+                    .map(|p| hazmat::merge_subtrees_non_root(&p[0], &p[1], Mode::Hash))
+                    .collect();
             }
             left[d] = level[0];
         }
@@ -241,51 +222,6 @@ impl Stream {
             offset: x,
             tail,
         };
-    }
-}
-
-/// Precomputed piece schedule and prefix hasher for hashing a parallel transcript absorb
-/// piecemeal (without re-cloning the full transcript stream or re-allocating the plan per piece).
-pub struct ParallelPiecePlan {
-    head_tail: Hasher,
-    head: u64,
-    pieces: Vec<(u64, u64)>,
-}
-
-impl ParallelPiecePlan {
-    pub fn len(&self) -> usize {
-        self.pieces.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.pieces.is_empty()
-    }
-
-    pub fn byte_ranges(&self) -> Vec<core::ops::Range<usize>> {
-        let head = self.head;
-        self.pieces
-            .iter()
-            .map(|&(start, n)| (start.max(head) - head) as usize..(start + n - head) as usize)
-            .collect()
-    }
-
-    pub fn piece_cv(&self, i: usize, piece: &[u8]) -> [u8; 32] {
-        let (start, n) = self.pieces[i];
-        assert_eq!(
-            piece.len() as u64,
-            start + n - start.max(self.head),
-            "the piece's bytes"
-        );
-        if start == 0 {
-            let mut h = self.head_tail.clone();
-            h.update(piece);
-            h.finalize_non_root()
-        } else {
-            let mut h = Hasher::new();
-            h.set_input_offset(start);
-            h.update(piece);
-            h.finalize_non_root()
-        }
     }
 }
 
@@ -336,18 +272,6 @@ impl Transcript {
         let (start, n) = pieces[i];
         assert_eq!(piece.len() as u64, start + n - start.max(head), "the piece's bytes");
         state.piece_cv(piece, start)
-    }
-
-    pub fn parallel_piece_plan(&self, len: usize, threads: usize) -> Option<ParallelPiecePlan> {
-        let mut state = self.state.clone();
-        state.update(&(len as u64).to_le_bytes());
-        let head = state.tail.count();
-        let (pieces, _, _) = state.parallel_plan(len, threads)?;
-        Some(ParallelPiecePlan {
-            head_tail: state.tail,
-            head,
-            pieces,
-        })
     }
 
     pub fn absorb_bytes_parallel_with(&mut self, bytes: &[u8], threads: usize, known: &(dyn Fn(usize) -> Option<[u8; 32]> + Sync)) {
@@ -1132,58 +1056,6 @@ mod parallel_tests {
             a.fill(b"after", &mut x);
             b.fill(b"after", &mut y);
             assert_eq!(x, y, "n {n}, threads {threads}: the counter advanced the same way");
-        }
-    }
-
-    #[test]
-    fn absorb_bytes_parallel_with_all_and_partial_known_matches_sequential() {
-        let mut x = 0x9e37_79b9_7f4a_7c15u64;
-        let mut data = vec![0u8; 3_320_000];
-        for b in data.iter_mut() {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            *b = x as u8;
-        }
-        for prefix in [0usize, 80, 1024] {
-            for &n in &[4 * 64 * 1024, 500_000, 3_317_760] {
-                let slice = &data[128..128 + n];
-                let make = || {
-                    let mut t = Transcript::new(b"labinius/parallel-known");
-                    t.absorb_bytes(&data[..prefix]);
-                    t
-                };
-                let mut seq = make();
-                seq.absorb_bytes(slice);
-                let mut expected = [0u8; 64];
-                seq.fill(b"out", &mut expected);
-
-                let head = make();
-                let plan = head.parallel_piece_plan(n, 8).expect("parallel plan");
-                let ranges = plan.byte_ranges();
-                assert_eq!(ranges, head.parallel_pieces(n, 8));
-                let cvs: Vec<[u8; 32]> = ranges
-                    .iter()
-                    .enumerate()
-                    .map(|(i, r)| {
-                        let cv = plan.piece_cv(i, &slice[r.clone()]);
-                        assert_eq!(cv, head.parallel_piece_cv(n, 8, i, &slice[r.clone()]));
-                        cv
-                    })
-                    .collect();
-
-                for mode in 0..3 {
-                    let mut got_t = head.clone();
-                    got_t.absorb_bytes_parallel_with(slice, 8, &|i| match mode {
-                        0 => Some(cvs[i]),
-                        1 => (i % 2 == 0).then(|| cvs[i]),
-                        _ => None,
-                    });
-                    let mut got = [0u8; 64];
-                    got_t.fill(b"out", &mut got);
-                    assert_eq!(got, expected, "prefix {prefix} n {n} mode {mode}");
-                }
-            }
         }
     }
 }

@@ -2574,7 +2574,7 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 27;
+const MATERIALIZE_AHEAD: usize = 29;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
@@ -4458,7 +4458,7 @@ pub unsafe fn split_row_partials_into_with_page0(
             if !pace_pf {
                 return;
             }
-            const LEAD: usize = 2;
+            const LEAD: usize = 4;
             let nxt = next_pf_ref.load(Ordering::Relaxed);
             if nxt >= total_hp || nxt > cur_scratch_p.saturating_add(LEAD) {
                 return;

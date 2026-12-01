@@ -738,39 +738,113 @@ macro_rules! bfly_ip {
     };
 }
 
-macro_rules! pfw1 {
+macro_rules! pfw_bp {
     ($off:literal) => {
-        concat!("prefetchw [{i}+", $off, "]\n")
+        concat!("prefetchw [{pf_bp}+", $off, "]\n")
+    };
+}
+macro_rules! pftw {
+    ($off:literal) => {
+        concat!("prefetcht0 [{pf_tw}", $off, "]\n")
     };
 }
 
-/// Level 4 for scaled bands (`j = 1, 2, 3, 5`).
+/// Level 4 for scaled bands (`j = 1, 2, 3, 5`) with register-cached `t4[0..4]` + `+om`:
+/// preloads `(w1, w1', w2, w2', +om)` into the last-consumed registers `(zmm8, zmm17, zmm5,
+/// zmm14, zmm26)`, eliminating 36 redundant 512-bit L1D loads per scaled block (74 -> 38) with
+/// zero extra p0/p5 uops and smaller code size.
+macro_rules! level4_reg {
+    (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
+        concat!(
+            "vmovdqa64 zmm", $a0, ", [{i}+", $o0, "]\n",
+            "vmovdqa64 zmm", $a1, ", [{i}+", $o1, "]\n",
+            "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
+            "vpmullw zmm", $t, ", zmm", $a1, ", zmm17\n",
+            "vpmulhw zmm", $a1, ", zmm", $a1, ", zmm8\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
+            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm", $t, "\n",
+            "vpmullw zmm", $t, ", zmm", $a2, ", zmm14\n",
+            "vpmulhw zmm", $a2, ", zmm", $a2, ", zmm5\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
+            "vpsubw zmm", $a2, ", zmm", $a2, ", zmm", $t, "\n",
+            "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
+            "vpmullw zmm30, zmm", $t, ", zmm31\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm26\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
+        )
+    };
+    (bar $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
+        concat!(
+            level4_reg!(plain $a0, $a1, $a2, $o0, $o1, $o2, $t),
+            bar_a0!($a0),
+        )
+    };
+}
 macro_rules! tail27_l4_scaled {
     () => {
         concat!(
-            level4_mem!(plain 0, 9, 18, 0, 576, 1152, 28, "zmm31"),
-            level4_mem!(plain 3, 12, 21, 192, 768, 1344, 29, "zmm31"),
+            "vmovdqa64 zmm8, [{t4}+0]\n",
+            "vmovdqa64 zmm17, [{t4}+64]\n",
+            "vmovdqa64 zmm5, [{t4}+128]\n",
+            "vmovdqa64 zmm14, [{t4}+192]\n",
+            "vmovdqa64 zmm26, [{c}+64]\n",
+            level4_reg!(plain 0, 9, 18, 0, 576, 1152, 28),
+            level4_reg!(plain 3, 12, 21, 192, 768, 1344, 29),
             bfly!(0, 9, 18, 28),
-            level4_mem!(plain 6, 15, 24, 384, 960, 1536, 28, "zmm31"),
+            level4_reg!(plain 6, 15, 24, 384, 960, 1536, 28),
             bfly!(3, 12, 21, 29),
-            level4_mem!(bar 1, 10, 19, 64, 640, 1216, 29, "zmm31"),
+            level4_reg!(bar 1, 10, 19, 64, 640, 1216, 29),
             bfly!(6, 15, 24, 28),
-            level4_mem!(plain 4, 13, 22, 256, 832, 1408, 28, "zmm31"),
+            level4_reg!(plain 4, 13, 22, 256, 832, 1408, 28),
             bfly!(1, 10, 19, 29),
-            level4_mem!(plain 7, 16, 25, 448, 1024, 1600, 29, "zmm31"),
+            level4_reg!(plain 7, 16, 25, 448, 1024, 1600, 29),
             bfly!(4, 13, 22, 28),
-            level4_mem!(bar 2, 11, 20, 128, 704, 1280, 28, "zmm31"),
+            level4_reg!(bar 2, 11, 20, 128, 704, 1280, 28),
             bfly!(7, 16, 25, 29),
-            level4_mem!(plain 5, 14, 23, 320, 896, 1472, 29, "zmm31"),
+            // Butterfly 7 (5, 14, 23): compute a2 (zmm23) before overwriting zmm14 (w2'), then a1 (zmm14),
+            // then load a0 (zmm5) last so all 5 cached registers serve butterfly 7 too.
+            "vmovdqa64 zmm23, [{i}+1472]\n",
+            "vpmullw zmm29, zmm23, zmm14\n",
+            "vpmulhw zmm23, zmm23, zmm5\n",
+            "vpmulhw zmm29, zmm29, zmm27\n",
+            "vpsubw zmm23, zmm23, zmm29\n",
+            "vmovdqa64 zmm14, [{i}+896]\n",
+            "vpmullw zmm29, zmm14, zmm17\n",
+            "vpmulhw zmm14, zmm14, zmm8\n",
+            "vpmulhw zmm29, zmm29, zmm27\n",
+            "vpsubw zmm14, zmm14, zmm29\n",
+            "vpsubw zmm29, zmm14, zmm23\n",
+            "vpmullw zmm30, zmm29, zmm31\n",
+            "vpmulhw zmm29, zmm29, zmm26\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm29, zmm29, zmm30\n",
+            "vmovdqa64 zmm5, [{i}+320]\n",
             bfly!(2, 11, 20, 28),
-            level4_mem!(plain 8, 17, 26, 512, 1088, 1664, 28, "zmm31"),
+            // Butterfly 8 (8, 17, 26): zmm8 still holds w1 until a0 is loaded last.
+            "vmovdqa64 zmm26, [{i}+1664]\n",
+            "vpmullw zmm28, zmm26, [{t4}+192]\n",
+            "vpmulhw zmm26, zmm26, [{t4}+128]\n",
+            "vpmulhw zmm28, zmm28, zmm27\n",
+            "vpsubw zmm26, zmm26, zmm28\n",
+            "vmovdqa64 zmm17, [{i}+1088]\n",
+            "vpmullw zmm28, zmm17, [{t4}+64]\n",
+            "vpmulhw zmm17, zmm17, zmm8\n",
+            "vpmulhw zmm28, zmm28, zmm27\n",
+            "vpsubw zmm17, zmm17, zmm28\n",
+            "vpsubw zmm28, zmm17, zmm26\n",
+            "vpmullw zmm30, zmm28, zmm31\n",
+            "vpmulhw zmm28, zmm28, [{c}+64]\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+            "vmovdqa64 zmm8, [{i}+512]\n",
             bfly!(5, 14, 23, 29),
             bfly!(8, 17, 26, 28),
         )
     };
 }
 
-/// Level 4 for band 0 (`j = 0`), software-pipelined with alternating zmm28/zmm29.
+/// Level 4 for band 0 (`j = 0`), software-pipelined with alternating zmm28/zmm29 and `+om` cached in `zmm8`.
 macro_rules! band0_prep {
     (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
         concat!(
@@ -779,7 +853,7 @@ macro_rules! band0_prep {
             "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
             "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
             "vpmullw zmm30, zmm", $t, ", zmm31\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", [{c}+64]\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm8\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
         )
@@ -794,6 +868,7 @@ macro_rules! band0_prep {
 macro_rules! tail27_l4_band0 {
     () => {
         concat!(
+            "vmovdqa64 zmm8, [{c}+64]\n",
             band0_prep!(plain 0, 9, 18, 0, 576, 1152, 28),
             band0_prep!(plain 3, 12, 21, 192, 768, 1344, 29),
             bfly!(0, 9, 18, 28),
@@ -809,14 +884,23 @@ macro_rules! tail27_l4_band0 {
             bfly!(7, 16, 25, 29),
             band0_prep!(plain 5, 14, 23, 320, 896, 1472, 29),
             bfly!(2, 11, 20, 28),
-            band0_prep!(plain 8, 17, 26, 512, 1088, 1664, 28),
+            // Butterfly 8 (8, 17, 26): reuse cached zmm8 (+om) before loading a0 into zmm8.
+            "vmovdqa64 zmm17, [{i}+1088]\n",
+            "vmovdqa64 zmm26, [{i}+1664]\n",
+            "vpsubw zmm28, zmm17, zmm26\n",
+            "vpmullw zmm30, zmm28, zmm31\n",
+            "vpmulhw zmm28, zmm28, zmm8\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+            "vmovdqa64 zmm8, [{i}+512]\n",
             bfly!(5, 14, 23, 29),
             bfly!(8, 17, 26, 28),
         )
     };
 }
 
-/// Level 4 for band 4 (`j = 4`) with cyclic register rename, software-pipelined with alternating zmm28/zmm29.
+/// Level 4 for band 4 (`j = 4`) with cyclic register rename, software-pipelined with alternating
+/// zmm28/zmm29 and `+om` cached in `zmm26`.
 macro_rules! band4_prep {
     (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
         concat!(
@@ -825,7 +909,7 @@ macro_rules! band4_prep {
             "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
             "vpaddw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
             "vpmullw zmm30, zmm", $t, ", zmm31\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", [{c}+64]\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm26\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
         )
@@ -852,6 +936,7 @@ macro_rules! band4_bfly {
 macro_rules! tail27_l4_band4_renamed {
     () => {
         concat!(
+            "vmovdqa64 zmm26, [{c}+64]\n",
             band4_prep!(plain 18, 0, 9, 0, 576, 1152, 28),
             band4_prep!(plain 21, 3, 12, 192, 768, 1344, 29),
             band4_bfly!(18, 0, 9, 28),
@@ -867,101 +952,170 @@ macro_rules! tail27_l4_band4_renamed {
             band4_bfly!(25, 7, 16, 29),
             band4_prep!(plain 23, 5, 14, 320, 896, 1472, 29),
             band4_bfly!(20, 2, 11, 28),
-            band4_prep!(plain 26, 8, 17, 512, 1088, 1664, 28),
+            // Butterfly 8 (26, 8, 17): reuse cached zmm26 (+om) before loading a0 into zmm26.
+            "vmovdqa64 zmm8, [{i}+1088]\n",
+            "vmovdqa64 zmm17, [{i}+1664]\n",
+            "vpaddw zmm28, zmm8, zmm17\n",
+            "vpmullw zmm30, zmm28, zmm31\n",
+            "vpmulhw zmm28, zmm28, zmm26\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+            "vmovdqa64 zmm26, [{i}+512]\n",
             band4_bfly!(23, 5, 14, 29),
             band4_bfly!(26, 8, 17, 28),
         )
     };
 }
 
+macro_rules! mont_mem_om {
+    ($tw:literal, $off:literal, $a1:literal, $a2:literal, $t:literal, $rot:literal, $om:literal) => {
+        concat!(
+            "vpmullw zmm", $t, ", zmm", $a1, ", [{", $tw, "}+0", $off, "*16+64]\n",
+            "vpmulhw zmm", $a1, ", zmm", $a1, ", [{", $tw, "}+0", $off, "*16+0]\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
+            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm", $t, "\n",
+            "vpmullw zmm", $t, ", zmm", $a2, ", [{", $tw, "}+0", $off, "*16+192]\n",
+            "vpmulhw zmm", $a2, ", zmm", $a2, ", [{", $tw, "}+0", $off, "*16+128]\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
+            "vpsubw zmm", $a2, ", zmm", $a2, ", zmm", $t, "\n",
+            "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
+            "vpmullw zmm30, zmm", $t, ", ", $rot, "\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", ", $om, "\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
+        )
+    };
+}
+
 /// Shared Level 5 + Level 6 body for all six bands over contiguous `SMS_TW56` (`t56`:
-/// `+0..+704` = `t5`, `+768..+3008` = `t6`), with the 27 `prefetchw` hints spread singly.
+/// `+0..+704` = `t5`, `+768..+3008` = `t6`), with:
+/// - Balanced `14 L5 + 13 L6` `prefetchw [{pf_bp}+off]` + paced `3 L5 + 3 L6` `prefetcht0 [{pf_tw}+off]`.
+/// - `+om` cached in dead `zmm0` after the first L6 store (`bfly_ip!(0,1,2)`), eliminating 6 more
+///   512-bit L1D loads per block across all six bands.
 macro_rules! tail27_l56_shared {
     () => {
         concat!(
             bar_a0!(0),
             mont_mem!("t56", "", 3, 6, 28, "zmm31"),
-            pfw1!(1728),
+            pfw_bp!(0),
             bar_a0!(18),
             mont_mem!("t56", "+16", 21, 24, 29, "zmm31"),
-            pfw1!(2304),
+            pfw_bp!(576),
             bfly!(0, 3, 6, 28),
-            pfw1!(2880),
+            pfw_bp!(1152),
             bar_a0!(9),
             mont_mem!("t56", "+32", 12, 15, 28, "zmm31"),
-            pfw1!(1920),
+            pftw!("-128"),
             bfly!(18, 21, 24, 29),
-            pfw1!(2496),
+            pfw_bp!(192),
             mont_mem!("t56", "", 4, 7, 29, "zmm31"),
-            pfw1!(3072),
+            pfw_bp!(768),
             bfly!(9, 12, 15, 28),
-            pfw1!(2112),
+            pfw_bp!(1344),
             mont_mem!("t56", "+16", 22, 25, 28, "zmm31"),
-            pfw1!(2688),
+            pfw_bp!(384),
             bfly!(1, 4, 7, 29),
-            pfw1!(3264),
+            pftw!("-64"),
             mont_mem!("t56", "+32", 13, 16, 29, "zmm31"),
-            pfw1!(1792),
+            pfw_bp!(960),
             bfly!(19, 22, 25, 28),
-            pfw1!(2368),
+            pfw_bp!(1536),
             mont_mem!("t56", "", 5, 8, 28, "zmm31"),
-            pfw1!(2944),
+            pfw_bp!(64),
             bfly!(10, 13, 16, 29),
-            pfw1!(1984),
+            pfw_bp!(640),
             mont_mem!("t56", "+16", 23, 26, 29, "zmm31"),
-            pfw1!(2560),
+            pftw!(""),
             bfly!(2, 5, 8, 28),
-            pfw1!(3136),
+            pfw_bp!(1216),
             mont_mem!("t56", "+32", 14, 17, 28, "zmm31"),
-            pfw1!(2176),
+            pfw_bp!(256),
             bfly!(20, 23, 26, 29),
-            pfw1!(2752),
             bfly!(11, 14, 17, 28),
-            pfw1!(3328),
+            pfw_bp!(832),
             mont_mem!("t56", "+48", 1, 2, 28, "zmm31"),
-            pfw1!(1856),
+            pfw_bp!(1408),
             mont_mem!("t56", "+64", 7, 8, 29, "zmm31"),
-            pfw1!(2432),
+            pfw_bp!(448),
             bfly_ip!(0, 1, 2, 28, 0, 64, 128),
-            mont_mem!("t56", "+80", 4, 5, 28, "zmm31"),
-            pfw1!(3008),
+            "vmovdqa64 zmm0, [{c}+64]\n",
+            pftw!("+64"),
+            mont_mem_om!("t56", "+80", 4, 5, 28, "zmm31", "zmm0"),
+            pfw_bp!(1024),
             bfly_ip!(6, 7, 8, 29, 192, 256, 320),
-            mont_mem!("t56", "+96", 19, 20, 29, "zmm31"),
-            pfw1!(2048),
+            pfw_bp!(1600),
+            mont_mem_om!("t56", "+96", 19, 20, 29, "zmm31", "zmm0"),
+            pfw_bp!(128),
             bfly_ip!(3, 4, 5, 28, 384, 448, 512),
-            mont_mem!("t56", "+112", 25, 26, 28, "zmm31"),
-            pfw1!(2624),
+            pfw_bp!(704),
+            mont_mem_om!("t56", "+112", 25, 26, 28, "zmm31", "zmm0"),
+            pftw!("+128"),
             bfly_ip!(18, 19, 20, 29, 576, 640, 704),
-            mont_mem!("t56", "+128", 22, 23, 29, "zmm31"),
-            pfw1!(3200),
+            pfw_bp!(1280),
+            mont_mem_om!("t56", "+128", 22, 23, 29, "zmm31", "zmm0"),
+            pfw_bp!(320),
             bfly_ip!(24, 25, 26, 28, 768, 832, 896),
-            mont_mem!("t56", "+144", 10, 11, 28, "zmm31"),
-            pfw1!(2240),
+            pfw_bp!(896),
+            mont_mem_om!("t56", "+144", 10, 11, 28, "zmm31", "zmm0"),
+            pfw_bp!(1472),
             bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
-            mont_mem!("t56", "+160", 16, 17, 29, "zmm31"),
-            pfw1!(2816),
+            pftw!("+192"),
+            mont_mem_om!("t56", "+160", 16, 17, 29, "zmm31", "zmm0"),
+            pfw_bp!(512),
             bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
-            mont_mem!("t56", "+176", 13, 14, 28, "zmm31"),
-            pfw1!(3392),
+            pfw_bp!(1088),
+            mont_mem_om!("t56", "+176", 13, 14, 28, "zmm31", "zmm0"),
+            pfw_bp!(1664),
             bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
             bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
         )
     };
 }
 
-/// Unified run of all three SMS tail bands (`kind`: `0` = scaled, `1` = band 0, `2` = band 4).
-/// Shares one ~2.5 KB Level 5 + Level 6 body across all 6 bands over contiguous `SMS_TW56` (`t56`).
+/// Unified run of all three SMS tail bands over contiguous `SMS_TW56` (`t56`) with exact
+/// cross-block `bp` and `SMS_TW56[kk + 1]` prefetching.
+/// - `kind_tw`: bits `0..2` = band kind (`0` = scaled, `1` = band 0, `2` = band 4); upper bits =
+///   `tw_inc` (`384` when `n >= 9` and block `kk + 1` follows, else `0`). Keeping all 6 arguments
+///   in registers allows `r3pair_tail_block_next` to tail-call directly without stack args.
+/// - `next_bp`: exact `bp_{j+1}[0]` (skipping the 320B pad) when another block follows in this
+///   claim, else already-hot `bp_j[n - 1]`.
 #[inline(never)]
 #[target_feature(enable="avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t56: *const u32, cv: *const i16) {
-    debug_assert!(n > 0);
+unsafe fn tail27_sms_run(
+    bp: *mut i16,
+    n: usize,
+    kind_tw: usize,
+    t4: *const u32,
+    t56: *const u32,
+    next_bp: *const i16,
+) {
+    let kind = kind_tw & 3;
+    let tw_inc = kind_tw & !3;
+    debug_assert!(n > 0 && kind <= 2);
+    debug_assert!(tw_inc == 0 || (tw_inc == 384 && n >= 9));
+    let cv = tables::<9721>().cv.as_ptr() as *const i16;
     core::arch::asm!(
         "vmovdqa64 zmm27, [{c}]",
         "vmovdqa64 zmm31, [{c}+128]",
+        "mov {tw_inc:e}, {kind:e}",
+        "and {tw_inc:e}, -4",
+        "and {kind:e}, 3",
+        "lea {pf_bp}, [{i}+1728]",
+        "cmp {n}, 1",
+        "cmove {pf_bp}, {next_bp}",
+        "lea {pf_tw}, [{t56}+128]",
         "test {kind}, {kind}",
         "jz 7f",
         "cmp {kind}, 1",
         "jne 8f",
+        // Cold quarter entry (`j = 0`): hide L2 latency of first triple + first 4 t5 CLs during L4_band0.
+        "prefetchw [{i}]",
+        "prefetchw [{i}+576]",
+        "prefetchw [{i}+1152]",
+        "prefetcht0 [{t56}]",
+        "prefetcht0 [{t56}+64]",
+        "prefetcht0 [{t56}+128]",
+        "prefetcht0 [{t56}+192]",
         "lea {kind}, [rip + 3f]",
         "jmp 3f",
         "8:",
@@ -977,6 +1131,17 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "add {i}, 1728",
         "dec {n}",
         "jz 6f",
+        "xor {tmp:e}, {tmp:e}",
+        "cmp {n}, 8",
+        "cmovbe {tmp}, {tw_inc}",
+        "lea {pf_bp}, [{tmp}+{tmp}]",
+        "lea {pf_bp}, [{pf_bp}+{pf_bp}]",
+        "lea {pf_bp}, [{pf_bp}+{pf_bp}]",
+        "cmove {tmp}, {pf_bp}",
+        "add {pf_tw}, {tmp}",
+        "lea {pf_bp}, [{i}+1728]",
+        "cmp {n}, 1",
+        "cmove {pf_bp}, {next_bp}",
         "jmp {kind}",
         ".p2align 6",
         "3:",
@@ -989,10 +1154,15 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
         "6:",
         i = inout(reg) bp => _,
         n = inout(reg) n => _,
-        kind = inout(reg) kind => _,
+        kind = inout(reg) kind_tw => _,
         t4 = in(reg) t4,
         t56 = in(reg) t56,
+        next_bp = in(reg) next_bp,
         c = in(reg) cv,
+        tw_inc = out(reg) _,
+        pf_bp = out(reg) _,
+        pf_tw = out(reg) _,
+        tmp = out(reg) _,
         out("zmm0") _,
         out("zmm1") _,
         out("zmm2") _,
@@ -1030,18 +1200,21 @@ unsafe fn tail27_sms_run(bp: *mut i16, n: usize, kind: usize, t4: *const u32, t5
 }
 
 #[inline(always)]
-unsafe fn tail27_scaled_run(bp: *mut i16, n: usize, t4: *const u32, t56: *const u32, cv: *const i16) {
-    tail27_sms_run(bp, n, 0, t4, t56, cv);
+unsafe fn tail27_scaled_run(bp: *mut i16, n: usize, t4: *const u32, t56: *const u32, _cv: *const i16) {
+    let last_bp = bp.add(27 * 32 * (n - 1));
+    tail27_sms_run(bp, n, 0, t4, t56, last_bp);
 }
 
 #[inline(always)]
-unsafe fn tail27_sms_band0_run(bp: *mut i16, n: usize, t56: *const u32, cv: *const i16) {
-    tail27_sms_run(bp, n, 1, core::ptr::null(), t56, cv);
+unsafe fn tail27_sms_band0_run(bp: *mut i16, n: usize, t56: *const u32, _cv: *const i16) {
+    let last_bp = bp.add(27 * 32 * (n - 1));
+    tail27_sms_run(bp, n, 1, core::ptr::null(), t56, last_bp);
 }
 
 #[inline(always)]
-unsafe fn tail27_sms_band4_run(bp: *mut i16, n: usize, t56: *const u32, cv: *const i16) {
-    tail27_sms_run(bp, n, 2, core::ptr::null(), t56, cv);
+unsafe fn tail27_sms_band4_run(bp: *mut i16, n: usize, t56: *const u32, _cv: *const i16) {
+    let last_bp = bp.add(27 * 32 * (n - 1));
+    tail27_sms_run(bp, n, 2, core::ptr::null(), t56, last_bp);
 }
 
 #[cfg(test)]
@@ -1102,6 +1275,41 @@ mod held_run_tests {
                 }
                 assert!(got.0 == expected.0, "n={n} kk={kk}");
             }
+        }
+    }
+
+    #[test]
+    fn crossblk_prefetch_v2_matches_single_blocks() {
+        let mut s = 0xd1b5_4a32_d192_ed03u64;
+        let mut rnd = move || {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            s
+        };
+        const H: usize = 16;
+        const BLK_WORDS: usize = 32 * r3pair_blk_vecs(H);
+        #[repr(C, align(64))]
+        struct Quarter([i16; 6 * BLK_WORDS]);
+        for k in 0..4usize {
+            let mut input = Box::new(Quarter([0; 6 * BLK_WORDS]));
+            for (idx, x) in input.0.iter_mut().enumerate() {
+                *x = match (idx + k) % 5 {
+                    0 => 0,
+                    1 => i16::MAX,
+                    2 => i16::MIN,
+                    _ => rnd() as i16,
+                };
+            }
+            let mut expected = Box::new(Quarter(input.0));
+            let mut got = Box::new(Quarter(input.0));
+            unsafe {
+                for j in 0..6usize {
+                    r3pair_tail_block::<H>(expected.0.as_mut_ptr(), k, j);
+                    r3pair_tail_block_next::<H>(got.0.as_mut_ptr(), k, j, j + 1 < 6);
+                }
+            }
+            assert!(got.0 == expected.0, "k={k}");
         }
     }
 }

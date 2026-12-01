@@ -3931,23 +3931,57 @@ unsafe impl Sync for Src {}
 
 const SPLIT_SUB_TILE_G: usize = PARTIALS_TILE_G;
 
+/// Bit-reversed identity matrix for `vgf2p8affineqb`: `byte[t] = 1 << (7 - t)`.
+/// Using `GF_REV` in `slice_group` for both `eq_sub` and `w` puts `bit (8*(8*h+l) + 7 - t)` of
+/// `V[8*k + k']` directly into `acc[h][k].qword[l].byte[t].bit[k']`:
+/// - `store_v_tr_laned` needs **0** `vgf2p8affineqb` (down from 32), becoming pure Port-5 unpacks + NT stores.
+/// - `accum_v_col_from_raw` needs **1** `vgf2p8affineqb` per `acc[h][k]` (32 total, down from 64).
+const GF_REV: i64 = 0x0102_0408_1020_4080u64 as i64;
+
+/// `vpermt2b` indices matching `affine(GF_IDENT, acc[h][k])` under the `GF_REV` bit layout:
+/// `r[h].qword[l].byte[w]` is already byte `8*h + l` of `V[8*k + w]`.
+static SPLIT_FINISH_IDX: GroupIdx = GroupIdx({
+    // out_m.byte[16 w + b] = R[b >> 3].qword[b & 7].byte[4m + w]
+    let mut t = [[0u8; 64]; 2];
+    let mut m = 0;
+    while m < 2 {
+        let mut w = 0;
+        while w < 4 {
+            let mut b = 0;
+            while b < 16 {
+                t[m][16 * w + b] = (((b >> 3) << 6) | ((b & 7) << 3) | (4 * m + w)) as u8;
+                b += 1;
+            }
+            w += 1;
+        }
+        m += 1;
+    }
+    t
+});
+
 /// Compute `RawAcc` for one contiguous sub-block of `8 * groups` witness words (`groups % 2 == 0`)
-/// against pre-sliced `eq_sub` (`xs`), tiling `SPLIT_SUB_TILE_G` groups at a time so `w`, `xs`,
-/// `aps_tile`, and `acc` remain L1D-resident across both hyperthreads.
+/// against pre-sliced `eq_sub` (`xs`, sliced with [`GF_REV`]), tiling `SPLIT_SUB_TILE_G` groups at
+/// a time so `w`, `xs`, `aps_tile`, and `acc` remain L1D-resident across both hyperthreads.
+///
+/// Uses the same dual-stream 1-line/iter look-ahead as `partials_rows_chunk_init`:
+/// `w_ahead1` (second half, `+4 * groups` words) and `w_ahead2` (first half, `+0`) each advance by
+/// 64 bytes per pair-iteration across both banks (`groups` pair-iters = `64 * groups` bytes = half
+/// a sub-block per stream), avoiding the `l1d_pend_miss.fb_full` stalls of a single 2-line/iter stream.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 unsafe fn partials_subblock_acc(
     w_sub: *const B128,
     xs_all: *const [__m512i; 2],
     groups: usize,
-    w_next: *const B128,
+    w_ahead1: *const B128,
+    w_ahead2: *const B128,
     aps_tile: *mut __m512i,
     acc: *mut RawAcc,
 ) {
     const K: usize = 8;
     const TILE_G: usize = SPLIT_SUB_TILE_G;
     debug_assert!(groups >= 2 && groups % 2 == 0);
-    let ident = _mm512_set1_epi64(GF_IDENT);
+    let rev = _mm512_set1_epi64(GF_REV);
     let idx = [
         _mm512_load_si512(GROUP_IDX.0[0].as_ptr() as *const __m512i),
         _mm512_load_si512(GROUP_IDX.0[1].as_ptr() as *const __m512i),
@@ -3958,6 +3992,8 @@ unsafe fn partials_subblock_acc(
     struct LoRing([[__m512i; 2]; 2]);
     let mut lo_ring = core::mem::MaybeUninit::<LoRing>::uninit();
     let lo_base = lo_ring.as_mut_ptr() as *mut [__m512i; 2];
+    let mut pf0 = w_ahead1.wrapping_add(4 * groups) as *const i8;
+    let mut pf1 = w_ahead2 as *const i8;
 
     let mut g0 = 0usize;
     while g0 < groups {
@@ -3965,7 +4001,6 @@ unsafe fn partials_subblock_acc(
         let w_tile = w_sub.add(8 * g0);
         let xs_tile = xs_all.add(g0);
         let load_acc = g0 != 0;
-        let mut pf = w_next.wrapping_add(8 * g0) as *const i8;
 
         // Bank 0 (k = 0..8)
         {
@@ -3984,21 +4019,22 @@ unsafe fn partials_subblock_acc(
                 let z = _mm512_setzero_si512();
                 ([z; K], [z; K])
             };
-            let s0 = slice_group(w_tile, &idx, ident);
-            let s1 = slice_group(w_tile.add(8), &idx, ident);
+            let s0 = slice_group(w_tile, &idx, rev);
+            let s1 = slice_group(w_tile.add(8), &idx, rev);
             lo_base.write([s0[0], s1[0]]);
             aps_tile.write(s0[1]);
             aps_tile.add(1).write(s1[1]);
             let mut slot = 0usize;
             let mut t = 0usize;
             while t + 2 < len {
-                _mm_prefetch::<_MM_HINT_T1>(pf);
-                _mm_prefetch::<_MM_HINT_T1>(pf.wrapping_add(64));
-                pf = pf.wrapping_add(128);
+                _mm_prefetch::<_MM_HINT_T1>(pf0);
+                _mm_prefetch::<_MM_HINT_T1>(pf1);
+                pf0 = pf0.wrapping_add(64);
+                pf1 = pf1.wrapping_add(64);
 
                 let nslot = slot ^ 1;
-                let ns0 = slice_group(w_tile.add(8 * (t + 2)), &idx, ident);
-                let ns1 = slice_group(w_tile.add(8 * (t + 3)), &idx, ident);
+                let ns0 = slice_group(w_tile.add(8 * (t + 2)), &idx, rev);
+                let ns1 = slice_group(w_tile.add(8 * (t + 3)), &idx, rev);
                 lo_base.add(nslot).write([ns0[0], ns1[0]]);
                 aps_tile.add(t + 2).write(ns0[1]);
                 aps_tile.add(t + 3).write(ns1[1]);
@@ -4017,9 +4053,10 @@ unsafe fn partials_subblock_acc(
                 slot = nslot;
                 t += 2;
             }
-            _mm_prefetch::<_MM_HINT_T1>(pf);
-            _mm_prefetch::<_MM_HINT_T1>(pf.wrapping_add(64));
-            pf = pf.wrapping_add(128);
+            _mm_prefetch::<_MM_HINT_T1>(pf0);
+            _mm_prefetch::<_MM_HINT_T1>(pf1);
+            pf0 = pf0.wrapping_add(64);
+            pf1 = pf1.wrapping_add(64);
             let x0 = *xs_tile.add(t);
             let x1 = *xs_tile.add(t + 1);
             let cur = lo_base.add(slot) as *const i64;
@@ -4057,9 +4094,10 @@ unsafe fn partials_subblock_acc(
             };
             let mut t = 0usize;
             while t < len {
-                _mm_prefetch::<_MM_HINT_T1>(pf);
-                _mm_prefetch::<_MM_HINT_T1>(pf.wrapping_add(64));
-                pf = pf.wrapping_add(128);
+                _mm_prefetch::<_MM_HINT_T1>(pf0);
+                _mm_prefetch::<_MM_HINT_T1>(pf1);
+                pf0 = pf0.wrapping_add(64);
+                pf1 = pf1.wrapping_add(64);
 
                 let x0 = *xs_tile.add(t);
                 let x1 = *xs_tile.add(t + 1);
@@ -4084,17 +4122,18 @@ unsafe fn partials_subblock_acc(
 }
 
 /// Extract the bit-transposed partial matrix `V_tr` (`bit b of V_tr[a] = bit a of V[b]`)
-/// directly from `RawAcc` into `dst` (128 `B128` words = 32 ZMMs) in `REV4_LANE` laned order:
-/// vector `16 * h + row`, 128-bit lane `lane` holds `V_tr[64 * h + 16 * lane + REV4_LANE[row]]`.
+/// directly from `GF_REV`-sliced `RawAcc` into 64-byte-aligned `dst` (128 `B128` words = 32 ZMMs)
+/// using **zero** `vgf2p8affineqb` instructions (pure Port-5 unpacks) and **non-temporal streaming
+/// stores** (`_mm512_stream_si512`) so the 32 MiB `V_tr` writes incur zero RFO reads and zero
+/// L1D/L2 eviction. Vector `16 * h + row`, 128-bit lane `lane` holds
+/// `V_tr[64 * h + 16 * lane + (REV4_LANE[row] ^ 7)]`.
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl")]
 unsafe fn store_v_tr_laned(acc: &RawAcc, dst: *mut B128) {
-    let ident = _mm512_set1_epi64(GF_IDENT);
+    debug_assert_eq!(dst as usize % 64, 0, "streaming V_tr destination must be 64-byte aligned");
     for h in 0..core::hint::black_box(2usize) {
         let src = acc.get_unchecked(h).as_ptr();
-        let mut r: [__m512i; 16] = core::array::from_fn(|k| {
-            affine(_mm512_load_si512(src.add(k)), ident)
-        });
+        let mut r: [__m512i; 16] = core::array::from_fn(|k| _mm512_load_si512(src.add(k)));
         macro_rules! stage {
             ($step:literal, $lo:ident, $hi:ident) => {{
                 let mut base = 0;
@@ -4117,13 +4156,14 @@ unsafe fn store_v_tr_laned(acc: &RawAcc, dst: *mut B128) {
         stage!(8, _mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
         let out = dst.add(64 * h) as *mut __m512i;
         for row in 0..16 {
-            _mm512_storeu_si512(out.add(row), r[row]);
+            _mm512_stream_si512(out.add(row), r[row]);
         }
     }
 }
 
-/// Extract `V[0..128]` from `RawAcc` in registers and fold `factor * V` into the column's
-/// unreduced Karatsuba `B128` accumulators (`mode = 0`: store into `col_v0`; `mode = 1`: init
+/// Extract `V[0..128]` from `GF_REV`-sliced `RawAcc` in registers with **one** `vgf2p8affineqb`
+/// per half (32 total vs 64 under `GF_IDENT`) and fold `factor * V` into the column's unreduced
+/// Karatsuba `B128` accumulators (`mode = 0`: store into `col_v0`; `mode = 1`: init
 /// `col_lo/hi/mid`; `mode = 2`: XOR into `col_lo/hi/mid`).
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,gfni")]
@@ -4137,14 +4177,14 @@ unsafe fn accum_v_col_from_raw(
     col_mid: *mut __m512i,
 ) {
     let ident = _mm512_set1_epi64(GF_IDENT);
-    let idx0 = _mm512_load_si512(FINISH_IDX.0[0].as_ptr() as *const __m512i);
-    let idx1 = _mm512_load_si512(FINISH_IDX.0[1].as_ptr() as *const __m512i);
+    let idx0 = _mm512_load_si512(SPLIT_FINISH_IDX.0[0].as_ptr() as *const __m512i);
+    let idx1 = _mm512_load_si512(SPLIT_FINISH_IDX.0[1].as_ptr() as *const __m512i);
     let p0 = acc[0].as_ptr();
     let p1 = acc[1].as_ptr();
     if mode == 0 {
         for k in 0..16 {
-            let r0 = affine(affine(ident, _mm512_load_si512(p0.add(k))), ident);
-            let r1 = affine(affine(ident, _mm512_load_si512(p1.add(k))), ident);
+            let r0 = affine(ident, _mm512_load_si512(p0.add(k)));
+            let r1 = affine(ident, _mm512_load_si512(p1.add(k)));
             _mm512_store_si512(col_v0.add(2 * k), _mm512_permutex2var_epi8(r0, idx0, r1));
             _mm512_store_si512(col_v0.add(2 * k + 1), _mm512_permutex2var_epi8(r0, idx1, r1));
         }
@@ -4154,8 +4194,8 @@ unsafe fn accum_v_col_from_raw(
     let b = _mm512_broadcast_i32x4(halves);
     let bx = _mm512_set1_epi64((factor.0 ^ (factor.0 >> 64)) as i64);
     for k in 0..16 {
-        let r0 = affine(affine(ident, _mm512_load_si512(p0.add(k))), ident);
-        let r1 = affine(affine(ident, _mm512_load_si512(p1.add(k))), ident);
+        let r0 = affine(ident, _mm512_load_si512(p0.add(k)));
+        let r1 = affine(ident, _mm512_load_si512(p1.add(k)));
         let w = [
             _mm512_permutex2var_epi8(r0, idx0, r1),
             _mm512_permutex2var_epi8(r0, idx1, r1),
@@ -4361,13 +4401,13 @@ pub unsafe fn split_row_partials_into_with_page0(
     let groups = sub_len / 8;
     let mut xs: Vec<[__m512i; 2]> = Vec::with_capacity(groups);
     {
-        let ident = _mm512_set1_epi64(GF_IDENT);
+        let rev = _mm512_set1_epi64(GF_REV);
         let idx = [
             _mm512_load_si512(GROUP_IDX.0[0].as_ptr() as *const __m512i),
             _mm512_load_si512(GROUP_IDX.0[1].as_ptr() as *const __m512i),
         ];
         for g in 0..groups {
-            xs.as_mut_ptr().add(g).write(slice_group(eq_sub.as_ptr().add(8 * g), &idx, ident));
+            xs.as_mut_ptr().add(g).write(slice_group(eq_sub.as_ptr().add(8 * g), &idx, rev));
         }
         xs.set_len(groups);
     }
@@ -4384,9 +4424,10 @@ pub unsafe fn split_row_partials_into_with_page0(
         }
     }
 
-    // Group columns in power-of-two chunks of up to 16 so each worker immediately builds its
-    // local suffix-tree levels `n_col - 1 ..= max(1, n_col - g_bits)` while `col_sets` is L1D-hot.
-    let g_bits = n_col.min(4);
+    // Group columns in 4-column chunks (256 chunks at n_col=10, ~0.18 ms/chunk matching baseline
+    // `partials_blocks::<64>` granularity) to absorb Worker 1's `output.populate` absence without
+    // end-of-phase load imbalance while still building 75% of `col_tree` (levels 9..8) L1D-hot.
+    let g_bits = n_col.min(2);
     let group_cols = 1usize << g_bits;
     let col_groups = columns >> g_bits;
     let next_group = AtomicUsize::new(0);
@@ -4420,6 +4461,20 @@ pub unsafe fn split_row_partials_into_with_page0(
 
     #[cfg(target_os = "linux")]
     const MADV_POPULATE_WRITE: i32 = 23;
+
+    // Huge-page-tiled `V_tr` layout: tiles of `tile_cols = min(columns, cols_per_hp, 64)` columns
+    // (`64 * 16 * 2 KiB = 2 MiB` = exact 1 huge page per tile at production `k = 4`), arranged as
+    // `V_tr[tile][i_hi][c]` so each `(tile, i_hi)` slab is `128 KiB` contiguous for P2a while
+    // every column's `sub_blocks` remain inside a single 2 MiB huge page during P1 (preserving
+    // `ensure_page`'s per-page happens-before barrier and mapping `tile 0` 1:1 onto `v_tr_page0`).
+    let tile_cols = if cols_per_hp > 0 {
+        columns.min(cols_per_hp).min(64)
+    } else {
+        columns.min(64)
+    };
+    let tiles_in_page0 = if page0_addr != 0 { cols_per_hp / tile_cols } else { 0 };
+    let tile_stride = sub_blocks * tile_cols * PACK;
+    let slab_stride = tile_cols * PACK;
 
     crate::par::pool().run(runners, |_| unsafe {
         let fault_one = |p: usize| {
@@ -4481,10 +4536,15 @@ pub unsafe fn split_row_partials_into_with_page0(
         #[repr(C, align(64))]
         struct SubScratch {
             aps: [__m512i; SPLIT_SUB_TILE_G],
+            _pad0: __m512i,
             acc: RawAcc,
+            _pad1: __m512i,
             col_v0: [__m512i; 32],
+            _pad2: __m512i,
             col_lo: [__m512i; 32],
+            _pad3: __m512i,
             col_hi: [__m512i; 32],
+            _pad4: __m512i,
             col_mid: [__m512i; 32],
         }
         let mut sc = core::mem::MaybeUninit::<SubScratch>::uninit();
@@ -4531,27 +4591,39 @@ pub unsafe fn split_row_partials_into_with_page0(
                 };
                 ensure_page(sp);
             }
+            let total_subs = group_cols * sub_blocks;
+            let chunk_base = pi0_p.add(c0 * col_len);
             for j in c0..c1 {
                 let col_base = pi0_p.add(j * col_len);
-                let v_tr_col = if page0_addr != 0 && j < cols_per_hp {
-                    p0_p.add(j * col_v_tr_words)
-                } else if page0_addr != 0 {
-                    v_tr_p.add((j - cols_per_hp) * col_v_tr_words)
+                let tile = j / tile_cols;
+                let c_in_tile = j - tile * tile_cols;
+                let tile_base = if page0_addr != 0 && tile < tiles_in_page0 {
+                    p0_p.add(tile * tile_stride + c_in_tile * PACK)
                 } else {
-                    v_tr_p.add(j * col_v_tr_words)
+                    v_tr_p.add((tile - tiles_in_page0) * tile_stride + c_in_tile * PACK)
                 };
+                let sub_base = (j - c0) * sub_blocks;
                 for i_hi in 0..sub_blocks {
                     let w_sub = col_base.add(i_hi * sub_len);
-                    let w_next = if i_hi + 1 < sub_blocks {
-                        w_sub.add(sub_len)
-                    } else if j + 1 < c1 {
-                        pi0_p.add((j + 1) * col_len)
-                    } else {
-                        w_sub
+                    let s_idx = sub_base + i_hi;
+                    let ahead_sub = |delta: usize| -> *const B128 {
+                        let target = s_idx + delta;
+                        if target < total_subs {
+                            chunk_base.wrapping_add(target * sub_len)
+                        } else {
+                            let ng = next_group.load(Ordering::Relaxed);
+                            if ng < col_groups {
+                                pi0_p.wrapping_add(ng * group_cols * col_len + (target - total_subs) * sub_len)
+                            } else {
+                                w_sub
+                            }
+                        }
                     };
-                    partials_subblock_acc(w_sub, xs_p, groups, w_next, aps_ptr, acc_ptr);
+                    let w_ahead1 = ahead_sub(1);
+                    let w_ahead2 = ahead_sub(2);
+                    partials_subblock_acc(w_sub, xs_p, groups, w_ahead1, w_ahead2, aps_ptr, acc_ptr);
                     let acc_ref = &*acc_ptr;
-                    store_v_tr_laned(acc_ref, v_tr_col.add(i_hi * PACK));
+                    store_v_tr_laned(acc_ref, tile_base.add(i_hi * slab_stride));
                     let mode = if i_hi == 0 { 0u8 } else if i_hi == 1 { 1u8 } else { 2u8 };
                     accum_v_col_from_raw(acc_ref, mode, *rho_ref.get_unchecked(i_hi), col_v0, col_lo, col_hi, col_mid);
                 }
@@ -4596,6 +4668,8 @@ pub unsafe fn split_row_partials_into_with_page0(
                 }
             }
         }
+        // Order all non-temporal streaming stores to `V_tr` before leaving this worker.
+        _mm_sfence();
     });
     if let Some(pf_idx) = prefault_page {
         pf_idx.fetch_max(total_hp, Ordering::Release);
@@ -4651,127 +4725,154 @@ pub unsafe fn split_row_partials_into_with_page0(
     })
 }
 
-/// Accumulate 4 columns of `V_tr` (laned order) into `acc[0..sub_blocks][0..32]` (AoS4 unreduced).
+/// Accumulate one contiguous `(tile, i_hi)` slab (`tile_cols` consecutive columns, `% 4 == 0`,
+/// `2 KiB` per column) into a single `8 KiB` L1D-resident stack accumulator `acc[0..32]`,
+/// prefetching 4 columns (`8 KiB`) ahead (and into `next_slab` on the final 4-column group).
+/// Adjacent columns are `2 KiB` apart (`+0, +2K, +4K, +6K`), eliminating the `32 KiB` power-of-two
+/// L1D set aliasing of the old `[col][i_hi]` layout.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn collapse_v_tr_cols4(
-    v_tr: *const B128,
-    j0: usize,
-    sub_blocks: usize,
-    ws: [[__m512i; 2]; 4],
-    acc: *mut [[__m512i; 4]; 32],
-    first: bool,
+unsafe fn collapse_v_tr_slab4(
+    slab: *const B128,
+    next_slab: *const B128,
+    tile_cols: usize,
+    weights: &[F162],
+    acc: *mut [__m512i; 4],
+    mut first: bool,
 ) {
-    let col_stride = sub_blocks * PACK;
-    let c0 = v_tr.add(j0 * col_stride);
-    let c1 = c0.add(col_stride);
-    let c2 = c1.add(col_stride);
-    let c3 = c2.add(col_stride);
-    let (w0, w1, w2, w3) = (ws[0], ws[1], ws[2], ws[3]);
-    for i_hi in 0..sub_blocks {
-        let off = i_hi * PACK;
-        let p0 = c0.add(off);
-        let p1 = c1.add(off);
-        let p2 = c2.add(off);
-        let p3 = c3.add(off);
-        let a_blk = acc.add(i_hi).cast::<[__m512i; 4]>();
-        for v in 0..32 {
-            let d = 4 * v;
-            let v0 = _mm512_loadu_si512(p0.add(d) as *const __m512i);
-            let v1 = _mm512_loadu_si512(p1.add(d) as *const __m512i);
-            let v2 = _mm512_loadu_si512(p2.add(d) as *const __m512i);
-            let v3 = _mm512_loadu_si512(p3.add(d) as *const __m512i);
-            let mut a = if first {
-                prods_aos4_pair(w0, v0, w1, v1)
-            } else {
-                let mut cur = *a_blk.add(v);
-                mac_aos4_pair(&mut cur, w0, v0, w1, v1);
-                cur
-            };
-            mac_aos4_pair(&mut a, w2, v2, w3, v3);
-            a_blk.add(v).write(a);
+    debug_assert!(tile_cols >= 4 && tile_cols % 4 == 0 && weights.len() == tile_cols);
+    let mut c = 0usize;
+    while c < tile_cols {
+        let p0 = slab.add(c * PACK);
+        let p1 = p0.add(PACK);
+        let p2 = p1.add(PACK);
+        let p3 = p2.add(PACK);
+        let pf_base = if c + 4 < tile_cols {
+            slab.add((c + 4) * PACK)
+        } else {
+            next_slab
+        };
+        let q0 = pf_base;
+        let q1 = q0.add(PACK);
+        let q2 = q1.add(PACK);
+        let q3 = q2.add(PACK);
+        let w0 = bcast_aos2(*weights.get_unchecked(c));
+        let w1 = bcast_aos2(*weights.get_unchecked(c + 1));
+        let w2 = bcast_aos2(*weights.get_unchecked(c + 2));
+        let w3 = bcast_aos2(*weights.get_unchecked(c + 3));
+        if first {
+            for v in 0..32 {
+                let d = 4 * v;
+                _mm_prefetch::<_MM_HINT_T1>(q0.wrapping_add(d) as *const i8);
+                _mm_prefetch::<_MM_HINT_T1>(q1.wrapping_add(d) as *const i8);
+                _mm_prefetch::<_MM_HINT_T1>(q2.wrapping_add(d) as *const i8);
+                _mm_prefetch::<_MM_HINT_T1>(q3.wrapping_add(d) as *const i8);
+                let v0 = _mm512_loadu_si512(p0.add(d) as *const __m512i);
+                let v1 = _mm512_loadu_si512(p1.add(d) as *const __m512i);
+                let v2 = _mm512_loadu_si512(p2.add(d) as *const __m512i);
+                let v3 = _mm512_loadu_si512(p3.add(d) as *const __m512i);
+                let mut a = prods_aos4_pair(w0, v0, w1, v1);
+                mac_aos4_pair(&mut a, w2, v2, w3, v3);
+                acc.add(v).write(a);
+            }
+            first = false;
+        } else {
+            for v in 0..32 {
+                let d = 4 * v;
+                _mm_prefetch::<_MM_HINT_T1>(q0.wrapping_add(d) as *const i8);
+                _mm_prefetch::<_MM_HINT_T1>(q1.wrapping_add(d) as *const i8);
+                _mm_prefetch::<_MM_HINT_T1>(q2.wrapping_add(d) as *const i8);
+                _mm_prefetch::<_MM_HINT_T1>(q3.wrapping_add(d) as *const i8);
+                let v0 = _mm512_loadu_si512(p0.add(d) as *const __m512i);
+                let v1 = _mm512_loadu_si512(p1.add(d) as *const __m512i);
+                let v2 = _mm512_loadu_si512(p2.add(d) as *const __m512i);
+                let v3 = _mm512_loadu_si512(p3.add(d) as *const __m512i);
+                let mut a = *acc.add(v);
+                mac_aos4_pair(&mut a, w0, v0, w1, v1);
+                mac_aos4_pair(&mut a, w2, v2, w3, v3);
+                acc.add(v).write(a);
+            }
         }
+        c += 4;
     }
 }
 
-/// Accumulate 1 column of `V_tr` (laned order) into `acc[0..sub_blocks][0..32]` (for `columns < 4`).
+/// Scalar-column slab collapse fallback for small test shapes (`tile_cols < 4`).
 #[cold]
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn collapse_v_tr_col1(
-    v_tr: *const B128,
-    j: usize,
-    sub_blocks: usize,
-    w: [__m512i; 2],
-    acc: *mut [[__m512i; 4]; 32],
-    first: bool,
+unsafe fn collapse_v_tr_slab1(
+    slab: *const B128,
+    tile_cols: usize,
+    weights: &[F162],
+    acc: *mut [__m512i; 4],
+    mut first: bool,
 ) {
-    let col = v_tr.add(j * sub_blocks * PACK);
-    for i_hi in 0..sub_blocks {
-        let p = col.add(i_hi * PACK);
-        let a_blk = acc.add(i_hi).cast::<[__m512i; 4]>();
+    for c in 0..tile_cols {
+        let p = slab.add(c * PACK);
+        let w = bcast_aos2(*weights.get_unchecked(c));
         for v in 0..32 {
             let x = _mm512_loadu_si512(p.add(4 * v) as *const __m512i);
             let a = if first {
                 prods_aos4(w, x)
             } else {
-                let mut cur = *a_blk.add(v);
+                let mut cur = *acc.add(v);
                 mac_aos4(&mut cur, w, x);
                 cur
             };
-            a_blk.add(v).write(a);
+            acc.add(v).write(a);
         }
+        first = false;
     }
 }
 
-/// Reduce worker-local AoS4 laned accumulators `acc[0..sub_blocks][0..32]` into linear SoA
-/// `SBlock`s (`[[u64; PACK]; 3]`), inverting `64 * h + 16 * lane + REV4_LANE[row]`.
+/// Reduce one `i_hi` AoS4 laned accumulator (`acc[0..32]`, `8 KiB`) into a single linear SoA
+/// `SBlock` (`[[u64; PACK]; 3]`), inverting `64 * h + 16 * lane + (REV4_LANE[row] ^ 7)`.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2")]
-unsafe fn reduce_s0_laned_to_soa(
-    acc: &[[[__m512i; 4]; 32]],
-) -> Vec<[[u64; PACK]; 3]> {
+unsafe fn reduce_s0_block_to_soa(acc: &[[__m512i; 4]; 32]) -> [[u64; PACK]; 3] {
     let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
     let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
     let m17 = _mm512_set1_epi64(((1u64 << 17) - 1) as i64);
     let m34 = _mm512_set1_epi64(((1u64 << 34) - 1) as i64);
-    let mut out = vec![[[0u64; PACK]; 3]; acc.len()];
-    for (i_hi, blk) in acc.iter().enumerate() {
-        let dst = &mut out[i_hi];
-        for h in 0..2 {
-            for t in 0..8 {
-                let v = reduce_aos4_pair(
-                    blk[16 * h + 2 * t],
-                    blk[16 * h + 2 * t + 1],
-                    idx_lo,
-                    idx_hi,
-                    m17,
-                    m34,
-                );
-                let r0: [u64; 8] = core::mem::transmute(v[0]);
-                let r1: [u64; 8] = core::mem::transmute(v[1]);
-                let r2: [u64; 8] = core::mem::transmute(v[2]);
-                let ra = REV4_LANE[2 * t];
-                let rb = REV4_LANE[2 * t + 1];
-                for lane in 0..4 {
-                    let ia = 64 * h + 16 * lane + ra;
-                    let ib = 64 * h + 16 * lane + rb;
-                    dst[0][ia] = r0[lane];
-                    dst[1][ia] = r1[lane];
-                    dst[2][ia] = r2[lane];
-                    dst[0][ib] = r0[4 + lane];
-                    dst[1][ib] = r1[4 + lane];
-                    dst[2][ib] = r2[4 + lane];
-                }
+    let mut dst = [[0u64; PACK]; 3];
+    for h in 0..2 {
+        for t in 0..8 {
+            let v = reduce_aos4_pair(
+                acc[16 * h + 2 * t],
+                acc[16 * h + 2 * t + 1],
+                idx_lo,
+                idx_hi,
+                m17,
+                m34,
+            );
+            let r0: [u64; 8] = core::mem::transmute(v[0]);
+            let r1: [u64; 8] = core::mem::transmute(v[1]);
+            let r2: [u64; 8] = core::mem::transmute(v[2]);
+            let ra = REV4_LANE[2 * t] ^ 7;
+            let rb = REV4_LANE[2 * t + 1] ^ 7;
+            for lane in 0..4 {
+                let ia = 64 * h + 16 * lane + ra;
+                let ib = 64 * h + 16 * lane + rb;
+                dst[0][ia] = r0[lane];
+                dst[1][ia] = r1[lane];
+                dst[2][ia] = r2[lane];
+                dst[0][ib] = r0[4 + lane];
+                dst[1][ib] = r1[4 + lane];
+                dst[2][ib] = r2[4 + lane];
             }
         }
     }
-    out
+    dst
 }
 
-/// Collapse `V_tr` (`columns * sub_blocks * PACK` words) across columns weighted by `col_weights`
+/// Collapse huge-page-tiled `V_tr[tile][i_hi][c]` across columns weighted by `col_weights`
 /// (`eq(p1)`) into `S^(0)` (`sub_blocks` SoA `[u64; 128] x 3` tables, 48 KiB at `sub_blocks = 16`).
-/// Claims column chunks in LIFO order (`columns - 1 -> 0`) to hit the freshest L2/L3 lines of `V_tr`.
+///
+/// Dispatches `2 * sub_blocks` (`32`) dynamic `(i_hi, half)` tasks (high tile half first, LIFO
+/// within each half), each using only a single `8 KiB` stack-resident `acc` (eliminating the
+/// `128 KiB`/thread heap accumulator and its `64 MiB` of L2 R+W thrashing), routing
+/// `tile < tiles_in_page0` directly to `v_tr_page0` (`tile 0` = `rows` Page 2 at `k = 4`).
 fn collapse_v_tr_to_s0(
     v_tr: *const B128,
     v_tr_page0: usize,
@@ -4780,64 +4881,81 @@ fn collapse_v_tr_to_s0(
     sub_blocks: usize,
     threads: usize,
 ) -> Vec<[[u64; PACK]; 3]> {
-    use std::sync::atomic::{AtomicUsize, Ordering};
-    let step = if columns >= 4 && columns % 4 == 0 { 4 } else { 1 };
-    let chunks = columns / step;
-    let runners = threads.clamp(1, chunks);
-    let next = AtomicUsize::new(0);
-    let v_tr_addr = v_tr as usize;
+    const HP_BYTES: usize = 1usize << 21;
     let col_v_tr_bytes = sub_blocks * PACK * core::mem::size_of::<B128>();
-    let cols_per_hp = if v_tr_page0 != 0 && col_v_tr_bytes > 0 {
-        (1usize << 21) / col_v_tr_bytes
+    let cols_per_hp = if col_v_tr_bytes > 0 && HP_BYTES % col_v_tr_bytes == 0 {
+        HP_BYTES / col_v_tr_bytes
     } else {
         0
     };
-    let parts: Vec<Option<Vec<[[u64; PACK]; 3]>>> = crate::par::pool().map(runners, |_| unsafe {
-        let mut acc: Vec<[[__m512i; 4]; 32]> = Vec::with_capacity(sub_blocks);
-        acc.set_len(sub_blocks);
-        let mut first = true;
+    let tile_cols = if cols_per_hp > 0 {
+        columns.min(cols_per_hp).min(64)
+    } else {
+        columns.min(64)
+    };
+    let tiles_in_page0 = if v_tr_page0 != 0 { cols_per_hp / tile_cols } else { 0 };
+    let num_tiles = columns / tile_cols;
+    let tile_stride = sub_blocks * tile_cols * PACK;
+    let slab_stride = tile_cols * PACK;
+    let halves = if num_tiles >= 2 && threads > 1 { 2usize } else { 1usize };
+    let mid_tile = num_tiles / 2;
+    let total_tasks = sub_blocks * halves;
+    let v_tr_addr = v_tr as usize;
+
+    let parts: Vec<[[u64; PACK]; 3]> = crate::par::pool().map(total_tasks, |task| unsafe {
+        // Order high tile half (`half = 0` -> `mid_tile..num_tiles`) before low half so
+        // freshest P1 pages are read first across all workers.
+        let half = task / sub_blocks;
+        let i_hi = task - half * sub_blocks;
+        let (t0, t1) = if halves == 1 {
+            (0, num_tiles)
+        } else if half == 0 {
+            (mid_tile, num_tiles)
+        } else {
+            (0, mid_tile)
+        };
+        #[repr(C, align(64))]
+        struct StackAcc([[__m512i; 4]; 32]);
+        let mut acc = core::mem::MaybeUninit::<StackAcc>::uninit();
+        let acc_ptr = acc.as_mut_ptr().cast::<[__m512i; 4]>();
         let v_tr_p = v_tr_addr as *const B128;
         let p0_p = v_tr_page0 as *const B128;
-        loop {
-            let c = next.fetch_add(1, Ordering::Relaxed);
-            if c >= chunks {
-                break;
+        let slab_ptr = |tile: usize| -> *const B128 {
+            if v_tr_page0 != 0 && tile < tiles_in_page0 {
+                p0_p.add(tile * tile_stride + i_hi * slab_stride)
+            } else {
+                v_tr_p.add((tile - tiles_in_page0) * tile_stride + i_hi * slab_stride)
             }
-            // LIFO: read highest column indices first (most recently written by P1).
-            let j0 = (chunks - 1 - c) * step;
-            let (base_p, local_j) = if v_tr_page0 != 0 && j0 < cols_per_hp {
-                (p0_p, j0)
-            } else if v_tr_page0 != 0 {
-                (v_tr_p, j0 - cols_per_hp)
+        };
+        let mut first = true;
+        for tile in (t0..t1).rev() {
+            let slab = slab_ptr(tile);
+            let next_slab = if tile > t0 {
+                slab_ptr(tile - 1)
             } else {
-                (v_tr_p, j0)
+                slab
             };
-            if step == 4 {
-                let ws = [
-                    bcast_aos2(col_weights[j0]),
-                    bcast_aos2(col_weights[j0 + 1]),
-                    bcast_aos2(col_weights[j0 + 2]),
-                    bcast_aos2(col_weights[j0 + 3]),
-                ];
-                collapse_v_tr_cols4(base_p, local_j, sub_blocks, ws, acc.as_mut_ptr(), first);
+            let w_slice = &col_weights[tile * tile_cols..(tile + 1) * tile_cols];
+            if tile_cols >= 4 && tile_cols % 4 == 0 {
+                collapse_v_tr_slab4(slab, next_slab, tile_cols, w_slice, acc_ptr, first);
             } else {
-                collapse_v_tr_col1(base_p, local_j, sub_blocks, bcast_aos2(col_weights[j0]), acc.as_mut_ptr(), first);
+                collapse_v_tr_slab1(slab, tile_cols, w_slice, acc_ptr, first);
             }
             first = false;
         }
-        if first {
-            None
-        } else {
-            Some(reduce_s0_laned_to_soa(&acc))
-        }
+        reduce_s0_block_to_soa(&(*acc.as_ptr()).0)
     });
+
+    if halves == 1 {
+        return parts;
+    }
     let mut out = vec![[[0u64; PACK]; 3]; sub_blocks];
-    for part in parts.into_iter().flatten() {
-        for i_hi in 0..sub_blocks {
-            for limb in 0..3 {
-                for a in 0..PACK {
-                    out[i_hi][limb][a] ^= part[i_hi][limb][a];
-                }
+    for i_hi in 0..sub_blocks {
+        let a = &parts[i_hi];
+        let b = &parts[sub_blocks + i_hi];
+        for limb in 0..3 {
+            for k in 0..PACK {
+                out[i_hi][limb][k] = a[limb][k] ^ b[limb][k];
             }
         }
     }
@@ -4943,17 +5061,25 @@ unsafe fn fold_s_soa(s: &mut [[[u64; PACK]; 3]], h_m: usize, r: F162) {
     }
 }
 
-/// Final 4-way sweep of one stretch: accumulates `ws[0..4]` against `words[q0..q0+4]`, XORs with
-/// `tmp` (65-line strided L1D buffer), and writes directly into `dst` (column `R[j]` planes).
+/// Interleaved 8-element `F162` block (`[limb0, limb1, limb2]` = 192 B = 3 consecutive cache lines).
+/// Eliminates the 3-plane `8 KiB` power-of-two L1D set aliasing in `R` (24 MiB) and turns 3
+/// scattered streams into a single contiguous write-combining / linear read stream.
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct RBlock8([__m512i; 3]);
+
+const _: () = assert!(core::mem::size_of::<RBlock8>() == 192 && core::mem::align_of::<RBlock8>() == 64);
+
+/// Non-final 4-way sweep of one stretch into interleaved-8 `tmp` (`*mut RBlock8`), keeping
+/// `MATERIALIZE_AHEAD` + `BIND_LEAD` look-ahead for the next 4 sub-blocks.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn sweep_aos4_way4_final(
+unsafe fn sweep_aos4_way4_interleaved<const ACCUM: bool>(
     words: *const B128,
     len: usize,
     q0: usize,
     ws: [[__m512i; 2]; 4],
-    tmp: [*const u64; 3],
-    dst: [*mut u64; 3],
+    tmp: *mut RBlock8,
     s_len: usize,
     idx_lo: __m512i,
     idx_hi: __m512i,
@@ -4965,8 +5091,11 @@ unsafe fn sweep_aos4_way4_final(
     let p1 = p0.add(len);
     let p2 = p1.add(len);
     let p3 = p2.add(len);
+    let lead_start = s_len.saturating_sub(BIND_LEAD);
+    let step = len * core::mem::size_of::<B128>();
     let (w0, w1, w2, w3) = (ws[0], ws[1], ws[2], ws[3]);
     let mut j = 0usize;
+    let mut blk = 0usize;
     while j < s_len {
         let ahead = (j + MATERIALIZE_AHEAD).min(last);
         let pf0 = p0.wrapping_add(ahead) as *const i8;
@@ -4981,6 +5110,21 @@ unsafe fn sweep_aos4_way4_final(
         _mm_prefetch::<_MM_HINT_T1>(pf2.wrapping_add(64));
         _mm_prefetch::<_MM_HINT_T1>(pf3);
         _mm_prefetch::<_MM_HINT_T1>(pf3.wrapping_add(64));
+        if j >= lead_start {
+            let lead = (j + BIND_LEAD - s_len).min(last);
+            let n0 = p3.wrapping_add(len + lead) as *const i8;
+            let n1 = n0.wrapping_add(step);
+            let n2 = n1.wrapping_add(step);
+            let n3 = n2.wrapping_add(step);
+            _mm_prefetch::<_MM_HINT_T1>(n0);
+            _mm_prefetch::<_MM_HINT_T1>(n0.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(n1);
+            _mm_prefetch::<_MM_HINT_T1>(n1.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(n2);
+            _mm_prefetch::<_MM_HINT_T1>(n2.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(n3);
+            _mm_prefetch::<_MM_HINT_T1>(n3.wrapping_add(64));
+        }
 
         let va0 = _mm512_loadu_si512(p0.add(j) as *const __m512i);
         let va1 = _mm512_loadu_si512(p1.add(j) as *const __m512i);
@@ -4996,39 +5140,146 @@ unsafe fn sweep_aos4_way4_final(
         let vb3 = _mm512_loadu_si512(p3.add(j + 4) as *const __m512i);
         mac_aos4_pair(&mut b, w2, vb2, w3, vb3);
 
-        let v = xor3p(reduce_aos4_pair(a, b, idx_lo, idx_hi, m17, m34), load_p(Src::Planes(tmp), j));
-        store_p(dst, j, v);
+        let mut v = reduce_aos4_pair(a, b, idx_lo, idx_hi, m17, m34);
+        let tp = tmp.add(blk).cast::<__m512i>();
+        if ACCUM {
+            v = [
+                _mm512_xor_si512(v[0], _mm512_load_si512(tp)),
+                _mm512_xor_si512(v[1], _mm512_load_si512(tp.add(1))),
+                _mm512_xor_si512(v[2], _mm512_load_si512(tp.add(2))),
+            ];
+        }
+        _mm512_store_si512(tp, v[0]);
+        _mm512_store_si512(tp.add(1), v[1]);
+        _mm512_store_si512(tp.add(2), v[2]);
         j += 8;
+        blk += 1;
     }
 }
 
-/// Fold one column's `sub_blocks` (`% 4 == 0`) contiguous `sub_len`-word chunks into `dst` (3 SoA
-/// planes of `sub_len` u64s) in L1D-sized stretches, accumulating `wc * R[j]` into `pd_acc` right
-/// while each stretch of `dst` is L1D-hot.
+/// Final 4-way sweep of one stretch: accumulates `ws[0..4]` against `words[q0..q0+4]`, optionally
+/// XORs with `tmp`, emits either non-temporal streaming stores (`STREAM = true`, zero RFO + zero
+/// L1/L2 pollution, also saving `v` in L1/L2-hot `tmp` for `p_tail`) or temporal stores
+/// (`STREAM = false`, keeping the final `4.5 MiB` L2/L3-hot for P3), and prefetches `next_w`'s
+/// opening 4 sub-blocks during the final `BIND_LEAD` words.
+#[inline(always)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sweep_aos4_way4_interleaved_final<const STREAM: bool, const ACCUM_TMP: bool>(
+    words: *const B128,
+    next_w: *const B128,
+    len: usize,
+    q0: usize,
+    ws: [[__m512i; 2]; 4],
+    tmp: *mut RBlock8,
+    dst: *mut RBlock8,
+    s_len: usize,
+    idx_lo: __m512i,
+    idx_hi: __m512i,
+    m17: __m512i,
+    m34: __m512i,
+) {
+    let last = s_len.saturating_sub(8);
+    let p0 = words.add(q0 * len);
+    let p1 = p0.add(len);
+    let p2 = p1.add(len);
+    let p3 = p2.add(len);
+    let lead_start = s_len.saturating_sub(BIND_LEAD);
+    let step = len * core::mem::size_of::<B128>();
+    let (w0, w1, w2, w3) = (ws[0], ws[1], ws[2], ws[3]);
+    let mut j = 0usize;
+    let mut blk = 0usize;
+    while j < s_len {
+        let ahead = (j + MATERIALIZE_AHEAD).min(last);
+        let pf0 = p0.wrapping_add(ahead) as *const i8;
+        let pf1 = p1.wrapping_add(ahead) as *const i8;
+        let pf2 = p2.wrapping_add(ahead) as *const i8;
+        let pf3 = p3.wrapping_add(ahead) as *const i8;
+        _mm_prefetch::<_MM_HINT_T1>(pf0);
+        _mm_prefetch::<_MM_HINT_T1>(pf0.wrapping_add(64));
+        _mm_prefetch::<_MM_HINT_T1>(pf1);
+        _mm_prefetch::<_MM_HINT_T1>(pf1.wrapping_add(64));
+        _mm_prefetch::<_MM_HINT_T1>(pf2);
+        _mm_prefetch::<_MM_HINT_T1>(pf2.wrapping_add(64));
+        _mm_prefetch::<_MM_HINT_T1>(pf3);
+        _mm_prefetch::<_MM_HINT_T1>(pf3.wrapping_add(64));
+        if j >= lead_start {
+            let lead = (j + BIND_LEAD - s_len).min(last);
+            let n0 = next_w.wrapping_add(lead) as *const i8;
+            let n1 = n0.wrapping_add(step);
+            let n2 = n1.wrapping_add(step);
+            let n3 = n2.wrapping_add(step);
+            _mm_prefetch::<_MM_HINT_T1>(n0);
+            _mm_prefetch::<_MM_HINT_T1>(n0.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(n1);
+            _mm_prefetch::<_MM_HINT_T1>(n1.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(n2);
+            _mm_prefetch::<_MM_HINT_T1>(n2.wrapping_add(64));
+            _mm_prefetch::<_MM_HINT_T1>(n3);
+            _mm_prefetch::<_MM_HINT_T1>(n3.wrapping_add(64));
+        }
+
+        let va0 = _mm512_loadu_si512(p0.add(j) as *const __m512i);
+        let va1 = _mm512_loadu_si512(p1.add(j) as *const __m512i);
+        let mut a = prods_aos4_pair(w0, va0, w1, va1);
+        let va2 = _mm512_loadu_si512(p2.add(j) as *const __m512i);
+        let va3 = _mm512_loadu_si512(p3.add(j) as *const __m512i);
+        mac_aos4_pair(&mut a, w2, va2, w3, va3);
+
+        let vb0 = _mm512_loadu_si512(p0.add(j + 4) as *const __m512i);
+        let vb1 = _mm512_loadu_si512(p1.add(j + 4) as *const __m512i);
+        let mut b = prods_aos4_pair(w0, vb0, w1, vb1);
+        let vb2 = _mm512_loadu_si512(p2.add(j + 4) as *const __m512i);
+        let vb3 = _mm512_loadu_si512(p3.add(j + 4) as *const __m512i);
+        mac_aos4_pair(&mut b, w2, vb2, w3, vb3);
+
+        let mut v = reduce_aos4_pair(a, b, idx_lo, idx_hi, m17, m34);
+        let tp = tmp.add(blk).cast::<__m512i>();
+        if ACCUM_TMP {
+            v = [
+                _mm512_xor_si512(v[0], _mm512_load_si512(tp)),
+                _mm512_xor_si512(v[1], _mm512_load_si512(tp.add(1))),
+                _mm512_xor_si512(v[2], _mm512_load_si512(tp.add(2))),
+            ];
+        }
+        let dp = dst.add(blk).cast::<__m512i>();
+        if STREAM {
+            _mm512_stream_si512(dp, v[0]);
+            _mm512_stream_si512(dp.add(1), v[1]);
+            _mm512_stream_si512(dp.add(2), v[2]);
+            _mm512_store_si512(tp, v[0]);
+            _mm512_store_si512(tp.add(1), v[1]);
+            _mm512_store_si512(tp.add(2), v[2]);
+        } else {
+            _mm512_store_si512(dp, v[0]);
+            _mm512_store_si512(dp.add(1), v[1]);
+            _mm512_store_si512(dp.add(2), v[2]);
+        }
+        j += 8;
+        blk += 1;
+    }
+}
+
+/// Fold one column's `sub_blocks` (`% 4 == 0`) contiguous `sub_len`-word sub-blocks into
+/// interleaved-8 `r_dst` (`24 KiB` at `sub_len = 1024`), using `STRETCH = 1024` (one full
+/// contiguous 16 KiB read per sub-block), hybrid non-temporal stores (`STREAM`), next-column
+/// lead-in prefetch (`next_col_words`), and `24 KiB` interleaved-8 `p_tail` accumulation.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi2,vpclmulqdq")]
-unsafe fn fold_column_to_r_and_pd(
+unsafe fn fold_column_to_r_and_pd<const STREAM: bool>(
     col_words: *const B128,
+    next_col_words: *const B128,
     sub_blocks: usize,
     sub_len: usize,
     w_hi_aos: &[[__m512i; 2]],
     wc: F162,
-    r_dst: [*mut u64; 3],
-    pd_acc: *mut [__m512i; 12],
+    r_dst: *mut RBlock8,
+    p_tail: *mut RBlock8,
 ) {
-    const STRETCH: usize = 512;
+    const STRETCH: usize = 1024;
+    const STRETCH_BLKS: usize = STRETCH / 8;
     debug_assert!(sub_blocks >= 4 && sub_blocks % 4 == 0 && sub_len % 8 == 0);
-    // 65 cache lines per plane (520 u64s) avoids L1D set aliasing between the 3 planes.
-    #[repr(C, align(64))]
-    struct StretchTmp([[u64; STRETCH + 8]; 3]);
-    let mut tmp = core::mem::MaybeUninit::<StretchTmp>::uninit();
-    let tmp_base = tmp.as_mut_ptr() as *mut [u64; STRETCH + 8];
-    let tmp_mut = [
-        tmp_base.cast::<u64>(),
-        tmp_base.add(1).cast::<u64>(),
-        tmp_base.add(2).cast::<u64>(),
-    ];
-    let tmp_const = tmp_mut.map(|p| p as *const u64);
+    let mut tmp = core::mem::MaybeUninit::<[RBlock8; STRETCH_BLKS]>::uninit();
+    let tmp_ptr = tmp.as_mut_ptr().cast::<RBlock8>();
 
     let idx_lo = _mm512_setr_epi64(0, 2, 4, 6, 8, 10, 12, 14);
     let idx_hi = _mm512_setr_epi64(1, 3, 5, 7, 9, 11, 13, 15);
@@ -5039,8 +5290,15 @@ unsafe fn fold_column_to_r_and_pd(
     let mut s_off = 0usize;
     while s_off < sub_len {
         let s_len = (sub_len - s_off).min(STRETCH);
-        let dst_s = [r_dst[0].add(s_off), r_dst[1].add(s_off), r_dst[2].add(s_off)];
+        let blk_off = s_off / 8;
+        let blks = s_len / 8;
+        let dst_s = r_dst.add(blk_off);
         let w_s = col_words.add(s_off);
+        let next_w = if s_off + s_len < sub_len {
+            col_words.add(s_off + s_len)
+        } else {
+            next_col_words
+        };
         if full_sweeps == 1 {
             let ws = [
                 *w_hi_aos.get_unchecked(0),
@@ -5048,11 +5306,12 @@ unsafe fn fold_column_to_r_and_pd(
                 *w_hi_aos.get_unchecked(2),
                 *w_hi_aos.get_unchecked(3),
             ];
-            sweep_aos4_way4::<false>(w_s, sub_len, 0, 4, ws, dst_s, 0, s_len, idx_lo, idx_hi, m17, m34);
+            sweep_aos4_way4_interleaved_final::<STREAM, false>(
+                w_s, next_w, sub_len, 0, ws, tmp_ptr, dst_s, s_len, idx_lo, idx_hi, m17, m34,
+            );
         } else {
             for s in 0..full_sweeps - 1 {
                 let q0 = 4 * s;
-                let next_end = (q0 + 8).min(sub_blocks);
                 let ws = [
                     *w_hi_aos.get_unchecked(q0),
                     *w_hi_aos.get_unchecked(q0 + 1),
@@ -5060,9 +5319,9 @@ unsafe fn fold_column_to_r_and_pd(
                     *w_hi_aos.get_unchecked(q0 + 3),
                 ];
                 if s == 0 {
-                    sweep_aos4_way4::<false>(w_s, sub_len, q0, next_end, ws, tmp_mut, 0, s_len, idx_lo, idx_hi, m17, m34);
+                    sweep_aos4_way4_interleaved::<false>(w_s, sub_len, q0, ws, tmp_ptr, s_len, idx_lo, idx_hi, m17, m34);
                 } else {
-                    sweep_aos4_way4::<true>(w_s, sub_len, q0, next_end, ws, tmp_mut, 0, s_len, idx_lo, idx_hi, m17, m34);
+                    sweep_aos4_way4_interleaved::<true>(w_s, sub_len, q0, ws, tmp_ptr, s_len, idx_lo, idx_hi, m17, m34);
                 }
             }
             let q0 = 4 * (full_sweeps - 1);
@@ -5072,68 +5331,65 @@ unsafe fn fold_column_to_r_and_pd(
                 *w_hi_aos.get_unchecked(q0 + 2),
                 *w_hi_aos.get_unchecked(q0 + 3),
             ];
-            sweep_aos4_way4_final(w_s, sub_len, q0, ws, tmp_const, dst_s, s_len, idx_lo, idx_hi, m17, m34);
+            sweep_aos4_way4_interleaved_final::<STREAM, true>(
+                w_s, next_w, sub_len, q0, ws, tmp_ptr, dst_s, s_len, idx_lo, idx_hi, m17, m34,
+            );
         }
-        // Accumulate `wc * R[j][s_off..s_off+s_len]` into `pd_acc` while `dst_s` is L1D-hot.
-        mac_soa8_stretch(pd_acc.add(s_off / 8), wc, dst_s.map(|p| p as *const u64), s_len / 8);
+        // Accumulate `wc * R[j]` into `24 KiB` `p_tail` from L1/L2-hot `tmp` (when NT-stored) or
+        // directly from L1/L2-hot `dst_s` (when temporal-stored), avoiding the 96 KiB `pd_acc` thrash.
+        let src_p: *const RBlock8 = if STREAM { tmp_ptr } else { dst_s };
+        accum_p_tail_interleaved(p_tail.add(blk_off), wc, src_p, blks);
         s_off += s_len;
     }
 }
 
-/// Separate spill-free loop accumulating `wc * src[0..blocks*8]` into `pd_acc[0..blocks]`.
+/// Accumulate `p_tail[t] ^= mul_soa8(wc, src[t])` over `blocks` interleaved-8 blocks (`24 KiB`
+/// working set vs `96 KiB` unreduced `pd_acc`), with zero ZMM register spills.
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn mac_soa8_stretch(
-    pd_acc: *mut [__m512i; 12],
+unsafe fn accum_p_tail_interleaved(
+    p_tail: *mut RBlock8,
     wc: F162,
-    src: [*const u64; 3],
+    src: *const RBlock8,
     blocks: usize,
 ) {
-    let a0 = _mm512_set1_epi64(wc.0[0] as i64);
-    let a1 = _mm512_set1_epi64(wc.0[1] as i64);
-    let a2 = _mm512_set1_epi64(wc.0[2] as i64);
-    let sa01 = _mm512_xor_si512(a0, a1);
-    let sa02 = _mm512_xor_si512(a0, a2);
-    let sa12 = _mm512_xor_si512(a1, a2);
+    let a = [
+        _mm512_set1_epi64(wc.0[0] as i64),
+        _mm512_set1_epi64(wc.0[1] as i64),
+        _mm512_set1_epi64(wc.0[2] as i64),
+    ];
     for t in 0..blocks {
-        let off = 8 * t;
-        let b0 = _mm512_loadu_si512(src[0].add(off) as *const __m512i);
-        let b1 = _mm512_loadu_si512(src[1].add(off) as *const __m512i);
-        let b2 = _mm512_loadu_si512(src[2].add(off) as *const __m512i);
-        let sb01 = _mm512_xor_si512(b0, b1);
-        let sb02 = _mm512_xor_si512(b0, b2);
-        let sb12 = _mm512_xor_si512(b1, b2);
-        let acc = &mut *pd_acc.add(t);
-        acc[0] = _mm512_xor_si512(acc[0], _mm512_clmulepi64_epi128::<0x00>(a0, b0));
-        acc[1] = _mm512_xor_si512(acc[1], _mm512_clmulepi64_epi128::<0x11>(a0, b0));
-        acc[2] = _mm512_xor_si512(acc[2], _mm512_clmulepi64_epi128::<0x00>(a1, b1));
-        acc[3] = _mm512_xor_si512(acc[3], _mm512_clmulepi64_epi128::<0x11>(a1, b1));
-        acc[4] = _mm512_xor_si512(acc[4], _mm512_clmulepi64_epi128::<0x00>(a2, b2));
-        acc[5] = _mm512_xor_si512(acc[5], _mm512_clmulepi64_epi128::<0x11>(a2, b2));
-        acc[6] = _mm512_xor_si512(acc[6], _mm512_clmulepi64_epi128::<0x00>(sa01, sb01));
-        acc[7] = _mm512_xor_si512(acc[7], _mm512_clmulepi64_epi128::<0x11>(sa01, sb01));
-        acc[8] = _mm512_xor_si512(acc[8], _mm512_clmulepi64_epi128::<0x00>(sa02, sb02));
-        acc[9] = _mm512_xor_si512(acc[9], _mm512_clmulepi64_epi128::<0x11>(sa02, sb02));
-        acc[10] = _mm512_xor_si512(acc[10], _mm512_clmulepi64_epi128::<0x00>(sa12, sb12));
-        acc[11] = _mm512_xor_si512(acc[11], _mm512_clmulepi64_epi128::<0x11>(sa12, sb12));
+        let sp = src.add(t).cast::<__m512i>();
+        let b = [
+            _mm512_load_si512(sp),
+            _mm512_load_si512(sp.add(1)),
+            _mm512_load_si512(sp.add(2)),
+        ];
+        let prod = super::f162::mul_soa8(a, b);
+        let dp = p_tail.add(t).cast::<__m512i>();
+        _mm512_store_si512(dp, _mm512_xor_si512(_mm512_load_si512(dp), prod[0]));
+        _mm512_store_si512(dp.add(1), _mm512_xor_si512(_mm512_load_si512(dp.add(1)), prod[1]));
+        _mm512_store_si512(dp.add(2), _mm512_xor_si512(_mm512_load_si512(dp.add(2)), prod[2]));
     }
 }
 
+/// Convert interleaved-8 `p_tail` (`24 KiB`) into standard SoA `Poly` for rounds `d..n`.
 #[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn reduce_pd_acc(pd_acc: &[[__m512i; 12]], sub_len: usize) -> Poly {
+#[target_feature(enable = "avx512f")]
+unsafe fn p_tail_interleaved_to_poly(p_tail: &[RBlock8], sub_len: usize) -> Poly {
     let mut out = Poly::zero(sub_len);
-    for (t, &acc) in pd_acc.iter().enumerate() {
-        let r = super::f162::reduce_soa8(acc);
+    for (t, blk) in p_tail.iter().enumerate() {
+        let sp = (blk as *const RBlock8).cast::<__m512i>();
         for l in 0..3 {
-            _mm512_storeu_si512(out.w[l].as_mut_ptr().add(8 * t) as *mut __m512i, r[l]);
+            _mm512_storeu_si512(out.w[l].as_mut_ptr().add(8 * t) as *mut __m512i, _mm512_load_si512(sp.add(l)));
         }
     }
     out
 }
 
 /// Fused P2b pass: streams the 256 MiB witness ONCE (columns in LIFO order `columns - 1 -> 0`)
-/// to write `R[j]` (24 MiB) into `r_dst` and return `p_{n_col + k}` (24 KiB).
+/// to write interleaved-8 `R[j]` (24 MiB) into `r_dst` using hybrid NT stores (`j >= temporal_cols`
+/// non-temporal, final `temporal_cols` temporal so P3 hits L2/L3) and return `p_{n_col + k}` (24 KiB).
 #[allow(clippy::too_many_arguments)]
 fn materialize_row_folded_and_p(
     words: &[B128],
@@ -5146,8 +5402,14 @@ fn materialize_row_folded_and_p(
     threads: usize,
 ) -> Poly {
     use std::sync::atomic::{AtomicUsize, Ordering};
+    debug_assert_eq!(r_dst as usize % 64, 0, "interleaved R buffer must be 64-byte aligned");
     let w_hi_aos: Vec<[__m512i; 2]> = row_hi_weights.iter().map(|&w| unsafe { bcast_aos2(w) }).collect();
     let col_len = sub_blocks * sub_len;
+    let blocks = sub_len / 8;
+    // Keep the final `4.5 MiB` (`192` columns at production `columns = 1024`) temporal so P3
+    // (`0 -> columns - 1`) hits L2/L3 immediately while the bulk `19.5 MiB` streams non-temporally
+    // with zero RFOs. On small shapes (`columns < 256`), split at `columns / 2` so tests exercise both.
+    let temporal_cols = if columns >= 256 { 192usize } else { columns / 2 };
     let chunk = if columns >= 4 { 2usize } else { 1usize };
     let chunks = columns.div_ceil(chunk);
     let runners = threads.clamp(1, chunks);
@@ -5157,11 +5419,11 @@ fn materialize_row_folded_and_p(
     let w_hi_ref = &w_hi_aos;
 
     let parts: Vec<Option<Poly>> = crate::par::pool().map(runners, |_| unsafe {
-        let blocks = sub_len / 8;
-        let mut pd_acc = vec![[_mm512_setzero_si512(); 12]; blocks];
+        let mut p_tail = vec![RBlock8([_mm512_setzero_si512(); 3]); blocks];
         let mut ran = false;
+        let mut streamed = false;
         let w_base = words_addr as *const B128;
-        let r_base = r_dst_addr as *mut u64;
+        let r_base = r_dst_addr as *mut RBlock8;
         loop {
             let c = next.fetch_add(1, Ordering::Relaxed);
             if c >= chunks {
@@ -5172,22 +5434,51 @@ fn materialize_row_folded_and_p(
             let j0 = c_rev * chunk;
             let j1 = (j0 + chunk).min(columns);
             for j in (j0..j1).rev() {
-                let col_r = r_base.add(j * 3 * sub_len);
-                let dst = [col_r, col_r.add(sub_len), col_r.add(2 * sub_len)];
-                fold_column_to_r_and_pd(
-                    w_base.add(j * col_len),
-                    sub_blocks,
-                    sub_len,
-                    w_hi_ref,
-                    col_weights[j],
-                    dst,
-                    pd_acc.as_mut_ptr(),
-                );
+                let next_col_w = if j > j0 {
+                    w_base.add((j - 1) * col_len)
+                } else {
+                    let nc = next.load(Ordering::Relaxed);
+                    if nc < chunks {
+                        let nc_rev = chunks - 1 - nc;
+                        let nj1 = (nc_rev * chunk + chunk).min(columns);
+                        w_base.add((nj1 - 1) * col_len)
+                    } else {
+                        w_base.add(j * col_len)
+                    }
+                };
+                let dst = r_base.add(j * blocks);
+                if j >= temporal_cols {
+                    fold_column_to_r_and_pd::<true>(
+                        w_base.add(j * col_len),
+                        next_col_w,
+                        sub_blocks,
+                        sub_len,
+                        w_hi_ref,
+                        col_weights[j],
+                        dst,
+                        p_tail.as_mut_ptr(),
+                    );
+                    streamed = true;
+                } else {
+                    fold_column_to_r_and_pd::<false>(
+                        w_base.add(j * col_len),
+                        next_col_w,
+                        sub_blocks,
+                        sub_len,
+                        w_hi_ref,
+                        col_weights[j],
+                        dst,
+                        p_tail.as_mut_ptr(),
+                    );
+                }
                 ran = true;
             }
         }
+        if streamed {
+            _mm_sfence();
+        }
         if ran {
-            Some(reduce_pd_acc(&pd_acc, sub_len))
+            Some(p_tail_interleaved_to_poly(&p_tail, sub_len))
         } else {
             None
         }
@@ -5204,38 +5495,44 @@ fn materialize_row_folded_and_p(
     out
 }
 
-/// Single-column SoA `F162` dot product `sum_{t=0}^{sub_len-1} eq[t] * r[t]` (24 ZMMs, zero spills).
+/// Single-column interleaved-8 `F162` dot product `sum_{t=0}^{blocks-1} eq[t] * r[t]` (24 ZMMs,
+/// zero spills, 1 contiguous read stream, look-ahead prefetching into `r_next` on the final 4 blocks).
 #[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,vpclmulqdq")]
-unsafe fn dot_soa_f162_col(eq: &Poly, r: [*const u64; 3], sub_len: usize) -> F162 {
-    let blocks = sub_len / 8;
-    let last = blocks.saturating_sub(1);
+unsafe fn dot_interleaved_f162_col(
+    eq: *const RBlock8,
+    r: *const RBlock8,
+    r_next: *const RBlock8,
+    blocks: usize,
+) -> F162 {
     let mut acc = [_mm512_setzero_si512(); 12];
-    let e0p = eq.w[0].as_ptr();
-    let e1p = eq.w[1].as_ptr();
-    let e2p = eq.w[2].as_ptr();
     for t in 0..blocks {
-        let pf = 8 * (t + 4).min(last);
-        _mm_prefetch::<_MM_HINT_T0>(r[0].wrapping_add(pf) as *const i8);
-        _mm_prefetch::<_MM_HINT_T0>(r[1].wrapping_add(pf) as *const i8);
-        _mm_prefetch::<_MM_HINT_T0>(r[2].wrapping_add(pf) as *const i8);
-        let off = 8 * t;
+        let pf = if t + 4 < blocks {
+            r.add(t + 4) as *const i8
+        } else {
+            r_next.add(t + 4 - blocks) as *const i8
+        };
+        _mm_prefetch::<_MM_HINT_T0>(pf);
+        _mm_prefetch::<_MM_HINT_T0>(pf.wrapping_add(64));
+        _mm_prefetch::<_MM_HINT_T0>(pf.wrapping_add(128));
+        let ep = eq.add(t).cast::<__m512i>();
+        let rp = r.add(t).cast::<__m512i>();
         let e = [
-            _mm512_loadu_si512(e0p.add(off) as *const __m512i),
-            _mm512_loadu_si512(e1p.add(off) as *const __m512i),
-            _mm512_loadu_si512(e2p.add(off) as *const __m512i),
+            _mm512_load_si512(ep),
+            _mm512_load_si512(ep.add(1)),
+            _mm512_load_si512(ep.add(2)),
         ];
         let v = [
-            _mm512_loadu_si512(r[0].add(off) as *const __m512i),
-            _mm512_loadu_si512(r[1].add(off) as *const __m512i),
-            _mm512_loadu_si512(r[2].add(off) as *const __m512i),
+            _mm512_load_si512(rp),
+            _mm512_load_si512(rp.add(1)),
+            _mm512_load_si512(rp.add(2)),
         ];
         super::f162::mac_soa8(&mut acc, e, v);
     }
     horiz8(acc)
 }
 
-/// The `p0_hi`-folded witness table `R` (24 MiB) left behind by [`SplitRowSwitch`] for P3.
+/// The `p0_hi`-folded witness table `R` (24 MiB, interleaved-8 layout) left behind by [`SplitRowSwitch`] for P3.
 pub struct SplitRowFolded {
     scratch: HugeBuf<B128>,
     columns: usize,
@@ -5250,21 +5547,33 @@ impl SplitRowFolded {
     }
 
     /// Evaluate `u_j = sum_{i_lo} eq(p0[0..n_lo], i_lo) * R[j][i_lo]` for all `columns` using
-    /// only the 24 MiB `R` table (zero witness reads). Reads columns `0 -> columns - 1` (LIFO
-    /// against P2b's reverse column order).
+    /// only the 24 MiB interleaved-8 `R` table (zero witness reads). Reads columns `0 -> columns - 1`
+    /// so the final `4.5 MiB` written temporally by P2b hits L2/L3 immediately.
     pub fn row_evaluate(&self, p0: &[F162], workers: usize) -> Vec<F162> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         assert!(p0.len() >= self.n_lo, "p0 too short for folded rows");
-        let eq = Poly::from_scalars(&crate::eval::eq_table(&p0[..self.n_lo]));
+        let eq_poly = Poly::from_scalars(&crate::eval::eq_table(&p0[..self.n_lo]));
+        let blocks = self.sub_len / 8;
+        let mut eq_blk: Vec<RBlock8> = Vec::with_capacity(blocks);
+        unsafe {
+            for t in 0..blocks {
+                let off = 8 * t;
+                eq_blk.as_mut_ptr().add(t).write(RBlock8([
+                    _mm512_loadu_si512(eq_poly.w[0].as_ptr().add(off) as *const __m512i),
+                    _mm512_loadu_si512(eq_poly.w[1].as_ptr().add(off) as *const __m512i),
+                    _mm512_loadu_si512(eq_poly.w[2].as_ptr().add(off) as *const __m512i),
+                ]));
+            }
+            eq_blk.set_len(blocks);
+        }
         let mut out = vec![F162::ZERO; self.columns];
         let chunk = if self.columns >= 8 { 4usize } else { 1usize };
         let chunks = self.columns.div_ceil(chunk);
         let next = AtomicUsize::new(0);
         let r_base = self.scratch.as_ptr() as usize;
+        let eq_addr = eq_blk.as_ptr() as usize;
         let out_addr = out.as_mut_ptr() as usize;
-        let sub_len = self.sub_len;
         let columns = self.columns;
-        let eq_ref = &eq;
         crate::par::pool().run(workers.clamp(1, chunks), |_| loop {
             let k = next.fetch_add(1, Ordering::Relaxed);
             if k >= chunks {
@@ -5272,17 +5581,93 @@ impl SplitRowFolded {
             }
             let j0 = k * chunk;
             let j1 = (j0 + chunk).min(columns);
-            let r_ptr = r_base as *const u64;
+            let r_ptr = r_base as *const RBlock8;
+            let eq_ptr = eq_addr as *const RBlock8;
             for j in j0..j1 {
-                let col_r = unsafe { r_ptr.add(j * 3 * sub_len) };
-                let v = unsafe {
-                    dot_soa_f162_col(eq_ref, [col_r, col_r.add(sub_len), col_r.add(2 * sub_len)], sub_len)
+                let col_r = unsafe { r_ptr.add(j * blocks) };
+                let next_r = if j + 1 < j1 {
+                    unsafe { r_ptr.add((j + 1) * blocks) }
+                } else {
+                    col_r
                 };
+                let v = unsafe { dot_interleaved_f162_col(eq_ptr, col_r, next_r, blocks) };
                 unsafe { (out_addr as *mut F162).add(j).write(v) };
             }
         });
         out
     }
+}
+
+/// Fused pair evaluation `[dot(T(u0), L), dot(T(u0 ^ u1), L')]` reading `u0` once (4 KiB total
+/// instead of 6 KiB) via `dot(T(u0 ^ u1), L') = dot(T(u0), L') ^ dot(T(u1), L')`, with 0 spills.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,vpclmulqdq,gfni")]
+unsafe fn transpose_dot_128x128_pair(
+    u0: *const B128,
+    u1: *const B128,
+    l_packed: &[[__m512i; 2]; 32],
+    lp_packed: &[[__m512i; 2]; 32],
+) -> [F162; 2] {
+    let ident = _mm512_set1_epi64(GF_IDENT);
+    let mut acc0 = [_mm512_setzero_si512(); 4];
+    let mut acc1 = [_mm512_setzero_si512(); 4];
+    macro_rules! stage {
+        ($r:ident, $step:literal, $lo:ident, $hi:ident) => {{
+            let mut base = 0;
+            while base < 16 {
+                let mut k = 0;
+                while k < $step {
+                    let x = $r[base + k];
+                    let y = $r[base + k + $step];
+                    $r[base + k] = $lo(x, y);
+                    $r[base + k + $step] = $hi(x, y);
+                    k += 1;
+                }
+                base += 2 * $step;
+            }
+        }};
+    }
+    for h in 0..core::hint::black_box(2usize) {
+        let u0 = core::hint::black_box(u0);
+        let u1 = core::hint::black_box(u1);
+        let tr_idx = _mm512_load_si512(TR128_IDX.0.get_unchecked(h).as_ptr() as *const __m512i);
+        let base_p = 16 * h;
+        // Transpose u0 once and feed both L (acc0) and L' (acc1).
+        {
+            let mut r: [__m512i; 16] = core::array::from_fn(|q| {
+                let z0 = _mm512_loadu_si512(u0.add(8 * q) as *const __m512i);
+                let z1 = _mm512_loadu_si512(u0.add(8 * q + 4) as *const __m512i);
+                affine(ident, _mm512_permutex2var_epi8(z0, tr_idx, z1))
+            });
+            stage!(r, 1, _mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
+            stage!(r, 2, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
+            stage!(r, 4, _mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
+            stage!(r, 8, _mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
+            for row in 0..16 {
+                let rv = r[row];
+                mac_aos4(&mut acc0, *l_packed.get_unchecked(base_p + row), rv);
+                mac_aos4(&mut acc1, *lp_packed.get_unchecked(base_p + row), rv);
+            }
+        }
+        core::arch::asm!("", options(nostack, preserves_flags));
+        // Transpose u1 once and XOR into L' (acc1).
+        {
+            let mut r: [__m512i; 16] = core::array::from_fn(|q| {
+                let z0 = _mm512_loadu_si512(u1.add(8 * q) as *const __m512i);
+                let z1 = _mm512_loadu_si512(u1.add(8 * q + 4) as *const __m512i);
+                affine(ident, _mm512_permutex2var_epi8(z0, tr_idx, z1))
+            });
+            stage!(r, 1, _mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
+            stage!(r, 2, _mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
+            stage!(r, 4, _mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
+            stage!(r, 8, _mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
+            for row in 0..16 {
+                mac_aos4(&mut acc1, *lp_packed.get_unchecked(base_p + row), r[row]);
+            }
+        }
+        core::arch::asm!("", options(nostack, preserves_flags));
+    }
+    [finish_acc4_prefix(acc0), finish_acc4_prefix(acc1)]
 }
 
 /// Switch prover consuming [`SplitRowPartials`], deferring the single witness pass to round
@@ -5364,7 +5749,7 @@ impl<'a> SplitRowSwitch<'a> {
             let off = (1usize << level) - 2;
             unsafe { self.col_tree.as_ptr().add(off) }
         };
-        if count >= 128 && self.threads > 1 {
+        if count >= 64 && self.threads > 1 {
             let base_addr = base_ptr as usize;
             let weights = &self.col_weights[..count];
             let chunk = (count / (2 * self.threads)).clamp(8, 64);
@@ -5377,10 +5762,17 @@ impl<'a> SplitRowSwitch<'a> {
                 for z in z0..z1 {
                     let w = weights[z];
                     unsafe {
+                        if z + 1 < z1 {
+                            let pf = bp.add(2 * (z + 1)) as *const i8;
+                            for off in (0..4096usize).step_by(256) {
+                                _mm_prefetch::<_MM_HINT_T0>(pf.wrapping_add(off));
+                            }
+                        }
                         let u0 = bp.add(2 * z).cast::<B128>();
                         let u1 = bp.add(2 * z + 1).cast::<B128>();
-                        m[0] += w * transpose_dot_128x128::<false>(u0, u1, l_packed);
-                        m[1] += w * transpose_dot_128x128::<true>(u0, u1, lp_packed);
+                        let p = transpose_dot_128x128_pair(u0, u1, l_packed, lp_packed);
+                        m[0] += w * p[0];
+                        m[1] += w * p[1];
                     }
                 }
                 m
@@ -5393,8 +5785,9 @@ impl<'a> SplitRowSwitch<'a> {
             unsafe {
                 let u0 = base_ptr.add(2 * z).cast::<B128>();
                 let u1 = base_ptr.add(2 * z + 1).cast::<B128>();
-                msg[0] += w * transpose_dot_128x128::<false>(u0, u1, l_packed);
-                msg[1] += w * transpose_dot_128x128::<true>(u0, u1, lp_packed);
+                let p = transpose_dot_128x128_pair(u0, u1, l_packed, lp_packed);
+                msg[0] += w * p[0];
+                msg[1] += w * p[1];
             }
         }
         msg
@@ -6434,17 +6827,19 @@ fn split_row_v_tr_laned_and_v_col_match_reference() {
    state ^= state << 17;
    state
   };
-  let ident = _mm512_set1_epi64(GF_IDENT);
+  let rev = _mm512_set1_epi64(GF_REV);
   let idx = [
    _mm512_load_si512(GROUP_IDX.0[0].as_ptr() as *const __m512i),
    _mm512_load_si512(GROUP_IDX.0[1].as_ptr() as *const __m512i),
   ];
+  #[repr(C, align(64))]
+  struct AlignedVtr([B128; PACK]);
   for sub_len in [64usize, 128, 512, 1024] {
    let groups = sub_len / 8;
    let eq_sub: Vec<B128> = (0..sub_len).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
    let mut xs: Vec<[__m512i; 2]> = Vec::with_capacity(groups);
    for g in 0..groups {
-    xs.push(slice_group(eq_sub.as_ptr().add(8 * g), &idx, ident));
+    xs.push(slice_group(eq_sub.as_ptr().add(8 * g), &idx, rev));
    }
    let sub_blocks = 16usize;
    let rhos: Vec<B128> = (0..sub_blocks).map(|i| if i == 0 { B128::ONE } else { B128((next() as u128) << 64 | next() as u128) }).collect();
@@ -6455,12 +6850,12 @@ fn split_row_v_tr_laned_and_v_col_match_reference() {
    let mut col_hi = [_mm512_setzero_si512(); 32];
    let mut col_mid = [_mm512_setzero_si512(); 32];
    let mut ref_col = vec![B128::ZERO; PACK];
-   let mut v_tr = [B128::ZERO; PACK];
+   let mut v_tr = AlignedVtr([B128::ZERO; PACK]);
 
    for i_hi in 0..sub_blocks {
     let w_sub: Vec<B128> = (0..sub_len).map(|_| B128((next() as u128) << 64 | next() as u128)).collect();
-    partials_subblock_acc(w_sub.as_ptr(), xs.as_ptr(), groups, w_sub.as_ptr(), aps.as_mut_ptr(), &mut acc);
-    let v_ref = finish_raw(&acc);
+    partials_subblock_acc(w_sub.as_ptr(), xs.as_ptr(), groups, w_sub.as_ptr(), w_sub.as_ptr(), aps.as_mut_ptr(), &mut acc);
+    let mut v_ref = vec![B128::ZERO; PACK];
     for b in 0..PACK {
      let mut s = B128::ZERO;
      for i in 0..sub_len {
@@ -6468,14 +6863,15 @@ fn split_row_v_tr_laned_and_v_col_match_reference() {
        s = s + eq_sub[i];
       }
      }
-     assert_eq!(v_ref[b], s, "partials_subblock_acc mismatch sub_len={sub_len} i_hi={i_hi} b={b}");
+     v_ref[b] = s;
     }
-    store_v_tr_laned(&acc, v_tr.as_mut_ptr());
+    store_v_tr_laned(&acc, v_tr.0.as_mut_ptr());
+    _mm_sfence();
     for h in 0..2 {
      for row in 0..16 {
       for lane in 0..4 {
-       let got = v_tr[64 * h + 4 * row + lane];
-       let a_bit = 64 * h + 16 * lane + REV4_LANE[row];
+       let got = v_tr.0[64 * h + 4 * row + lane];
+       let a_bit = 64 * h + 16 * lane + (REV4_LANE[row] ^ 7);
        let mut expected = 0u128;
        for b in 0..PACK {
         if (v_ref[b].0 >> a_bit) & 1 != 0 {
@@ -6646,6 +7042,168 @@ fn split_row_switch_and_row_eval_match_reference() {
    }
   }
  }
+
+ // Full Fiat-Shamir transcript-driven 6-point differential check at production `n_lo=10`
+ // (exact `STRETCH = 1024`, `k = 4`, exercising both `STREAM = true` NT stores and `STREAM = false`
+ // temporal tail in `fold_column_to_r_and_pd`, `accum_p_tail_interleaved`, and `dot_interleaved_f162_col`).
+ {
+  use crate::scheme::FoldingSource;
+  let (n_col, k, n_lo) = (5usize, 4usize, 10usize);
+  let n = n_col + k + n_lo; // 19 vars (512k words = 8 MiB)
+  let mut t0 = crate::Transcript::new(b"labinius/split-row-interleaved-nt-diff");
+  let r_hi = t0.sample_b128(b"r-hi", n);
+  let pi0: Vec<B128> = (0..1usize << n).map(|_| rand_b128(&mut state)).collect();
+
+  let mut t_ref = t0.clone();
+  let mut ws = Workspace::new(n, 1);
+  let ref_partials = ws.partial_evals(0, &pi0, &r_hi);
+  t_ref.absorb_b128(&ref_partials);
+  let batch_ref = eq_expand_f162(&t_ref.sample_f162(b"switch-batch", 7));
+  let mut ref_sw = SwitchProver::from_workspace(ws, &pi0, &[F162::ONE], &batch_ref);
+  let mut ref_msgs = Vec::with_capacity(n);
+  let mut ref_coords = Vec::with_capacity(n);
+  for _ in 0..n {
+   let m = ref_sw.msg();
+   t_ref.absorb_f162(&m);
+   let r = t_ref.sample_f162(b"switch-round", 1)[0];
+   ref_msgs.push(m);
+   ref_coords.push(r);
+   ref_sw.fold(r);
+  }
+  let ref_opened = ref_sw.final_eval();
+  t_ref.absorb_f162(&[ref_opened]);
+  let ref_p0: Vec<F162> = ref_coords[n_col..].iter().rev().copied().collect();
+  let ref_row = crate::eval::row_evaluate_words(&pi0, &ref_p0, 4);
+  crate::RowEvaluation::of(ref_row.clone()).absorb(&mut t_ref);
+  let ref_post = t_ref.sample_f162(b"post-row", 4);
+
+  let mut t_got = t0;
+  let col_sets = HugeBuf::new(SplitRowPartials::col_sets_len(n_col));
+  let col_tree = HugeBuf::new(SplitRowPartials::col_tree_len(n_col));
+  let scratch = HugeBuf::new(SplitRowPartials::scratch_words(n_col, k, n_lo));
+  let sp = split_row_partials_into(&r_hi, &pi0, n_col, k, 4, col_sets, col_tree, scratch, None).unwrap();
+  assert_eq!(sp.partials, ref_partials);
+  t_got.absorb_b128(&sp.partials);
+  let batch_got = eq_expand_f162(&t_got.sample_f162(b"switch-batch", 7));
+  assert_eq!(batch_got, batch_ref);
+  let mut got_sw = SplitRowSwitch::new(&pi0, sp, &batch_got, 4);
+  let mut got_msgs = Vec::with_capacity(n);
+  let mut got_coords = Vec::with_capacity(n);
+  for _ in 0..n {
+   let m = got_sw.msg();
+   t_got.absorb_f162(&m);
+   let r = t_got.sample_f162(b"switch-round", 1)[0];
+   got_msgs.push(m);
+   got_coords.push(r);
+   got_sw.fold(r);
+  }
+  assert_eq!(got_msgs, ref_msgs);
+  assert_eq!(got_coords, ref_coords);
+  let got_opened = got_sw.final_eval();
+  assert_eq!(got_opened, ref_opened);
+  t_got.absorb_f162(&[got_opened]);
+  let got_p0: Vec<F162> = got_coords[n_col..].iter().rev().copied().collect();
+  let got_row = got_sw.into_folded_rows().row_evaluate(&got_p0, 4);
+  assert_eq!(got_row, ref_row);
+  crate::RowEvaluation::of(got_row).absorb(&mut t_got);
+  assert_eq!(t_got.sample_f162(b"post-row", 4), ref_post);
+ }
+
+ // Full Fiat-Shamir transcript-driven 6-point differential check at n_col=8 (4 tiles of 64 cols,
+ // exercising multi-tile LIFO collapse_v_tr_slab4 + 2-half parallel split + parallel rounds 6..7
+ // + tile 0 mapped onto caller-owned `v_tr_page0`).
+ {
+  use crate::scheme::FoldingSource;
+  let (n_col, k, n_lo) = (8usize, 4usize, 7usize);
+  let n = n_col + k + n_lo;
+  let mut t0 = crate::Transcript::new(b"labinius/split-row-tiled-vtr-diff");
+  let r_hi = t0.sample_b128(b"r-hi", n);
+  let pi0: Vec<B128> = (0..1usize << n).map(|_| rand_b128(&mut state)).collect();
+
+  let mut t_ref = t0.clone();
+  let mut ws = Workspace::new(n, 1);
+  let ref_partials = ws.partial_evals(0, &pi0, &r_hi);
+  t_ref.absorb_b128(&ref_partials);
+  let batch_ref = eq_expand_f162(&t_ref.sample_f162(b"switch-batch", 7));
+  let mut ref_sw = SwitchProver::from_workspace(ws, &pi0, &[F162::ONE], &batch_ref);
+  let mut ref_msgs = Vec::with_capacity(n);
+  let mut ref_coords = Vec::with_capacity(n);
+  for _ in 0..n {
+   let m = ref_sw.msg();
+   t_ref.absorb_f162(&m);
+   let r = t_ref.sample_f162(b"switch-round", 1)[0];
+   ref_msgs.push(m);
+   ref_coords.push(r);
+   ref_sw.fold(r);
+  }
+  let ref_opened = ref_sw.final_eval();
+  t_ref.absorb_f162(&[ref_opened]);
+  let ref_p0: Vec<F162> = ref_coords[n_col..].iter().rev().copied().collect();
+  let ref_row = crate::eval::row_evaluate_words(&pi0, &ref_p0, 4);
+  crate::RowEvaluation::of(ref_row.clone()).absorb(&mut t_ref);
+  let ref_post = t_ref.sample_f162(b"post-row", 4);
+
+  for use_page0 in [false, true] {
+   let mut t_got = t0.clone();
+   let col_sets = HugeBuf::new(SplitRowPartials::col_sets_len(n_col));
+   let col_tree = HugeBuf::new(SplitRowPartials::col_tree_len(n_col));
+   let mut page0 = if use_page0 {
+    let mut b = HugeBuf::<B128>::new((1usize << 21) / core::mem::size_of::<B128>());
+    unsafe { core::ptr::write_volatile(b.as_mut_ptr() as *mut u8, 0) };
+    Some(b)
+   } else {
+    None
+   };
+   let scratch_words = if use_page0 {
+    SplitRowPartials::scratch_words_with_page0(n_col, k, n_lo)
+   } else {
+    SplitRowPartials::scratch_words(n_col, k, n_lo)
+   };
+   let scratch = HugeBuf::new(scratch_words);
+   let sp = unsafe {
+    split_row_partials_into_with_page0(
+     &r_hi,
+     &pi0,
+     n_col,
+     k,
+     4,
+     col_sets,
+     col_tree,
+     scratch,
+     page0.as_mut().map(|b| b.as_mut_ptr()),
+     None,
+    )
+   }
+   .unwrap();
+   assert_eq!(sp.partials, ref_partials);
+   t_got.absorb_b128(&sp.partials);
+   let batch_got = eq_expand_f162(&t_got.sample_f162(b"switch-batch", 7));
+   assert_eq!(batch_got, batch_ref);
+   let mut got_sw = SplitRowSwitch::new(&pi0, sp, &batch_got, 4);
+   let mut got_msgs = Vec::with_capacity(n);
+   let mut got_coords = Vec::with_capacity(n);
+   for _ in 0..n {
+    let m = got_sw.msg();
+    t_got.absorb_f162(&m);
+    let r = t_got.sample_f162(b"switch-round", 1)[0];
+    got_msgs.push(m);
+    got_coords.push(r);
+    got_sw.fold(r);
+   }
+   assert_eq!(got_msgs, ref_msgs);
+   assert_eq!(got_coords, ref_coords);
+   let got_opened = got_sw.final_eval();
+   assert_eq!(got_opened, ref_opened);
+   t_got.absorb_f162(&[got_opened]);
+   let got_p0: Vec<F162> = got_coords[n_col..].iter().rev().copied().collect();
+   let folded = got_sw.into_folded_rows();
+   drop(page0);
+   let got_row = folded.row_evaluate(&got_p0, 4);
+   assert_eq!(got_row, ref_row);
+   crate::RowEvaluation::of(got_row).absorb(&mut t_got);
+   assert_eq!(t_got.sample_f162(b"post-row", 4), ref_post);
+  }
+ }
 }
 }
 
@@ -6684,3 +7242,7 @@ static MAIN_PROBE_3686_25: [u8; 3686] = [0u8; 3686];
 /// Layout-only padding: an unused static of fixed size (no executable code path changes).
 #[used]
 static LAYOUT_PAD_3584: [u8; 3584] = [0u8; 3584];
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_3275_84: [u8; 3275] = [0u8; 3275];

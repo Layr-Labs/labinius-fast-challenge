@@ -1409,7 +1409,7 @@ unsafe fn prefetch_words_l1(words: &[(*const u8, usize); LANES], e: usize, t: us
 
 /// Transforms ahead whose input words are also requested into L1, in addition to the L2 request
 /// [`PF_T`] ahead; 1 transform (~4,000 cyc) keeps `wt` hot in 64 KiB L1D without `xs` writeback eviction.
-const PF_L1: usize = 1;
+const PF_L1: usize = 6;
 /// Whether the forward batches issue those L1 requests at all. Off: the official Graviton4 runs
 /// quoted at [`prefetch_words_l1`] put the commit lap at 234-235 ms with them and 233-234 ms
 /// without, and the words already arrive in L2 [`PF_T`] transforms ahead; the L1D's own prefetcher

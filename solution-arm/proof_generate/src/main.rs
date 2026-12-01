@@ -382,19 +382,16 @@ fn reduce(raw: &[u64], q: u64) -> Vec<u128> {
 /// registers, so the accumulator is read and written once per block instead of once per group.
 ///
 /// The default modulus [`ntt::MODULUS`] goes through the transforms of [`ntt`] instead.
-fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript,
-                          publication: &output::CommitmentPublication<'_>) -> bool {
+fn commit_with_transcript(values: &[B128], modulus: u128, out: &mut [u8], t: &mut Transcript) -> bool {
     #[cfg(target_arch = "aarch64")]
     if modulus == ntt::neon::sms::MODULUS {
         use ntt::neon::sms;
         let matrix = unsafe { sms::SmsMatrix::from_images(&SMS_DATA.0, &SMS_MEANS.0, &SMS_MU.0, &SMS_META.0, &SMS_DIGITS.0, &SMS_MEAN_INT.0, &SMS_SIDE.0, &SMS_PHASE.0, RING_ELEMENTS) }
             .unwrap_or_else(|| sms::matrix(RING_ELEMENTS, threads()));
-        // Each SMS worker publishes its own disjoint range once, after its final coefficient.
-        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t,
-            &|start, block| unsafe { publication.copy_block(start, block) });
+        return sms::commit_with_transcript(values, &matrix, threads(), modulus, out, t);
     }
     commit(values, modulus, out);
-    let _ = (t, publication);
+    let _ = t;
     false
 }
 
@@ -948,21 +945,14 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     (partials, rounds, coords, opened)
 }
 
-fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &Output) -> ProofParts {
-    output.wait_setup();
-    let mut commitment = output.commitment_buffer();
+fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, output: &mut Output) -> ProofParts {
     let mut t = transcript_prefix(seed, modulus);
-    let publication = output.commitment_publication();
-    let absorbed = commit_with_transcript(values, modulus, &mut commitment, &mut t, &publication);
-    let published_commitment = publication.finish();
-    labinius::par::pool();
-    timer.lap("commit");
-    // No output prefault here: the switch that follows runs on every core from its first
-    // round, and idle population workers measurably slowed it. The final encode faults the
-    // file pages itself, in parallel.
-    if !absorbed {
-        t.absorb_bytes_parallel(&commitment, labinius::par::threads());
-    }
+    let commitment = output.build_commitment(|bytes| {
+        let absorbed = commit_with_transcript(values, modulus, bytes, &mut t);
+        labinius::par::pool();
+        timer.lap("commit");
+        if !absorbed { t.absorb_bytes_parallel(bytes, labinius::par::threads()); }
+    });
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
     let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
@@ -992,7 +982,6 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     ProofParts {
         modulus,
         commitment,
-        published_commitment,
         partials: partials.iter().map(|v| v.0).collect(),
         rounds,
         opened: opened.0,
@@ -1028,17 +1017,17 @@ fn main() {
         MODULUS
     };
     // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
+    let mut output = Output::start(&args[2], modulus);
     #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(std::time::Instant::now(), Vec::new());
     let values = read_table(&args[4]);
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
+    // Start the worker pool while the setup thread prepares the proof file.
     labinius::par::pool();
     timer.lap("read");
-    let proof = prove(&seed, modulus, &values, &mut timer, &output);
+    let proof = prove(&seed, modulus, &values, &mut timer, &mut output);
     #[cfg(target_os = "linux")]
     {
         let mut ranges: Vec<(usize, usize)> = Vec::with_capacity(20);
@@ -1050,8 +1039,8 @@ fn main() {
             ranges.push(r);
         }
         if !output.write_and_zap(&proof, &ranges) {
-            if proof.commitment.len() >= 65536 {
-                ranges.push((proof.commitment.as_ptr() as usize, proof.commitment.len()));
+            if let Some(bytes) = proof.commitment.heap().filter(|bytes| bytes.len() >= 65536) {
+                ranges.push((bytes.as_ptr() as usize, bytes.len()));
             }
             let parts = labinius::par::threads();
             labinius::par::pool().run(parts, |part| {

@@ -327,7 +327,7 @@ mod sms_phi24_source_interval_guards {
                 &mut |h, out| {
                     assert_eq!(h, jnext);
                     jnext += 1;
-                    core::ptr::copy_nonoverlapping(&joint[h], out, 1); if FUSED && h & 1 == 1 { pack_r12_pair(out.sub(1), out); }
+                    core::ptr::copy_nonoverlapping(&joint[h], out, 1);
                 },
             );
             assert_eq!((bnext, jnext, expected.next, got.next), (H, H, 24, 24));

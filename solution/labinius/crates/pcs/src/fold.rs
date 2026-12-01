@@ -1369,6 +1369,29 @@ pub fn prewarm(columns: usize, workers: usize) {
     bitsliced::prewarm(columns, workers);
 }
 
+/// Chunked version of [`prewarm`] so idle workers can fault the fold's medium buffers
+/// in parallel across `chunks` pieces instead of serially on a single thread.
+pub fn prewarm_chunk(columns: usize, workers: usize, chunk: usize, chunks: usize) {
+    bitsliced::prewarm_chunk(columns, workers, chunk, chunks);
+}
+
+/// Wave 7 Case 3: full end-to-end bitsliced fold A/B (`256 MiB` table, `1024` challenges, wire `i32` dst).
+/// VARIANT: 0 = base (GROUP=32, split=0, Vec plan), 1 = GROUP=32 split=4 + stack plan,
+///          2 = GROUP=32 split=8 + stack plan, 3 = GROUP=16 split=4 + stack plan.
+pub fn diag_fold_full_bench<const VARIANT: u8>(
+    words: &[B128],
+    columns: usize,
+    challenges: &[ShortChallenge],
+    bpc: usize,
+    workers: usize,
+    dst: &mut [i32],
+) {
+    assert_eq!(challenges.len(), columns);
+    assert_eq!(words.len(), columns * 128 * bpc);
+    assert_eq!(dst.len(), bpc * 32 * N);
+    bitsliced::diag_fold_into::<VARIANT>(words, challenges, 128 * bpc, workers, dst);
+}
+
 /// Compute the exact integer fold directly as little-endian `i32` coefficients.
 /// Returns `false` without changing `dst` when the general streaming path is required.
 /// Each worker owns complete, disjoint blocks of the destination until it returns.
@@ -1412,15 +1435,10 @@ mod bitsliced {
     /// (264 KB per worker) live in L2, and each entry's two vectors are otherwise demand misses.
     const PF_AHEAD: usize = 0;
     const BITS: usize = 15;
-    /// Columns per group: 16 * 129 planes, about 129 KiB per plane buffer. Larger groups
-    /// amortize the schedule and partial carry-save trees; smaller ones keep more of the
-    /// planes' lines in L1 from one slot pair to the next, which reads them again two lines on
-    /// (a team's two members share the 48 KiB L1, and a pair of a 16-column group reads 472
-    /// lines per member). Of the accumulation's plane reads, 11 % hit L1 with 32 columns, 25 %
-    /// with 16 and 50 % with 8, where twice the pair calls cost what the hits save: 16 measured
-    /// 0.3 ms per fold faster than 32, and 8 like 16. The qword offsets remain in u16:
+    /// Columns per group: 32 * 129 planes, about 258 KiB per worker. Larger groups
+    /// amortize the schedule and partial carry-save trees. The qword offsets remain in u16:
     /// `(GUARD + COL_GROUP * STRIDE) * 8 <= 65535`.
-    const COL_GROUP: usize = 16;
+    const COL_GROUP: usize = 32;
     /// Parts of the column groups per block in the fold's dynamic task hand-out.
     const PARTS: usize = 2;
     /// Planes per column: the 128 direct planes and a zero guard, which is also the next
@@ -1433,45 +1451,51 @@ mod bitsliced {
     const GUARD: usize = 2;
     /// Slot pairs `(2q, 2q + 1)`; the odd slot of the last pair (243) is a dummy.
     const PAIRS: usize = SLOTS.div_ceil(2);
-    /// Entries of one sign of a slot pair are padded to a multiple of this, with offset 0 (a
-    /// zero plane): the tail of a list then has four shapes instead of sixteen, and the
-    /// branches on the other twelve cost more than the full adders of three or four zero
-    /// entries (8 measured 0.1 to 0.2 ms per fold faster than 2, and 16 slower than 8).
-    const PAD_TO: usize = 8;
     /// Entries a group's schedule may add to a slot pair beyond one per term: padding of its
-    /// positive and of its negative entries to multiples of [`PAD_TO`].
-    const PAD_PER_GROUP: usize = 2 * (PAD_TO - 1);
+    /// positive and of its negative entries to multiples of 2.
+    const PAD_PER_GROUP: usize = 2;
     // The offsets use x86's scale-8 addressing directly, avoiding a shift per input.
     const _: () = assert!((GUARD + COL_GROUP * STRIDE) * 8 <= u16::MAX as usize);
 
     /// Entries a group's schedule may hold at most: a term's run of 128 slots meets at most 65
     /// slot pairs (its wrap is part of the same 128), plus the padding of both signs of every
     /// pair. Allocating every group's schedule at this capacity puts them all in one size class
-    /// of the prover's allocator, where [`prewarm`] leaves faulted blocks; with the fill's slack
-    /// at least 64 KB, the smallest of those classes (a smaller block comes from the system
-    /// allocator, trimmed and faulted again for every fold).
+    /// of the prover's allocator, where [`prewarm`] leaves faulted blocks.
     fn terms_capacity(columns: usize, weight: usize) -> usize {
-        (columns * weight * 65 + PAD_PER_GROUP * PAIRS + PF_AHEAD).max((1 << 15) - FILL_SLACK)
+        columns * weight * 65 + PAD_PER_GROUP * PAIRS + PF_AHEAD
     }
 
     pub(super) fn prewarm(columns: usize, workers: usize) {
+        for c in 0..4 {
+            prewarm_chunk(columns, workers, c, 4);
+        }
+    }
+
+    pub(super) fn prewarm_chunk(columns: usize, workers: usize, chunk: usize, chunks: usize) {
+        let chunks = chunks.max(1);
+        if chunk >= chunks {
+            return;
+        }
         let groups = columns.div_ceil(COL_GROUP);
         let cap = terms_capacity(COL_GROUP, crate::challenge::DEFAULT_WEIGHT) + FILL_SLACK;
-        let mut terms: Vec<Vec<u16>> = Vec::with_capacity(groups);
-        for _ in 0..groups {
+        let g0 = groups * chunk / chunks;
+        let g1 = groups * (chunk + 1) / chunks;
+        let mut terms: Vec<Vec<u16>> = Vec::with_capacity(g1 - g0);
+        for _ in g0..g1 {
             let mut v: Vec<u16> = Vec::with_capacity(cap);
             touch(v.as_mut_ptr() as *mut u8, cap * 2);
             terms.push(v);
         }
         let teams = (workers / 2).max(1);
-        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(3 * teams);
-        // Two plane buffers per team ([`Team`]).
-        for _ in 0..2 * teams {
+        let t0 = teams * chunk / chunks;
+        let t1 = teams * (chunk + 1) / chunks;
+        let mut vectors: Vec<Vec<__m512i>> = Vec::with_capacity(2 * (t1 - t0));
+        for _ in t0..t1 {
             let mut v: Vec<__m512i> = Vec::with_capacity(GUARD + COL_GROUP * STRIDE);
             touch(v.as_mut_ptr() as *mut u8, (GUARD + COL_GROUP * STRIDE) * 64);
             vectors.push(v);
         }
-        for _ in 0..teams {
+        for _ in t0..t1 {
             let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
             touch(v.as_mut_ptr() as *mut u8, (2 * PAIRS * BITS) * 64);
             vectors.push(v);
@@ -1501,9 +1525,9 @@ mod bitsliced {
         first: usize,
         columns: usize,
         /// `terms[offsets[q] .. mid[q]]` and `terms[mid[q] .. offsets[q + 1]]` are the
-        /// positive and the negative entries of slot pair `q`, each padded to a multiple of
-        /// [`PAD_TO`] with offset 0 (planes 0 and 1 are zero): whole 64-input chunks, then
-        /// binary tail trees of sizes 32, 16, 8.
+        /// positive and the negative entries of slot pair `q`, each padded to a multiple of 2
+        /// with offset 0 (planes 0 and 1 are zero): whole 64-input chunks, then binary tail
+        /// trees of sizes 32, 16, 8, 4, 2.
         offsets: [usize; PAIRS + 1],
         mid: [usize; PAIRS],
         terms: Vec<u16>,
@@ -1581,14 +1605,14 @@ mod bitsliced {
                 *c += diff[q];
                 debug_assert!(*c >= 0);
             }
-            let (pos, neg) = ((count[0] as usize).next_multiple_of(PAD_TO), (count[1] as usize).next_multiple_of(PAD_TO));
+            let (pos, neg) = ((count[0] as usize + 1) & !1, (count[1] as usize + 1) & !1);
             group.mid[q] = group.offsets[q] + pos;
             group.offsets[q + 1] = group.mid[q] + neg;
             negatives[q] = neg as i32;
         }
-        // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane. Only
-        // the last entries of a sign range can be padding (fewer than `PAD_TO`): the fill
-        // zeroes those, not the whole schedule vector.
+        // Offset 0 is the padding pair (planes 0 and 1 are zero), not a column's plane.
+        // Only the last entry of a non-empty sign range can be padding (at most 1 entry for
+        // even alignment); presetting that slot to 0 avoids zeroing the whole schedule vector.
         let total_terms = group.offsets[PAIRS];
         // [`PF_AHEAD`] trailing zero offsets: the accumulation's look-ahead reads them.
         // The capacity is the class [`prewarm`] stocked when the group's weights allow it.
@@ -1611,7 +1635,7 @@ mod bitsliced {
     /// per pair and sign, the runs meeting it are selected by two compares, packed by a compress
     /// and stored as a whole vector at the range's next free entry. A store's tail past the
     /// range lands where a later range (written later, in address order) or the slack goes, and
-    /// a range's padding entries are written after it. Each range holds exactly the entries the
+    /// the odd range's padding entry is written last. Each range holds exactly the entries the
     /// term-by-term fill puts there, in another order; the accumulation only counts them. (The
     /// term-by-term fill spent ~65 us per group on its scattered per-pair cursor updates.)
     #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
@@ -1622,41 +1646,19 @@ mod bitsliced {
         mid: &[usize; PAIRS],
         terms: *mut u16,
     ) {
-        // Each challenge term pushes at most one run per sign (the main run has sign `negative`,
-        // any wrap run has `!negative`), so `len[s] <= n`. `STACK_CAP = 1088` covers every
-        // `GROUP <= 32, weight <= 32` without heap allocation (`32 * 32 = 1024`, `cap <= 1056`).
-        const STACK_CAP: usize = 1088;
-        const _: () = assert!(PAD_TO <= 8 && FILL_SLACK >= 8);
         let n: usize = cs.iter().map(|c| c.weight).sum();
-        let cap = n.next_multiple_of(32) + 32;
-        let mut stack_qa = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
-        let mut stack_qb = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
-        let mut stack_cc = core::mem::MaybeUninit::<[[u16; STACK_CAP]; 2]>::uninit();
-        let (mut heap_qa, mut heap_qb, mut heap_cc);
-        let (qa_ptr, qb_ptr, cc_ptr): ([*mut u16; 2], [*mut u16; 2], [*mut u16; 2]) = if cap <= STACK_CAP {
-            let qa0 = stack_qa.as_mut_ptr() as *mut u16;
-            let qb0 = stack_qb.as_mut_ptr() as *mut u16;
-            let cc0 = stack_cc.as_mut_ptr() as *mut u16;
-            ([qa0, qa0.add(STACK_CAP)], [qb0, qb0.add(STACK_CAP)], [cc0, cc0.add(STACK_CAP)])
-        } else {
-            heap_qa = [vec![0u16; cap], vec![0u16; cap]];
-            heap_qb = [vec![0u16; cap], vec![0u16; cap]];
-            heap_cc = [vec![0u16; cap], vec![0u16; cap]];
-            (
-                [heap_qa[0].as_mut_ptr(), heap_qa[1].as_mut_ptr()],
-                [heap_qb[0].as_mut_ptr(), heap_qb[1].as_mut_ptr()],
-                [heap_cc[0].as_mut_ptr(), heap_cc[1].as_mut_ptr()],
-            )
-        };
+        let cap = (2 * n).next_multiple_of(32) + 32;
+        // Per sign: run starts, ends and entry bases; inactive padding has qa = qb = 0.
+        let mut qa = [vec![0u16; cap], vec![0u16; cap]];
+        let mut qb = [vec![0u16; cap], vec![0u16; cap]];
+        let mut cc = [vec![0u16; cap], vec![0u16; cap]];
         let mut len = [0usize; 2];
         let mut push = |sign: bool, a: usize, b: usize, c: u16| {
             let s = sign as usize;
-            let i = len[s];
-            debug_assert!(i < cap - 32);
-            *qa_ptr[s].add(i) = a as u16;
-            *qb_ptr[s].add(i) = b as u16;
-            *cc_ptr[s].add(i) = c;
-            len[s] = i + 1;
+            qa[s][len[s]] = a as u16;
+            qb[s][len[s]] = b as u16;
+            cc[s][len[s]] = c;
+            len[s] += 1;
         };
         for (j, c) in cs.iter().enumerate() {
             let column = GUARD + j * STRIDE;
@@ -1677,23 +1679,14 @@ mod bitsliced {
                 }
             }
         }
-        // Zero only the trailing lanes past `len[s]` (`<= 32` u16s) so inactive padding has
-        // `qa == qb == 0` (always fails `a <= q && q < b`).
-        let zero512 = _mm512_setzero_si512();
-        for s in 0..2 {
-            _mm512_storeu_si512(qa_ptr[s].add(len[s]) as *mut __m512i, zero512);
-            _mm512_storeu_si512(qb_ptr[s].add(len[s]) as *mut __m512i, zero512);
-            _mm512_storeu_si512(cc_ptr[s].add(len[s]) as *mut __m512i, zero512);
-        }
         let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
-        let zero128 = _mm_setzero_si128();
         for q in 0..PAIRS {
             let qv = _mm512_set1_epi16(q as i16);
             let add = _mm512_set1_epi16((16 * q) as i16);
             for s in 0..2 {
                 let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
                 let mut dst = terms.add(start);
-                let (pa, pb, pc) = (qa_ptr[s] as *const u16, qb_ptr[s] as *const u16, cc_ptr[s] as *const u16);
+                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
                 for k in 0..vecs[s] {
                     let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
                     let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
@@ -1706,12 +1699,166 @@ mod bitsliced {
                     dst = dst.add(hit.count_ones() as usize);
                 }
                 let filled = dst.offset_from(terms.add(start)) as usize;
-                assert!(filled <= limit - start && filled + PAD_TO > limit - start, "the schedule's counts disagree");
-                // Zero the `0..PAD_TO-1` (<= 7) trailing padding entries in one 128-bit store;
-                // excess zero bytes past `limit` are overwritten by the next range or live in `FILL_SLACK`.
-                _mm_storeu_si128(dst as *mut __m128i, zero128);
+                assert!(filled == limit - start || filled + 1 == limit - start, "the schedule's counts disagree");
+                if filled < limit - start {
+                    *dst = 0;
+                }
             }
         }
+    }
+
+    /// Same as [`fill_pair_major`] using stack buffers when `cap <= 2080` (100% of production
+    /// `GROUP <= 32, weight <= 32` calls), eliminating 192 heap allocations per fold.
+    #[target_feature(enable = "avx512f,avx512bw,avx512vbmi2,popcnt")]
+    unsafe fn fill_pair_major_stack(
+        cs: &[ShortChallenge],
+        paired: &[(u32, u32)],
+        offsets: &[usize; PAIRS + 1],
+        mid: &[usize; PAIRS],
+        terms: *mut u16,
+    ) {
+        const STACK_CAP: usize = 2080;
+        let n: usize = cs.iter().map(|c| c.weight).sum();
+        let cap = (2 * n).next_multiple_of(32) + 32;
+        if cap > STACK_CAP {
+            return fill_pair_major(cs, paired, offsets, mid, terms);
+        }
+        let mut qa = [[0u16; STACK_CAP]; 2];
+        let mut qb = [[0u16; STACK_CAP]; 2];
+        let mut cc = [[0u16; STACK_CAP]; 2];
+        let mut len = [0usize; 2];
+        let mut push = |sign: bool, a: usize, b: usize, c: u16| {
+            let s = sign as usize;
+            let idx = len[s];
+            qa[s][idx] = a as u16;
+            qb[s][idx] = b as u16;
+            cc[s][idx] = c;
+            len[s] = idx + 1;
+        };
+        for (j, c) in cs.iter().enumerate() {
+            let column = GUARD + j * STRIDE;
+            let (moved, removed) = paired[j];
+            for t in 0..c.weight {
+                if (removed >> t) & 1 != 0 {
+                    continue;
+                }
+                let is_moved = (moved >> t) & 1 != 0;
+                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
+                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                let end = (m + 128).min(SLOTS);
+                push(negative, m / 2, (end + 1) / 2, (8 * column).wrapping_sub(8 * m) as u16);
+                let wrap = (m + 128).saturating_sub(SLOTS);
+                if wrap != 0 {
+                    push(!negative, 0, (wrap + 1) / 2, (8 * (column + (end - m))) as u16);
+                }
+            }
+        }
+        let vecs = [len[0].div_ceil(32), len[1].div_ceil(32)];
+        for q in 0..PAIRS {
+            let qv = _mm512_set1_epi16(q as i16);
+            let add = _mm512_set1_epi16((16 * q) as i16);
+            for s in 0..2 {
+                let (start, limit) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
+                let mut dst = terms.add(start);
+                let (pa, pb, pc) = (qa[s].as_ptr(), qb[s].as_ptr(), cc[s].as_ptr());
+                for k in 0..vecs[s] {
+                    let a = _mm512_loadu_si512(pa.add(32 * k) as *const __m512i);
+                    let b = _mm512_loadu_si512(pb.add(32 * k) as *const __m512i);
+                    let hit = _mm512_mask_cmplt_epu16_mask(_mm512_cmple_epu16_mask(a, qv), qv, b);
+                    if hit == 0 {
+                        continue;
+                    }
+                    let v = _mm512_add_epi16(_mm512_loadu_si512(pc.add(32 * k) as *const __m512i), add);
+                    _mm512_storeu_si512(dst as *mut __m512i, _mm512_maskz_compress_epi16(hit, v));
+                    dst = dst.add(hit.count_ones() as usize);
+                }
+                let filled = dst.offset_from(terms.add(start)) as usize;
+                assert!(filled == limit - start || filled + 1 == limit - start, "the schedule's counts disagree");
+                if filled < limit - start {
+                    *dst = 0;
+                }
+            }
+        }
+    }
+
+    fn plan_group_tuned<const GROUP: usize, const STACK_PLAN: bool>(g: usize, cs: &[ShortChallenge]) -> (Group, [i32; PAIRS]) { unsafe {
+        let mut count_diff = [[0i32; PAIRS + 1]; 2];
+        let mut paired = [(0u32, 0u32); GROUP];
+        for (j, c) in cs.iter().enumerate() {
+            assert!(c.weight <= c.positions.len());
+            let (moved, removed) = lag81_pairs(c);
+            paired[j] = (moved, removed);
+            for t in 0..c.weight {
+                if (removed >> t) & 1 != 0 {
+                    continue;
+                }
+                let is_moved = (moved >> t) & 1 != 0;
+                let m = c.positions[t] as usize + if is_moved { 162 } else { 0 };
+                let negative = ((c.signs >> t) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
+                let end = (m + 128).min(SLOTS);
+                count_diff[negative as usize][m / 2] += 1;
+                count_diff[negative as usize][(end + 1) / 2] -= 1;
+                let wrap = (m + 128).saturating_sub(SLOTS);
+                if wrap != 0 {
+                    count_diff[!negative as usize][0] += 1;
+                    count_diff[!negative as usize][(wrap + 1) / 2] -= 1;
+                }
+            }
+        }
+        let mut group = Group {
+            first: g * GROUP,
+            columns: cs.len(),
+            offsets: [0; PAIRS + 1],
+            mid: [0; PAIRS],
+            terms: Vec::new(),
+        };
+        let mut negatives = [0i32; PAIRS];
+        let mut count = [0i32; 2];
+        for q in 0..PAIRS {
+            for (c, diff) in count.iter_mut().zip(&count_diff) {
+                *c += diff[q];
+                debug_assert!(*c >= 0);
+            }
+            let (pos, neg) = ((count[0] as usize + 1) & !1, (count[1] as usize + 1) & !1);
+            group.mid[q] = group.offsets[q] + pos;
+            group.offsets[q + 1] = group.mid[q] + neg;
+            negatives[q] = neg as i32;
+        }
+        let total_terms = group.offsets[PAIRS];
+        let weight = cs.iter().map(|c| c.weight).max().unwrap_or(0);
+        let cap = (total_terms + PF_AHEAD).max(terms_capacity(GROUP, weight.max(crate::challenge::DEFAULT_WEIGHT)));
+        group.terms = Vec::with_capacity(cap + FILL_SLACK);
+        let terms_ptr = group.terms.as_mut_ptr();
+        if STACK_PLAN {
+            fill_pair_major_stack(cs, &paired[..cs.len()], &group.offsets, &group.mid, terms_ptr);
+        } else {
+            fill_pair_major(cs, &paired[..cs.len()], &group.offsets, &group.mid, terms_ptr);
+        }
+        core::ptr::write_bytes(terms_ptr.add(total_terms), 0, PF_AHEAD);
+        group.terms.set_len(total_terms + PF_AHEAD);
+        (group, negatives)
+    } }
+
+    fn plan_tuned<const GROUP: usize, const STACK_PLAN: bool>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
+        let jobs = challenges.len().div_ceil(GROUP);
+        let group = |g: usize| {
+            let first = g * GROUP;
+            let last = (first + GROUP).min(challenges.len());
+            plan_group_tuned::<GROUP, STACK_PLAN>(g, &challenges[first..last])
+        };
+        let built: Vec<(Group, [i32; PAIRS])> = if jobs < 4 || workers <= 1 {
+            (0..jobs).map(group).collect()
+        } else {
+            crate::par::pool().map(jobs, group)
+        };
+        let mut groups = Vec::with_capacity(jobs);
+        let mut negatives = [0i32; PAIRS];
+        for (group, n) in built {
+            groups.push(group);
+            for (dst, x) in negatives.iter_mut().zip(n) { *dst += x; }
+        }
+        let bias = core::array::from_fn(|s| negatives[s / 2]);
+        (groups, bias)
     }
 
     fn plan<const GROUP: usize>(challenges: &[ShortChallenge], workers: usize) -> (Vec<Group>, [i32; SLOTS]) {
@@ -1741,42 +1888,76 @@ mod bitsliced {
     #[repr(C, align(64))]
     struct Aligned<T>(T);
 
-    /// The planes of 64 words (a tile, 16 vectors of four words): vector `y` of the result holds
-    /// in qword `k` the tile's 64 lanes of the plane of bit `k` of byte `y`.
-    ///
-    /// Four rounds of byte interleaves bring byte `y` of the 64 words into vector `y`. Round `r`
-    /// pairs the vectors whose slot numbers differ in bit `3 - r`: the low interleave takes the
-    /// low eight bytes of every word of both, the high one the high eight, so the top bit of a
-    /// byte's position within its word becomes the slot bit, and the position turns from
-    /// `(p3 p2 p1 p0)` into `(p2 p1 p0 v)` with `v` the old slot bit. After the four rounds the
-    /// position is the old slot number and the slot is the byte position: exactly what
-    /// exchanging the position bits 3, 2, 1, 0 with the slot bits one at a time gives (a qword
-    /// interleave, then a shift and a blend each of dwords, words and bytes: seven operations
-    /// per vector where this takes four, 384 fewer per 8 KB slice). The interleaves all want
-    /// the shuffle port; the sibling's counters, which the slicing runs beside, take the other.
-    /// Then the bit transpose of every qword (GFNI) and the byte transpose of the vector
-    /// ([`PERM`]).
+    /// Exactly bitmat's byte transpose, specialized to four fixed rounds: round r exchanges
+    /// the vector-slot bit 3-r with the byte-position bit 3-r. Constant pair indices let the
+    /// compiler keep all sixteen vectors in registers instead of indexing a stack array.
     #[inline(always)]
-    unsafe fn tile_planes(src: *const B128, perm: __m512i, ident: __m512i) -> [__m512i; 16] {
+    unsafe fn transpose_tile(
+        src: *const B128,
+        tiles_ptr: *mut __m512i,
+        t: usize,
+        perm: __m512i,
+        ident: __m512i,
+    ) {
         let mut z: [__m512i; 16] = core::array::from_fn(|i| {
             _mm512_loadu_si512((src as *const u8).add(64 * i) as *const __m512i)
         });
-        macro_rules! weave {
-            ($a:literal, $b:literal) => {{
-                let (a, b) = (z[$a], z[$b]);
-                z[$a] = _mm512_unpacklo_epi8(a, b);
-                z[$b] = _mm512_unpackhi_epi8(a, b);
-            }};
+        {
+            // The same four exchanges without byte permutes: exchanging byte-position bit
+            // 3 / 2 / 1 / 0 with the slot bit is a qword unpack, then a shift by 32 / 16 / 8
+            // bits plus a blend of the odd dwords / words / bytes (shifts on port 0, blends on
+            // ports 0 or 5, where the two-source byte permute costs several port-5 cycles).
+            macro_rules! unpack {
+                ($a:literal, $b:literal) => {{
+                    let (a, b) = (z[$a], z[$b]);
+                    z[$a] = _mm512_unpacklo_epi64(a, b);
+                    z[$b] = _mm512_unpackhi_epi64(a, b);
+                }};
+            }
+            macro_rules! shift {
+                ($a:literal, $b:literal, $sl:ident, $sr:ident, $blend:ident, $k:expr, $n:literal) => {{
+                    let (a, b) = (z[$a], z[$b]);
+                    z[$a] = $blend($k, a, $sl::<$n>(b));
+                    z[$b] = $blend($k, $sr::<$n>(a), b);
+                }};
+            }
+            unpack!(0, 8); unpack!(1, 9); unpack!(2, 10); unpack!(3, 11);
+            unpack!(4, 12); unpack!(5, 13); unpack!(6, 14); unpack!(7, 15);
+            let k = 0xAAAAu16;
+            shift!(0, 4, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(1, 5, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(2, 6, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(3, 7, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(8, 12, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(9, 13, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(10, 14, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            shift!(11, 15, _mm512_slli_epi64, _mm512_srli_epi64, _mm512_mask_blend_epi32, k, 32);
+            let k = 0xAAAA_AAAAu32;
+            shift!(0, 2, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(1, 3, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(4, 6, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(5, 7, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(8, 10, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(9, 11, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(12, 14, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            shift!(13, 15, _mm512_slli_epi32, _mm512_srli_epi32, _mm512_mask_blend_epi16, k, 16);
+            let k = 0xAAAA_AAAA_AAAA_AAAAu64;
+            shift!(0, 1, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(2, 3, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(4, 5, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(6, 7, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(8, 9, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(10, 11, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(12, 13, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
+            shift!(14, 15, _mm512_slli_epi16, _mm512_srli_epi16, _mm512_mask_blend_epi8, k, 8);
         }
-        weave!(0, 8); weave!(1, 9); weave!(2, 10); weave!(3, 11);
-        weave!(4, 12); weave!(5, 13); weave!(6, 14); weave!(7, 15);
-        weave!(0, 4); weave!(1, 5); weave!(2, 6); weave!(3, 7);
-        weave!(8, 12); weave!(9, 13); weave!(10, 14); weave!(11, 15);
-        weave!(0, 2); weave!(1, 3); weave!(4, 6); weave!(5, 7);
-        weave!(8, 10); weave!(9, 11); weave!(12, 14); weave!(13, 15);
-        weave!(0, 1); weave!(2, 3); weave!(4, 5); weave!(6, 7);
-        weave!(8, 9); weave!(10, 11); weave!(12, 13); weave!(14, 15);
-        core::array::from_fn(|i| _mm512_permutexvar_epi8(perm, _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i])))
+        for i in 0..16 {
+            let v = _mm512_permutexvar_epi8(
+                perm,
+                _mm512_gf2p8affine_epi64_epi8::<0>(ident, z[i]),
+            );
+            _mm512_store_si512(tiles_ptr.add(8 * i + t), v);
+        }
     }
 
     // Byte transpose inside each vector, and its inverse with reversed GFNI matrix rows and
@@ -1817,36 +1998,26 @@ mod bitsliced {
     /// The 128 planes of a block of 512 words to `out`; the guard planes around them are the
     /// caller's.
     ///
-    /// The tiles' vectors ([`tile_planes`]) wait for the transpose across the eight tiles in the
-    /// planes' own lines: plane `8y + t` first holds tile `t`'s vector of byte `y`. A buffer of
-    /// their own was another 8 KB through L1 for every slice, on top of the 8 KB read and the
-    /// 8 KB written, and L1 is where the accumulation finds a quarter of its lines again
-    /// ([`COL_GROUP`]): the fold measured 0.5 ms slower with it.
-    ///
-    /// With `AHEAD`, the 8 KB the next call slices (`next`, any readable address) are prefetched
-    /// a tile at a time: the blocks of a group are 256 KB apart, two fresh pages each, which the
-    /// hardware prefetchers only start on after the first misses, and the table comes from DRAM.
-    /// Without, the caller has requested this call's lines itself ([`Stream`]).
+    /// The 8 KB the next call slices (`next`, any readable address) are prefetched a tile at a
+    /// time: the blocks of a group are 256 KB apart, two fresh pages each, which the hardware
+    /// prefetchers only start on after the first misses, and the table comes from DRAM.
     #[inline(always)]
-    unsafe fn slice<const AHEAD: bool>(words: *const B128, out: *mut __m512i, next: *const B128) {
+    unsafe fn slice(words: *const B128, out: *mut __m512i, next: *const B128) {
+        let mut tiles = core::mem::MaybeUninit::<[[__m512i; 8]; 16]>::uninit();
+        let tiles_ptr = tiles.as_mut_ptr() as *mut __m512i;
         let perm = _mm512_load_si512(PERM.0.as_ptr() as *const __m512i);
         let ident = _mm512_set1_epi64(bitmat::GF_IDENT);
         for t in 0..8 {
-            if AHEAD {
-                for i in 0..16 {
-                    _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
-                }
+            for i in 0..16 {
+                _mm_prefetch::<{ _MM_HINT_T2 }>((next as *const i8).add(1024 * t + 64 * i));
             }
-            let z = tile_planes(words.add(64 * t), perm, ident);
-            for y in 0..16 {
-                _mm512_store_si512(out.add(8 * y + t), z[y]);
-            }
+            transpose_tile(words.add(64 * t), tiles_ptr, t, perm, ident);
         }
-        for y in 0..16 {
-            let rows = core::array::from_fn(|t| _mm512_load_si512(out.add(8 * y + t)));
+        for b in 0..16 {
+            let rows = core::array::from_fn(|t| _mm512_load_si512(tiles_ptr.add(8 * b + t)));
             let planes = transpose8x8_q(rows);
-            for x in 0..8 {
-                _mm512_store_si512(out.add(8 * y + x), planes[x]);
+            for p in 0..8 {
+                _mm512_store_si512(out.add(8 * b + p), planes[p]);
             }
         }
     }
@@ -1944,36 +2115,15 @@ mod bitsliced {
         _mm512_store_si512(acc.add(14), b14);
     }
 
-    /// Table lines a team member requests while it accumulates: the lines `at .. end` of a
-    /// column it slices later, `per` of them per 32-entry chunk of the accumulation.
-    struct Stream {
-        at: *const i8,
-        end: *const i8,
-        /// Lines requested per chunk, at most [`STREAM_MAX`]: the member sets it before every
-        /// slot pair so that the requests keep pace with its chunks (see [`run_team`]).
-        per: usize,
-    }
-
-    impl Stream {
-        const fn none() -> Stream {
-            Stream { at: core::ptr::null(), end: core::ptr::null(), per: 0 }
-        }
-    }
-
-    /// Most lines of the [`Stream`] requested per 32-entry chunk; a member's columns spread
-    /// over its chunks come to two or three. They go to L2 and come from DRAM; each occupies a
-    /// line fill buffer for the round trip, and the accumulation's own L2 reads need those too.
-    /// A slot pair's share requested in one burst cost the accumulation 3.4 ms, and a steady 8
-    /// per chunk 0.5 ms more than 4.
-    const STREAM_MAX: usize = 16;
-
-    /// General fallback for [`accumulate_pair`]: handles unaligned lengths (`len % 8 != 0`) or
-    /// oversized schedules requiring mid-call weight-64 flushes (`div_ceil(pos, 64) + div_ceil(neg, 64) > 7`).
-    /// Tail-called before any vector registers are loaded so the common path stays spill-free and compact.
-    #[cold]
-    #[inline(never)]
+    /// Two consecutive slots at once: every scheduled offset is the plane of the even slot, and
+    /// the odd slot's plane is the next one, so one scalar offset serves two vector loads. Each
+    /// slot keeps the six low counter bits of a 64-input tree in registers, plus a three-bit
+    /// counter of the trees' weight-64 carries; every seventh chunk that counter is added into
+    /// the nine upper counter bits in memory. The `pos` entries add their planes, the `neg`
+    /// entries their complements (leaf full adders by [`csa_neg`]).
     #[target_feature(enable = "avx512f")]
-    unsafe fn accumulate_pair_general<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
+    #[inline(never)]
+    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i) {
         let planes = planes as *const u64;
         let (even, odd) = (acc, acc.add(BITS));
         let zero = _mm512_setzero_si512();
@@ -2042,6 +2192,7 @@ mod bitsliced {
         macro_rules! eight { ($off:expr, $leaf:ident) => { level!(2, four, $off, $leaf) }; }
         macro_rules! sixteen { ($off:expr, $leaf:ident) => { level!(3, eight, $off, $leaf) }; }
         macro_rules! thirty_two { ($off:expr, $leaf:ident) => { level!(4, sixteen, $off, $leaf) }; }
+        // Three-bit register counters of the weight-64 carries: seven fit before a flush.
         macro_rules! add_carry64 {
             ($c0:expr, $c1:expr) => {{
                 let (c0, c1) = ($c0, $c1);
@@ -2081,19 +2232,29 @@ mod bitsliced {
                 }
             }};
         }
+        // A carry of weight `2^$bit` from a partial tree, through half adders at that level and
+        // above: what leaves level 5 is a weight-64 carry like a whole chunk's. Because the
+        // partial trees of a remainder total at most 62 < 64 inputs and `s0[0..6] <= 63`,
+        // `63 + 62 = 125 < 128`, so across the entire remainder `s0[0..6]` wraps modulo 64 at
+        // most once per lane (`pending` advances by 1 for the whole non-empty remainder).
+        macro_rules! half_adders {
+            ($c0:expr, $c1:expr, $($bit:literal),+) => {{
+                let (mut c0, mut c1) = ($c0, $c1);
+                $(
+                    let (u0, u1) = (_mm512_and_si512(s0[$bit], c0), _mm512_and_si512(s1[$bit], c1));
+                    s0[$bit] = _mm512_xor_si512(s0[$bit], c0);
+                    s1[$bit] = _mm512_xor_si512(s1[$bit], c1);
+                    (c0, c1) = (u0, u1);
+                )+
+                add_carry64!(c0, c1);
+            }};
+        }
         macro_rules! entries {
             ($terms:expr, $leaf:ident) => {{
                 let terms: &[u16] = $terms;
                 let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
                 for input in terms.chunks_exact(32) {
                     t = input.as_ptr();
-                    if stream.at < stream.end {
-                        let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                        for k in 0..n {
-                            _mm_prefetch::<_MM_HINT_T1>(stream.at.add(64 * k));
-                        }
-                        stream.at = stream.at.add(64 * n);
-                    }
                     let (y0, y1) = thirty_two!(0, $leaf);
                     if !has32 {
                         p32_0 = y0;
@@ -2171,205 +2332,6 @@ mod bitsliced {
                 _mm512_store_si512(odd.add(b), zero);
             }
         } else if pending != 0 {
-            flush!(even, h0);
-            flush!(odd, h1);
-        }
-        for b in 0..6 {
-            _mm512_store_si512(even.add(b), s0[b]);
-            _mm512_store_si512(odd.add(b), s1[b]);
-        }
-    }
-
-    /// Two consecutive slots at once: every scheduled offset is the plane of the even slot, and
-    /// the odd slot's plane is the next one, so one scalar offset serves two vector loads. Each
-    /// slot keeps the six low counter bits of a 64-input tree in registers, plus a three-bit
-    /// counter of the trees' weight-64 carries (`0..=7`); for every `PAD_TO = 8` group where
-    /// `div_ceil(pos, 64) + div_ceil(neg, 64) <= 7` (all normal `COL_GROUP = 16` groups), no
-    /// mid-call flush or sub-8 remainder tree is ever needed, keeping the entire kernel compact and
-    /// spill-free in the DSB while requesting `stream` lines via a 4-instruction prefetch loop.
-    #[target_feature(enable = "avx512f")]
-    #[inline(never)]
-    unsafe fn accumulate_pair<const FIRST: bool>(planes: *const __m512i, pos: &[u16], neg: &[u16], acc: *mut __m512i, stream: &mut Stream) {
-        if ((pos.len() | neg.len()) & 7) != 0 || pos.len().div_ceil(64) + neg.len().div_ceil(64) > 7 {
-            return accumulate_pair_general::<FIRST>(planes, pos, neg, acc, stream);
-        }
-        let planes = planes as *const u64;
-        let (even, odd) = (acc, acc.add(BITS));
-        let zero = _mm512_setzero_si512();
-        let mut s0: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(even.add(b))) };
-        let mut s1: [__m512i; 6] = if FIRST { [zero; 6] } else { core::array::from_fn(|b| _mm512_load_si512(odd.add(b))) };
-        let (mut h0, mut h1) = ([zero; 3], [zero; 3]);
-        let mut t: *const u16;
-        macro_rules! two {
-            ($off:expr, $leaf:ident) => {{
-                if PF_AHEAD > 0 {
-                    let fa = planes.add(*t.add($off + PF_AHEAD) as usize) as *const i8;
-                    let fb = planes.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8;
-                    _mm_prefetch::<_MM_HINT_T0>(fa);
-                    _mm_prefetch::<_MM_HINT_T0>(fa.add(64));
-                    _mm_prefetch::<_MM_HINT_T0>(fb);
-                    _mm_prefetch::<_MM_HINT_T0>(fb.add(64));
-                }
-                let pa = planes.add(*t.add($off) as usize);
-                let pb = planes.add(*t.add($off + 1) as usize);
-                let a0 = _mm512_load_si512(pa as *const __m512i);
-                let b0 = _mm512_load_si512(pb as *const __m512i);
-                let a1 = _mm512_load_si512(pa.add(8) as *const __m512i);
-                let b1 = _mm512_load_si512(pb.add(8) as *const __m512i);
-                ($leaf(&mut s0[0], a0, b0), $leaf(&mut s1[0], a1, b1))
-            }};
-        }
-        macro_rules! level {
-            ($bit:literal, $lower:ident, $off:expr, $leaf:ident) => {{
-                let (x0, x1) = $lower!($off, $leaf);
-                let (y0, y1) = $lower!($off + (1 << $bit), $leaf);
-                (csa(&mut s0[$bit], x0, y0), csa(&mut s1[$bit], x1, y1))
-            }};
-        }
-        macro_rules! four { ($off:expr, $leaf:ident) => { level!(1, two, $off, $leaf) }; }
-        macro_rules! eight { ($off:expr, $leaf:ident) => { level!(2, four, $off, $leaf) }; }
-        macro_rules! sixteen { ($off:expr, $leaf:ident) => { level!(3, eight, $off, $leaf) }; }
-        macro_rules! thirty_two { ($off:expr, $leaf:ident) => { level!(4, sixteen, $off, $leaf) }; }
-        macro_rules! add_carry64 {
-            ($c0:expr, $c1:expr) => {{
-                let (c0, c1) = ($c0, $c1);
-                let u0 = _mm512_and_si512(h0[0], c0);
-                let v0 = _mm512_and_si512(h0[1], u0);
-                h0[0] = _mm512_xor_si512(h0[0], c0);
-                h0[1] = _mm512_xor_si512(h0[1], u0);
-                h0[2] = _mm512_xor_si512(h0[2], v0);
-                let u1 = _mm512_and_si512(h1[0], c1);
-                let v1 = _mm512_and_si512(h1[1], u1);
-                h1[0] = _mm512_xor_si512(h1[0], c1);
-                h1[1] = _mm512_xor_si512(h1[1], u1);
-                h1[2] = _mm512_xor_si512(h1[2], v1);
-            }};
-        }
-        macro_rules! entries {
-            ($terms:expr, $leaf:ident) => {{
-                let terms: &[u16] = $terms;
-                let (mut p32_0, mut p32_1, mut has32) = (zero, zero, false);
-                for input in terms.chunks_exact(32) {
-                    t = input.as_ptr();
-                    if stream.at < stream.end {
-                        let n = stream.per.min((stream.end as usize - stream.at as usize) / 64);
-                        if n != 0 {
-                            let mut p = stream.at;
-                            core::arch::asm!(
-                                "2:",
-                                "prefetcht1 [{p}]",
-                                "add {p}, 64",
-                                "dec {rem}",
-                                "jnz 2b",
-                                p = inout(reg) p,
-                                rem = inout(reg) n => _,
-                                options(nostack, readonly),
-                            );
-                            stream.at = p;
-                        }
-                    }
-                    let (y0, y1) = thirty_two!(0, $leaf);
-                    if !has32 {
-                        p32_0 = y0;
-                        p32_1 = y1;
-                        has32 = true;
-                    } else {
-                        let (c0, c1) = (csa(&mut s0[5], p32_0, y0), csa(&mut s1[5], p32_1, y1));
-                        has32 = false;
-                        add_carry64!(c0, c1);
-                    }
-                }
-                let rest = terms.chunks_exact(32).remainder();
-                if !rest.is_empty() || has32 {
-                    t = rest.as_ptr();
-                    let n = rest.len();
-                    let (mut c0, mut c1, mut has) = (zero, zero, false);
-                    if n & 8 != 0 {
-                        let (x0, x1) = eight!(0, $leaf);
-                        t = t.add(8);
-                        let (u0, u1) = (_mm512_and_si512(s0[3], x0), _mm512_and_si512(s1[3], x1));
-                        s0[3] = _mm512_xor_si512(s0[3], x0);
-                        s1[3] = _mm512_xor_si512(s1[3], x1);
-                        (c0, c1, has) = (u0, u1, true);
-                    }
-                    if n & 16 != 0 {
-                        let (x0, x1) = sixteen!(0, $leaf);
-                        if has {
-                            c0 = csa(&mut s0[4], c0, x0);
-                            c1 = csa(&mut s1[4], c1, x1);
-                        } else {
-                            let (u0, u1) = (_mm512_and_si512(s0[4], x0), _mm512_and_si512(s1[4], x1));
-                            s0[4] = _mm512_xor_si512(s0[4], x0);
-                            s1[4] = _mm512_xor_si512(s1[4], x1);
-                            (c0, c1, has) = (u0, u1, true);
-                        }
-                    } else if has {
-                        let (u0, u1) = (_mm512_and_si512(s0[4], c0), _mm512_and_si512(s1[4], c1));
-                        s0[4] = _mm512_xor_si512(s0[4], c0);
-                        s1[4] = _mm512_xor_si512(s1[4], c1);
-                        (c0, c1) = (u0, u1);
-                    }
-                    if has32 {
-                        if has {
-                            c0 = csa(&mut s0[5], c0, p32_0);
-                            c1 = csa(&mut s1[5], c1, p32_1);
-                        } else {
-                            let (u0, u1) = (_mm512_and_si512(s0[5], p32_0), _mm512_and_si512(s1[5], p32_1));
-                            s0[5] = _mm512_xor_si512(s0[5], p32_0);
-                            s1[5] = _mm512_xor_si512(s1[5], p32_1);
-                            (c0, c1) = (u0, u1);
-                        }
-                    } else if has {
-                        let (u0, u1) = (_mm512_and_si512(s0[5], c0), _mm512_and_si512(s1[5], c1));
-                        s0[5] = _mm512_xor_si512(s0[5], c0);
-                        s1[5] = _mm512_xor_si512(s1[5], c1);
-                        (c0, c1) = (u0, u1);
-                    }
-                    add_carry64!(c0, c1);
-                }
-            }};
-        }
-        entries!(pos, csa);
-        entries!(neg, csa_neg);
-        if FIRST {
-            for b in 0..3 {
-                _mm512_store_si512(even.add(6 + b), h0[b]);
-                _mm512_store_si512(odd.add(6 + b), h1[b]);
-            }
-            for b in 9..BITS {
-                _mm512_store_si512(even.add(b), zero);
-                _mm512_store_si512(odd.add(b), zero);
-            }
-        } else if !pos.is_empty() || !neg.is_empty() {
-            macro_rules! flush {
-                ($slot:ident, $h:ident) => {{
-                    let p = $slot.add(6);
-                    let m6 = _mm512_load_si512(p);
-                    _mm512_store_si512(p, _mm512_xor_si512(m6, $h[0]));
-                    let mut carry = _mm512_and_si512(m6, $h[0]);
-                    let p = $slot.add(7);
-                    let m7 = _mm512_load_si512(p);
-                    let x = _mm512_ternarylogic_epi64::<0x96>(m7, $h[1], carry);
-                    _mm512_store_si512(p, x);
-                    carry = _mm512_ternarylogic_epi64::<0xb2>($h[1], x, carry);
-                    let p = $slot.add(8);
-                    let m8 = _mm512_load_si512(p);
-                    let x = _mm512_ternarylogic_epi64::<0x96>(m8, $h[2], carry);
-                    _mm512_store_si512(p, x);
-                    carry = _mm512_ternarylogic_epi64::<0xb2>($h[2], x, carry);
-                    for b in 9..BITS - 1 {
-                        if _mm512_test_epi64_mask(carry, carry) == 0 { break; }
-                        let p = $slot.add(b);
-                        let old = _mm512_load_si512(p);
-                        _mm512_store_si512(p, _mm512_xor_si512(old, carry));
-                        carry = _mm512_and_si512(old, carry);
-                    }
-                    if _mm512_test_epi64_mask(carry, carry) != 0 {
-                        let p = $slot.add(BITS - 1);
-                        _mm512_store_si512(p, _mm512_xor_si512(_mm512_load_si512(p), carry));
-                    }
-                }};
-            }
             flush!(even, h0);
             flush!(odd, h1);
         }
@@ -2544,6 +2506,9 @@ mod bitsliced {
         bias: &[i32; SLOTS],
         output: usize,
         slots: core::ops::Range<usize>,
+        pf_base: *const B128,
+        pf_col_words: usize,
+        pf_cols: usize,
     ) {
         if !WIRE && slots.start == 0 {
             let output = output as *mut RingElement;
@@ -2559,7 +2524,20 @@ mod bitsliced {
         #[cfg(test)]
         let mut overflow = 0u32;
         // `slots` starts at a multiple of 8: each step writes slots s0 .. s0 + 8 of every element.
+        // Spread next-block group-0 L2 prefetches across the 10-11 slot steps so the L2 superqueue
+        // stays fed without overflowing.
+        let mut pf_c = 0usize;
         for s0 in slots.step_by(8) {
+            if pf_c < pf_cols {
+                let end_c = (pf_c + 2).min(pf_cols);
+                while pf_c < end_c {
+                    let base = pf_base.add(pf_c * pf_col_words) as *const i8;
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T1>(base.add(k * 64));
+                    }
+                    pf_c += 1;
+                }
+            }
             let n = (OUT_SLOTS - s0).min(8);
             let mask = ((1u32 << n) - 1) as __mmask8;
             let mut s_lo = [[zero; 8]; 8];
@@ -2715,7 +2693,7 @@ mod bitsliced {
                     } else {
                         src
                     };
-                    slice::<true>(src, planes.as_mut_ptr().add(GUARD + j * STRIDE), next_src);
+                    slice(src, planes.as_mut_ptr().add(GUARD + j * STRIDE), next_src);
                 }
                 #[cfg(test)]
                 if let Some(start) = start { times[0] += start.elapsed(); }
@@ -2727,7 +2705,6 @@ mod bitsliced {
                         &group.terms[group.offsets[q]..group.mid[q]],
                         &group.terms[group.mid[q]..group.offsets[q + 1]],
                         acc.as_mut_ptr().add(2 * q * BITS),
-                        &mut Stream::none(),
                     );
                 }
                 #[cfg(test)]
@@ -2742,7 +2719,7 @@ mod bitsliced {
                 } else {
                     out_addr + element * core::mem::size_of::<RingElement>()
                 };
-                write_acc::<WIRE>(acc.as_ptr(), bias, output, 0..OUT_SLOTS);
+                write_acc::<WIRE>(acc.as_ptr(), bias, output, 0..OUT_SLOTS, core::ptr::null(), 0, 0);
                 #[cfg(test)]
                 if let Some(start) = start { times[2] += start.elapsed(); }
                 continue;
@@ -2786,87 +2763,43 @@ mod bitsliced {
 
     /// The two hyperthreads of one physical core folding one block together: a team.
     ///
-    /// A block's work is, per column group, slicing (8 KB per column of the table into bit
-    /// planes) and accumulating (about a hundred reads of the L2-resident planes per table
-    /// byte), and at the end the block's output write. With independent workers the two
-    /// hyperthreads of a core each hold their own planes and counters; a team shares the plane
-    /// buffers and one counter set, and every phase of its task has two halves (half the
-    /// columns, every other slot pair, the output slots on either side of row 80), one per
-    /// member, so the core's L2 holds one working set instead of two.
-    ///
-    /// The table comes from DRAM, and a core takes it in at its peak streaming rate only while
-    /// it slices: a phase that only slices waits for memory (5.3 of the fold's 18 ms on the
-    /// scored CPU, at the 50 GB/s the four cores read at best), and a phase that only
-    /// accumulates leaves the memory idle for twice as long. So a team has two plane buffers,
-    /// used in turn, and a member slices its half of the *next* group's columns between the
-    /// slot pairs of the group it accumulates, a column's lines requested through the
-    /// accumulation before ([`Stream`]) so that they are in L2 when it is sliced. A member
-    /// requests at most [`STREAM_AHEAD`] columns beyond the ones it has sliced: a block's
-    /// slices of the columns are 256 KB apart, the same 128 sets of the L2 (its ways are 128 KB)
-    /// under the 2 MB pages the table is mapped with, and a whole group's slices evict each
-    /// other there (requested a group ahead, the table's lines entered the L2 twice, 4.3 M more
-    /// fills per fold, and the slicing still waited for most of them).
-    ///
-    /// What the accumulation waits for is its plane lines coming from L2 into the L1 the two
-    /// members share, and how the halves are cut and when the slices run follows from that:
-    /// - A slot pair reads, two lines on, what the pair before it read, so the members take the
-    ///   pairs alternately: what one member reads the other reads next, still in L1, and so
-    ///   does the first again for its own next pair (6 M fewer L1 fills per fold than with the
-    ///   pairs cut in two ranges, and equal halves, a third of the waiting for the sibling).
-    /// - A slice passes 16 KB through L1, a third of it, and evicts the lines the next pairs
-    ///   would have found: a member slices the columns it has requested together, two at a
-    ///   time, half as many such passes.
-    /// - The slicing wants the shuffle port for nearly all it does ([`tile_planes`]) and the
-    ///   counters take either port: the second member's first column goes alone, so that its
-    ///   slices fall between the first member's instead of on them (at the same time they
-    ///   took a third longer, 0.5 ms per fold).
-    ///
-    /// The phases of a task (a block) of `n` column groups: phase 0 slices group 0, for a
-    /// team's first task only; phase `p` in `1 ..= n` accumulates group `p - 1` and slices
-    /// group `p`, or, in phase `n`, group 0 of the team's next task, which is fetched when
-    /// that phase opens; phase `n + 1` writes the block. Group `i` of a task is in plane
-    /// buffer `(base + i) % 2`, [`Team::base`] being where the task's group 0 went.
+    /// A block's work is a chain of phases: for each column group, slice (stream 8 KB per
+    /// column of the table into bit planes) then accumulate (about a hundred reads of the
+    /// L2-resident planes per table byte), and at the end the block's output write. With
+    /// independent workers the two hyperthreads of a core each hold their own planes and
+    /// counters, and while one of them streams the table into L2 the other may be accumulating
+    /// out of it. A team shares one plane buffer and one counter set and moves through the
+    /// phases together: every phase has two halves (half the group's columns, the slot pairs on
+    /// either side of [`pair_split`], the output slots on either side of row 88), one per member.
+    /// The core's L2 then holds one working set instead of two, and no table stream runs while
+    /// the core accumulates.
     ///
     /// The team's progress is one word, [`Team::state`]: the task in progress, its phase, which
     /// halves of the phase are claimed and which are done. A member claims a free half of the
     /// open phase only; the member whose half completes the phase opens the next one and claims
-    /// its own half of it in the same update, or, at the end of a task, starts the next task.
+    /// its own half of it in the same update, or, at the end of a task, fetches the next task.
     /// A member therefore waits only for a half its sibling is running, and holds nothing while
     /// it waits. If the sibling does not finish within [`TEAM_WAIT`] (it has lost its CPU: under
     /// `SCHED_IDLE` any other runnable task takes it at once), the waiting member leaves the team
     /// and runs the remaining tasks as a team of its own with its own buffers; the sibling, once
     /// it runs again, finds no one holding a half and completes its task, and every later one,
     /// alone. A member that never arrives is the same case: the other runs every half in turn.
+    ///
+    /// Tasks are whole blocks, except the last [`Shared::split`] blocks handed out, which are
+    /// split into two tasks by column groups so that the teams' last tasks are half as long.
+    /// The part that finishes first leaves its counters to the other ([`Shared::pending`]) and
+    /// continues with spare ones; the other adds them to its own (counts are additive, and a
+    /// block's total stays within the 15-bit range [`fits`] checks) and writes the block.
     #[repr(C, align(128))]
     struct Team {
         state: std::sync::atomic::AtomicU64,
         _pad: [u8; 120],
-        planes: [usize; 2],
+        planes: usize,
         /// The counters of the team's current task.
-        acc: usize,
-        /// The plane buffer holding group 0 of the current task.
-        base: std::sync::atomic::AtomicUsize,
-        /// The team's next task (a value `>= tasks`: there is none), set when phase `n` opens.
-        reserved: std::sync::atomic::AtomicUsize,
+        acc: std::sync::atomic::AtomicUsize,
+        /// The other part's counters, while the second part of a split block merges them.
+        src: std::sync::atomic::AtomicUsize,
     }
-
-    impl Team {
-        fn new(planes: [usize; 2], acc: usize) -> Team {
-            Team {
-                state: std::sync::atomic::AtomicU64::new(team_pack(TEAM_IDLE, 0, 0, 0)),
-                _pad: [0; 120],
-                planes,
-                acc,
-                base: std::sync::atomic::AtomicUsize::new(0),
-                reserved: std::sync::atomic::AtomicUsize::new(usize::MAX),
-            }
-        }
-    }
-
-    /// Columns a member's [`Stream`] may run ahead of its slicing (see [`Team`]): with 2, the
-    /// two members hold at most four columns' slices in the L2 sets they share; 3 measured the
-    /// same and 4 measured 0.3 ms slower.
-    const STREAM_AHEAD: usize = 2;
 
     /// What the teams of one fold share.
     struct Shared<'a> {
@@ -2874,11 +2807,49 @@ mod bitsliced {
         column_words: usize,
         groups: &'a [Group],
         bias: &'a [i32; SLOTS],
-        /// Tasks of the fold, one per block: task `t` is block `blocks - 1 - t`.
+        pair_split: usize,
+        /// Blocks of the fold, and how many of them (the last handed out: blocks `0 .. split`)
+        /// are split into two tasks.
         blocks: usize,
-        /// Task counter.
+        split: usize,
+        /// Task counter: tasks `0 .. blocks - split` are blocks `blocks - 1` down to `split`,
+        /// then two tasks per split block, from block `split - 1` down to block 0.
         next: &'a std::sync::atomic::AtomicUsize,
         out_addr: usize,
+        /// Per split block, the counters its first finished part left (0: none yet).
+        pending: &'a [std::sync::atomic::AtomicUsize],
+        /// Spare counter buffers, and the owner of every counter buffer of the fold.
+        spares: &'a std::sync::Mutex<Vec<usize>>,
+        store: &'a std::sync::Mutex<Vec<Vec<__m512i>>>,
+    }
+
+    impl Shared<'_> {
+        fn tasks(&self) -> usize {
+            self.blocks + self.split
+        }
+
+        /// Task `t`'s block, column groups, and whether it is one of a split block's two parts.
+        fn task(&self, t: usize) -> (usize, core::ops::Range<usize>, bool) {
+            let whole = self.blocks - self.split;
+            let g = self.groups.len();
+            if t < whole {
+                (self.blocks - 1 - t, 0..g, false)
+            } else {
+                let k = t - whole;
+                (self.split - 1 - k / 2, if k % 2 == 0 { 0..g / 2 } else { g / 2..g }, true)
+            }
+        }
+
+        /// A counter buffer for a team whose counters went to the other part of a block.
+        fn spare(&self) -> usize {
+            if let Some(p) = self.spares.lock().unwrap().pop() {
+                return p;
+            }
+            let mut v: Vec<__m512i> = Vec::with_capacity(2 * PAIRS * BITS);
+            let p = v.as_mut_ptr() as usize;
+            self.store.lock().unwrap().push(v);
+            p
+        }
     }
 
     /// How long a team member waits for its sibling's half before leaving the team: a half
@@ -2905,6 +2876,22 @@ mod bitsliced {
         ((s >> 32) as u32, ((s >> 8) & 0xFF_FFFF) as usize, s & 3, (s >> 2) & 3)
     }
 
+    /// Add the counters `src` to `dst` for the slot pairs `pairs`: a bit-sliced ripple-carry
+    /// add of the 15-bit counts (the sum of two parts of a block is the block's count).
+    #[target_feature(enable = "avx512f")]
+    unsafe fn add_acc(dst: *mut __m512i, src: *const __m512i, pairs: core::ops::Range<usize>) {
+        for s in 2 * pairs.start..2 * pairs.end {
+            let (d, c) = (dst.add(s * BITS), src.add(s * BITS));
+            let mut carry = _mm512_setzero_si512();
+            for b in 0..BITS {
+                let x = _mm512_load_si512(d.add(b));
+                let y = _mm512_load_si512(c.add(b));
+                _mm512_store_si512(d.add(b), _mm512_ternarylogic_epi64::<0x96>(x, y, carry));
+                carry = _mm512_ternarylogic_epi64::<0xE8>(x, y, carry);
+            }
+        }
+    }
+
     /// A team member's loop (see [`Team`]): the tasks it took part in, and whether it left the
     /// team for a stalled sibling (the caller then runs the remaining tasks on its own).
     #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
@@ -2914,10 +2901,10 @@ mod bitsliced {
         #[cfg(test)] worker: usize,
     ) -> (u32, bool) {
         use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+        let zero = _mm512_setzero_si512();
+        let planes = team.planes as *mut __m512i;
         let (words, column_words, groups) = (sh.words, sh.column_words, sh.groups);
-        let (tasks, n) = (sh.blocks, groups.len());
-        debug_assert!(n >= 1);
-        let acc = team.acc as *mut __m512i;
+        let tasks = sh.tasks();
         // The write's two halves: whole 8-slot rows, balanced 80 / 82 instead of 88 / 74.
         let slot_split = (OUT_SLOTS / 2) & !7;
         let state = &team.state;
@@ -2942,7 +2929,6 @@ mod bitsliced {
                                     state.store(team_pack(TEAM_END, 0, 0, 0), Release);
                                     return (ran, false);
                                 }
-                                team.base.store(0, Relaxed);
                                 s = team_pack(t as u32, 0, 1, 0);
                                 state.store(s, Release);
                                 break (t as u32, 0, 0);
@@ -2993,96 +2979,53 @@ mod bitsliced {
                 TEST_STALL_WORKER.store(0, Relaxed);
                 std::thread::sleep(std::time::Duration::from_millis(100));
             }
-            let block = sh.blocks - 1 - task as usize;
-            // Written by the member that opened this task, before it published the task.
-            let base = team.base.load(Relaxed);
-            if p == 0 {
-                // A team's first task: nothing was sliced ahead, its first group is a phase.
-                let group = &groups[0];
-                let planes = team.planes[base] as *mut __m512i;
-                let half = group.columns / 2;
-                let cols = if h == 0 { 0..half } else { half..group.columns };
-                for j in cols.clone() {
-                    let src = words.as_ptr().add((group.first + j) * column_words + block * LANES);
-                    let next_src = if j + 1 < cols.end { src.add(column_words) } else { src };
-                    slice::<true>(src, planes.add(GUARD + j * STRIDE), next_src);
-                }
-            } else if p <= n {
-                let gi = p - 1;
+            let (block, gr, part) = sh.task(task as usize);
+            let n = gr.len();
+            let acc = team.acc.load(Relaxed) as *mut __m512i;
+            let pairs = if h == 0 { 0..sh.pair_split } else { sh.pair_split..PAIRS };
+            if p < 2 * n {
+                let gi = gr.start + p / 2;
                 let group = &groups[gi];
-                let cur = team.planes[(base + gi) & 1] as *const __m512i;
-                let next = team.planes[(base + gi + 1) & 1] as *mut __m512i;
-                // Every other slot pair (see [`Team`]).
-                let pairs = (h..PAIRS).step_by(2);
-                // What this member slices meanwhile: its half of the next group's columns, in
-                // the last phase those of group 0 of the team's next task (written when this
-                // phase was opened).
-                let (next_block, next_group) = if p < n {
-                    (block, Some(&groups[gi + 1]))
+                if p % 2 == 0 {
+
+                    let half = group.columns / 2;
+                    let cols = if h == 0 { 0..half } else { half..group.columns };
+                    for j in cols.clone() {
+                        let src = words.as_ptr().add((group.first + j) * column_words + block * LANES);
+                        // What this member likely slices next: the next column of its half, else
+                        // the same half's first column of the task's next group.
+                        let next_src = if j + 1 < cols.end {
+                            src.add(column_words)
+                        } else if gi + 1 < gr.end {
+                            let g2 = &groups[gi + 1];
+                            let j2 = if h == 0 { 0 } else { g2.columns / 2 };
+                            words.as_ptr().add((g2.first + j2) * column_words + block * LANES)
+                        } else {
+                            src
+                        };
+                        slice(src, planes.add(GUARD + j * STRIDE), next_src);
+                    }
+                } else if p == 1 {
+                    for q in pairs.clone() {
+                        accumulate_pair::<true>(
+                            planes,
+                            &group.terms[group.offsets[q]..group.mid[q]],
+                            &group.terms[group.mid[q]..group.offsets[q + 1]],
+                            acc.add(2 * q * BITS),
+                        );
+                    }
                 } else {
-                    let r = team.reserved.load(Relaxed);
-                    if r < tasks { (sh.blocks - 1 - r, Some(&groups[0])) } else { (0, None) }
-                };
-                let (c0, c1, first) = match next_group {
-                    Some(g) => {
-                        let half = g.columns / 2;
-                        if h == 0 { (0, half, g.first) } else { (half, g.columns, g.first) }
+                    for q in pairs.clone() {
+                        accumulate_pair::<false>(
+                            planes,
+                            &group.terms[group.offsets[q]..group.mid[q]],
+                            &group.terms[group.mid[q]..group.offsets[q + 1]],
+                            acc.add(2 * q * BITS),
+                        );
                     }
-                    None => (0, 0, 0),
-                };
-                let columns = c1 - c0;
-                let column = |c: usize| words.as_ptr().add((first + c) * column_words + next_block * LANES);
-                let (mut sliced, mut requested) = (0usize, 0usize);
-                let mut stream = Stream::none();
-                // The stream is spread evenly over the member's chunks: before every pair, the
-                // lines per chunk that keep its total at the pairs' share of the chunks so far,
-                // and an eighth more, so that it is through before the last pairs.
-                let chunks_of = |q: usize| (group.mid[q] - group.offsets[q]) / 32 + (group.offsets[q + 1] - group.mid[q]) / 32;
-                let chunks: usize = pairs.clone().map(chunks_of).sum();
-                let lines = (LANES / 4) * columns;
-                let (mut chunks_done, mut lines_done) = (0usize, 0usize);
-                for q in pairs {
-                    // The requested columns are sliced, together, once the stream has gone
-                    // through `STREAM_AHEAD` of them (or through the last): for the second
-                    // member the first time through one, which keeps its slices between its
-                    // sibling's.
-                    let ahead = if h == 1 && sliced == 0 { 1 } else { STREAM_AHEAD };
-                    if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
-                        while sliced < requested {
-                            let src = column(c0 + sliced);
-                            slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
-                            sliced += 1;
-                        }
-                    }
-                    if stream.at >= stream.end && requested < columns && requested < sliced + STREAM_AHEAD {
-                        let at = column(c0 + requested) as *const i8;
-                        stream.at = at;
-                        stream.end = at.add(LANES * core::mem::size_of::<B128>());
-                        requested += 1;
-                    }
-                    let here = chunks_of(q);
-                    if here != 0 {
-                        let target = (lines * (chunks_done + here) * 9).div_ceil(chunks * 8).min(lines);
-                        stream.per = target.saturating_sub(lines_done).div_ceil(here).min(STREAM_MAX);
-                        chunks_done += here;
-                    }
-                    let before = stream.at as usize;
-                    let pos = &group.terms[group.offsets[q]..group.mid[q]];
-                    let neg = &group.terms[group.mid[q]..group.offsets[q + 1]];
-                    if p == 1 {
-                        accumulate_pair::<true>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-                    } else {
-                        accumulate_pair::<false>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
-                    }
-                    lines_done += (stream.at as usize - before) / 64;
                 }
-                // The columns the pairs did not reach.
-                while sliced < columns {
-                    let src = column(c0 + sliced);
-                    let next_src = if sliced + 1 < columns { src.add(column_words) } else { src };
-                    slice::<true>(src, next.add(GUARD + (c0 + sliced) * STRIDE), next_src);
-                    sliced += 1;
-                }
+            } else if part && p == 2 * n {
+                add_acc(acc, team.src.load(Relaxed) as *const __m512i, pairs);
             } else {
                 let element = block * (LANES / 4);
                 let output = if WIRE {
@@ -3091,42 +3034,66 @@ mod bitsliced {
                     sh.out_addr + element * core::mem::size_of::<RingElement>()
                 };
                 let slots = if h == 0 { 0..slot_split } else { slot_split..OUT_SLOTS };
-                write_acc::<WIRE>(acc, sh.bias, output, slots);
+                let nt = sh.next.load(Relaxed);
+                let (pf_base, pf_cols) = if nt < tasks && !groups.is_empty() {
+                    let (nblk, ngr, _) = sh.task(nt);
+                    let g0 = &groups[ngr.start];
+                    let nh = g0.columns / 2;
+                    let (c0, c1) = if h == 0 { (0, nh) } else { (nh, g0.columns) };
+                    (words.as_ptr().add((g0.first + c0) * column_words + nblk * LANES), c1 - c0)
+                } else {
+                    (core::ptr::null(), 0)
+                };
+                write_acc::<WIRE>(acc, sh.bias, output, slots, pf_base, column_words, pf_cols);
             }
             // Mark the half done. The member that completes the phase opens the next one and
-            // claims its own half of it; a member whose sibling has not claimed the phase's
-            // other half claims it as well. Opening phase `n` fetches the team's next task,
-            // whose group 0 that phase slices; a finished task is followed by that task at
-            // phase 1, its group 0 in the buffer after the finished task's last. (Once both
-            // halves are done nobody else writes the state, so what `opened` did is published
-            // by the exchange that follows it.)
-            let mut opened: Option<(u64, Option<(u32, usize, usize)>)> = None;
+            // claims its own half of it, or finishes the task and fetches the next (once each);
+            // a member whose sibling has not claimed the phase's other half claims it as well.
+            // A split block's part, after its last accumulation, leaves its counters to the
+            // other part if that one has not finished yet (the team continues with spare
+            // counters), else adds the other part's counters to its own and writes the block.
+            let mut fetched: Option<usize> = None;
+            let mut handoff: Option<bool> = None;
+            let mut released = false;
             s = state.load(Acquire);
             loop {
                 let (t2, p2, claimed, done) = team_unpack(s);
                 debug_assert!(t2 == task && p2 == p && claimed >> h & 1 == 1 && done >> h & 1 == 0);
-                let _ = (t2, p2);
                 let done = done | 1 << h;
                 let (new, then) = if done == 3 {
-                    *opened.get_or_insert_with(|| {
-                        let q = p + 1;
-                        if q == n + 2 {
-                            let r = team.reserved.load(Relaxed);
-                            if r >= tasks {
-                                return (team_pack(TEAM_END, 0, 0, 0), None);
+                    let q = p + 1;
+                    let finished = if !part {
+                        q == 2 * n + 1
+                    } else if q == 2 * n {
+                        *handoff.get_or_insert_with(|| {
+                            match sh.pending[block].compare_exchange(0, acc as usize, AcqRel, Acquire) {
+                                Ok(_) => {
+                                    team.acc.store(sh.spare(), Relaxed);
+                                    true
+                                }
+                                Err(other) => {
+                                    team.src.store(other, Relaxed);
+                                    false
+                                }
                             }
-                            team.base.store((base + n) & 1, Relaxed);
-                            if n == 1 {
-                                team.reserved.store(sh.next.fetch_add(1, Relaxed), Relaxed);
-                            }
-                            (team_pack(r as u32, 1, 1 << h, 0), Some((r as u32, 1, h)))
-                        } else {
-                            if q == n {
-                                team.reserved.store(sh.next.fetch_add(1, Relaxed), Relaxed);
-                            }
-                            (team_pack(task, q, 1 << h, 0), Some((task, q, h)))
+                        })
+                    } else {
+                        q == 2 * n + 2
+                    };
+                    if finished {
+                        if part && q == 2 * n + 2 && !released {
+                            released = true;
+                            sh.spares.lock().unwrap().push(team.src.load(Relaxed));
                         }
-                    })
+                        let t = *fetched.get_or_insert_with(|| sh.next.fetch_add(1, Relaxed));
+                        if t >= tasks {
+                            (team_pack(TEAM_END, 0, 0, 0), None)
+                        } else {
+                            (team_pack(t as u32, 0, 1 << h, 0), Some((t as u32, 0, h)))
+                        }
+                    } else {
+                        (team_pack(task, q, 1 << h, 0), Some((task, q, h)))
+                    }
                 } else if claimed == 3 {
                     (team_pack(task, p, 3, done), None)
                 } else {
@@ -3142,6 +3109,22 @@ mod bitsliced {
                 }
             }
         }
+    }
+
+    /// The slot pair splitting the groups' schedule entries (plus a fixed cost per pair call)
+    /// into two halves of about equal work.
+    fn pair_split(groups: &[Group]) -> usize {
+        const PER_CALL: usize = 24;
+        let cost = |q: usize| -> usize { groups.iter().map(|g| g.offsets[q + 1] - g.offsets[q] + PER_CALL).sum() };
+        let total: usize = (0..PAIRS).map(cost).sum();
+        let mut at = 0;
+        for q in 0..PAIRS {
+            at += cost(q);
+            if 2 * at >= total {
+                return q + 1;
+            }
+        }
+        PAIRS
     }
 
     /// A team member (by its slot) that sleeps once inside a claimed half, for the tests of
@@ -3162,11 +3145,44 @@ mod bitsliced {
         words: &[B128], challenges: &[ShortChallenge], column_words: usize,
         workers: usize, dst: &mut [i32],
     ) {
-        let empty = fold_config::<COL_GROUP, true, true>(words, challenges, column_words, workers, Some(dst));
+        let empty = fold_config_tuned::<COL_GROUP, 0, false, true, true>(words, challenges, column_words, workers, Some(dst));
         debug_assert!(empty.is_empty());
     }
 
+    pub(super) fn diag_fold_into<const VARIANT: u8>(
+        words: &[B128],
+        challenges: &[ShortChallenge],
+        column_words: usize,
+        workers: usize,
+        dst: &mut [i32],
+    ) {
+        match VARIANT {
+            0 => {
+                let _ = fold_config_tuned::<32, 0, false, true, true>(words, challenges, column_words, workers, Some(dst));
+            }
+            1 => {
+                let _ = fold_config_tuned::<32, 4, true, true, true>(words, challenges, column_words, workers, Some(dst));
+            }
+            2 => {
+                let _ = fold_config_tuned::<32, 8, true, true, true>(words, challenges, column_words, workers, Some(dst));
+            }
+            _ => {
+                let _ = fold_config_tuned::<16, 4, true, true, true>(words, challenges, column_words, workers, Some(dst));
+            }
+        }
+    }
+
     fn fold_config<const GROUP: usize, const FUSED: bool, const WIRE: bool>(
+        words: &[B128],
+        challenges: &[ShortChallenge],
+        column_words: usize,
+        workers: usize,
+        wire: Option<&mut [i32]>,
+    ) -> Vec<RingElement> {
+        fold_config_tuned::<GROUP, 0, false, FUSED, WIRE>(words, challenges, column_words, workers, wire)
+    }
+
+    fn fold_config_tuned<const GROUP: usize, const SPLIT: usize, const STACK_PLAN: bool, const FUSED: bool, const WIRE: bool>(
         words: &[B128],
         challenges: &[ShortChallenge],
         column_words: usize,
@@ -3180,7 +3196,11 @@ mod bitsliced {
         let profile = std::env::var_os("LABINIUS_BITFOLD_PROFILE").is_some();
         #[cfg(test)]
         let plan_start = std::time::Instant::now();
-        let (groups, bias) = plan::<GROUP>(challenges, workers);
+        let (groups, bias) = if STACK_PLAN {
+            plan_tuned::<GROUP, true>(challenges, workers)
+        } else {
+            plan::<GROUP>(challenges, workers)
+        };
         #[cfg(test)]
         if profile {
             eprintln!("bitfold plan_us={}", plan_start.elapsed().as_micros());
@@ -3212,7 +3232,7 @@ mod bitsliced {
         let t0 = std::time::Instant::now();
         // Teams of hyperthread siblings ([`Team`]) when the workers can be placed as pairs on
         // the cores' two hyperthreads (the placement the commitment uses).
-        let paired = if FUSED && workers >= 4 && workers % 2 == 0 && tasks >= workers / 2 && !groups.is_empty() {
+        let paired = if FUSED && workers >= 4 && workers % 2 == 0 && tasks >= workers / 2 {
             crate::par::CorePlacement::for_sibling_pairs(workers)
         } else {
             None
@@ -3222,8 +3242,8 @@ mod bitsliced {
         if let Some(placement) = paired {
             let teams = workers / 2;
             // Planes and counters at the capacities [`run_worker`] allocates (the size classes
-            // [`prewarm`] stocks), the planes with the same zero guards: two plane buffers and
-            // one counter set per team.
+            // [`prewarm`] stocks), the planes with the same zero guards; a spare counter buffer
+            // per team for the split blocks' hand-over.
             let team_planes = || -> Vec<__m512i> {
                 unsafe {
                     let zero = _mm512_setzero_si512();
@@ -3236,34 +3256,46 @@ mod bitsliced {
                     planes
                 }
             };
-            let team_acc = || -> Vec<__m512i> { Vec::with_capacity(2 * PAIRS * BITS) };
-            let mut planes: Vec<Vec<__m512i>> = (0..2 * teams).map(|_| team_planes()).collect();
-            let mut accs: Vec<Vec<__m512i>> = (0..teams).map(|_| team_acc()).collect();
+            let mut planes: Vec<Vec<__m512i>> = (0..teams).map(|_| team_planes()).collect();
+            let mut accs: Vec<Vec<__m512i>> = (0..teams).map(|_| Vec::with_capacity(2 * PAIRS * BITS)).collect();
+            let acc_ptrs: Vec<usize> = accs.iter_mut().map(|v| v.as_mut_ptr() as usize).collect();
+            let store = std::sync::Mutex::new(accs);
+            let spares = std::sync::Mutex::new(Vec::new());
             let team: Vec<Team> = (0..teams)
-                .map(|t| {
-                    Team::new(
-                        [planes[2 * t].as_mut_ptr() as usize, planes[2 * t + 1].as_mut_ptr() as usize],
-                        accs[t].as_mut_ptr() as usize,
-                    )
+                .map(|t| Team {
+                    state: std::sync::atomic::AtomicU64::new(team_pack(TEAM_IDLE, 0, 0, 0)),
+                    _pad: [0; 120],
+                    planes: planes[t].as_mut_ptr() as usize,
+                    acc: std::sync::atomic::AtomicUsize::new(acc_ptrs[t]),
+                    src: std::sync::atomic::AtomicUsize::new(0),
                 })
                 .collect();
+            // The last SPLIT blocks are handed out as two tasks each, split by column
+            // groups (a fold of one column group is not split).
+            let split = if groups.len() >= 2 { SPLIT.min(tasks) } else { 0 };
+            let pending: Vec<std::sync::atomic::AtomicUsize> = (0..split).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect();
             let sh = Shared {
                 words,
                 column_words,
                 groups: &groups,
                 bias: &bias,
+                pair_split: pair_split(&groups),
                 blocks: tasks,
+                split,
                 next: &next,
                 out_addr,
+                pending: &pending,
+                spares: &spares,
+                store: &store,
             };
             let taken: Vec<std::sync::atomic::AtomicBool> = (0..workers).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-            let (sh, team, placement, taken, team_planes, team_acc) = (&sh, &team, &placement, &taken, &team_planes, &team_acc);
+            let (sh, team, placement, taken, team_planes) = (&sh, &team, &placement, &taken, &team_planes);
             crate::par::pool().run(workers, |_| unsafe {
                 // The slot of the CPU this runner is on, so that pinning it moves nothing.
                 let worker = placement.claim(taken);
                 let _guard = placement.pin(worker);
                 let init_t = worker / 2;
-                if init_t < sh.blocks {
+                if init_t < sh.blocks && !sh.groups.is_empty() {
                     let iblk = sh.blocks - 1 - init_t;
                     let g0 = &sh.groups[0];
                     let nh = g0.columns / 2;
@@ -3284,8 +3316,14 @@ mod bitsliced {
                 if detached {
                     // Left a stalled sibling: the remaining tasks as a team of its own.
                     super::FOLD_DETACHED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let (mut own0, mut own1, mut own_acc) = (team_planes(), team_planes(), team_acc());
-                    let solo = Team::new([own0.as_mut_ptr() as usize, own1.as_mut_ptr() as usize], own_acc.as_mut_ptr() as usize);
+                    let mut own = team_planes();
+                    let solo = Team {
+                        state: std::sync::atomic::AtomicU64::new(team_pack(TEAM_IDLE, 0, 0, 0)),
+                        _pad: [0; 120],
+                        planes: own.as_mut_ptr() as usize,
+                        acc: std::sync::atomic::AtomicUsize::new(sh.spare()),
+                        src: std::sync::atomic::AtomicUsize::new(0),
+                    };
                     ran += run_team::<GROUP, WIRE>(
                         &solo,
                         sh,
@@ -3293,7 +3331,7 @@ mod bitsliced {
                         worker,
                     )
                     .0;
-                    drop((own0, own1, own_acc));
+                    drop(own);
                 }
                 if worker < 16 {
                     use std::sync::atomic::Ordering::Relaxed;
@@ -3301,8 +3339,9 @@ mod bitsliced {
                     super::FOLD_TASKS[worker].store(ran, Relaxed);
                 }
             });
-            drop((planes, accs));
-            // Every block was written by the team (or the member that left one) that ran it.
+            drop(planes);
+            // Every block was written by the team (or the member that left one) that ran it
+            // whole, or that ran the second part of it to finish.
             if !WIRE { unsafe { out.set_len(len) }; }
             return out;
         }
@@ -3342,8 +3381,8 @@ mod bitsliced {
       for fixture in 0..12{
        for slot in 0..SLOTS {let counts:[u16;LANES]=core::array::from_fn(|lane|{state^=state<<13;state^=state>>7;state^=state<<17;match fixture{0=>0,1=>32767,2=>16384,3=>if (lane+slot)&1==0{0}else{32767},_=>(state&32767)as u16}});
         for bit in 0..BITS {let bits:[u64;8]=core::array::from_fn(|word|{let mut v=0;for b in 0..64{v|=(((counts[64*word+b]>>bit)&1)as u64)<<b;}v});acc[slot*BITS+bit]=core::mem::transmute(bits);}}
-       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS);old.set_len(LANES/4);
-       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS);
+       let mut old:Vec<RingElement>=Vec::with_capacity(LANES/4);write_acc::<false>(acc.as_ptr(),&bias,old.as_mut_ptr() as usize,0..OUT_SLOTS,core::ptr::null(),0,0);old.set_len(LANES/4);
+       let mut got=vec![0x1a2b3c4di32;(LANES/4)*N+64];write_acc::<true>(acc.as_ptr(),&bias,got.as_mut_ptr().add(32) as usize,0..OUT_SLOTS,core::ptr::null(),0,0);
        assert!(got[..32].iter().chain(got[32+LANES/4*N..].iter()).all(|&x|x==0x1a2b3c4d));
        for (i,e)in old.iter().enumerate(){for j in 0..N{assert_eq!(got[32+i*N+j],e.v[j]as i32,"fixture={fixture} e={i} j={j}");}}
       }
@@ -3374,7 +3413,7 @@ mod bitsliced {
             unsafe {
                 let zero = _mm512_setzero_si512();
                 let mut planes = vec![zero; STRIDE];
-                slice::<true>(words.as_ptr(), planes.as_mut_ptr(), words.as_ptr());
+                slice(words.as_ptr(), planes.as_mut_ptr(), words.as_ptr());
                 for p in 0..128 {
                     let bits: [u64; 8] = core::mem::transmute(planes[p]);
                     for lane in 0..LANES {
@@ -3459,111 +3498,13 @@ mod bitsliced {
                                 }
                             }
                         }
-                        accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr(), &mut Stream::none());
+                        accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr());
                     }
                     for slot in 0..2 {
                         let mut got = [0i16; LANES];
                         unslice(acc.as_ptr().add(slot * BITS), got.as_mut_ptr());
                         for l in 0..LANES {
                             assert_eq!(got[l] as usize, want[slot][l] & 0x7fff, "lens {lens:?} slot {slot} lane {l}");
-                        }
-                    }
-                }
-            }
-        }
-
-        #[test]
-        fn accumulate_pair_fast_boundary_and_general_exact() {
-            unsafe {
-                let mut x = 0x3b7a_9125_c8f4_1107u64;
-                let mut next = || { x ^= x << 13; x ^= x >> 7; x ^= x << 17; x };
-                let zero = _mm512_setzero_si512();
-                let mut planes = vec![zero; 66];
-                // Plane 2..4 = all-ones so `pos` hits maximum 7 weight-64 carries (`h = 7`) simultaneously!
-                planes[2] = _mm512_set1_epi64(-1);
-                planes[3] = _mm512_set1_epi64(-1);
-                for p in 4..66 {
-                    let words: [u64; 8] = core::array::from_fn(|_| next());
-                    planes[p] = core::mem::transmute(words);
-                }
-                let bit = |p: usize, l: usize| -> usize {
-                    let words: [u64; 8] = core::mem::transmute(planes[p]);
-                    ((words[l / 64] >> (l % 64)) & 1) as usize
-                };
-                let buf = vec![0u8; 4096];
-                for &first in &[true, false] {
-                    // Covers: empty (0,0), exact h=7 saturation (256+192, 448+0, 200+136),
-                    // normal PAD_TO=8 remainders (8,16,24,40,48,56), oversized (>7 -> general),
-                    // and unaligned (len%8!=0 -> general).
-                    for &(n_pos, n_neg, per, all_ones) in &[
-                        (0usize, 0usize, 3usize, false),
-                        (448, 0, 4, true),
-                        (192, 256, 3, true),
-                        (200, 136, 5, false),
-                        (8, 24, 2, false),
-                        (40, 56, 7, false),
-                        (120, 112, 3, false),
-                        (520, 520, 3, false),
-                        (14, 22, 16, false),
-                    ] {
-                        let mut acc = vec![zero; 2 * BITS];
-                        let mut want = [[0usize; LANES]; 2];
-                        if !first {
-                            let init: Vec<u16> = (0..24).map(|_| if all_ones { 16 } else { (8 * (2 + next() % 63)) as u16 }).collect();
-                            for &o in &init {
-                                let p = o as usize / 8;
-                                for l in 0..LANES {
-                                    want[0][l] += bit(p, l);
-                                    want[1][l] += bit(p + 1, l);
-                                }
-                            }
-                            accumulate_pair::<true>(planes.as_ptr(), &init, &[], acc.as_mut_ptr(), &mut Stream::none());
-                        }
-                        let mut mk = |n: usize, neg: bool| -> Vec<u16> {
-                            (0..n).map(|_| {
-                                if all_ones {
-                                    if neg { 0 } else { 16 }
-                                } else {
-                                    (8 * (2 + next() % 63)) as u16
-                                }
-                            }).collect()
-                        };
-                        let (pos, neg) = (mk(n_pos, false), mk(n_neg, true));
-                        for (list, comp) in [(&pos, 0usize), (&neg, 1usize)] {
-                            for &o in list {
-                                let p = o as usize / 8;
-                                for l in 0..LANES {
-                                    want[0][l] += bit(p, l) ^ comp;
-                                    want[1][l] += bit(p + 1, l) ^ comp;
-                                }
-                            }
-                        }
-                        let mut stream = Stream {
-                            at: buf.as_ptr() as *const i8,
-                            end: buf.as_ptr().add(buf.len()) as *const i8,
-                            per,
-                        };
-                        let expect_lines = ((n_pos / 32 + n_neg / 32) * per).min(buf.len() / 64);
-                        if first {
-                            accumulate_pair::<true>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr(), &mut stream);
-                        } else {
-                            accumulate_pair::<false>(planes.as_ptr(), &pos, &neg, acc.as_mut_ptr(), &mut stream);
-                        }
-                        assert_eq!(
-                            (stream.at as usize - buf.as_ptr() as usize) / 64,
-                            expect_lines,
-                            "stream first={first} pos={n_pos} neg={n_neg} per={per}"
-                        );
-                        for slot in 0..2 {
-                            let mut got = [0i16; LANES];
-                            unslice(acc.as_ptr().add(slot * BITS), got.as_mut_ptr());
-                            for l in 0..LANES {
-                                assert_eq!(
-                                    got[l] as usize,
-                                    want[slot][l] & 0x7fff,
-                                    "first={first} pos={n_pos} neg={n_neg} ones={all_ones} slot={slot} lane={l}"
-                                );
-                            }
                         }
                     }
                 }
@@ -3782,88 +3723,6 @@ mod bitsliced {
             let old = super::super::fold_witness_streaming(&words, 1024, &cs, 128, 3889, 4);
             eprintln!("bitfold ntt_us={}", start.elapsed().as_micros());
             assert_eq!(exact.unwrap(), old);
-        }
-
-        #[test]
-        fn fill_pair_major_stack_and_heap_match_reference() {
-            let mut t = Transcript::new(b"fill-pair-major-stack-heap");
-            // Cover empty, stack path (GROUP = 16, 32 -> n = 448, 896 <= 1056), and heap fallback (48 -> n = 1344 > 1088).
-            for ncols in [0usize, 1, 16, 32, 48] {
-                let cs: Vec<_> = (0..ncols)
-                    .map(|_| sample_short_challenge(&mut t, DEFAULT_WEIGHT, DEFAULT_BOUND).0)
-                    .collect();
-                let mut paired = Vec::with_capacity(ncols);
-                let mut count_diff = [[0i32; PAIRS + 1]; 2];
-                for c in &cs {
-                    let (moved, removed) = lag81_pairs(c);
-                    paired.push((moved, removed));
-                    for idx in 0..c.weight {
-                        if (removed >> idx) & 1 != 0 { continue; }
-                        let is_moved = (moved >> idx) & 1 != 0;
-                        let m = c.positions[idx] as usize + if is_moved { 162 } else { 0 };
-                        let negative = ((c.signs >> idx) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
-                        let end = (m + 128).min(SLOTS);
-                        count_diff[negative as usize][m / 2] += 1;
-                        count_diff[negative as usize][(end + 1) / 2] -= 1;
-                        let wrap = (m + 128).saturating_sub(SLOTS);
-                        if wrap != 0 {
-                            count_diff[(!negative) as usize][0] += 1;
-                            count_diff[(!negative) as usize][(wrap + 1) / 2] -= 1;
-                        }
-                    }
-                }
-                let mut offsets = [0usize; PAIRS + 1];
-                let mut mid = [0usize; PAIRS];
-                let mut count = [0i32; 2];
-                for q in 0..PAIRS {
-                    for (c, diff) in count.iter_mut().zip(&count_diff) { *c += diff[q]; }
-                    let pos = (count[0] as usize).next_multiple_of(PAD_TO);
-                    let neg = (count[1] as usize).next_multiple_of(PAD_TO);
-                    mid[q] = offsets[q] + pos;
-                    offsets[q + 1] = mid[q] + neg;
-                }
-                let total = offsets[PAIRS];
-                let canary = 0xCAFEu16;
-                let mut got = vec![canary; total + FILL_SLACK + 16];
-                unsafe { fill_pair_major(&cs, &paired, &offsets, &mid, got.as_mut_ptr()) };
-                // Canary past `total + FILL_SLACK` untouched.
-                assert!(got[total + FILL_SLACK..].iter().all(|&x| x == canary));
-                // Build exact term-by-term reference for every (q, sign).
-                let mut want = [vec![Vec::<u16>::new(); PAIRS], vec![Vec::<u16>::new(); PAIRS]];
-                for (j, c) in cs.iter().enumerate() {
-                    let column = GUARD + j * STRIDE;
-                    let (moved, removed) = paired[j];
-                    for idx in 0..c.weight {
-                        if (removed >> idx) & 1 != 0 { continue; }
-                        let is_moved = (moved >> idx) & 1 != 0;
-                        let m = c.positions[idx] as usize + if is_moved { 162 } else { 0 };
-                        let negative = ((c.signs >> idx) & 1 != 0) ^ (m % 2 != 0) ^ is_moved;
-                        let end = (m + 128).min(SLOTS);
-                        let base = (8 * column).wrapping_sub(8 * m) as u16;
-                        for q in m / 2..(end + 1) / 2 {
-                            want[negative as usize][q].push(base.wrapping_add((16 * q) as u16));
-                        }
-                        let wrap = (m + 128).saturating_sub(SLOTS);
-                        if wrap != 0 {
-                            let wbase = (8 * (column + (end - m))) as u16;
-                            for q in 0..(wrap + 1) / 2 {
-                                want[(!negative) as usize][q].push(wbase.wrapping_add((16 * q) as u16));
-                            }
-                        }
-                    }
-                }
-                for q in 0..PAIRS {
-                    for s in 0..2 {
-                        let (a, b) = if s == 0 { (offsets[q], mid[q]) } else { (mid[q], offsets[q + 1]) };
-                        let mut g = got[a..b].to_vec();
-                        let mut w = want[s][q].clone();
-                        w.resize(b - a, 0);
-                        g.sort_unstable();
-                        w.sort_unstable();
-                        assert_eq!(g, w, "ncols={ncols} q={q} s={s}");
-                    }
-                }
-            }
         }
     }
 

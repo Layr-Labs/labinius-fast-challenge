@@ -1,4 +1,4 @@
-// Official draw F2: record prefetch-37 tree, early release, proof and key page advice. [r2]
+// Official draw F2: record prefetch-37 tree, early release, proof and key page advice.
 //! Packed-binary PCS opening, including the GHASH-to-F162 field switch.
 //!
 //! The default integer modulus is9721*55*2^16. One witness NTT supplies
@@ -112,7 +112,6 @@ mod sys {
     pub const MAP_PRIVATE: i32 = 2;
     pub const MAP_ANONYMOUS: i32 = 0x20;
     pub const MAP_NORESERVE: i32 = 0x4000;
-    pub const MADV_RANDOM: i32 = 1;
     pub const MADV_DONTNEED: i32 = 4;
     pub const MADV_HUGEPAGE: i32 = 14;
     /// Linux 5.14+: fault the range in now, read-only, without blocking a later writer.
@@ -222,45 +221,8 @@ mod huge {
         /// 2 MB, most of a millisecond). With one shared chunk that fault ran under the carve
         /// lock, and at the commitment's start, where every worker takes its buffers at once,
         /// the workers spun behind three such faults in a row. Here each worker faults its own
-        /// chunk, all at the same time, and no lock is taken on this path. The flag: the chunk
-        /// was handed over with data in it ([`donate`]), so its blocks are not zero.
-        static CARVE: core::cell::Cell<(usize, usize, bool)> = const { core::cell::Cell::new((0, 0, false)) };
-    }
-
-    /// Chunks ready for whichever thread needs one next, their pages in place: faulted in ahead
-    /// of their use by an idle worker ([`warm_spare`]), or memory of the run's that has done its
-    /// work ([`donate`]: bit 0 of the entry is set, the chunk is not zero).
-    ///
-    /// A fresh chunk costs its first toucher a huge-page fault, and after the harness has just
-    /// written the 256 MiB table the pages a run is given are cold: 0.23-0.27 ms per fault
-    /// (0.08 ms for memory that was in use a moment ago), and ~25 us to free at the end (3 us).
-    /// A thread that takes its chunk from here does not take that fault where it needs the
-    /// chunk, inside a phase.
-    static SPARE: [core::sync::atomic::AtomicUsize; SPARES] = [const { core::sync::atomic::AtomicUsize::new(0) }; SPARES];
-    const SPARES: usize = 32;
-    /// A carve chunk: half a huge page. The commitment's buffers are 0.7 MB per runner, so two
-    /// runners share each huge page that is faulted in at the start of the run (half the
-    /// clearing there, where the memory bus is the limit: eight chunks' huge pages, the rows'
-    /// and the proof file's first folios, 26 MB in all, were cleared within the same
-    /// millisecond). A chunk's offset in its huge page is a multiple of every cache's way size,
-    /// so a block's cache sets are what they were in a chunk of its own.
-    const CHUNK: usize = HUGE / 2;
-
-    fn push_spare(entry: usize) -> bool {
-        SPARE.iter().any(|slot| slot.compare_exchange(0, entry, Ordering::AcqRel, Ordering::Relaxed).is_ok())
-    }
-
-    /// A spare chunk (the zero ones first) and whether it holds data, or `(0, false)`.
-    fn pop_spare() -> (usize, bool) {
-        for dirty in [0usize, 1] {
-            for slot in &SPARE {
-                let entry = slot.load(Ordering::Relaxed);
-                if entry != 0 && entry & 1 == dirty && slot.compare_exchange(entry, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
-                    return (entry & !1, dirty == 1);
-                }
-            }
-        }
-        (0, false)
+        /// chunk, all at the same time, and no lock is taken on this path.
+        static CARVE: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
     }
 
     /// Carve chunks come from one address range reserved at start ([`reserve`]): a chunk is
@@ -284,88 +246,22 @@ mod huge {
         }
     }
 
-    /// Calls of [`warm_spare`] in progress.
-    static WARMING: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
-
-    /// Fault one more huge page of the reserved range in, for the next two threads that need a
-    /// chunk: idle work for the time before the commitment's dispatch.
-    pub fn warm_spare() {
-        WARMING.fetch_add(1, Ordering::SeqCst);
-        let page = unsafe { bump_page() };
-        if page != 0 {
-            unsafe { core::ptr::write_volatile(page as *mut u8, 0) };
-            for chunk in [page, page + CHUNK] {
-                if !push_spare(chunk) {
-                    // No room on the list: this thread's own, if it has none (else unused).
-                    let (_, end, _) = CARVE.get();
-                    if end == 0 {
-                        CARVE.set((chunk, chunk + CHUNK, false));
-                    }
-                }
-            }
-        }
-        WARMING.fetch_sub(1, Ordering::SeqCst);
-    }
-
-    /// Give the calling thread its carving chunk now, if it has none: a spare one, waiting for
-    /// the spares that are being faulted in at this moment ([`warm_spare`]), else half of a
-    /// fresh huge page. Called by every runner at the end of the pre-commitment queue, so that
-    /// none takes a huge-page fault at its first buffer inside the commitment.
+    /// Fault this thread's initial 2 MB carving chunk early (idle time before commit).
     pub fn warm_carve() {
-        let (_, end, _) = CARVE.get();
+        let (_, end) = CARVE.get();
         if end != 0 {
             return;
         }
-        loop {
-            let (chunk, dirty) = pop_spare();
-            if chunk != 0 {
-                CARVE.set((chunk, chunk + CHUNK, dirty));
-                return;
-            }
-            if WARMING.load(Ordering::SeqCst) == 0 {
-                break;
-            }
-            core::hint::spin_loop();
-        }
-        // A spare pushed between the last look and the count's reaching zero is found here.
-        let (chunk, dirty) = unsafe { fresh_chunk() };
+        let chunk = unsafe { fresh_chunk() };
         if chunk != 0 {
-            CARVE.set((chunk, chunk + CHUNK, dirty));
+            unsafe { core::ptr::write_volatile(chunk as *mut u8, 0) };
+            CARVE.set((chunk, chunk + HUGE));
         }
     }
 
-    /// Hand the huge pages of `len` bytes at `addr` over as carve chunks: a mapping of this
-    /// allocator's ([`extent`]) whose pages are in place and that nothing refers to any more.
-    /// Its blocks are not zero. The mapping itself stays as it is (and is released with it).
-    pub fn donate(addr: usize, len: usize) {
-        if addr == 0 || addr % HUGE != 0 {
-            return;
-        }
-        for k in 0..len / CHUNK {
-            push_spare((addr + k * CHUNK) | 1);
-        }
-    }
-
-    /// A chunk and whether it holds data: a spare one, else the first half of a fresh huge
-    /// page ([`bump_page`]), whose second half becomes a spare; 0 on failure.
-    unsafe fn fresh_chunk() -> (usize, bool) {
-        let spare = pop_spare();
-        if spare.0 != 0 {
-            return spare;
-        }
-        let page = bump_page();
-        if page != 0 {
-            // Fault the page here, before its other half can reach another thread (two
-            // threads' first touches of one huge page would each clear 2 MB).
-            core::ptr::write_volatile(page as *mut u8, 0);
-            push_spare(page + CHUNK);
-        }
-        (page, false)
-    }
-
-    /// A fresh (zero, untouched) huge page: the next of the reserved range, or a mapping of
-    /// its own once that is used up (or was never reserved); 0 on failure.
-    unsafe fn bump_page() -> usize {
+    /// A fresh (zero, untouched) 2 MB chunk: the next of the reserved range, or a mapping
+    /// of its own once that is used up (or was never reserved); 0 on failure.
+    unsafe fn fresh_chunk() -> usize {
         let end = ARENA_END.load(Ordering::Acquire);
         if end != 0 {
             let at = ARENA_AT.fetch_add(HUGE, Ordering::Relaxed);
@@ -389,20 +285,23 @@ mod huge {
         }
         list.lock.unlock();
         let align = align.max(GAP);
-        let (at0, end, dirty) = CARVE.get();
+        let (at0, end) = CARVE.get();
         let mut at = (at0 + align - 1) & !(align - 1);
-        let (mut end, mut dirty) = (end, dirty);
+        let mut end = end;
         if end == 0 || at + bytes > end {
-            let (chunk, held_data) = fresh_chunk();
+            let chunk = fresh_chunk();
             if chunk == 0 {
                 return (core::ptr::null_mut(), false);
             }
+            // Fault the fresh chunk here, before any block of it can reach another thread
+            // (two threads' first touches of one huge page would each clear 2 MB).
+            // The zero store preserves alloc_zeroed's fresh-mapping contract.
+            core::ptr::write_volatile(chunk as *mut u8, 0);
             at = chunk;
-            end = chunk + CHUNK;
-            dirty = held_data;
+            end = chunk + HUGE;
         }
-        CARVE.set((at + bytes + GAP, end, dirty));
-        (at as *mut u8, !dirty)
+        CARVE.set((at + bytes + GAP, end));
+        (at as *mut u8, true)
     }
 
     unsafe fn medium_free(p: *mut u8, size: usize) {
@@ -418,40 +317,7 @@ mod huge {
         (size + HUGE - 1) & !(HUGE - 1)
     }
 
-    /// The whole mapping behind a large block of `size` bytes at `addr` (address and length),
-    /// if it is one: what [`super::spend`] hands back to the kernel in one piece.
-    pub fn extent(addr: usize, size: usize) -> Option<(usize, usize)> {
-        (size >= LARGE && addr != 0 && addr % HUGE == 0).then(|| (addr, span(size)))
-    }
-
-    /// The part of the reserved carve range that has been handed out (address and length).
-    pub fn carved() -> Option<(usize, usize)> {
-        let end = ARENA_END.load(Ordering::Acquire);
-        if end == 0 {
-            return None;
-        }
-        let base = end - ARENA_CHUNKS * HUGE;
-        let at = ARENA_AT.load(Ordering::Relaxed).min(end);
-        (at > base).then(|| (base, at - base))
-    }
-
-    /// A small page mapped behind every block of [`map`]: see there.
-    const ANCHOR: usize = 4096;
-
     /// A fresh (zeroed) 2 MB-aligned mapping of `span(size)` bytes, or null.
-    ///
-    /// One more 4 KB page is mapped behind the block and faulted in here, before the block
-    /// itself is given the huge-page advice. The first fault of an anonymous mapping gives it
-    /// its reverse-mapping anchor, which needs the address-space lock: a faulting thread that
-    /// cannot take it at once (another thread is mapping something) falls back to holding
-    /// that lock, shared, for its whole fault. For a huge page that is the clearing of 2 MB,
-    /// during which every `mmap`, `munmap`, `mprotect` and `madvise` of the process waits, and
-    /// the faults behind them in turn: at the start of the commitment, where every worker
-    /// maps and first touches its buffers, threads waited 0.3-0.8 ms for one another (traced),
-    /// and beside one such first touch a thread mapping memory stalled for 0.25-0.3 ms, against
-    /// 26 us at most once the mapping has its anchor. With the page behind it the block has the
-    /// anchor before anyone touches it, every one of its huge pages can still be a huge page,
-    /// and its faults run under the mapping's own lock.
     unsafe fn map(size: usize) -> *mut u8 {
         let len = span(size);
         let raw = sys::mmap(
@@ -470,12 +336,10 @@ mod huge {
         if start > raw {
             sys::munmap(raw as *mut _, start - raw);
         }
-        // `raw` is page-aligned, so at least one page of the slack lies behind the block.
-        let (end, raw_end) = (start + len + ANCHOR, raw + len + HUGE);
+        let (end, raw_end) = (start + len, raw + len + HUGE);
         if raw_end > end {
             sys::munmap(end as *mut _, raw_end - end);
         }
-        core::ptr::write_volatile((start + len) as *mut u8, 0);
         // Advisory: on a kernel without THP the block is ordinary pages.
         sys::madvise(start as *mut _, len, sys::MADV_HUGEPAGE);
         start as *mut u8
@@ -511,7 +375,7 @@ mod huge {
         #[inline]
         unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
             if large(l.size(), l.align()) {
-                sys::munmap(p as *mut _, span(l.size()) + ANCHOR);
+                sys::munmap(p as *mut _, span(l.size()));
             } else if medium(l.size(), l.align()) {
                 medium_free(p, l.size())
             } else {
@@ -721,17 +585,13 @@ fn trace(seed: &[u8; 32]) -> Vec<B128> {
         .collect()
 }
 fn transcript(seed: &[u8; 32], modulus: u128, commitment: &[u8]) -> Transcript {
-    let mut t = transcript_head(seed, modulus);
-    t.absorb_bytes_parallel(commitment, threads());
-    t
-}
-
-fn transcript_head(seed: &[u8; 32], modulus: u128) -> Transcript {
     let mut t = Transcript::new(b"labinius-fast/v1");
     t.absorb_bytes(seed);
     t.absorb_u64(LOG_VARS as u64);
     t.absorb_u64(COLUMN_LOG as u64);
     t.absorb_bytes(&modulus.to_le_bytes());
+    // The 3.3 MB commitment hashed as blake3's subtrees on every core: the same transcript.
+    t.absorb_bytes_parallel(commitment, threads());
     t
 }
 fn point(t: &mut Transcript) -> (Vec<B128>, Vec<B128>) {
@@ -1307,13 +1167,41 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
 /// `t + M*((r-t)*M^-1 mod9721)`, packed into its 5 wire bytes.
 ///
 /// Written into `out` (`columns * N * 5` bytes, any alignment), every byte of which it writes.
-fn commitment_into_sms(
-    rows: &[[u32; N]],
-    columns: usize,
-    workers: usize,
-    out: &mut [u8],
-    tail_lift: Option<&SmsTailLift<'_>>,
-) {
+/// Inverse-transform and lift `cols` (`<= 32`) SMS columns starting at `c0` directly from `rows_base`
+/// into `out` (`5 * cols * N` bytes).
+unsafe fn lift_sms_block32(rows_base: *const [u32; N], c0: usize, cols: usize, out: &mut [u8]) {
+    use labinius::simd::commit::sms;
+    debug_assert!((1..=32).contains(&cols) && out.len() == cols * N * 5);
+    let mut residues = [0i16; 32 * N];
+    let refs: [&[u32; N]; 32] =
+        core::array::from_fn(|c| unsafe { &*rows_base.add(2 * (c0 + c.min(cols - 1))) });
+    labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
+    if lift_hybrid_wide_available() {
+        for c in 0..cols {
+            let tail = unsafe { &*rows_base.add(2 * (c0 + c) + 1) };
+            unsafe {
+                lift_sms_column(
+                    &residues[c * N..(c + 1) * N],
+                    tail,
+                    &mut out[5 * c * N..5 * (c + 1) * N],
+                )
+            };
+        }
+    } else {
+        let p = sms::P as u64;
+        let inv = sms::inv_tail();
+        for (i, word) in out.chunks_exact_mut(5).enumerate() {
+            let r = (residues[i] as i64).rem_euclid(p as i64) as u64;
+            let tail = unsafe { &*rows_base.add(2 * (c0 + i / N) + 1) };
+            let t = tail[i % N] as u64;
+            let k = ((r + p - t % p) * inv) % p;
+            let value = t + k * sms::TAIL_MODULUS as u64;
+            word.copy_from_slice(&value.to_le_bytes()[..5]);
+        }
+    }
+}
+
+fn commitment_into_sms(rows: &[[u32; N]], columns: usize, workers: usize, out: &mut [u8]) {
     use labinius::simd::commit::sms;
     assert_eq!(rows.len(), 2 * columns);
     let width = rq::coefficient_bytes(sms::MODULUS);
@@ -1323,50 +1211,21 @@ fn commitment_into_sms(
     let runs = labinius::par::ranges(blocks, workers, 1);
     let next = std::sync::atomic::AtomicUsize::new(0);
     let out_addr = out.as_mut_ptr() as usize;
+    let rows_addr = rows.as_ptr() as usize;
     let placement = labinius::par::CorePlacement::for_logical(runs.len());
     let taken: Vec<std::sync::atomic::AtomicBool> = (0..runs.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
-    let p = sms::P as u64;
-    let inv = sms::inv_tail();
     labinius::par::pool().run(runs.len(), |_| {
         let _affinity = placement.as_ref().and_then(|p| p.pin(p.claim(&taken)));
-        let mut residues = [0i16; 32 * N];
         loop {
             let blk = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if blk >= blocks {
                 break;
             }
-            if tail_lift
-                .and_then(|tl| tl.done.get(blk))
-                .is_some_and(|d| d.load(std::sync::atomic::Ordering::Acquire))
-            {
-                continue;
-            }
             let c0 = blk * 32;
             let cols = (columns - c0).min(32);
-            let refs: [&[u32; N]; 32] = core::array::from_fn(|c| &rows[2 * (c0 + c.min(cols - 1))]);
-            labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
             // Block `blk` owns these disjoint, fixed-width wire coefficients.
             let dst = unsafe { std::slice::from_raw_parts_mut((out_addr as *mut u8).add(c0 * N * width), cols * N * width) };
-            if lift_hybrid_wide_available() {
-                for c in 0..cols {
-                    // Column `c` owns its `5 N` bytes of `dst`.
-                    unsafe { lift_sms_column(&residues[c * N..(c + 1) * N], &rows[2 * (c0 + c) + 1], &mut dst[5 * c * N..5 * (c + 1) * N]) };
-                }
-            } else {
-                for (i, word) in dst.chunks_exact_mut(5).enumerate() {
-                    let r = (residues[i] as i64).rem_euclid(p as i64) as u64;
-                    let t = rows[2 * (c0 + i / N) + 1][i % N] as u64;
-                    let k = ((r + p - t % p) * inv) % p;
-                    let value = t + k*sms::TAIL_MODULUS as u64;
-                    word.copy_from_slice(&value.to_le_bytes()[..5]);
-                }
-            }
-            if let Some(tl) = tail_lift {
-                tl.mark_written_and_hash(out_addr, blk);
-            }
-        }
-        if let Some(tl) = tail_lift {
-            tl.drain_hashes(out_addr);
+            unsafe { lift_sms_block32(rows_addr as *const [u32; N], c0, cols, dst) };
         }
     });
 }
@@ -1409,146 +1268,6 @@ unsafe fn lift_sms_column(r: &[i16], tail: &[u32; N], out: &mut [u8]) {
 #[cfg(not(target_arch = "x86_64"))]
 unsafe fn lift_sms_column(_: &[i16], _: &[u32; N], _: &mut [u8]) {
     unreachable!("no wide lift off x86-64")
-}
-
-unsafe fn lift_sms_block_wide(rows: *const [u32; N], columns: usize, blk: usize, out: *mut u8, residues: &mut [i16; 32 * N]) {
-    use labinius::simd::commit::sms;
-    let rows = std::slice::from_raw_parts(rows, 2 * columns);
-    let c0 = blk * 32;
-    let cols = (columns - c0).min(32);
-    let refs: [&[u32; N]; 32] = core::array::from_fn(|c| &rows[2 * (c0 + c.min(cols - 1))]);
-    labinius::bd::coefficients_from_rows(sms::P, &refs[..cols], &mut residues[..cols * N]);
-    let dst = std::slice::from_raw_parts_mut(out.add(c0 * N * 5), cols * N * 5);
-    for c in 0..cols {
-        lift_sms_column(&residues[c * N..(c + 1) * N], &rows[2 * (c0 + c) + 1], &mut dst[5 * c * N..5 * (c + 1) * N]);
-    }
-}
-
-struct SmsTailLift<'a> {
-    output: Option<&'a Output>,
-    done: Vec<std::sync::atomic::AtomicBool>,
-    written: Vec<std::sync::atomic::AtomicBool>,
-    head: Transcript,
-    plan: Option<labinius::challenge::ParallelPiecePlan>,
-    pieces: Vec<core::ops::Range<usize>>,
-    block_pieces: Vec<core::ops::Range<usize>>,
-    claimed: Vec<std::sync::atomic::AtomicBool>,
-    cvs: Vec<std::sync::OnceLock<[u8; 32]>>,
-}
-
-impl<'a> SmsTailLift<'a> {
-    fn new(output: &'a Output, head: Transcript) -> SmsTailLift<'a> {
-        Self::new_for(Some(output), head, COLUMNS, threads())
-    }
-
-    fn new_for(output: Option<&'a Output>, head: Transcript, columns: usize, workers: usize) -> SmsTailLift<'a> {
-        let blocks = columns.div_ceil(32);
-        let plan = head.parallel_piece_plan(columns * N * 5, workers);
-        let pieces = plan.as_ref().map_or_else(Vec::new, |p| p.byte_ranges());
-        let block_bytes = 32 * N * 5;
-        let mut block_pieces = vec![0..0; blocks];
-        for (i, r) in pieces.iter().enumerate() {
-            if r.is_empty() {
-                continue;
-            }
-            let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
-            for b in b0..=b1 {
-                if block_pieces[b].is_empty() {
-                    block_pieces[b] = i..i + 1;
-                } else {
-                    block_pieces[b].end = i + 1;
-                }
-            }
-        }
-        SmsTailLift {
-            output,
-            done: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
-            written: (0..blocks).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
-            claimed: (0..pieces.len()).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
-            cvs: (0..pieces.len()).map(|_| std::sync::OnceLock::new()).collect(),
-            head,
-            plan,
-            pieces,
-            block_pieces,
-        }
-    }
-
-    fn try_hash_piece(&self, base: usize, i: usize) -> bool {
-        use std::sync::atomic::Ordering;
-        let Some(plan) = &self.plan else { return false };
-        let r = &self.pieces[i];
-        if r.is_empty() || self.claimed[i].load(Ordering::Relaxed) {
-            return false;
-        }
-        let block_bytes = 32 * N * 5;
-        let (b0, b1) = (r.start / block_bytes, (r.end - 1) / block_bytes);
-        if !(b0..=b1).all(|b| self.written[b].load(Ordering::SeqCst))
-            || self.claimed[i].swap(true, Ordering::AcqRel)
-        {
-            return false;
-        }
-        let piece = unsafe { std::slice::from_raw_parts((base + r.start) as *const u8, r.len()) };
-        let _ = self.cvs[i].set(plan.piece_cv(i, piece));
-        true
-    }
-
-    fn mark_written_and_hash(&self, base: usize, blk: usize) {
-        use std::sync::atomic::Ordering;
-        self.written[blk].store(true, Ordering::SeqCst);
-        if let Some(range) = self.block_pieces.get(blk) {
-            for i in range.clone() {
-                self.try_hash_piece(base, i);
-            }
-        }
-    }
-
-    fn drain_hashes(&self, base: usize) {
-        use std::sync::atomic::Ordering;
-        if self.plan.is_none() {
-            return;
-        }
-        for i in 0..self.pieces.len() {
-            if !self.claimed[i].load(Ordering::Relaxed) {
-                self.try_hash_piece(base, i);
-            }
-        }
-    }
-
-    fn hash_step(&self, base: usize) -> bool {
-        if self.plan.is_none() {
-            return false;
-        }
-        for i in 0..self.pieces.len() {
-            if self.try_hash_piece(base, i) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn step(&self, rows: usize, complete: &[std::sync::atomic::AtomicBool]) -> bool {
-        use std::sync::atomic::Ordering;
-        let Some(output) = self.output else { return false };
-        let state = &output.state;
-        if state.layout.commitment_bytes != COLUMNS * N * 5 || !lift_hybrid_wide_available() {
-            return false;
-        }
-        let Some(Some(mapped)) = state.map.get() else { return false };
-        for (b, d) in self.done.iter().enumerate() {
-            let (g0, g1) = (2 * b, 2 * b + 1);
-            if d.load(Ordering::Relaxed) || !complete.get(g0).is_some_and(|c| c.load(Ordering::Acquire)) || !complete.get(g1).map_or(true, |c| c.load(Ordering::Acquire)) {
-                continue;
-            }
-            if d.swap(true, Ordering::AcqRel) {
-                continue;
-            }
-            let mut residues = [0i16; 32 * N];
-            unsafe { lift_sms_block_wide(rows as *const [u32; N], COLUMNS, b, (mapped.addr + state.layout.commitment_at()) as *mut u8, &mut residues) };
-            self.written[b].store(true, Ordering::SeqCst);
-            return true;
-        }
-        self.hash_step(mapped.addr + state.layout.commitment_at())
-    }
 }
 
 /// Prefix blocks of the partials pass: their sets supply the switch's first `log2` messages,
@@ -1741,7 +1460,7 @@ impl ProofLayout {
 /// # Safety
 /// `out` must be valid for writes of `layout.len()` bytes, and `layout` must be
 /// [`ProofLayout::of_parts`]`(parts)`.
-unsafe fn encode_into(parts: &ProofParts, layout: &ProofLayout, out: *mut u8) -> bool {
+unsafe fn encode_into(parts: &ProofParts, layout: &ProofLayout, out: *mut u8) {
     let put = |at: &mut usize, bytes: &[u8]| {
         core::ptr::copy_nonoverlapping(bytes.as_ptr(), out.add(*at), bytes.len());
         *at += bytes.len();
@@ -1794,25 +1513,7 @@ unsafe fn encode_into(parts: &ProofParts, layout: &ProofLayout, out: *mut u8) ->
     let rparts = if DEFERRED_RELEASE.get().is_some() { threads() } else { 0 };
     // The folded runs were written by the fold: their page-table entries go beside the copy.
     let unmap_folded = rparts > 0 && already_written;
-    // With nothing left to copy, `out` is the mapped file and every byte is in place. Where
-    // the big mappings are on huge pages the release is a handful of calls made to measure
-    // ([`last_releases`]) instead of a slice of everything per task, and the run's spent
-    // anonymous memory goes with it.
-    #[cfg(target_os = "linux")]
-    let last = if unmap_folded && commitment_written && few_faults() { last_releases(addr, layout.len()) } else { Vec::new() };
-    #[cfg(not(target_os = "linux"))]
-    let last: Vec<Vec<(usize, usize)>> = Vec::new();
-    let ahead = last.len();
-    let rparts = if ahead > 0 { 0 } else { rparts };
-    labinius::par::pool().run(ahead + cruns.len() + fruns.len() + rparts, |i| {
-        if i < ahead {
-            #[cfg(target_os = "linux")]
-            for &(at, len) in &last[i] {
-                unsafe { sys::madvise(at as *mut core::ffi::c_void, len, sys::MADV_DONTNEED) };
-            }
-            return;
-        }
-        let i = i - ahead;
+    labinius::par::pool().run(cruns.len() + fruns.len() + rparts, |i| {
         let out = addr as *mut u8;
         if i >= cruns.len() + fruns.len() {
             let part = i - cruns.len() - fruns.len();
@@ -1865,7 +1566,6 @@ unsafe fn encode_into(parts: &ProofParts, layout: &ProofLayout, out: *mut u8) ->
             dst = dst.add(FOLDED_BYTES * N);
         }
     });
-    ahead > 0
 }
 
 /// The proof file, created and mapped while the prover runs: the pool's idle workers create it
@@ -1890,6 +1590,11 @@ struct OutputState {
     /// Faulting the pages in failed (a kernel without `MADV_POPULATE_WRITE`): the encoding
     /// faults them itself.
     populate_failed: std::sync::atomic::AtomicBool,
+    /// Incremental commitment-region pre-population run opportunistically inside `commit_paired`
+    /// idle slack (single-writer lock prevents ext4 inode contention while keeping startup
+    /// workers free to launch `commit_paired` together).
+    commit_pop_busy: std::sync::atomic::AtomicBool,
+    commit_pop_step: std::sync::atomic::AtomicUsize,
 }
 
 struct Mapped {
@@ -1899,8 +1604,8 @@ struct Mapped {
 
 /// Bytes of the proof file each idle chunk faults in: one huge page.
 const POPULATE_CHUNK: usize = 2 << 20;
-/// Bytes per `MADV_POPULATE_WRITE` call ([`OutputState::populate`]).
-const POPULATE_STEP: usize = 64 << 10;
+/// Slice size for opportunistic commitment-region pre-population during `commit_paired` waits.
+const COMMIT_POP_CHUNK: usize = 128 << 10;
 
 impl OutputState {
     #[cfg(target_os = "linux")]
@@ -1953,12 +1658,6 @@ impl OutputState {
         }
         // Advisory: without large page-cache folios the mapping is 4 KB pages.
         unsafe { sys::madvise(ptr, len, sys::MADV_HUGEPAGE) };
-        // No read-ahead: a fault on a missing 2 MB folio otherwise allocates and clears the
-        // folios after it as well. Measured on a fresh file, one folio at a time: 0.8 ms for each
-        // of the first three calls and 0.1 ms for the others with read-ahead (the commitment's
-        // two folios paid for five), 0.4 ms for every one without. The folios are then faulted
-        // in where each is asked for, one worker per folio.
-        unsafe { sys::madvise(ptr, len, sys::MADV_RANDOM) };
         Some(Mapped {
             _file: file,
             addr: ptr as usize,
@@ -1983,48 +1682,73 @@ impl OutputState {
         }
         let at = (i - 1) * POPULATE_CHUNK;
         let len = POPULATE_CHUNK.min(self.layout.len() - at);
-        if !Self::populate(m.addr + at, len) {
+        #[cfg(target_os = "linux")]
+        if unsafe { sys::madvise((m.addr + at) as *mut _, len, sys::MADV_POPULATE_WRITE) } != 0 {
             self.populate_failed.store(true, Ordering::Relaxed);
         }
     }
 
-    /// Fault `len` bytes of the mapped file at `addr` (a multiple of [`POPULATE_CHUNK`] into
-    /// the mapping) in, writable; whether that succeeded.
-    ///
-    /// First by touching each huge page, a read and then a write that changes nothing (a
-    /// locked `or` with zero: whatever the byte holds stays, whoever else writes it). The read
-    /// fault allocates and clears the 2 MB folio and maps it read-only, the write fault makes
-    /// it writable, and both run under the mapping's own lock. `MADV_POPULATE_WRITE`, or a
-    /// write fault on a missing folio, does the same work holding the address-space lock,
-    /// shared, for 0.1-0.4 ms per folio, and every `mmap`, `munmap`, `mprotect` and `madvise` of
-    /// the process waits for it: measured beside each, a thread mapping memory stalled for up
-    /// to 0.24 ms per folio against 27 us here, and in the run the main thread stood still for
-    /// 0.2-0.5 ms (1.5-2.5 ms at worst) at its start, behind the faults of the commitment's
-    /// folios, with every other thread's start-up queued behind it.
-    ///
-    /// Then `MADV_POPULATE_WRITE` over the range, [`POPULATE_STEP`] bytes per call: nothing to
-    /// do where the touches mapped huge pages (a walk of an entry), and the population itself
-    /// where the file is on 4 KB pages, a few of them per hold of the lock.
-    fn populate(addr: usize, len: usize) -> bool {
-        #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-        for at in (0..len).step_by(POPULATE_CHUNK) {
-            unsafe {
-                let p = (addr + at) as *mut u8;
-                core::ptr::read_volatile(p);
-                core::arch::asm!("lock or byte ptr [{p}], 0", p = in(reg) p, options(nostack));
+    fn commit_pop_total_steps(&self) -> usize {
+        let len = self.layout.commitment_at() + self.layout.commitment_bytes;
+        1 + len.div_ceil(COMMIT_POP_CHUNK)
+    }
+
+    /// Perform one non-blocking slice of proof-file creation / commitment-region pre-population.
+    /// Returns `true` if a slice was executed by this caller.
+    fn step_populate_commitment(&self) -> bool {
+        use std::sync::atomic::Ordering;
+        let total = self.commit_pop_total_steps();
+        if self.commit_pop_step.load(Ordering::Acquire) >= total {
+            return false;
+        }
+        if self
+            .commit_pop_busy
+            .compare_exchange(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        let step = self.commit_pop_step.load(Ordering::Relaxed);
+        let did_work = if step < total {
+            if step == 0 {
+                let _ = self.mapped();
+            } else if !self.populate_failed.load(Ordering::Relaxed) {
+                if let Some(m) = self.mapped() {
+                    let end_total = self.layout.commitment_at() + self.layout.commitment_bytes;
+                    let at = (step - 1) * COMMIT_POP_CHUNK;
+                    let len = COMMIT_POP_CHUNK.min(end_total.saturating_sub(at));
+                    #[cfg(target_os = "linux")]
+                    if len > 0
+                        && unsafe {
+                            sys::madvise((m.addr + at) as *mut _, len, sys::MADV_POPULATE_WRITE)
+                        } != 0
+                    {
+                        self.populate_failed.store(true, Ordering::Relaxed);
+                    }
+                    let _ = (m, at, len);
+                }
+            }
+            self.commit_pop_step.store(step + 1, Ordering::Release);
+            true
+        } else {
+            false
+        };
+        self.commit_pop_busy.store(false, Ordering::Release);
+        did_work
+    }
+
+    /// Finish any remaining slices of commitment-region pre-population before `commitment_into_sms`.
+    fn finish_populate_commitment(&self) {
+        use std::sync::atomic::Ordering;
+        let total = self.commit_pop_total_steps();
+        if self.commit_pop_step.load(Ordering::Acquire) >= total {
+            return;
+        }
+        while self.commit_pop_step.load(Ordering::Acquire) < total {
+            if !self.step_populate_commitment() {
+                core::hint::spin_loop();
             }
         }
-        let mut at = 0;
-        while at < len {
-            let step = POPULATE_STEP.min(len - at);
-            #[cfg(target_os = "linux")]
-            if unsafe { sys::madvise((addr + at) as *mut _, step, sys::MADV_POPULATE_WRITE) } != 0 {
-                return false;
-            }
-            at += step;
-        }
-        let _ = addr;
-        true
     }
 }
 
@@ -2036,43 +1760,20 @@ impl Output {
             layout,
             map: std::sync::OnceLock::new(),
             populate_failed: std::sync::atomic::AtomicBool::new(false),
+            commit_pop_busy: std::sync::atomic::AtomicBool::new(false),
+            commit_pop_step: std::sync::atomic::AtomicUsize::new(0),
         });
-        // Idle work for the workers until the pre-commitment queue ends (`prove_table`: it
-        // faults in the rows and maps the key images, on every thread that is free): create
-        // and map the file, read the CPU topology the commitment's placement asks for, fault
-        // in the file's folios up to the commitment's end, which the commitment's last runners
-        // write in place while the others still work (a fault taken there, by the lift's own
-        // first write, measured 0.35-0.5 ms of commitment per folio), and fault in one carving
-        // chunk per runner (a huge page per two).
-        //
-        // One chunk per folio, each on a worker of its own: in one chunk on one worker (and
-        // with the read-ahead that made its two folios cost five) this took 1.7 ms alone and
-        // 2.1-2.9 ms beside the commitment's start, so that worker joined the commitment
-        // 0.9-2.3 ms late in every run, which cost the commitment ~0.7 ms (measured with the
-        // population left out: its runners work in pairs, and a late one holds more than
-        // itself up).
-        //
-        // The queue's threads take over whatever no worker has taken when they get there
-        // ([`IdleJob::help`](labinius::par::IdleJob::help)), and every runner leaves the queue
-        // with its carving chunk: the main thread reaches the queue ~0.2 ms after the pool is
-        // made, when some of the workers are not up yet (0.25-0.7 ms after their `clone`,
-        // at times over a millisecond).
-        //
-        // The pool is made here with the job in place: each worker takes a chunk the moment it
-        // starts, while the main thread is still spawning the others (~0.3 ms for seven).
-        let worker_state = state.clone();
-        let pieces = (layout.commitment_at() + layout.commitment_bytes).div_ceil(POPULATE_CHUNK);
-        let job = labinius::par::pool_with_idle(1 + pieces + threads().div_ceil(2), move |i| {
-            if i == 0 {
-                worker_state.chunk(0);
-                worker_state.chunk(1);
-            } else if i == 1 {
-                labinius::par::warm_topology();
-            } else if i <= pieces {
-                worker_state.chunk(i);
-            } else {
+        // Warm topology and per-worker huge-page carve chunks at startup without running
+        // `MADV_POPULATE_WRITE` on a worker right as `commit_paired` starts (which delayed
+        // one worker and its SMT sibling by ~1.7-2.3 ms on every run). Proof-file creation
+        // and commitment-region pre-population run incrementally inside `commit_paired`'s
+        // idle sibling-wait and tail slack instead.
+        let warm_workers = threads().saturating_sub(1);
+        let job = labinius::par::pool().idle(1 + warm_workers, move |i| match i {
+            0 => labinius::par::warm_topology(),
+            _ => {
                 #[cfg(target_os = "linux")]
-                huge::warm_spare();
+                huge::warm_carve();
             }
         });
         Output {
@@ -2085,6 +1786,18 @@ impl Output {
     /// The commitment region of the mapped proof file, once the setup's idle work is over
     /// (stopped if it is not), when it has the expected length.
     fn commitment_into(&self, bytes: usize) -> Option<CommitmentData> {
+        labinius::par::pool().quiesce(self.job);
+        if bytes != self.state.layout.commitment_bytes {
+            return None;
+        }
+        self.state.finish_populate_commitment();
+        self.state.mapped()?;
+        Some(CommitmentData::Mapped(self.state.clone()))
+    }
+
+    /// Return the mapped commitment region when every byte was already written inside
+    /// `commit_paired` (no synchronous `finish_populate_commitment` needed).
+    fn commitment_into_already_written(&self, bytes: usize) -> Option<CommitmentData> {
         labinius::par::pool().quiesce(self.job);
         if bytes != self.state.layout.commitment_bytes {
             return None;
@@ -2113,7 +1826,9 @@ impl Output {
         // absorb a runner's absence (~0.3 ms). Then the switch's pages and the key image's
         // release.
         let rem = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(nr));
-        let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
+        const PREWARM_CHUNKS: usize = 4;
+        let workers = _workers;
+        let job = labinius::par::pool().idle(1 + nf + 1 + PREWARM_CHUNKS + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
                 let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
@@ -2129,7 +1844,11 @@ impl Output {
                     sys::madvise(addr as *mut _, len, sys::MADV_POPULATE_WRITE);
                 }
                 let _ = (addr, len);
-            } else if let Some(&(addr, len)) = release.get(j - nf) {
+            } else if j == nf {
+                labinius::challenge::warm();
+            } else if j < nf + 1 + PREWARM_CHUNKS {
+                labinius::fold::prewarm_chunk(COLUMNS, workers, j - nf - 1, PREWARM_CHUNKS);
+            } else if let Some(&(addr, len)) = release.get(j - nf - 1 - PREWARM_CHUNKS) {
                 #[cfg(target_os = "linux")]
                 unsafe {
                     sys::madvise(addr as *mut _, len, sys::MADV_DONTNEED);
@@ -2174,13 +1893,7 @@ impl Output {
         let layout = ProofLayout::of_parts(&parts);
         if layout == self.state.layout {
             if let Some(m) = self.state.mapped() {
-                let released = unsafe { encode_into(&parts, &layout, m.addr as *mut u8) };
-                // The workers have nothing left to do: they leave while this thread reports.
-                #[cfg(target_os = "linux")]
-                retire_workers();
-                if released {
-                    return;
-                }
+                unsafe { encode_into(&parts, &layout, m.addr as *mut u8) };
                 // The bytes are in the page cache; drop the PTEs so exit need not walk them
                 // (the folded runs' went during the encoding when it ran a deferred release).
                 let len = if DEFERRED_RELEASE.get().is_some() && parts.folded.encoded().is_some() {
@@ -2214,174 +1927,11 @@ impl Output {
     }
 }
 
-/// Whole mappings of the huge allocator that nothing reads any more once the proof is encoded
-/// (address and length): handed back to the kernel in the last dispatch ([`last_releases`]).
-#[cfg(target_os = "linux")]
-static SPENT: std::sync::Mutex<Vec<(usize, usize)>> = std::sync::Mutex::new(Vec::new());
-
-#[cfg(target_os = "linux")]
-fn spend(addr: usize, len: usize) {
-    if let Ok(mut spent) = SPENT.lock() {
-        spent.push((addr, len));
-    }
-}
-
-/// Whether the process has taken few page faults: its big file mappings (the table, the key
-/// image, the proof) are then mapped by huge pages. The run takes ~800 faults when they are;
-/// the table alone takes over 4000 on 4 KB pages (one per 64 KB of fault-around).
-#[cfg(target_os = "linux")]
-fn few_faults() -> bool {
-    /// `struct rusage`: two `timeval` and fourteen `long`.
-    #[repr(C)]
-    struct Rusage {
-        times: [i64; 4],
-        maxrss: i64,
-        ixrss: i64,
-        idrss: i64,
-        isrss: i64,
-        minflt: i64,
-        rest: [i64; 9],
-    }
-    extern "C" {
-        fn getrusage(who: i32, usage: *mut Rusage) -> i32;
-    }
-    const RUSAGE_SELF: i32 = 0;
-    let mut usage = Rusage { times: [0; 4], maxrss: 0, ixrss: 0, idrss: 0, isrss: 0, minflt: i64::MAX, rest: [0; 9] };
-    unsafe { getrusage(RUSAGE_SELF, &mut usage) == 0 && usage.minflt < 3000 }
-}
-
-/// The last dispatch's tasks where the big mappings are on huge pages ([`few_faults`]): each a
-/// few `MADV_DONTNEED` ranges, about equally long.
-///
-/// - The carved chunks (in up to three pieces) and the mappings recorded by [`spend`] (the
-///   commitment's rows, which the switch's planes lived in): ~28 MB of anonymous memory, 14
-///   huge pages, ~10 us each. Left mapped, they are freed by the exit, on one CPU, inside the
-///   measured time, after every other thread has died.
-/// - The table (128 huge entries, 45 us in one call) and what is left of the key image.
-/// - The mapped proof `file_len` bytes at `file`, a huge page at a time, by a range that leaves
-///   the huge page's first small page out, and then its tail of small pages. A range that
-///   covers a whole huge entry of a dirty file page carries the entry's dirty bit over to
-///   the page's 512 block buffers one by one (45-68 us per entry, measured; ~0.35 ms for
-///   this mapping, which is what an exit that still finds it mapped pays); a range that
-///   covers only part of the entry makes the kernel drop the entry whole, and that path
-///   leaves the buffers of an already dirty page alone.
-///
-/// Every call ends with a TLB shootdown, an interrupt to each CPU the process runs on, and
-/// eight threads issuing them at once wait on one another: the slices this replaces (a slice
-/// of the table, of the key image and of the folded witness per task, then the pages before
-/// the witness on the main thread, 17-25 calls) are what 65,536 small entries of a table on
-/// 4 KB pages want, and remain the path there.
-///
-/// Nothing may use a medium or large block of the allocator once the last dispatch has begun:
-/// the encoding reads the proof's small fields before it, and the main thread's report is small
-/// allocations of the system allocator.
-#[cfg(target_os = "linux")]
-fn last_releases(file: usize, file_len: usize) -> Vec<Vec<(usize, usize)>> {
-    const HUGE: usize = 2 << 20;
-    let mut tasks: Vec<Vec<(usize, usize)>> = Vec::new();
-    if let Some((base, len)) = huge::carved() {
-        let chunks = len / HUGE;
-        let pieces = chunks.min(3);
-        for k in 0..pieces {
-            let (a, b) = (chunks * k / pieces, chunks * (k + 1) / pieces);
-            tasks.push(vec![(base + a * HUGE, (b - a) * HUGE)]);
-        }
-    }
-    let spent = SPENT.lock().map(|mut spent| core::mem::take(&mut *spent)).unwrap_or_default();
-    if !spent.is_empty() {
-        tasks.push(spent);
-    }
-    if let Some(&(w, wb, k, kb)) = DEFERRED_RELEASE.get() {
-        let whole: Vec<(usize, usize)> = [(w, wb), (k, kb)]
-            .into_iter()
-            .filter(|&(_, bytes)| bytes > 0)
-            .map(|(addr, bytes)| (addr & !4095, ((addr + bytes + 4095) & !4095) - (addr & !4095)))
-            .collect();
-        if !whole.is_empty() {
-            tasks.push(whole);
-        }
-    }
-    let full = file_len / HUGE;
-    let mut pieces: Vec<(usize, usize)> = (0..full).map(|k| (file + k * HUGE + 4096, HUGE - 4096)).collect();
-    let tail = ((file_len + 4095) & !4095) - full * HUGE;
-    if tail > 0 {
-        pieces.push((file + full * HUGE, tail));
-    }
-    for group in pieces.chunks(pieces.len().div_ceil(3).max(1)) {
-        tasks.push(group.to_vec());
-    }
-    tasks
-}
-
-/// End the pool's workers, each by its own hand, once the last dispatch is over: an exit is not
-/// complete before every thread of the process has been scheduled once more to die, and the
-/// last of them to do so frees the address space. A worker that has left already is not waited
-/// for (one that another task had displaced from its CPU held the exit up by 0.05-0.1 ms), and
-/// the main thread, the only one left, frees the address space at once.
-#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
-fn retire_workers() {
-    extern "C" {
-        fn syscall(number: i64, ...) -> i64;
-    }
-    #[cfg(target_arch = "x86_64")]
-    const SYS_EXIT: i64 = 60;
-    #[cfg(target_arch = "aarch64")]
-    const SYS_EXIT: i64 = 93;
-    let workers = threads().saturating_sub(1);
-    if workers == 0 {
-        return;
-    }
-    // This thread only: the raw system call, with nothing of the thread's to unwind (the
-    // process's exit follows within a fraction of a millisecond).
-    labinius::par::pool().idle(workers, move |_| unsafe {
-        syscall(SYS_EXIT, 0);
-    });
-}
-
-#[cfg(all(target_os = "linux", not(any(target_arch = "x86_64", target_arch = "aarch64"))))]
-fn retire_workers() {}
-
-/// Page advice for the embedded single-transform key images, once per process.
-///
-/// The 37 MB key image is read once per group by every worker, the parity image is queried by
-/// all of them: ask for 2 MiB pages (kernels without read-only file THP ignore the advice).
-/// The pre-commitment queue then maps both.
-///
-/// The CLI calls this while it is the process's only thread: the advice takes the
-/// address-space lock in write mode, and beside the pool's start-up the main thread waited
-/// for it (0.09 ms a run on average, over a millisecond at times).
-fn advise_key_images() {
-    static DONE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    if DONE.swap(true, std::sync::atomic::Ordering::AcqRel) {
-        return;
-    }
-    #[cfg(target_os = "linux")]
-    unsafe {
-        sys::madvise(
-            SMS_PAIRS.0.as_ptr() as *mut core::ffi::c_void,
-            SMS_PAIRS.0.len(),
-            sys::MADV_HUGEPAGE,
-        );
-        // Include the aligned object padding so both 2 MiB ranges can be promoted.
-        sys::madvise(
-            SMS_PARITY.0.as_ptr() as *mut core::ffi::c_void,
-            std::mem::size_of_val(&SMS_PARITY),
-            sys::MADV_HUGEPAGE,
-        );
-    }
-}
-
-#[cfg(test)]
 fn prove(seed: &[u8; 32], modulus: u128, table_path: &str, output: Option<&Output>) -> ProofParts {
     let load_clock = std::time::Instant::now();
     let table = Table::load(table_path);
-    let load_time = load_clock.elapsed();
-    prove_table(seed, modulus, table, load_time, output)
-}
-
-/// [`prove`] over a table that is already mapped (in `load_time`).
-fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::time::Duration, output: Option<&Output>) -> ProofParts {
     let values = table.words();
+    let load_time = load_clock.elapsed();
     let workers = threads();
     let clock = std::time::Instant::now();
     // The pool's workers are started here, once; every parallel phase runs on them.
@@ -2389,9 +1939,7 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     // The switch's buffers: huge pages requested, faulted in by their first writers on every
     // core. (A thread touching them during the commitment ran on a hyperthread sibling of a
     // commitment worker and cost the commitment more than it saved the expansion.)
-    // (With an output they are made after the commitment's lift instead, out of the rows'
-    // memory: see there.)
-    let mut planes = if output.is_none() { Some(cf::LeanSwitch::planes(1 << LOG_PACKED)) } else { None };
+    let planes = cf::LeanSwitch::planes(1 << LOG_PACKED);
     let primes = modulus_choice::limbs(modulus).expect("invalid commitment modulus");
     let p = params(&primes);
     // The table's pages come in on every core; the key is the embedded one when the modulus
@@ -2400,10 +1948,17 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     // inside the commitment, taken by all its workers at once as they reach the same batches:
     // measured 2 ms of commitment for 0.3-0.5 ms here).
     let sms_keys = if modulus == modulus_choice::SMS_MODULUS && modulus == MODULUS { sms_embedded() } else { None };
-    // The embedded key images' page advice (the CLI has given it already, before its threads
-    // existed).
+    // The 37 MB embedded key image is read once per group by every worker. Ask for 2 MiB
+    // pages; kernels without read-only file THP ignore the advice.
+    #[cfg(target_os = "linux")]
     if sms_keys.is_some() {
-        advise_key_images();
+        unsafe {
+            sys::madvise(
+                SMS_PAIRS.0.as_ptr() as *mut core::ffi::c_void,
+                SMS_PAIRS.0.len(),
+                sys::MADV_HUGEPAGE,
+            );
+        }
     }
     let image: &[u8] = if sms_keys.is_some() {
         &SMS_PAIRS.0
@@ -2420,53 +1975,20 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     // them here (`MADV_POPULATE_READ`) made the prover touch all 268 MB a second time
     // before doing any work, which measured as ~10 ms of the run and bought the
     // commitment ~0.5 ms back: the fault-around it takes instead maps a run of pages
-    // per fault.
-    // The key image, the parity image and the rows are faulted in by one dynamic queue on
-    // every thread (their cost is part of the prover invocation, including kernels that use
-    // the read fallback), and every runner leaves the queue with its carving chunk.
-    let mut sms_rows_prealloc: Option<Vec<[u32; N]>> = None;
+    // per fault. The key image is small and is left to the commit for the same reason.
+    // Map the public parity image before workers query it concurrently. Its cost is
+    // part of the prover invocation, including kernels that use the read fallback.
     if sms_keys.is_some() {
-        let mut rbuf: Vec<[u32; N]> = Vec::with_capacity(COLUMNS * 2);
-        let rbuf_dst = rbuf.as_mut_ptr() as usize;
-        let rbuf_pages = (COLUMNS * 2 * core::mem::size_of::<[u32; N]>()).div_ceil(2 << 20);
-        let pairs_addr = SMS_PAIRS.0.as_ptr() as usize;
-        let pairs_len = SMS_PAIRS.0.len();
-        let par_addr = SMS_PARITY.0.as_ptr() as usize;
-        let par_len = SMS_PARITY_LEN;
-        const CHUNK2M: usize = 1 << 21;
-        let pairs_chunks = pairs_len.div_ceil(CHUNK2M);
-        let par_chunks = par_len.div_ceil(CHUNK2M);
-        let total_jobs = pairs_chunks + par_chunks + rbuf_pages;
-        let next_job = std::sync::atomic::AtomicUsize::new(0);
-        let nth = workers.max(1);
-        let start_job = output.map(|o| o.job);
-        labinius::par::pool().run(nth, |_| {
-            loop {
-                let j = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if j >= total_jobs {
-                    break;
-                }
-                if j < rbuf_pages {
-                    unsafe { core::ptr::write_volatile((rbuf_dst + (j << 21)) as *mut u8, 0) };
-                } else if j < rbuf_pages + par_chunks {
-                    let off = (j - rbuf_pages) * CHUNK2M;
-                    populate_part(par_addr + off, (par_len - off).min(CHUNK2M));
-                } else {
-                    let off = (j - rbuf_pages - par_chunks) * CHUNK2M;
-                    populate_part(pairs_addr + off, (pairs_len - off).min(CHUNK2M));
-                }
-            }
-            // Whatever the start-up idle job has not handed out yet runs here, inside the
-            // barrier: a chunk a worker took after it would make that worker late for the
-            // commitment.
-            if let Some(job) = start_job {
-                job.help();
-            }
-            // Last, when the spare chunks are in place (or on their way): this runner's own.
-            #[cfg(target_os = "linux")]
-            huge::warm_carve();
-        });
-        sms_rows_prealloc = Some(rbuf);
+        // Include the aligned object padding so both 2 MiB ranges can be promoted.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            sys::madvise(
+                SMS_PARITY.0.as_ptr() as *mut core::ffi::c_void,
+                std::mem::size_of_val(&SMS_PARITY),
+                sys::MADV_HUGEPAGE,
+            );
+        }
+        populate_part(SMS_PARITY.0.as_ptr() as usize, SMS_PARITY_LEN);
     }
     let matrix_time = clock.elapsed();
     // The hybrid modulus commits against the embedded arranged keys when the build host made
@@ -2489,7 +2011,10 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
     let columns: Vec<&[B128]> = values.chunks_exact(COLUMN_LEN).collect();
     assert_eq!(columns.len(), COLUMNS, "the table is COLUMNS columns");
     let sms_built;
-    let tail_lift = output.filter(|_| modulus == modulus_choice::SMS_MODULUS).map(|o| SmsTailLift::new(o, transcript_head(seed, modulus)));
+    let commitment_len = COLUMNS * N * rq::coefficient_bytes(modulus);
+    let pair_ready: [std::sync::atomic::AtomicU8; COLUMNS / 32] =
+        [const { std::sync::atomic::AtomicU8::new(0) }; COLUMNS / 32];
+    let pairs_lifted = std::sync::atomic::AtomicUsize::new(0);
     let rows = if modulus == modulus_choice::SMS_MODULUS {
         let keys = match sms_keys {
             Some(k) => k,
@@ -2498,12 +2023,36 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
                 sms_built.keys()
             }
         };
-        match (&tail_lift, sms_rows_prealloc.take()) {
-            (Some(t), Some(buf)) => labinius::simd::commit::sms::commit_columns_rows_prealloc(&keys, &columns, workers, Some(&|rows: usize, complete: &[std::sync::atomic::AtomicBool]| t.step(rows, complete)), buf),
-            (Some(t), None) => labinius::simd::commit::sms::commit_columns_rows_with_tail(&keys, &columns, workers, Some(&|rows: usize, complete: &[std::sync::atomic::AtomicBool]| t.step(rows, complete))),
-            (None, Some(buf)) => labinius::simd::commit::sms::commit_columns_rows_prealloc(&keys, &columns, workers, None, buf),
-            (None, None) => labinius::simd::commit::sms::commit_columns_rows(&keys, &columns, workers),
-        }
+        let can_fuse_lift = output.is_some_and(|o| o.state.layout.commitment_bytes == commitment_len)
+            && COLUMNS % 32 == 0;
+        labinius::simd::commit::sms::commit_columns_rows_with_hooks(
+            &keys,
+            &columns,
+            workers,
+            || pairs_lifted.load(std::sync::atomic::Ordering::Relaxed) < COLUMNS / 32
+                && output.map_or(false, |o| o.state.step_populate_commitment()),
+            |gi, rows_base| {
+                if !can_fuse_lift {
+                    return;
+                }
+                let pair = gi / 2;
+                if pair_ready[pair].fetch_add(1, std::sync::atomic::Ordering::AcqRel) == 1 {
+                    if let Some(o) = output {
+                        if let Some(m) = o.state.mapped() {
+                            let c0 = pair * 32;
+                            let dst = unsafe {
+                                std::slice::from_raw_parts_mut(
+                                    (m.addr + o.state.layout.commitment_at() + c0 * N * 5) as *mut u8,
+                                    32 * N * 5,
+                                )
+                            };
+                            unsafe { lift_sms_block32(rows_base, c0, 32, dst) };
+                            pairs_lifted.fetch_add(1, std::sync::atomic::Ordering::Release);
+                        }
+                    }
+                }
+            },
+        )
     } else if let Some(pairs) = pairs {
         labinius::simd::commit::hybrid::commit_columns_rows_pairs(pairs,&columns,workers)
     } else if let Some(keys) = arranged {
@@ -2637,86 +2186,51 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
             );
         }
     }
-    let commitment_len = COLUMNS * N * rq::coefficient_bytes(modulus);
-    let mut commitment = output
-        .and_then(|o| o.commitment_into(commitment_len))
-        .unwrap_or_else(|| CommitmentData::Owned(vec![0u8; commitment_len]));
+    let commitment = if modulus == modulus_choice::SMS_MODULUS
+        && pairs_lifted.load(std::sync::atomic::Ordering::Acquire) == COLUMNS / 32
     {
-        // Nothing else refers to the commitment region until this exclusive borrow ends: the
-        // output's idle jobs are quiesced or not yet started, and the fold and the encoding
-        // run after it.
-        let active_lift = match (&tail_lift, &commitment) {
-            (Some(t), CommitmentData::Mapped(_)) => Some(t),
-            _ => None,
-        };
-        let out = unsafe { commitment.bytes_mut() };
-        if modulus == modulus_choice::SMS_MODULUS {
-            commitment_into_sms(&rows, COLUMNS, workers, out, active_lift)
-        } else {
-            commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
+        output
+            .and_then(|o| o.commitment_into_already_written(commitment_len))
+            .expect("fused SMS commitment mapping disappeared")
+    } else {
+        let mut commitment = output
+            .and_then(|o| o.commitment_into(commitment_len))
+            .unwrap_or_else(|| CommitmentData::Owned(vec![0u8; commitment_len]));
+        {
+            // Nothing else refers to the commitment region until this exclusive borrow ends: the
+            // output's idle jobs are quiesced or not yet started, and the fold and the encoding
+            // run after it.
+            let out = unsafe { commitment.bytes_mut() };
+            if modulus == modulus_choice::SMS_MODULUS {
+                commitment_into_sms(&rows, COLUMNS, workers, out)
+            } else {
+                commitment_into_rows(&rows, &primes, modulus, COLUMNS, workers, out)
+            }
         }
-    }
+        commitment
+    };
     let recombine_time = clock.elapsed();
     // Skip mid-run munmap + 8-CPU TLB shootdowns in CLI mode (which exits via _exit(0));
     // keep normal drop in unit tests where output is None.
-    // The switch's planes: with an output, the rows' own pages. The lift was the rows' last
-    // reader, and the three planes of the prefix path are written before they are read and
-    // are together exactly as large as the rows' mapping (three huge pages): the planes cost
-    // no mapping at the start of the run (three `mmap`/`munmap`/`madvise` rounds on the main
-    // thread, before the commitment), no huge-page faults beside the transcript's hashing
-    // (0.23-0.27 ms each of clearing, on three workers), and nothing more to free at the end.
-    let mut plane_regions: Vec<(usize, usize)> = Vec::new();
-    // The rows' mapping when the planes live in it: handed on once more after the switch.
-    #[allow(unused_mut)]
-    let mut plane_pages: Option<(usize, usize)> = None;
-    #[cfg(target_os = "linux")]
-    if output.is_some() {
-        let words = cf::LeanSwitch::plane_len_for(1 << LOG_PACKED, PREFIX_SETS);
-        let bytes = words * core::mem::size_of::<u64>();
-        if let Some((addr, len)) = huge::extent(rows.as_ptr() as usize, rows.capacity() * core::mem::size_of::<[u32; N]>()) {
-            if bytes % POPULATE_CHUNK == 0 && len >= 3 * bytes {
-                // Nothing else refers to the rows' mapping once the rows are forgotten below,
-                // and it stays mapped until the last dispatch hands it back.
-                planes = Some(core::array::from_fn(|k| unsafe { cf::HugeBuf::borrowed((addr + k * bytes) as *mut u64, words) }));
-                plane_pages = Some((addr, len));
-            }
-            spend(addr, len);
-        }
-    }
     if output.is_some() {
         std::mem::forget(rows);
     } else {
         drop(rows);
     }
-    let reused = planes.is_some() && output.is_some();
-    let planes = planes.unwrap_or_else(|| {
-        let planes = cf::LeanSwitch::planes(1 << LOG_PACKED);
-        plane_regions.extend(planes.iter().map(|p| p.region()));
-        planes
-    });
     if let Some(output) = output {
-        // The pages of the switch's binding pass first, where they are fresh: they are written
-        // ~10 ms from here, and faulting them in there stalls the pass's runners.
-        let bound = if reused { 0 } else { ((1usize << LOG_PACKED) / PREFIX_SETS * 8).min(planes[0].len() * 8) };
+        // The pages of the switch's binding pass first: they are written ~10 ms from here,
+        // and faulting them in there stalls the pass's runners.
+        let bound = ((1usize << LOG_PACKED) / PREFIX_SETS * 8).min(planes[0].len() * 8);
         let first = planes.iter().flat_map(|p| {
             let (addr, _) = p.region();
             (0..bound).step_by(POPULATE_CHUNK).map(move |o| (addr + o, POPULATE_CHUNK.min(bound - o)))
         });
         let at = image.as_ptr() as usize;
         let (lo, hi) = ((at + 4095) & !4095, (at + image.len()) & !4095);
-        // (The rows' pages are not released here: they hold the planes, or are handed back
-        // with the rest in the last dispatch.)
         let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
         output.populate(first.collect(), release.collect(), workers);
     }
-    let mut t = match (&tail_lift, &commitment) {
-        (Some(tl), CommitmentData::Mapped(_)) => {
-            let mut t = tl.head.clone();
-            t.absorb_bytes_parallel_with(commitment.bytes(), threads(), &|i| tl.cvs.get(i).and_then(|c| c.get().copied()));
-            t
-        }
-        _ => transcript(seed, modulus, commitment.bytes()),
-    };
+    let mut t = transcript(seed, modulus, commitment.bytes());
     let (lo, hi) = point(&mut t);
     // A coordinate equal to one (probability 2^-128 per coordinate) has no half ratio: the
     // baseline's prover over its own full workspace takes over for the whole switch.
@@ -2747,22 +2261,6 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
             let res = switch_rounds(&mut sw, &mut t);
             if output.is_some() {
                 std::mem::forget(sw);
-                // The planes are spent. Where they were the rows' pages, those pages become
-                // carve chunks: the fold's buffers, which the idle job below sets up while
-                // the rows are evaluated, used to take three fresh chunks there (three more
-                // cold huge-page faults, ~1 ms of that worker).
-                #[cfg(target_os = "linux")]
-                if let Some((addr, len)) = plane_pages {
-                    huge::donate(addr, len);
-                }
-                // Planes of their own stay mapped (the switch owned them) until the last
-                // dispatch.
-                #[cfg(target_os = "linux")]
-                for &(addr, bytes) in &plane_regions {
-                    if let Some((addr, len)) = huge::extent(addr, bytes) {
-                        spend(addr, len);
-                    }
-                }
             }
             res
         }
@@ -2776,13 +2274,8 @@ fn prove_table(seed: &[u8; 32], modulus: u128, table: Table, load_time: std::tim
         }
     };
     let switch_time = clock.elapsed();
-    let pre_fold = labinius::par::pool().idle(1, move |_| {
-        labinius::challenge::warm();
-        labinius::fold::prewarm(COLUMNS, workers);
-    });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(labinius::eval::row_evaluate_words(values, point.p0(), workers));
-    labinius::par::pool().quiesce(pre_fold);
     let row_time = clock.elapsed();
     // The fold's first-read blocks, prefetched by the idle workers while this thread samples
     // the challenges (the main thread used to issue them itself, before the sampling).
@@ -2892,41 +2385,8 @@ fn yield_to_everything_else() {
     unsafe { sched_setscheduler(0, SCHED_IDLE, &SchedParam { priority: 0 }) };
 }
 
-/// Grow the main thread's stack mapping by 1 MiB now, with one fault.
-///
-/// The kernel maps the initial thread's stack a piece at a time: a first touch below the mapped
-/// part extends the mapping, which takes the address-space lock in write mode. `prove` reserves a
-/// 270 KB frame on entry and the partials' closure another 128 KB, so the main thread took ~100
-/// such faults, each queueing behind whatever held the lock in read mode at the time (a worker
-/// faulting the proof file's pages in, another's first touch of a huge page). With the mapping
-/// extended up front, the later first touches are ordinary faults under the mapping's own lock.
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-fn extend_stack() {
-    #[repr(C)]
-    struct Rlimit {
-        cur: u64,
-        max: u64,
-    }
-    extern "C" {
-        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
-    }
-    const RLIMIT_STACK: i32 = 3;
-    let mut limit = Rlimit { cur: 0, max: 0 };
-    // Only well inside the stack's limit (8 MiB by default): a touch beyond it is fatal.
-    if unsafe { getrlimit(RLIMIT_STACK, &mut limit) } != 0 || limit.cur < (4 << 20) {
-        return;
-    }
-    // One byte 1 MiB below the stack pointer, addressed through the stack pointer itself (what
-    // every kernel accepts as a stack access).
-    unsafe {
-        core::arch::asm!("sub rsp, 1048576", "mov byte ptr [rsp], 0", "add rsp, 1048576");
-    }
-}
-
 fn main() {
     let main_ns = monotonic_ns();
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    extend_stack();
     #[cfg(target_os = "linux")]
     huge::reserve();
     #[cfg(target_os = "linux")]
@@ -2947,19 +2407,9 @@ fn main() {
     } else {
         MODULUS
     };
-    // The table is mapped here, while this is the process's only thread: `Output::start` makes
-    // the pool, and beside its threads' start-up (each maps a stack and an arena) and their
-    // first idle chunks the two calls waited for the address-space lock in one run in eight,
-    // for a millisecond and more.
-    let load_clock = std::time::Instant::now();
-    let table = Table::load(&args[4]);
-    let load_time = load_clock.elapsed();
-    if modulus == modulus_choice::SMS_MODULUS && modulus == MODULUS && sms_embedded().is_some() {
-        advise_key_images();
-    }
     let output_clock = std::time::Instant::now();
     let output = Output::start(&args[2], modulus);
-    let proof = prove_table(&seed, modulus, table, load_time, Some(&output));
+    let proof = prove(&seed, modulus, &args[4], Some(&output));
     let prove_return = output_clock.elapsed();
     output.write(proof);
     let write_time = output_clock.elapsed() - prove_return;
@@ -3258,7 +2708,7 @@ mod tests {
         let addr = unsafe { sys::mmap(core::ptr::null_mut(),layout.len(),sys::PROT_READ|sys::PROT_WRITE,sys::MAP_PRIVATE|sys::MAP_ANONYMOUS,-1,0) };
         assert!(addr as isize != -1 && !addr.is_null());
         unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(),(addr as *mut u8).add(layout.folded_at()),bytes.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false),commit_pop_busy:std::sync::atomic::AtomicBool::new(false),commit_pop_step:std::sync::atomic::AtomicUsize::new(0) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         parts.folded=FoldedData::Encoded(state.clone());
         let mut copied=vec![0xA5u8;layout.len()];
@@ -3292,7 +2742,7 @@ mod tests {
         assert!(addr as isize != -1 && !addr.is_null());
         // Poison the whole mapping, then lift the commitment's bytes into its region only.
         unsafe { core::ptr::write_bytes(addr as *mut u8, 0xA5, layout.len()); }
-        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false) });
+        let state = std::sync::Arc::new(OutputState { path:String::new(),layout,map:std::sync::OnceLock::new(),populate_failed:std::sync::atomic::AtomicBool::new(false),commit_pop_busy:std::sync::atomic::AtomicBool::new(false),commit_pop_step:std::sync::atomic::AtomicUsize::new(0) });
         assert!(state.map.set(Some(Mapped { _file:std::fs::File::open("/dev/null").unwrap(),addr:addr as usize })).is_ok());
         let mut mapped = CommitmentData::Mapped(state.clone());
         unsafe { mapped.bytes_mut().copy_from_slice(&commitment); }
@@ -3635,93 +3085,6 @@ mod tests {
         for c in 0..columns {
             let lifted:Vec<F162>=cols[c].iter().map(|&v|F162::from_b128(v)).collect();
             assert_eq!(&coefficients[c*N..(c+1)*N],&rq::commit_binary_column(&matrix,&lifted,q)[..]);
-        }
-    }
-
-    #[test]
-    fn commitment_into_sms_fuses_tail_lift_blake3_exact() {
-        use labinius::simd::commit::sms;
-        use std::sync::atomic::Ordering;
-        let mut x = 0x517c_c1b7_2722_0a95u64;
-        let mut next = || {
-            x ^= x << 13;
-            x ^= x >> 7;
-            x ^= x << 17;
-            x
-        };
-        let seed = [0x42u8; 32];
-        for &columns in &[128usize, 256] {
-            let mut rows = vec![[0u32; N]; 2 * columns];
-            for c in 0..columns {
-                for j in 0..N {
-                    rows[2 * c][j] = (next() % sms::P as u64) as u32;
-                    rows[2 * c + 1][j] = (next() % sms::TAIL_MODULUS as u64) as u32;
-                }
-            }
-            let total_bytes = columns * N * 5;
-            let mut ref_out = vec![0u8; total_bytes];
-            commitment_into_sms(&rows, columns, 4, &mut ref_out, None);
-            let mut ref_t = transcript(&seed, modulus_choice::SMS_MODULUS, &ref_out);
-            let mut ref_digest = [0u8; 64];
-            ref_t.fill(b"verify", &mut ref_digest);
-
-            let blocks = columns.div_ceil(32);
-            for pre_mode in 0..3 {
-                for &workers in &[4usize, 8] {
-                    let tl = SmsTailLift::new_for(
-                        None,
-                        transcript_head(&seed, modulus_choice::SMS_MODULUS),
-                        columns,
-                        workers,
-                    );
-                    assert!(!tl.pieces.is_empty(), "test shape must exercise parallel pieces");
-                    let mut out = vec![0u8; total_bytes];
-                    // Simulate blocks already lifted during `commit_roles`:
-                    // mode 0 = none, mode 1 = even blocks (+ opportunistic hash_step), mode 2 = all blocks (0 pre-hashed).
-                    let mut residues = [0i16; 32 * N];
-                    for b in 0..blocks {
-                        let pre = match pre_mode {
-                            0 => false,
-                            1 => b % 2 == 0,
-                            _ => true,
-                        };
-                        if pre {
-                            tl.done[b].store(true, Ordering::Release);
-                            if lift_hybrid_wide_available() {
-                                unsafe {
-                                    lift_sms_block_wide(
-                                        rows.as_ptr(),
-                                        columns,
-                                        b,
-                                        out.as_mut_ptr(),
-                                        &mut residues,
-                                    );
-                                }
-                            } else {
-                                let lo = b * 32 * N * 5;
-                                let hi = ((b + 1) * 32 * N * 5).min(total_bytes);
-                                out[lo..hi].copy_from_slice(&ref_out[lo..hi]);
-                            }
-                            tl.written[b].store(true, Ordering::SeqCst);
-                        }
-                    }
-                    if pre_mode == 1 {
-                        while tl.hash_step(out.as_ptr() as usize) {}
-                    }
-                    commitment_into_sms(&rows, columns, workers, &mut out, Some(&tl));
-                    assert_eq!(out, ref_out, "columns={columns} pre={pre_mode} workers={workers}");
-                    assert!(
-                        tl.cvs.iter().all(|c| c.get().is_some()),
-                        "all {} piece CVs must be populated during fused commitment_into_sms (columns={columns} pre={pre_mode} workers={workers})",
-                        tl.cvs.len()
-                    );
-                    let mut got_t = tl.head.clone();
-                    got_t.absorb_bytes_parallel_with(&out, workers, &|i| tl.cvs[i].get().copied());
-                    let mut got_digest = [0u8; 64];
-                    got_t.fill(b"verify", &mut got_digest);
-                    assert_eq!(got_digest, ref_digest, "transcript mismatch columns={columns} pre={pre_mode} workers={workers}");
-                }
-            }
         }
     }
 

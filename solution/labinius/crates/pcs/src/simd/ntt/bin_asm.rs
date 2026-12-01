@@ -1329,38 +1329,6 @@ unsafe fn tail27_out_of_line<const Q: u16>(bp: *const i16, op: *mut i16, t4: *co
 pub trait SliceSink<const H: usize> {
     /// Rows `r0..r1` (of 27) of block `blk`, whose `H` transforms are stored at `w`.
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; H], r0: usize, r1: usize);
-    /// A second staging buffer for the producer's blocks, or null. With one, the producer stages
-    /// quarter `k + 1` before it has quarter `k` consumed (the two buffers alternate): it
-    /// announces each staged quarter with [`Self::post_tails`] and calls [`Self::await_tails`]
-    /// before that quarter's rows, so that a quarter's six tail transforms can run, on any
-    /// thread, while the producer stages the next quarter.
-    #[inline(always)]
-    unsafe fn ahead(&mut self) -> *mut i16 {
-        core::ptr::null_mut()
-    }
-    /// See [`Self::ahead`]: quarter `k` is staged at `wbuf`, and its six tail transforms
-    /// ([`r3pair_tail_block`]) are the sink's to run. The default runs them at once.
-    #[inline(always)]
-    unsafe fn post_tails(&mut self, k: usize, wbuf: *mut i16) {
-        for j in 0..6 {
-            r3pair_tail_block::<H>(wbuf, k, j);
-        }
-    }
-    /// See [`Self::ahead`]: returns once quarter `k`'s six tail transforms are complete.
-    #[inline(always)]
-    unsafe fn await_tails(&mut self, _k: usize) {}
-    /// See [`Self::ahead`]: whether this step's quarter 0 was staged and announced during the
-    /// previous step ([`Self::prime`]), so that the producer starts at quarter 1.
-    #[inline(always)]
-    unsafe fn primed(&mut self) -> bool {
-        false
-    }
-    /// See [`Self::ahead`]: asked once quarter 2 is consumed, whether to slice the next step's
-    /// inputs and stage and announce its quarter 0 now, before this step's quarter 3 is consumed.
-    #[inline(always)]
-    unsafe fn prime(&mut self) -> bool {
-        false
-    }
 }
 
 /// Transform a quarter of all `H` inputs, then consume its six completed 27-row blocks.

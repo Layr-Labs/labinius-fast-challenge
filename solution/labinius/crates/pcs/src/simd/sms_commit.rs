@@ -2650,7 +2650,11 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
         }
     });
     drop(slots);
-    unsafe { munmap(map, 2 * cores * per) };
+    // The unit stacks (2 * cores * (UNIT_GUARD + UNIT_STACK), about 4 MB) are left mapped: an
+    // munmap here is a TLB shootdown on every CPU between the commitment and the partials, on
+    // the critical path. The prover exits through `_exit`, which tears the mapping down with the
+    // rest of the address space.
+    let _ = (map, per);
     // A busy or single-thread pool ran nothing: the caller's other path has the fallback.
     dispatched
 }

@@ -1,13 +1,16 @@
 use super::crossfield::{eq_expand_b128, eq_expand_f162};
-use super::neon::{self, ByteTables};
+use super::neon::{self, ByteTables, PairedByteTables};
 use super::scalar::{B128, F162};
 use crate::par;
 
 const PACK: usize = 128;
 const PREFIX: usize = 8;
 const PLANE_RESERVE: usize = 4 << 20;
-/// The live length at which the tail turns dense (see [`Switch::fold`]).
-const DENSE_HALF: usize = 2048;
+/// The live length at which the tail turns dense (see [`Switch::msg`] and [`Switch::fold`]).
+/// At 65_536 (`2^16`), `2 * n` limbs per plane (`1.0 MiB`) still fits inside the single 2 MiB
+/// huge page already backing each materialized plane, letting Round `prefix` jump directly to
+/// the dense tail and skip linear Rounds `prefix + 1 ..`.
+const DENSE_HALF: usize = 65_536;
 
 fn inverse(x: B128) -> B128 {
     assert_ne!(x, B128::ZERO);
@@ -295,7 +298,8 @@ impl<'a> Switch<'a> {
 
     #[doc(hidden)]
     pub fn with_dense_half(words: &'a [B128], prepared: Prepared, batch: &[F162], dense_half: usize) -> Self {
-        let (lt, lp) = if prepared.prefix == 0 {
+        let direct_dense = dense_half != 0 && (words.len() >> prepared.prefix) <= dense_half;
+        let (lt, lp) = if prepared.prefix == 0 && !direct_dense {
             let lt = ByteTables::new(batch);
             let lp = compose(&lt, prepared.inverses[0]);
             (Some(lt), lp)
@@ -390,11 +394,21 @@ impl<'a> Switch<'a> {
         if self.tail {
             return self.dense_message(self.half);
         }
+        if self.dense && 2 * self.half <= self.dense_half {
+            return self.dense_eq_and_message(self.half);
+        }
         self.message(self.half)
     }
 
     fn message(&self, half: usize) -> [F162; 2] {
-        let l = self.lt.as_ref().unwrap();
+        let owned_lt;
+        let l = match &self.lt {
+            Some(t) => t,
+            None => {
+                owned_lt = ByteTables::new(&self.l);
+                &owned_lt
+            }
+        };
         let lp = ByteTables::new(&self.lp);
         let p = &self.planes;
         let parts = par::workers(half, 1 << 9);
@@ -423,7 +437,10 @@ impl<'a> Switch<'a> {
             for (l, &lp) in self.l.iter_mut().zip(&self.lp) {
                 *l += r * lp;
             }
-            if self.round + 1 < self.prepared.prefix {
+            let next_direct_dense = self.round + 1 == self.prepared.prefix
+                && self.dense
+                && (self.words.len() >> self.prepared.prefix) <= self.dense_half;
+            if self.round + 1 < self.prepared.prefix || next_direct_dense {
                 self.lp = compose_nibble(&self.l, self.prepared.inverses[self.round + 1]);
             } else {
                 let lt = ByteTables::new(&self.l);
@@ -463,7 +480,14 @@ impl<'a> Switch<'a> {
 
     fn fold_message(&mut self, r: F162) -> [F162; 2] {
         let hh = self.half / 2;
-        let l = self.lt.as_ref().unwrap();
+        let owned_lt;
+        let l = match &self.lt {
+            Some(t) => t,
+            None => {
+                owned_lt = ByteTables::new(&self.l);
+                &owned_lt
+            }
+        };
         let lp = ByteTables::new(&self.lp);
         let eq = &self.prepared.eq;
         let parts = par::workers(hh, 1 << 9);
@@ -531,26 +555,25 @@ impl<'a> Switch<'a> {
     /// The dense fold at `r` of both the equality and the witness limbs, fused with the next message.
     fn fold_dense(&mut self, r: F162) -> [F162; 2] {
         let hh = self.half / 2;
-        let parts = par::workers(hh, 1 << 10);
-        let edges: Vec<_> = (0..parts).map(|t| par::block(hh, parts, t, 2.min(hh))).collect();
-        fn split(p: &mut [u64], hh: usize) -> (&mut [u64], &mut [u64], &[u64], &[u64]) {
-            let (lo, hi) = p[..4 * hh].split_at_mut(2 * hh);
-            let (q0, q1) = lo.split_at_mut(hh);
-            let (h0, h1) = hi.split_at(hh);
-            (q0, q1, h0, h1)
-        }
+        let parts = par::workers(hh, 1 << 9);
         let n = self.eoff;
-        let [p0, p1, p2] = &mut self.planes;
-        let (p0, e0) = p0.split_at_mut(n);
-        let (p1, e1) = p1.split_at_mut(n);
-        let (p2, e2) = p2.split_at_mut(n);
-        let (ea0, ea1, eah0, eah1) = split(e0, hh);
-        let (eb0, eb1, ebh0, ebh1) = split(e1, hh);
-        let (ec0, ec1, ech0, ech1) = split(e2, hh);
-        let (a0, a1, ah0, ah1) = split(p0, hh);
-        let (b0, b1, bh0, bh1) = split(p1, hh);
-        let (c0, c1, ch0, ch1) = split(p2, hh);
         if parts == 1 {
+            fn split(p: &mut [u64], hh: usize) -> (&mut [u64], &mut [u64], &[u64], &[u64]) {
+                let (lo, hi) = p[..4 * hh].split_at_mut(2 * hh);
+                let (q0, q1) = lo.split_at_mut(hh);
+                let (h0, h1) = hi.split_at(hh);
+                (q0, q1, h0, h1)
+            }
+            let [p0, p1, p2] = &mut self.planes;
+            let (p0, e0) = p0.split_at_mut(n);
+            let (p1, e1) = p1.split_at_mut(n);
+            let (p2, e2) = p2.split_at_mut(n);
+            let (ea0, ea1, eah0, eah1) = split(e0, hh);
+            let (eb0, eb1, ebh0, ebh1) = split(e1, hh);
+            let (ec0, ec1, ech0, ech1) = split(e2, hh);
+            let (a0, a1, ah0, ah1) = split(p0, hh);
+            let (b0, b1, bh0, bh1) = split(p1, hh);
+            let (c0, c1, ch0, ch1) = split(p2, hh);
             return unsafe {
                 neon::fold_dense_message(
                     [ea0, eb0, ec0], [ea1, eb1, ec1], [eah0, ebh0, ech0], [eah1, ebh1, ech1],
@@ -558,17 +581,75 @@ impl<'a> Switch<'a> {
                 )
             };
         }
-        fn sp<'x>(x: &'x mut [u64], edges: &[(usize, usize)]) -> Vec<&'x mut [u64]> { par::split_mut(x, edges) }
-        let mut eq0: Vec<[&mut [u64]; 3]> = sp(ea0, &edges).into_iter().zip(sp(eb0, &edges)).zip(sp(ec0, &edges)).map(|((a, b), c)| [a, b, c]).collect();
-        let mut eq1: Vec<[&mut [u64]; 3]> = sp(ea1, &edges).into_iter().zip(sp(eb1, &edges)).zip(sp(ec1, &edges)).map(|((a, b), c)| [a, b, c]).collect();
-        let mut q0: Vec<[&mut [u64]; 3]> = sp(a0, &edges).into_iter().zip(sp(b0, &edges)).zip(sp(c0, &edges)).map(|((a, b), c)| [a, b, c]).collect();
-        let mut q1: Vec<[&mut [u64]; 3]> = sp(a1, &edges).into_iter().zip(sp(b1, &edges)).zip(sp(c1, &edges)).map(|((a, b), c)| [a, b, c]).collect();
-        let tasks: Vec<_> = (0..parts).rev().map(|t| (eq0.pop().unwrap(), eq1.pop().unwrap(), q0.pop().unwrap(), q1.pop().unwrap(), edges[t])).collect();
-        let (eh0, eh1, ph0, ph1) = ([&*eah0, &*ebh0, &*ech0], [&*eah1, &*ebh1, &*ech1], [&*ah0, &*bh0, &*ch0], [&*ah1, &*bh1, &*ch1]);
-        let sums = par::map_each(tasks, |(e0, e1, q0, q1, (s, t))| unsafe {
-            fn cut<'x>(h: [&'x [u64]; 3], s: usize, t: usize) -> [&'x [u64]; 3] { core::array::from_fn(|k| &h[k][s..t]) }
-            neon::fold_dense_message(e0, e1, cut(eh0, s, t), cut(eh1, s, t), q0, q1, cut(ph0, s, t), cut(ph1, s, t), r)
+        assert!(4 * hh <= n);
+        for plane in &self.planes {
+            assert!(plane.len() >= n + 4 * hh);
+        }
+        let p_addrs: [usize; 3] = core::array::from_fn(|k| self.planes[k].as_mut_ptr() as usize);
+        let sums = par::map_blocks(hh, parts, 2.min(hh), |_, s, t| unsafe {
+            let len = t - s;
+            let mut_slice = |k: usize, off: usize| {
+                core::slice::from_raw_parts_mut((p_addrs[k] as *mut u64).add(off + s), len)
+            };
+            let ref_slice = |k: usize, off: usize| {
+                core::slice::from_raw_parts((p_addrs[k] as *const u64).add(off + s), len)
+            };
+            neon::fold_dense_message(
+                core::array::from_fn(|k| mut_slice(k, n)),
+                core::array::from_fn(|k| mut_slice(k, n + hh)),
+                core::array::from_fn(|k| ref_slice(k, n + 2 * hh)),
+                core::array::from_fn(|k| ref_slice(k, n + 3 * hh)),
+                core::array::from_fn(|k| mut_slice(k, 0)),
+                core::array::from_fn(|k| mut_slice(k, hh)),
+                core::array::from_fn(|k| ref_slice(k, 2 * hh)),
+                core::array::from_fn(|k| ref_slice(k, 3 * hh)),
+                r,
+            )
         });
+        sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
+    }
+
+    /// Direct dense entry on Round `prefix`: builds cache-line-packed [`PairedByteTables`] in
+    /// parallel, writes explicit equality halves into `planes[k][n..2*n]`, and immediately
+    /// accumulates the round message while each tile is L1D-hot.
+    fn dense_eq_and_message(&mut self, half: usize) -> [F162; 2] {
+        let n = self.eoff;
+        assert_eq!(2 * half, n);
+        for plane in &self.planes {
+            assert!(plane.len() == n && plane.capacity() >= n + 2 * half);
+        }
+        let paired = PairedByteTables::new_par(&self.l, &self.lp);
+        let p_addrs: [usize; 3] = core::array::from_fn(|k| self.planes[k].as_mut_ptr() as usize);
+        let eq_factors = &self.prepared.eq;
+        let paired = &paired;
+        let parts = par::workers(half, 1 << 9);
+        let sums = par::map_blocks(half, parts, 64.min(half), |_, start, end| unsafe {
+            let mut out = [F162::ZERO; 2];
+            let mut eq = [B128::ZERO; 64];
+            let p0_base: [*const u64; 3] = core::array::from_fn(|k| p_addrs[k] as *const u64);
+            let p1_base: [*const u64; 3] = core::array::from_fn(|k| (p_addrs[k] as *const u64).add(half));
+            let e0_base: [*mut u64; 3] = core::array::from_fn(|k| (p_addrs[k] as *mut u64).add(n));
+            let e1_base: [*mut u64; 3] = core::array::from_fn(|k| (p_addrs[k] as *mut u64).add(n + half));
+            for base in (start..end).step_by(64) {
+                let count = (end - base).min(64);
+                eq_factors.fill(base, &mut eq[..count]);
+                let m = neon::dense_eq_and_message(
+                    &eq[..count],
+                    core::array::from_fn(|k| core::slice::from_raw_parts(p0_base[k].add(base), count)),
+                    core::array::from_fn(|k| core::slice::from_raw_parts(p1_base[k].add(base), count)),
+                    core::array::from_fn(|k| e0_base[k].add(base)),
+                    core::array::from_fn(|k| e1_base[k].add(base)),
+                    paired,
+                );
+                out[0] += m[0];
+                out[1] += m[1];
+            }
+            out
+        });
+        for plane in &mut self.planes {
+            unsafe { plane.set_len(n + 2 * half) };
+        }
+        self.tail = true;
         sums.into_iter().fold([F162::ZERO; 2], |a, b| [a[0] + b[0], a[1] + b[1]])
     }
 
@@ -580,36 +661,43 @@ impl<'a> Switch<'a> {
         if half == 0 {
             return;
         }
-        let (l, lp) = (self.lt.as_ref().unwrap(), &ByteTables::new(&self.lp));
+        for plane in &mut self.planes {
+            assert!(plane.len() == n && plane.capacity() >= n + 2 * half);
+            plane.resize(n + 2 * half, 0);
+        }
+        let owned_lt;
+        let l = match &self.lt {
+            Some(t) => t,
+            None => {
+                owned_lt = ByteTables::new(&self.l);
+                &owned_lt
+            }
+        };
+        let lp = &ByteTables::new(&self.lp);
         let eq = &self.prepared.eq;
-        let parts = par::workers(half, 1 << 12);
-        let edges: Vec<_> = (0..parts).map(|t| par::block(half, parts, t, 64.min(half))).collect();
-        let [p0, p1, p2] = &mut self.planes;
-        let (e0, e1, e2) = (&mut p0[n..], &mut p1[n..], &mut p2[n..]);
-        let (a0, b0) = e0.split_at_mut(half);
-        let (a1, b1) = e1.split_at_mut(half);
-        let (a2, b2) = e2.split_at_mut(half);
-        let chunks = par::split_mut(a0, &edges).into_iter().zip(par::split_mut(a1, &edges)).zip(par::split_mut(a2, &edges))
-            .zip(par::split_mut(b0, &edges)).zip(par::split_mut(b1, &edges)).zip(par::split_mut(b2, &edges));
-        par::for_each(chunks.zip(&edges), |((((((x0, x1), x2), y0), y1), y2), &(start, end))| {
+        let parts = par::workers(half, 1 << 9);
+        let p_addrs: [usize; 3] = core::array::from_fn(|k| self.planes[k].as_mut_ptr() as usize);
+        par::for_blocks(half, parts, 64.min(half), |_, start, end| {
             let mut tile = [B128::ZERO; 64];
             for base in (start..end).step_by(64) {
                 let count = (end - base).min(64);
                 eq.fill(base, &mut tile[..count]);
-                let o = base - start;
-                neon::dense_eq(
-                    &tile[..count], l, lp,
-                    [&mut x0[o..o + count], &mut x1[o..o + count], &mut x2[o..o + count]],
-                    [&mut y0[o..o + count], &mut y1[o..o + count], &mut y2[o..o + count]],
-                );
+                unsafe {
+                    let lo: [&mut [u64]; 3] = core::array::from_fn(|k| {
+                        core::slice::from_raw_parts_mut((p_addrs[k] as *mut u64).add(n + base), count)
+                    });
+                    let hi: [&mut [u64]; 3] = core::array::from_fn(|k| {
+                        core::slice::from_raw_parts_mut((p_addrs[k] as *mut u64).add(n + half + base), count)
+                    });
+                    neon::dense_eq(&tile[..count], l, lp, lo, hi);
+                }
             }
         });
     }
 
     fn materialize(&mut self) {
         let n = self.words.len() >> self.prepared.prefix;
-        let len = if self.dense { n + n.min(self.dense_half) } else { n };
-        let reserve = len;
+        let reserve = if self.dense { n + n.min(self.dense_half) } else { n };
         self.planes = core::array::from_fn(|_| {
             let mut v = Vec::<u64>::with_capacity(reserve);
             unsafe { v.set_len(n) };
@@ -626,9 +714,6 @@ impl<'a> Switch<'a> {
         par::for_each(chunks.zip(&edges), |(((a, b), c), &(start, _))| unsafe {
             neon::materialize_prefix(words, weights, start, [a, b, c])
         });
-        if len != n {
-            self.planes.iter_mut().for_each(|plane| plane.resize(len, 0));
-        }
         self.eoff = n;
     }
 
@@ -705,6 +790,38 @@ mod tests {
                     assert_eq!(lean.final_eval(), full.final_eval());
                 }
             }
+        }
+    }
+
+    #[test]
+    fn direct_dense_matches_switch_prover_across_parallel_and_production_prefix() {
+        let mut state = 0x51a7_9e37_79b9_7f4a_1234_5678_9abc_def0_u128;
+        let mut next = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for &(log, prefix) in &[(3usize, 0usize), (11, 8), (14, 8), (16, 8), (17, 6)] {
+            let words: Vec<_> = (0..1 << log).map(|_| B128(next())).collect();
+            let r: Vec<_> = (0..log).map(|_| B128(next())).collect();
+            let batch = eq_expand_f162(&(0..7).map(|_| F162::from_b128(B128(next()))).collect::<Vec<_>>());
+            let prepared = Prepared::with_prefix(&words, &r, prefix).unwrap();
+            let (_, eq) = SwitchProver::partial_evals_and_eq(&words, &r);
+            let mut lean = Switch::new(&words, prepared, &batch);
+            let mut full = SwitchProver::new(&words, &eq, &batch);
+            for round in 0..log {
+                assert_eq!(lean.msg(), full.msg(), "log={log} prefix={prefix} round={round}");
+                if round >= prefix {
+                    assert!(lean.tail, "direct dense should activate on round={round}");
+                    assert!(lean.lt.is_none(), "direct dense should never build ByteTables::new");
+                }
+                let x = next();
+                let challenge = F162([x as u64, (x >> 64) as u64, next() as u64 & ((1 << 34) - 1)]);
+                lean.fold(challenge);
+                full.fold(challenge);
+            }
+            assert_eq!(lean.final_eval(), full.final_eval());
         }
     }
 

@@ -82,45 +82,84 @@ struct Move { site: usize, a: i32, b: i32 }
 const NONE: Move = Move { site: SITES, a: 0, b: 0 };
 const UNITS: [(i32, i32); 6] = [(1, 0), (0, 1), (-1, 1), (-1, 0), (0, -1), (1, -1)];
 
-const fn indices() -> [Move; Q as usize] {
-    let mut index = [NONE; Q as usize];
+/// Compact unified lookup table (3,896 B total vs 10,716 B for separate `INDEX` + `FIELD`).
+/// One 8-byte entry serves `inv = x^{-1} mod Q`, `root = sqrt(x) mod Q` (or -1), and the
+/// unique unit move `(site, a, b)` whose forward syndrome is `x`.
+#[repr(C, align(8))]
+#[derive(Clone, Copy)]
+struct UnitEntry {
+    inv: u16,
+    root: i16,
+    site: u8,
+    a: i8,
+    b: i8,
+    _pad: u8,
+}
+const _: () = assert!(core::mem::size_of::<UnitEntry>() == 8);
+const _: () = assert!(SITES < u8::MAX as usize && Q <= u16::MAX as i32);
+
+impl UnitEntry {
+    #[inline(always)]
+    const fn to_move(self) -> Move {
+        Move { site: self.site as usize, a: self.a as i32, b: self.b as i32 }
+    }
+}
+
+const fn unit_lut() -> [UnitEntry; Q as usize] {
+    let mut lut = [UnitEntry { inv: 0, root: -1, site: SITES as u8, a: 0, b: 0, _pad: 0 }; Q as usize];
     let mut i = 0;
-    while i < SITES {
-        let mut u = 0;
-        while u < UNITS.len() {
-            let (a, b) = UNITS[u];
-            let x = (a * POWERS[i][0] as i32 + b * POWERS[i + SITES][0] as i32).rem_euclid(Q);
-            let y = (a * POWERS[i][1] as i32 + b * POWERS[i + SITES][1] as i32).rem_euclid(Q);
-            assert!(x != 0 && x * y % Q == 1 && index[x as usize].site == SITES);
-            index[x as usize] = Move { site: i, a, b };
-            u += 1;
+    while i < Q {
+        lut[(i * i % Q) as usize].root = i as i16;
+        if i == 1 {
+            lut[1].inv = 1;
+        } else if i > 1 {
+            lut[i as usize].inv = (Q - ((Q / i) * lut[(Q % i) as usize].inv as i32) % Q) as u16;
         }
         i += 1;
     }
-    index
+    let mut site = 0;
+    while site < SITES {
+        let mut u = 0;
+        while u < UNITS.len() {
+            let (a, b) = UNITS[u];
+            let x = (a * POWERS[site][0] as i32 + b * POWERS[site + SITES][0] as i32).rem_euclid(Q);
+            let y = (a * POWERS[site][1] as i32 + b * POWERS[site + SITES][1] as i32).rem_euclid(Q);
+            assert!(x != 0 && x * y % Q == 1 && lut[x as usize].site as usize == SITES);
+            assert!(lut[x as usize].inv as i32 == y);
+            lut[x as usize].site = site as u8;
+            lut[x as usize].a = a as i8;
+            lut[x as usize].b = b as i8;
+            u += 1;
+        }
+        site += 1;
+    }
+    lut
 }
-static INDEX: [Move; Q as usize] = indices();
+static UNIT_LUT: [UnitEntry; Q as usize] = unit_lut();
 
 #[inline]
 fn solve(s: i32, t: i32) -> Option<([Move; 2], usize)> {
     if s == 0 || t == 0 {
         return (s == 0 && t == 0).then_some(([NONE; 2], 0));
     }
-    if FIELD.1[s as usize] == t {
-        return Some(([INDEX[s as usize], NONE], 1));
+    let e0 = UNIT_LUT[s as usize];
+    if i32::from(e0.inv) == t {
+        return Some(([e0.to_move(), NONE], 1));
     }
-    let delta = (s * s - 4 * s * FIELD.1[t as usize]).rem_euclid(Q);
-    let root = i32::from(FIELD.0[delta as usize]);
+    let inv_t = i32::from(UNIT_LUT[t as usize].inv);
+    let delta = (((s as u32) * ((s + 4 * (Q - inv_t)) as u32)) % (Q as u32)) as usize;
+    let root = i32::from(UNIT_LUT[delta].root);
     if root < 0 {
         return None;
     }
-    let half = (Q + 1) / 2;
-    let x = ((s + root) * half % Q) as usize;
-    let y = ((s - root) * half).rem_euclid(Q) as usize;
+    let sum = s + root;
+    let v = if sum >= Q { sum - Q } else { sum };
+    let x = ((if (v & 1) != 0 { v + Q } else { v }) >> 1) as usize;
+    let y = (if s >= x as i32 { s - x as i32 } else { s + Q - x as i32 }) as usize;
     if x == 0 || y == 0 {
         return None;
     }
-    let (a, b) = (INDEX[x], INDEX[y]);
+    let (a, b) = (UNIT_LUT[x].to_move(), UNIT_LUT[y].to_move());
     if a.site != b.site {
         Some(([a, b], 2))
     } else {
@@ -180,22 +219,31 @@ fn guarded(r: &[[i16; 8]; N], class: usize, lane: usize, pick: ([Move; 2], usize
         sides.is_some_and(|s| gap::excludes(r, class, lane, locked, cost, weight, s))
 }
 
-const fn squares_and_inverses() -> ([i16; Q as usize], [i32; Q as usize]) {
-    let mut roots = [-1; Q as usize];
-    let mut inv = [0; Q as usize];
-    let mut i = 0;
-    while i < Q {
-        roots[(i * i % Q) as usize] = i as i16;
-        if i == 1 {
-            inv[i as usize] = 1;
-        } else if i > 1 {
-            inv[i as usize] = Q - ((Q / i) * inv[(Q % i) as usize]) % Q;
+// Exact integer thresholds equivalent to `32 * (lower - cost) > MARGIN` for
+// weight-1 (metric = 1, count = 4) and distinct-site weight-2 (metric = 2, count = 3).
+// Since MARGIN = 7 * P^2, dividing both sides by P > 0 eliminates all i64 / P^2 multiplies.
+const W1_LIMIT: i32 = ((89 * P - 1) / 32) - 4 * PIVOT as i32;
+const W2_LIMIT: i32 = ((25 * P - 1) / 32) - 3 * PIVOT as i32;
+const _: () = {
+    let w1_ok = 32 * (3 * P_SQUARE - P as i64 * (4 * PIVOT as i64 + W1_LIMIT as i64)) > MARGIN;
+    let w1_hi = 32 * (3 * P_SQUARE - P as i64 * (4 * PIVOT as i64 + W1_LIMIT as i64 + 1)) > MARGIN;
+    assert!(w1_ok && !w1_hi);
+    let w2_ok = 32 * (P_SQUARE - P as i64 * (3 * PIVOT as i64 + W2_LIMIT as i64)) > MARGIN;
+    let w2_hi = 32 * (P_SQUARE - P as i64 * (3 * PIVOT as i64 + W2_LIMIT as i64 + 1)) > MARGIN;
+    assert!(w2_ok && !w2_hi);
+    let mut j = 0;
+    while j < Q as usize {
+        assert!((UNIT_LUT[j].inv as i32) < Q);
+        assert!(UNIT_LUT[j].root >= -1 && (UNIT_LUT[j].root as i32) < Q);
+        if j > 0 {
+            assert!((UNIT_LUT[j].site as usize) < SITES);
+            let a = UNIT_LUT[j].a as i32;
+            let b = UNIT_LUT[j].b as i32;
+            assert!(a * a + a * b + b * b == 1);
         }
-        i += 1;
+        j += 1;
     }
-    (roots, inv)
-}
-static FIELD: ([i16; Q as usize], [i32; Q as usize]) = squares_and_inverses();
+};
 
 #[inline]
 unsafe fn repair_class(r: &[[i16; 8]; N], class: usize, lane: usize, row: usize, ctx: &Repair, dev: *mut i32) {
@@ -393,6 +441,19 @@ const fn side_lut() -> [u16; 512] {
     lut
 }
 static SIDE_LUT: [u16; 512] = side_lut();
+const _: () = {
+    let mut i = 0;
+    while i < 512 {
+        assert!((SIDE_LUT[i] as i32) < Q);
+        i += 1;
+    }
+};
+
+#[cold]
+#[inline(never)]
+fn norm_side_slow(s: i16) -> i32 {
+    (-i32::from(s) * INV_P).rem_euclid(Q)
+}
 
 #[inline(always)]
 fn norm_side(s: i16) -> i32 {
@@ -400,7 +461,7 @@ fn norm_side(s: i16) -> i32 {
     if idx < 512 {
         i32::from(SIDE_LUT[idx])
     } else {
-        (-i32::from(s) * INV_P).rem_euclid(Q)
+        norm_side_slow(s)
     }
 }
 
@@ -411,28 +472,22 @@ unsafe fn pair_phase_scalar(
     raw_ptr: *const int16x8_t, phase_ptr: *const i16, class: usize, lane: usize, site: usize,
 ) -> (i32, i32) {
     let k = 4 * site + class;
-    let raw_i16 = raw_ptr as *const i16;
+    let r0 = (raw_ptr as *const i16).add(8 * k + lane);
+    let p0 = phase_ptr.add(k);
     let pk = super::PHASE_EXACT_K as i16;
-    let r_lo = *raw_i16.add(8 * k + lane);
-    let r_hi = *raw_i16.add(8 * (k + MATE) + lane);
-    let a_raw = (*phase_ptr.add(k)).wrapping_add(r_lo.wrapping_mul(pk));
-    let b_raw = (*phase_ptr.add(k + MATE)).wrapping_add(r_hi.wrapping_mul(pk));
+    let r_lo = *r0;
+    let r_hi = *r0.add(8 * MATE);
+    let a_raw = (*p0).wrapping_add(r_lo.wrapping_mul(pk));
+    let b_raw = (*p0.add(MATE)).wrapping_add(r_hi.wrapping_mul(pk));
     let a = (i32::from(a_raw) * -P) >> 16;
     let b = (i32::from(b_raw) * -P) >> 16;
     let ab = a + b;
     let sum = ab.abs();
     let diff = (a - b).abs();
     let score = sum + ((sum + diff) >> 1);
-    if score <= P {
-        (a, b)
-    } else {
-        let dir = if ab >= 0 { P } else { -P };
-        if a.abs() >= b.abs() {
-            (a - dir, b)
-        } else {
-            (a, b - dir)
-        }
-    }
+    let dir = if ab >= 0 { P } else { -P };
+    let (a_adj, b_adj) = if a.abs() >= b.abs() { (a - dir, b) } else { (a, b - dir) };
+    if score > P { (a_adj, b_adj) } else { (a, b) }
 }
 
 #[cold]
@@ -452,8 +507,88 @@ unsafe fn recover_phase_class_slow(
     }
 }
 
-/// Hot lazy recovery path: ~35% of phase classes have a dirty lane, and ~98% of those resolve
-/// immediately with 1 (or 2) scalar `pair_phase_scalar` evaluations and zero `materialize_phase_class`.
+/// Cold weight-2 / weight-0 / slow fallback for lanes that did not clear the weight-1 fast path.
+/// Shares the exact register-only ABI of `recover_phase_class_lazy` so the fast path exits via a
+/// sibling tail call (`b`) with zero `bl` calls and minimal prologue/epilogue overhead.
+#[cold]
+#[inline(never)]
+unsafe fn recover_phase_class_fallback(
+    raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
+    side0: int16x8_t, side1: int16x8_t, mass: uint16x8_t, mut rem: u64,
+    row: usize, ctx: &Repair, wide: *mut i32,
+) {
+    let left: [i16; 8] = core::mem::transmute(side0);
+    let right: [i16; 8] = core::mem::transmute(side1);
+    let mass_arr: [u16; 8] = core::mem::transmute(mass);
+    let side_lut = SIDE_LUT.as_ptr();
+    let unit_lut = UNIT_LUT.as_ptr();
+    let wide_class = wide.add(8 * class);
+    let mut slow_mask = 0u64;
+    while rem != 0 {
+        let lane = (rem.trailing_zeros() >> 3) as usize;
+        let lane_mask = 0xffu64 << (8 * lane);
+        rem ^= lane_mask;
+        let idx0 = (i32::from(*left.get_unchecked(lane)) + SIDE_LUT_BIAS) as usize;
+        let idx1 = (i32::from(*right.get_unchecked(lane)) + SIDE_LUT_BIAS) as usize;
+        if (idx0 | idx1) >= 512 {
+            slow_mask |= lane_mask;
+            continue;
+        }
+        let s0 = usize::from(*side_lut.add(idx0));
+        let s1 = usize::from(*side_lut.add(idx1));
+        let m_lane = i32::from(*mass_arr.get_unchecked(lane));
+        if s0 == 0 {
+            if s1 == 0 && m_lane <= MASS_LIMIT {
+                continue;
+            }
+            slow_mask |= lane_mask;
+            continue;
+        }
+        if s1 != 0 && usize::from((*unit_lut.add(s0)).inv) != s1 {
+            let s = s0 as i32;
+            let inv_t = i32::from((*unit_lut.add(s1)).inv);
+            let delta = (((s as u32) * ((s + 4 * (Q - inv_t)) as u32)) % (Q as u32)) as usize;
+            let root = i32::from((*unit_lut.add(delta)).root);
+            if root >= 0 {
+                let sum = s + root;
+                let v = if sum >= Q { sum - Q } else { sum };
+                let x = ((if (v & 1) != 0 { v + Q } else { v }) >> 1) as usize;
+                let y = (if s >= x as i32 { s - x as i32 } else { s + Q - x as i32 }) as usize;
+                debug_assert!(x > 0 && x < Q as usize && y > 0 && y < Q as usize);
+                let ea = *unit_lut.add(x);
+                let eb = *unit_lut.add(y);
+                if ea.site != eb.site {
+                    let sa = usize::from(ea.site);
+                    let sb = usize::from(eb.site);
+                    let (ma0, mb0) = (i32::from(ea.a), i32::from(ea.b));
+                    let (ma1, mb1) = (i32::from(eb.a), i32::from(eb.b));
+                    let (a0, b0) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, sa);
+                    let (a1, b1) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, sb);
+                    let dot0 = (2 * a0 + b0) * ma0 + (a0 + 2 * b0) * mb0;
+                    let dot1 = (2 * a1 + b1) * ma1 + (a1 + 2 * b1) * mb1;
+                    if 4 * m_lane + dot0 + dot1 <= W2_LIMIT {
+                        let p0 = wide_class.add(32 * sa + lane);
+                        *p0 += P * ma0;
+                        *p0.add(8 * MATE) += P * mb0;
+                        let p1 = wide_class.add(32 * sb + lane);
+                        *p1 += P * ma1;
+                        *p1.add(8 * MATE) += P * mb1;
+                        continue;
+                    }
+                }
+            }
+        }
+        slow_mask |= lane_mask;
+    }
+    if slow_mask != 0 {
+        recover_phase_class_slow(raw_ptr, phase_ptr, class, &left, &right, &mass_arr, slow_mask, row, ctx, wide);
+    }
+}
+
+/// Hot lazy recovery path: ~35% of phase classes have a dirty lane, and ~92% of those resolve
+/// immediately at weight 1 with one 8-byte `UNIT_LUT` entry, one scalar `pair_phase_scalar`, and
+/// the exact integer threshold `W1_LIMIT`. Call-free loop + sibling tail call to the cold fallback
+/// avoids saving `x29`/`x30` and minimizes callee-saved register spills on the ~92% fast path.
 #[inline(never)]
 unsafe fn recover_phase_class_lazy(
     raw_ptr: *mut int16x8_t, phase_ptr: *const i16, class: usize,
@@ -463,55 +598,44 @@ unsafe fn recover_phase_class_lazy(
     let left: [i16; 8] = core::mem::transmute(side0);
     let right: [i16; 8] = core::mem::transmute(side1);
     let mass_arr: [u16; 8] = core::mem::transmute(mass);
-    let mut slow_mask = 0u64;
+    let side_lut = SIDE_LUT.as_ptr();
+    let unit_lut = UNIT_LUT.as_ptr();
+    let wide_class = wide.add(8 * class);
+    let mut deferred = 0u64;
     while rem != 0 {
         let lane = (rem.trailing_zeros() >> 3) as usize;
-        rem ^= 0xffu64 << (8 * lane);
+        let lane_mask = 0xffu64 << (8 * lane);
+        rem ^= lane_mask;
         if ctx.words[lane].1 == 0 {
             continue;
         }
-        let s0 = norm_side(left[lane]);
-        let s1 = norm_side(right[lane]);
-        let m_lane = i32::from(mass_arr[lane]);
-        if let Some((moves, weight)) = solve(s0, s1) {
-            let mut cost = 0i64;
-            if moves[0].site != SITES {
-                let m0 = moves[0];
-                let (a0, b0) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, m0.site);
-                let metric0 = m0.a * m0.a + m0.a * m0.b + m0.b * m0.b;
-                cost += P_SQUARE * i64::from(metric0)
-                    + i64::from(P * ((2 * a0 + b0) * m0.a + (a0 + 2 * b0) * m0.b));
-                if moves[1].site != SITES {
-                    let m1 = moves[1];
-                    let (a1, b1) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, m1.site);
-                    let metric1 = m1.a * m1.a + m1.a * m1.b + m1.b * m1.b;
-                    cost += P_SQUARE * i64::from(metric1)
-                        + i64::from(P * ((2 * a1 + b1) * m1.a + (a1 + 2 * b1) * m1.b));
-                }
-            }
-            let count = (5 - weight) as i64;
-            let facets = count as i32 * i32::from(PIVOT) + 4 * m_lane;
-            let lower = count * P_SQUARE - i64::from(P) * i64::from(facets);
-            if 32 * (lower - cost) > MARGIN {
-                if moves[0].site != SITES {
-                    let m0 = moves[0];
-                    let k0 = 4 * m0.site + class;
-                    *wide.add(8 * k0 + lane) += P * m0.a;
-                    *wide.add(8 * (k0 + MATE) + lane) += P * m0.b;
-                    if moves[1].site != SITES {
-                        let m1 = moves[1];
-                        let k1 = 4 * m1.site + class;
-                        *wide.add(8 * k1 + lane) += P * m1.a;
-                        *wide.add(8 * (k1 + MATE) + lane) += P * m1.b;
+        let idx0 = (i32::from(*left.get_unchecked(lane)) + SIDE_LUT_BIAS) as usize;
+        let idx1 = (i32::from(*right.get_unchecked(lane)) + SIDE_LUT_BIAS) as usize;
+        if (idx0 | idx1) < 512 {
+            let s0 = usize::from(*side_lut.add(idx0));
+            let s1 = usize::from(*side_lut.add(idx1));
+            if s0 != 0 {
+                let e0 = *unit_lut.add(s0);
+                if usize::from(e0.inv) == s1 {
+                    let site = usize::from(e0.site);
+                    let ma = i32::from(e0.a);
+                    let mb = i32::from(e0.b);
+                    let m_lane = i32::from(*mass_arr.get_unchecked(lane));
+                    let (a0, b0) = pair_phase_scalar(raw_ptr, phase_ptr, class, lane, site);
+                    let dot0 = (2 * a0 + b0) * ma + (a0 + 2 * b0) * mb;
+                    if 4 * m_lane + dot0 <= W1_LIMIT {
+                        let p = wide_class.add(32 * site + lane);
+                        *p += P * ma;
+                        *p.add(8 * MATE) += P * mb;
+                        continue;
                     }
                 }
-                continue;
             }
         }
-        slow_mask |= 0xffu64 << (8 * lane);
+        deferred |= lane_mask;
     }
-    if slow_mask != 0 {
-        recover_phase_class_slow(raw_ptr, phase_ptr, class, &left, &right, &mass_arr, slow_mask, row, ctx, wide);
+    if deferred != 0 {
+        recover_phase_class_fallback(raw_ptr, phase_ptr, class, side0, side1, mass, deferred, row, ctx, wide);
     }
 }
 
@@ -626,7 +750,7 @@ mod tests {
     fn all_field_pairs_including_repeated_units() {
         for i in 1..Q as usize {
             for j in i..Q as usize {
-                let (a, b) = (INDEX[i], INDEX[j]);
+                let (a, b) = (UNIT_LUT[i].to_move(), UNIT_LUT[j].to_move());
                 let [s, t] = [side(a), side(b)];
                 let (got, weight) = solve((s[0] + t[0]) % Q, (s[1] + t[1]) % Q).unwrap();
                 let mut truth = [a, b];
@@ -769,7 +893,7 @@ mod tests {
                 }).collect();
                 let mass = facets.iter().map(|&x| (x - i32::from(PIVOT) + 3).max(0) >> 2).sum();
                 facets.sort_unstable_by_key(|&x| -x);
-                for (moves, w) in [([NONE; 2], 0), ([INDEX[1], NONE], 1),
+                for (moves, w) in [([NONE; 2], 0), ([UNIT_LUT[1].to_move(), NONE], 1),
                                    ([Move { site: 2, a: 2, b: -1 }, NONE], 2),
                                    ([Move { site: 52, a: 0, b: 1 }, Move { site: 7, a: -1, b: 0 }], 2)] {
                     let mut cost = 0i64;
@@ -797,7 +921,7 @@ mod tests {
             r[k + MATE][0] = 1;
         }
         assert!(!has_margin(&r, 0, 0, ([NONE; 2], 0), &[NONE; 2], class_mass(&r, 0, 0)));
-        assert!(!has_margin(&[[0; 8]; N], 0, 0, ([INDEX[1], NONE], 1), &[INDEX[1], NONE], 0));
+        assert!(!has_margin(&[[0; 8]; N], 0, 0, ([UNIT_LUT[1].to_move(), NONE], 1), &[UNIT_LUT[1].to_move(), NONE], 0));
     }
 
     #[test]
@@ -2462,7 +2586,7 @@ fn lazy_phase_pairs_match_full_class() {
     }
     for s in 0..Q {
         for t in 0..Q {
-            if s != 0 && t != 0 { assert_eq!(s * t % Q == 1, FIELD.1[s as usize] == t); }
+            if s != 0 && t != 0 { assert_eq!(s * t % Q == 1, i32::from(UNIT_LUT[s as usize].inv) == t); }
         }
     }
     // Scalar decoding covers every site and lane, including signed endpoints.
@@ -2496,5 +2620,87 @@ fn lazy_phase_pairs_match_full_class() {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_unit_lut_solve_and_fast_thresholds_match_reference() {
+    // 1. Exhaustive 487 x 487 check: division-free solve() and UNIT_LUT match the direct
+    // quadratic formula over GF(487), and whenever s != 0 && t != 0 with root >= 0, x != 0 && y != 0.
+    let half = (Q + 1) / 2;
+    let mut roots = [-1i16; Q as usize];
+    let mut inv = [0i32; Q as usize];
+    for i in 0..Q {
+        roots[(i * i % Q) as usize] = i as i16;
+        if i == 1 {
+            inv[1] = 1;
+        } else if i > 1 {
+            inv[i as usize] = Q - ((Q / i) * inv[(Q % i) as usize]) % Q;
+        }
+    }
+    for i in 0..Q as usize {
+        assert_eq!(i32::from(UNIT_LUT[i].inv), inv[i]);
+        assert_eq!(UNIT_LUT[i].root, roots[i]);
+    }
+    for s in 0..Q {
+        for t in 0..Q {
+            let ref_sol = if s == 0 || t == 0 {
+                (s == 0 && t == 0).then_some(([NONE; 2], 0usize))
+            } else if inv[s as usize] == t {
+                Some(([UNIT_LUT[s as usize].to_move(), NONE], 1))
+            } else {
+                let delta = (s * s - 4 * s * inv[t as usize]).rem_euclid(Q);
+                let root = i32::from(roots[delta as usize]);
+                if root < 0 {
+                    None
+                } else {
+                    let x = ((s + root) * half % Q) as usize;
+                    let y = ((s - root) * half).rem_euclid(Q) as usize;
+                    assert!(x != 0 && y != 0, "nonzero s={s}, t={t} must give nonzero roots");
+                    let (a, b) = (UNIT_LUT[x].to_move(), UNIT_LUT[y].to_move());
+                    if a.site != b.site {
+                        Some(([a, b], 2))
+                    } else {
+                        let (u, v) = (a.a + b.a, a.b + b.b);
+                        let weight = u.abs().max(v.abs()).max((u + v).abs()) as usize;
+                        Some(([Move { site: a.site, a: u, b: v }, NONE], weight))
+                    }
+                }
+            };
+            assert_eq!(solve(s, t), ref_sol, "solve({s}, {t})");
+        }
+    }
+
+    // 2. Exact equivalence of W1_LIMIT and W2_LIMIT to `32 * (lower - cost) > MARGIN` across
+    // the full reachable range of (mass, dot), plus proof that same-site weight-2 never passes.
+    for m_lane in [0, 1, 10, 250, 1000, MASS_LIMIT, MASS_LIMIT + 1, 16384, u16::MAX as i32] {
+        for dot in (-2 * P - 10..=2 * P + 10).step_by(7) {
+            let cost1 = P_SQUARE + i64::from(P) * i64::from(dot);
+            let lower1 = 4 * P_SQUARE - i64::from(P) * i64::from(4 * i32::from(PIVOT) + 4 * m_lane);
+            assert_eq!(4 * m_lane + dot <= W1_LIMIT, 32 * (lower1 - cost1) > MARGIN);
+
+            let cost2 = 2 * P_SQUARE + i64::from(P) * i64::from(dot);
+            let lower2 = 3 * P_SQUARE - i64::from(P) * i64::from(3 * i32::from(PIVOT) + 4 * m_lane);
+            assert_eq!(4 * m_lane + dot <= W2_LIMIT, 32 * (lower2 - cost2) > MARGIN);
+        }
+        for delta in -3..=3 {
+            let d1 = W1_LIMIT - 4 * m_lane + delta;
+            let cost1 = P_SQUARE + i64::from(P) * i64::from(d1);
+            let lower1 = 4 * P_SQUARE - i64::from(P) * i64::from(4 * i32::from(PIVOT) + 4 * m_lane);
+            assert_eq!(4 * m_lane + d1 <= W1_LIMIT, 32 * (lower1 - cost1) > MARGIN);
+
+            let d2 = W2_LIMIT - 4 * m_lane + delta;
+            let cost2 = 2 * P_SQUARE + i64::from(P) * i64::from(d2);
+            let lower2 = 3 * P_SQUARE - i64::from(P) * i64::from(3 * i32::from(PIVOT) + 4 * m_lane);
+            assert_eq!(4 * m_lane + d2 <= W2_LIMIT, 32 * (lower2 - cost2) > MARGIN);
+        }
+    }
+    // Same-site weight-2 (metric >= 3, count = 3) with any nearest-cell (a, b) has |dot| <= 2*P,
+    // so 32*(lower - cost) <= 32*P*(2*P - 3*PIVOT) < 0 < MARGIN unconditionally.
+    for metric in 3..=4i64 {
+        let min_cost = metric * P_SQUARE - i64::from(P) * i64::from(2 * P);
+        let max_lower = 3 * P_SQUARE - i64::from(P) * i64::from(3 * i32::from(PIVOT));
+        assert!(32 * (max_lower - min_cost) <= MARGIN);
     }
 }

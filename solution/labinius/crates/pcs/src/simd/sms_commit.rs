@@ -487,7 +487,7 @@ const _: () = assert!(STREAMS == 7 && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 7;
+const PREFETCH_SLOTS: usize = 6;
 /// Key prefetch distance of the wide (16-batch) sink: its loop asm hard-codes 4 rows ahead.
 const WIDE_PREFETCH_SLOTS: usize = 4;
 

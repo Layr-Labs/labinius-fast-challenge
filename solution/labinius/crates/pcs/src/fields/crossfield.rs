@@ -2574,11 +2574,11 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 29;
+const MATERIALIZE_AHEAD: usize = 28;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
-const BIND_LEAD: usize = 120;
+const BIND_LEAD: usize = 96;
 
 /// Broadcast an `F162` weight into two AOS-4-lane ZMM vectors (`[e01, e2]`):
 /// `e01` repeats `(w0, w1)` across all four 128-bit lanes and `e2` broadcasts `w2`.
@@ -2880,7 +2880,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
-const BIND_STRETCH: usize = 2176;
+const BIND_STRETCH: usize = 2304;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -4729,6 +4729,6 @@ static MAIN_PROBE_1845_6: [u8; 1845] = [0u8; 1845];
 #[used]
 static MAIN_PROBE_1772_6: [u8; 1772] = [0u8; 1772];
 
-/// Layout-only padding: an unused static of fixed size (no executable code path changes).
+/// Layout probe: a used static of fixed size.
 #[used]
-static LAYOUT_PAD_1600: [u8; 1600] = [0u8; 1600];
+static MAIN_PROBE_1313_20: [u8; 1313] = [0u8; 1313];

@@ -1343,7 +1343,7 @@ pub trait SliceSink<const H: usize> {
     #[inline(always)]
     unsafe fn post_tails(&mut self, k: usize, wbuf: *mut i16) {
         for j in 0..6 {
-            r3pair_tail_block::<H>(wbuf, k, j);
+            r3pair_tail_block_next::<H>(wbuf, k, j, j + 1 < 6);
         }
     }
     /// See [`Self::ahead`]: returns once quarter `k`'s six tail transforms are complete.

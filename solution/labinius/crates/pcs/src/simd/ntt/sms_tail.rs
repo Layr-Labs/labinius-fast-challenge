@@ -749,10 +749,12 @@ macro_rules! pftw {
     };
 }
 
-/// Level 4 for scaled bands (`j = 1, 2, 3, 5`) with register-cached `t4[0..4]` + `+om`:
-/// preloads `(w1, w1', w2, w2', +om)` into the last-consumed registers `(zmm8, zmm17, zmm5,
-/// zmm14, zmm26)`, eliminating 36 redundant 512-bit L1D loads per scaled block (74 -> 38) with
-/// zero extra p0/p5 uops and smaller code size.
+/// Level 4 for scaled bands (`j = 1, 2, 3, 5`) with `+om` permanently held in `zmm29` and
+/// `t4[0..4]` register-cached in `(zmm8, zmm17, zmm26, zmm14)`:
+/// - Freeing `zmm26` from `+om` lets `(w1, w1', w2)` stay live all the way into butterfly 8
+///   (only `[{t4}+192]` is read from memory on butterfly 8 -> `34` loads/blk vs `38` in `stack3`),
+///   eliminates the per-iteration `+om` preload (`-1` loop insn), and keeps butterflies `0..6`
+///   2-way software-pipelined via `zmm28` and dead `zmm23`.
 macro_rules! level4_reg {
     (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
         concat!(
@@ -764,12 +766,12 @@ macro_rules! level4_reg {
             "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
             "vpsubw zmm", $a1, ", zmm", $a1, ", zmm", $t, "\n",
             "vpmullw zmm", $t, ", zmm", $a2, ", zmm14\n",
-            "vpmulhw zmm", $a2, ", zmm", $a2, ", zmm5\n",
+            "vpmulhw zmm", $a2, ", zmm", $a2, ", zmm26\n",
             "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
             "vpsubw zmm", $a2, ", zmm", $a2, ", zmm", $t, "\n",
             "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
             "vpmullw zmm30, zmm", $t, ", zmm31\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", zmm26\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm29\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
         )
@@ -786,65 +788,67 @@ macro_rules! tail27_l4_scaled {
         concat!(
             "vmovdqa64 zmm8, [{t4}+0]\n",
             "vmovdqa64 zmm17, [{t4}+64]\n",
-            "vmovdqa64 zmm5, [{t4}+128]\n",
+            "vmovdqa64 zmm26, [{t4}+128]\n",
             "vmovdqa64 zmm14, [{t4}+192]\n",
-            "vmovdqa64 zmm26, [{c}+64]\n",
             level4_reg!(plain 0, 9, 18, 0, 576, 1152, 28),
-            level4_reg!(plain 3, 12, 21, 192, 768, 1344, 29),
+            level4_reg!(plain 3, 12, 21, 192, 768, 1344, 23),
             bfly!(0, 9, 18, 28),
             level4_reg!(plain 6, 15, 24, 384, 960, 1536, 28),
-            bfly!(3, 12, 21, 29),
-            level4_reg!(bar 1, 10, 19, 64, 640, 1216, 29),
+            bfly!(3, 12, 21, 23),
+            level4_reg!(bar 1, 10, 19, 64, 640, 1216, 23),
             bfly!(6, 15, 24, 28),
             level4_reg!(plain 4, 13, 22, 256, 832, 1408, 28),
-            bfly!(1, 10, 19, 29),
-            level4_reg!(plain 7, 16, 25, 448, 1024, 1600, 29),
+            bfly!(1, 10, 19, 23),
+            level4_reg!(plain 7, 16, 25, 448, 1024, 1600, 23),
             bfly!(4, 13, 22, 28),
             level4_reg!(bar 2, 11, 20, 128, 704, 1280, 28),
-            bfly!(7, 16, 25, 29),
-            // Butterfly 7 (5, 14, 23): compute a2 (zmm23) before overwriting zmm14 (w2'), then a1 (zmm14),
-            // then load a0 (zmm5) last so all 5 cached registers serve butterfly 7 too.
+            bfly!(7, 16, 25, 23),
+            // Butterfly 7 (5, 14, 23) split-pipelined: mont_tw uses only zmm30 (preserving u_6 in zmm28),
+            // then bfly 6 completes, then butterfly 7's rotation runs into zmm28.
             "vmovdqa64 zmm23, [{i}+1472]\n",
-            "vpmullw zmm29, zmm23, zmm14\n",
-            "vpmulhw zmm23, zmm23, zmm5\n",
-            "vpmulhw zmm29, zmm29, zmm27\n",
-            "vpsubw zmm23, zmm23, zmm29\n",
-            "vmovdqa64 zmm14, [{i}+896]\n",
-            "vpmullw zmm29, zmm14, zmm17\n",
-            "vpmulhw zmm14, zmm14, zmm8\n",
-            "vpmulhw zmm29, zmm29, zmm27\n",
-            "vpsubw zmm14, zmm14, zmm29\n",
-            "vpsubw zmm29, zmm14, zmm23\n",
-            "vpmullw zmm30, zmm29, zmm31\n",
-            "vpmulhw zmm29, zmm29, zmm26\n",
+            "vpmullw zmm30, zmm23, zmm14\n",
+            "vpmulhw zmm23, zmm23, zmm26\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
-            "vpsubw zmm29, zmm29, zmm30\n",
-            "vmovdqa64 zmm5, [{i}+320]\n",
+            "vpsubw zmm23, zmm23, zmm30\n",
+            "vmovdqa64 zmm14, [{i}+896]\n",
+            "vpmullw zmm30, zmm14, zmm17\n",
+            "vpmulhw zmm14, zmm14, zmm8\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm14, zmm14, zmm30\n",
             bfly!(2, 11, 20, 28),
-            // Butterfly 8 (8, 17, 26): zmm8 still holds w1 until a0 is loaded last.
-            "vmovdqa64 zmm26, [{i}+1664]\n",
-            "vpmullw zmm28, zmm26, [{t4}+192]\n",
-            "vpmulhw zmm26, zmm26, [{t4}+128]\n",
-            "vpmulhw zmm28, zmm28, zmm27\n",
-            "vpsubw zmm26, zmm26, zmm28\n",
-            "vmovdqa64 zmm17, [{i}+1088]\n",
-            "vpmullw zmm28, zmm17, [{t4}+64]\n",
-            "vpmulhw zmm17, zmm17, zmm8\n",
-            "vpmulhw zmm28, zmm28, zmm27\n",
-            "vpsubw zmm17, zmm17, zmm28\n",
+            "vpsubw zmm28, zmm14, zmm23\n",
+            "vpmullw zmm30, zmm28, zmm31\n",
+            "vpmulhw zmm28, zmm28, zmm29\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+            // Butterfly 8 (8, 17, 26) split-pipelined: uses dead zmm5 + zmm30 (preserving u_7 in zmm28)
+            // so zmm26 (w2), zmm17 (w1'), zmm8 (w1), zmm29 (+om) all come from registers (only [{t4}+192]
+            // read from memory), then a0 (zmm5) loads and bfly 7 completes before butterfly 8 rotates.
+            "vmovdqa64 zmm5, [{i}+1664]\n",
+            "vpmullw zmm30, zmm5, [{t4}+192]\n",
+            "vpmulhw zmm26, zmm5, zmm26\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm26, zmm26, zmm30\n",
+            "vmovdqa64 zmm5, [{i}+1088]\n",
+            "vpmullw zmm30, zmm5, zmm17\n",
+            "vpmulhw zmm17, zmm5, zmm8\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm17, zmm17, zmm30\n",
+            "vmovdqa64 zmm5, [{i}+320]\n",
+            bfly!(5, 14, 23, 28),
             "vpsubw zmm28, zmm17, zmm26\n",
             "vpmullw zmm30, zmm28, zmm31\n",
-            "vpmulhw zmm28, zmm28, [{c}+64]\n",
+            "vpmulhw zmm28, zmm28, zmm29\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm28, zmm28, zmm30\n",
             "vmovdqa64 zmm8, [{i}+512]\n",
-            bfly!(5, 14, 23, 29),
             bfly!(8, 17, 26, 28),
         )
     };
 }
 
-/// Level 4 for band 0 (`j = 0`), software-pipelined with alternating zmm28/zmm29 and `+om` cached in `zmm8`.
+/// Level 4 for band 0 (`j = 0`), with `+om` permanently in `zmm29` (zero twiddle/`+om` loads,
+/// `-1` loop insn) and full 9/9 2-way pipelining via `zmm28` and dead `zmm8`.
 macro_rules! band0_prep {
     (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
         concat!(
@@ -853,7 +857,7 @@ macro_rules! band0_prep {
             "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
             "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
             "vpmullw zmm30, zmm", $t, ", zmm31\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", zmm8\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm29\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
         )
@@ -868,39 +872,39 @@ macro_rules! band0_prep {
 macro_rules! tail27_l4_band0 {
     () => {
         concat!(
-            "vmovdqa64 zmm8, [{c}+64]\n",
             band0_prep!(plain 0, 9, 18, 0, 576, 1152, 28),
-            band0_prep!(plain 3, 12, 21, 192, 768, 1344, 29),
+            band0_prep!(plain 3, 12, 21, 192, 768, 1344, 8),
             bfly!(0, 9, 18, 28),
             band0_prep!(plain 6, 15, 24, 384, 960, 1536, 28),
-            bfly!(3, 12, 21, 29),
-            band0_prep!(bar 1, 10, 19, 64, 640, 1216, 29),
+            bfly!(3, 12, 21, 8),
+            band0_prep!(bar 1, 10, 19, 64, 640, 1216, 8),
             bfly!(6, 15, 24, 28),
             band0_prep!(plain 4, 13, 22, 256, 832, 1408, 28),
-            bfly!(1, 10, 19, 29),
-            band0_prep!(plain 7, 16, 25, 448, 1024, 1600, 29),
+            bfly!(1, 10, 19, 8),
+            band0_prep!(plain 7, 16, 25, 448, 1024, 1600, 8),
             bfly!(4, 13, 22, 28),
             band0_prep!(bar 2, 11, 20, 128, 704, 1280, 28),
-            bfly!(7, 16, 25, 29),
-            band0_prep!(plain 5, 14, 23, 320, 896, 1472, 29),
+            bfly!(7, 16, 25, 8),
+            band0_prep!(plain 5, 14, 23, 320, 896, 1472, 8),
             bfly!(2, 11, 20, 28),
-            // Butterfly 8 (8, 17, 26): reuse cached zmm8 (+om) before loading a0 into zmm8.
+            // Butterfly 8 (8, 17, 26) pipelined: compute u_8 in zmm28 while zmm8 holds u_7,
+            // then finish bfly 7 and load a0 into zmm8.
             "vmovdqa64 zmm17, [{i}+1088]\n",
             "vmovdqa64 zmm26, [{i}+1664]\n",
             "vpsubw zmm28, zmm17, zmm26\n",
             "vpmullw zmm30, zmm28, zmm31\n",
-            "vpmulhw zmm28, zmm28, zmm8\n",
+            "vpmulhw zmm28, zmm28, zmm29\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm28, zmm28, zmm30\n",
+            bfly!(5, 14, 23, 8),
             "vmovdqa64 zmm8, [{i}+512]\n",
-            bfly!(5, 14, 23, 29),
             bfly!(8, 17, 26, 28),
         )
     };
 }
 
-/// Level 4 for band 4 (`j = 4`) with cyclic register rename, software-pipelined with alternating
-/// zmm28/zmm29 and `+om` cached in `zmm26`.
+/// Level 4 for band 4 (`j = 4`) with cyclic register rename, `+om` permanently in `zmm29`
+/// (zero twiddle/`+om` loads, `-1` loop insn), and full 9/9 2-way pipelining via `zmm28` and dead `zmm26`.
 macro_rules! band4_prep {
     (plain $a0:literal, $a1:literal, $a2:literal, $o0:literal, $o1:literal, $o2:literal, $t:literal) => {
         concat!(
@@ -909,7 +913,7 @@ macro_rules! band4_prep {
             "vmovdqa64 zmm", $a2, ", [{i}+", $o2, "]\n",
             "vpaddw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
             "vpmullw zmm30, zmm", $t, ", zmm31\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", zmm26\n",
+            "vpmulhw zmm", $t, ", zmm", $t, ", zmm29\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
         )
@@ -936,138 +940,177 @@ macro_rules! band4_bfly {
 macro_rules! tail27_l4_band4_renamed {
     () => {
         concat!(
-            "vmovdqa64 zmm26, [{c}+64]\n",
             band4_prep!(plain 18, 0, 9, 0, 576, 1152, 28),
-            band4_prep!(plain 21, 3, 12, 192, 768, 1344, 29),
+            band4_prep!(plain 21, 3, 12, 192, 768, 1344, 26),
             band4_bfly!(18, 0, 9, 28),
             band4_prep!(plain 24, 6, 15, 384, 960, 1536, 28),
-            band4_bfly!(21, 3, 12, 29),
-            band4_prep!(bar 19, 1, 10, 64, 640, 1216, 29),
+            band4_bfly!(21, 3, 12, 26),
+            band4_prep!(bar 19, 1, 10, 64, 640, 1216, 26),
             band4_bfly!(24, 6, 15, 28),
             band4_prep!(plain 22, 4, 13, 256, 832, 1408, 28),
-            band4_bfly!(19, 1, 10, 29),
-            band4_prep!(plain 25, 7, 16, 448, 1024, 1600, 29),
+            band4_bfly!(19, 1, 10, 26),
+            band4_prep!(plain 25, 7, 16, 448, 1024, 1600, 26),
             band4_bfly!(22, 4, 13, 28),
             band4_prep!(bar 20, 2, 11, 128, 704, 1280, 28),
-            band4_bfly!(25, 7, 16, 29),
-            band4_prep!(plain 23, 5, 14, 320, 896, 1472, 29),
+            band4_bfly!(25, 7, 16, 26),
+            band4_prep!(plain 23, 5, 14, 320, 896, 1472, 26),
             band4_bfly!(20, 2, 11, 28),
-            // Butterfly 8 (26, 8, 17): reuse cached zmm26 (+om) before loading a0 into zmm26.
+            // Butterfly 8 (26, 8, 17) pipelined: compute u_8 in zmm28 while zmm26 holds u_7,
+            // then finish bfly 7 and load a0 into zmm26.
             "vmovdqa64 zmm8, [{i}+1088]\n",
             "vmovdqa64 zmm17, [{i}+1664]\n",
             "vpaddw zmm28, zmm8, zmm17\n",
             "vpmullw zmm30, zmm28, zmm31\n",
-            "vpmulhw zmm28, zmm28, zmm26\n",
+            "vpmulhw zmm28, zmm28, zmm29\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
             "vpsubw zmm28, zmm28, zmm30\n",
+            band4_bfly!(23, 5, 14, 26),
             "vmovdqa64 zmm26, [{i}+512]\n",
-            band4_bfly!(23, 5, 14, 29),
             band4_bfly!(26, 8, 17, 28),
         )
     };
 }
 
-macro_rules! mont_mem_om {
-    ($tw:literal, $off:literal, $a1:literal, $a2:literal, $t:literal, $rot:literal, $om:literal) => {
+/// Split-pipeline twin Montgomery twiddle multiply using ONLY `zmm30` as temporary, leaving
+/// the previous butterfly's rotation result `u` untouched in `zmm28` and `+om` permanently in `zmm29`.
+macro_rules! mont_tw {
+    ($tw:literal, $off:literal, $a1:literal, $a2:literal) => {
         concat!(
-            "vpmullw zmm", $t, ", zmm", $a1, ", [{", $tw, "}+0", $off, "*16+64]\n",
+            "vpmullw zmm30, zmm", $a1, ", [{", $tw, "}+0", $off, "*16+64]\n",
             "vpmulhw zmm", $a1, ", zmm", $a1, ", [{", $tw, "}+0", $off, "*16+0]\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
-            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm", $t, "\n",
-            "vpmullw zmm", $t, ", zmm", $a2, ", [{", $tw, "}+0", $off, "*16+192]\n",
-            "vpmulhw zmm", $a2, ", zmm", $a2, ", [{", $tw, "}+0", $off, "*16+128]\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", zmm27\n",
-            "vpsubw zmm", $a2, ", zmm", $a2, ", zmm", $t, "\n",
-            "vpsubw zmm", $t, ", zmm", $a1, ", zmm", $a2, "\n",
-            "vpmullw zmm30, zmm", $t, ", ", $rot, "\n",
-            "vpmulhw zmm", $t, ", zmm", $t, ", ", $om, "\n",
             "vpmulhw zmm30, zmm30, zmm27\n",
-            "vpsubw zmm", $t, ", zmm", $t, ", zmm30\n",
+            "vpsubw zmm", $a1, ", zmm", $a1, ", zmm30\n",
+            "vpmullw zmm30, zmm", $a2, ", [{", $tw, "}+0", $off, "*16+192]\n",
+            "vpmulhw zmm", $a2, ", zmm", $a2, ", [{", $tw, "}+0", $off, "*16+128]\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm", $a2, ", zmm", $a2, ", zmm30\n",
         )
     };
 }
 
-/// Shared Level 5 + Level 6 body for all six bands over contiguous `SMS_TW56` (`t56`:
-/// `+0..+704` = `t5`, `+768..+3008` = `t6`), with:
-/// - Balanced `14 L5 + 13 L6` `prefetchw [{pf_bp}+off]` + paced `3 L5 + 3 L6` `prefetcht0 [{pf_tw}+off]`.
-/// - `+om` cached in dead `zmm0` after the first L6 store (`bfly_ip!(0,1,2)`), eliminating 6 more
-///   512-bit L1D loads per block across all six bands.
+/// Split-pipeline omega rotation producing `u` in `zmm28` using permanent `+om` (`zmm29`) and
+/// `+omp` (`zmm31`), leaving `zmm30` dead for the next butterfly's `mont_tw!` (and `bar_a0!`).
+macro_rules! mont_rot_om29 {
+    ($a1:literal, $a2:literal) => {
+        concat!(
+            "vpsubw zmm28, zmm", $a1, ", zmm", $a2, "\n",
+            "vpmullw zmm30, zmm28, zmm31\n",
+            "vpmulhw zmm28, zmm28, zmm29\n",
+            "vpmulhw zmm30, zmm30, zmm27\n",
+            "vpsubw zmm28, zmm28, zmm30\n",
+        )
+    };
+}
+
+/// Shared Level 5 + Level 6 body for all six bands over contiguous `SMS_TW56` (`t56`), with `+om`
+/// permanently held in `zmm29` AND full 2-way split-pipelining across all 18 butterflies of L5+L6:
+/// - Interleaving `mont_tw!(next)` (uses only `zmm30`) between `mont_rot_om29!(cur)` (output in
+///   `zmm28`) and `bfly!(cur, 28)` keeps full 2-way pipelining in L5 AND L6 (and across the L5->L6
+///   boundary) with ZERO extra registers, cutting 12 loads/blk + 1 loop insn vs `stack3` while
+///   reducing Reservation Station dwell time for both `bfly` and `mont_rot`.
 macro_rules! tail27_l56_shared {
     () => {
         concat!(
             bar_a0!(0),
-            mont_mem!("t56", "", 3, 6, 28, "zmm31"),
+            mont_tw!("t56", "", 3, 6),
+            mont_rot_om29!(3, 6),
             pfw_bp!(0),
             bar_a0!(18),
-            mont_mem!("t56", "+16", 21, 24, 29, "zmm31"),
+            mont_tw!("t56", "+16", 21, 24),
             pfw_bp!(576),
             bfly!(0, 3, 6, 28),
+            mont_rot_om29!(21, 24),
             pfw_bp!(1152),
-            bar_a0!(9),
-            mont_mem!("t56", "+32", 12, 15, 28, "zmm31"),
             pftw!("-128"),
-            bfly!(18, 21, 24, 29),
+            bar_a0!(9),
+            mont_tw!("t56", "+32", 12, 15),
             pfw_bp!(192),
-            mont_mem!("t56", "", 4, 7, 29, "zmm31"),
+            bfly!(18, 21, 24, 28),
+            mont_rot_om29!(12, 15),
+            mont_tw!("t56", "", 4, 7),
             pfw_bp!(768),
             bfly!(9, 12, 15, 28),
-            pfw_bp!(1344),
-            mont_mem!("t56", "+16", 22, 25, 28, "zmm31"),
-            pfw_bp!(384),
-            bfly!(1, 4, 7, 29),
+            mont_rot_om29!(4, 7),
             pftw!("-64"),
-            mont_mem!("t56", "+32", 13, 16, 29, "zmm31"),
-            pfw_bp!(960),
+            mont_tw!("t56", "+16", 22, 25),
+            pfw_bp!(1344),
+            bfly!(1, 4, 7, 28),
+            mont_rot_om29!(22, 25),
+            mont_tw!("t56", "+32", 13, 16),
+            pfw_bp!(384),
             bfly!(19, 22, 25, 28),
-            pfw_bp!(1536),
-            mont_mem!("t56", "", 5, 8, 28, "zmm31"),
-            pfw_bp!(64),
-            bfly!(10, 13, 16, 29),
-            pfw_bp!(640),
-            mont_mem!("t56", "+16", 23, 26, 29, "zmm31"),
+            mont_rot_om29!(13, 16),
             pftw!(""),
+            mont_tw!("t56", "", 5, 8),
+            pfw_bp!(960),
+            bfly!(10, 13, 16, 28),
+            mont_rot_om29!(5, 8),
+            mont_tw!("t56", "+16", 23, 26),
+            pfw_bp!(1536),
             bfly!(2, 5, 8, 28),
-            pfw_bp!(1216),
-            mont_mem!("t56", "+32", 14, 17, 28, "zmm31"),
-            pfw_bp!(256),
-            bfly!(20, 23, 26, 29),
+            mont_rot_om29!(23, 26),
+            mont_tw!("t56", "+32", 14, 17),
+            pfw_bp!(64),
+            bfly!(20, 23, 26, 28),
+            mont_rot_om29!(14, 17),
+            pfw_bp!(640),
+
+            // L5 -> L6 overlap: L6 butterfly 0 (1, 2) starts while L5 butterfly 8 (11, 14, 17) finishes.
+            mont_tw!("t56", "+48", 1, 2),
             bfly!(11, 14, 17, 28),
-            pfw_bp!(832),
-            mont_mem!("t56", "+48", 1, 2, 28, "zmm31"),
-            pfw_bp!(1408),
-            mont_mem!("t56", "+64", 7, 8, 29, "zmm31"),
-            pfw_bp!(448),
+            pfw_bp!(1216),
+            mont_rot_om29!(1, 2),
+
+            mont_tw!("t56", "+64", 7, 8),
+            pfw_bp!(256),
             bfly_ip!(0, 1, 2, 28, 0, 64, 128),
-            "vmovdqa64 zmm0, [{c}+64]\n",
             pftw!("+64"),
-            mont_mem_om!("t56", "+80", 4, 5, 28, "zmm31", "zmm0"),
+            pfw_bp!(832),
+            mont_rot_om29!(7, 8),
+
+            mont_tw!("t56", "+80", 4, 5),
+            pfw_bp!(1408),
+            bfly_ip!(6, 7, 8, 28, 192, 256, 320),
+            pfw_bp!(448),
+            mont_rot_om29!(4, 5),
+
+            mont_tw!("t56", "+96", 19, 20),
             pfw_bp!(1024),
-            bfly_ip!(6, 7, 8, 29, 192, 256, 320),
-            pfw_bp!(1600),
-            mont_mem_om!("t56", "+96", 19, 20, 29, "zmm31", "zmm0"),
-            pfw_bp!(128),
             bfly_ip!(3, 4, 5, 28, 384, 448, 512),
-            pfw_bp!(704),
-            mont_mem_om!("t56", "+112", 25, 26, 28, "zmm31", "zmm0"),
+            pfw_bp!(1600),
+            mont_rot_om29!(19, 20),
+
+            mont_tw!("t56", "+112", 25, 26),
+            pfw_bp!(128),
+            bfly_ip!(18, 19, 20, 28, 576, 640, 704),
             pftw!("+128"),
-            bfly_ip!(18, 19, 20, 29, 576, 640, 704),
-            pfw_bp!(1280),
-            mont_mem_om!("t56", "+128", 22, 23, 29, "zmm31", "zmm0"),
-            pfw_bp!(320),
+            mont_rot_om29!(25, 26),
+
+            mont_tw!("t56", "+128", 22, 23),
+            pfw_bp!(704),
             bfly_ip!(24, 25, 26, 28, 768, 832, 896),
+            pfw_bp!(1280),
+            mont_rot_om29!(22, 23),
+
+            mont_tw!("t56", "+144", 10, 11),
+            pfw_bp!(320),
+            bfly_ip!(21, 22, 23, 28, 960, 1024, 1088),
             pfw_bp!(896),
-            mont_mem_om!("t56", "+144", 10, 11, 28, "zmm31", "zmm0"),
+            mont_rot_om29!(10, 11),
+
+            mont_tw!("t56", "+160", 16, 17),
             pfw_bp!(1472),
-            bfly_ip!(21, 22, 23, 29, 960, 1024, 1088),
-            pftw!("+192"),
-            mont_mem_om!("t56", "+160", 16, 17, 29, "zmm31", "zmm0"),
-            pfw_bp!(512),
             bfly_ip!(9, 10, 11, 28, 1152, 1216, 1280),
+            pftw!("+192"),
+            mont_rot_om29!(16, 17),
+
+            mont_tw!("t56", "+176", 13, 14),
+            pfw_bp!(512),
+            bfly_ip!(15, 16, 17, 28, 1344, 1408, 1472),
             pfw_bp!(1088),
-            mont_mem_om!("t56", "+176", 13, 14, 28, "zmm31", "zmm0"),
-            pfw_bp!(1664),
-            bfly_ip!(15, 16, 17, 29, 1344, 1408, 1472),
+            mont_rot_om29!(13, 14),
             bfly_ip!(12, 13, 14, 28, 1536, 1600, 1664),
+            pfw_bp!(1664),
         )
     };
 }
@@ -1096,6 +1139,7 @@ unsafe fn tail27_sms_run(
     let cv = tables::<9721>().cv.as_ptr() as *const i16;
     core::arch::asm!(
         "vmovdqa64 zmm27, [{c}]",
+        "vmovdqa64 zmm29, [{c}+64]",
         "vmovdqa64 zmm31, [{c}+128]",
         "mov {tw_inc:e}, {kind:e}",
         "and {tw_inc:e}, -4",

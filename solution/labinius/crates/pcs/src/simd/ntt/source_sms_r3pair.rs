@@ -1465,6 +1465,7 @@ mod r3pair_tail_interval_proof {
             Some(core::array::from_fn(|l| { let v = unsafe { *p.add(l) } as i64; (v, v) }))
         };
         regs.insert("zmm27".to_string(), mem("[{c}+0]").unwrap());
+        regs.insert("zmm29".to_string(), mem("[{c}+64]").unwrap());
         regs.insert("zmm31".to_string(), mem("[{c}+128]").unwrap());
         let mut i = 0;
         while i < lines.len() {

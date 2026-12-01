@@ -4205,3 +4205,7 @@ static MAIN_PROBE_1845_6: [u8; 1845] = [0u8; 1845];
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_1772_6: [u8; 1772] = [0u8; 1772];
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_2552_10: [u8; 2552] = [0u8; 2552];

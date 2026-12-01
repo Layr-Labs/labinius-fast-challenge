@@ -90,3 +90,5 @@ verifier.verify_opening(&commitment, &challenges, &point, OpeningMessage::Clear 
 ```
 
 <!-- v3-k1 -->
+
+<!-- r14 -->

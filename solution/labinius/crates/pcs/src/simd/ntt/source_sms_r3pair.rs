@@ -212,21 +212,12 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
     let mut bv = bc(&t.bv);
     // Prefix blocks use the callback buffer's block-major layout. A leaf loads
     // all 27 input vectors before storing any output, so its pointers may alias.
-    let buf = |w: *mut i16, j: usize| -> [*mut i16; H] {
-        core::array::from_fn(|h| w.add(32 * (r3pair_blk_vecs(H) * j + 27 * h)))
+    let buf = |j: usize| -> [*mut i16; H] {
+        core::array::from_fn(|h| wbuf.add(32 * (r3pair_blk_vecs(H) * j + 27 * h)))
     };
     let ro = |w: [*mut i16; H]| -> [*const i16; H] { core::array::from_fn(|h| w[h] as *const i16) };
-    // With a second buffer from the sink the quarters alternate between the two, and each is
-    // staged one quarter before the previous one is consumed ([`SliceSink::ahead`]). Stage 4 is
-    // then the next step's quarter 0, staged before this step's quarter 3 is consumed if the
-    // sink asks for it; the step whose quarter 0 was staged that way starts at stage 1.
-    let ahead = sink.ahead();
-    let wbufs = [wbuf, if ahead.is_null() { wbuf } else { ahead }];
-    let mut stage = if !ahead.is_null() && sink.primed() { 1usize } else { 0 };
 
-    loop {
-        let k = stage & 3;
-        let wbuf = wbufs[k & 1];
+    for k in 0..4 {
         if FUSED && k == 0 {
             for h in 0..core::hint::black_box(H) {
                 fill(h, idx.add(h));
@@ -412,30 +403,6 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
                 }
             }
         }
-        if !ahead.is_null() {
-            // Quarter k's tails may start; the quarter before has had this quarter's prefix to
-            // have its own run.
-            sink.post_tails(k, wbuf);
-            if (1..4).contains(&stage) {
-                sink.await_tails(stage - 1);
-                for j in 0..6 {
-                    sink.rows(6 * (stage - 1) + j, ro(buf(wbufs[(stage - 1) & 1], j)), 0, 27);
-                }
-            }
-            if stage == 3 && sink.prime() {
-                stage = 4;
-                continue;
-            }
-            if stage >= 3 {
-                sink.await_tails(3);
-                for j in 0..6 {
-                    sink.rows(18 + j, ro(buf(wbufs[1], j)), 0, 27);
-                }
-                break;
-            }
-            stage += 1;
-            continue;
-        }
         let cv = t.cv.as_ptr() as *const i16;
         let tail_blocks = core::hint::black_box(6usize);
         for j in 0..tail_blocks {
@@ -453,31 +420,9 @@ pub(crate) unsafe fn ntt_bin_batch32_r3pair_source<
         }
         for j in 0..6 {
             let kk = 6 * k + j;
-            sink.rows(kk, ro(buf(wbuf, j)), 0, 27);
-        }
-        stage += 1;
-        if stage == 4 {
-            break;
+            sink.rows(kk, ro(buf(j)), 0, 27);
         }
     }
-}
-
-/// Tail block `j` (of six) of quarter `k` for the `H` lockstep batches staged at `wbuf`: what
-/// [`ntt_bin_batch32_r3pair_source`] runs for that block between its prefix and its sink, for a
-/// sink that has the blocks transformed itself ([`SliceSink::post_tails`]).
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-pub(crate) unsafe fn r3pair_tail_block<const H: usize>(wbuf: *mut i16, k: usize, j: usize) {
-    let cv = tables::<9721>().cv.as_ptr() as *const i16;
-    let kk = 6 * k + j;
-    let (t4, t5, t6) = (
-        SMS_BAND_T4.band_ptr(j),
-        SMS_TWIDDLES.t5.as_ptr().add(12 * kk).cast::<u32>(),
-        SMS_TWIDDLES.t6.as_ptr().add(36 * kk).cast::<u32>(),
-    );
-    let bpj = wbuf.add(32 * r3pair_blk_vecs(H) * j);
-    let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
-    tail27_sms_run(bpj, H, kind, t4, t5, t6, cv);
 }
 
 #[cfg(test)]
@@ -596,7 +541,7 @@ mod sms_r3pair_source_guards {
                 &mut |h, out| {
                     assert_eq!(h, jnext);
                     jnext += 1;
-                    core::ptr::copy_nonoverlapping(&joint[h], out, 1); if FUSED && h & 1 == 1 { pack_r12_pair(out.sub(1), out); }
+                    core::ptr::copy_nonoverlapping(&joint[h], out, 1);
                 },
             );
             assert_eq!((bnext, jnext, expected.next, got.next), (H, H, 24, 24));

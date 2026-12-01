@@ -33,6 +33,20 @@ fn main() {
     // A fixed-address executable: the loader has no relative relocations to apply before `main`
     // (the segments keep the 2 MiB alignment above).
     println!("cargo:rustc-link-arg-bins=-no-pie");
+    // The commitment's code in an output section of its own ahead of `.text`: the library's
+    // `simd::commit`, `simd::ntt` and `simd::transpose_f162` modules, their closures and generic
+    // instances included, and the copies the compiler deems cold (`.text.unlikely.*`, among them
+    // `commit_paired` and `commit_roles` themselves, which the default script puts first in
+    // `.text`), in name order, every function on a 64-byte boundary. By default these functions
+    // lay spread over ~500 KB of `.text` between the fold's and the partials' code, so an edit
+    // there moved them relative to one another (a 13.8 KB function added to the fold moved 39 of
+    // the 68, the fold steal 60): pinned, their addresses depend only on their own code.
+    std::fs::write(
+        dir.join("commit-text.ld"),
+        "SECTIONS\n{\n  .text.labinius.commit : SUBALIGN(64)\n  {\n    *(SORT_BY_NAME(.text.*8labinius4simd6commit*))\n    *(SORT_BY_NAME(.text.*8labinius4simd3ntt*))\n    *(SORT_BY_NAME(.text.*8labinius4simd14transpose_f162*))\n  }\n}\nINSERT BEFORE .text;\n",
+    )
+    .expect("write the commitment's linker script");
+    println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", dir.join("commit-text.ld").display());
     static_link(&dir);
     println!("cargo:rerun-if-changed=../native_diagnostics");
     let (image, tail, hybrid, pairs) = images();

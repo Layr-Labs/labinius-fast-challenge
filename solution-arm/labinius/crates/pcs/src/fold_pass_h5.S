@@ -1043,314 +1043,308 @@ labinius_fold_pass_h5_half:
 	movi	v25.16b, #0
 	b	.Lpos_tail_labinius_fold_pass_h5_half
 .Lpos_rem8_nz_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x15], #16
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor	v0.16b, v0.16b, v28.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	eor	v6.16b, v6.16b, v29.16b
-	ldr	q30, [x10, x8]
-	ldr	q31, [x11, x8]
-	ldr	q28, [x10, x9]
-	ldr	q29, [x11, x9]
-	eor	v28.16b, v30.16b, v28.16b
-	bit	v30.16b, v12.16b, v28.16b
-	eor	v12.16b, v12.16b, v28.16b
-	eor	v29.16b, v31.16b, v29.16b
-	bit	v31.16b, v13.16b, v29.16b
-	eor	v13.16b, v13.16b, v29.16b
-	eor	v30.16b, v26.16b, v30.16b
-	bit	v26.16b, v1.16b, v30.16b
-	eor	v1.16b, v1.16b, v30.16b
-	eor	v31.16b, v27.16b, v31.16b
-	bit	v27.16b, v7.16b, v31.16b
-	eor	v7.16b, v7.16b, v31.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
+	ldp	x12, x13, [x15], #16
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q22, [x10, x14]
+	ldr	q23, [x11, x14]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ldr	q20, [x10, x22]
+	ldr	q21, [x11, x22]
+	ubfx	x22, x13, #16, #16
+	ldr	q24, [x10, x14]
+	ldr	q25, [x10, x22]
+	ldr	q26, [x11, x14]
+	ldr	q27, [x11, x22]
+	ubfx	x14, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v28.16b, v0.16b, v22.16b, v20.16b
+	eor	v20.16b, v22.16b, v20.16b
+	bit	v22.16b, v0.16b, v20.16b
+	eor	v20.16b, v23.16b, v21.16b
+	eor	v29.16b, v24.16b, v25.16b
+	eor3	v21.16b, v6.16b, v23.16b, v21.16b
+	eor3	v0.16b, v28.16b, v24.16b, v25.16b
+	bit	v23.16b, v6.16b, v20.16b
+	eor	v20.16b, v26.16b, v27.16b
+	ldr	q25, [x10, x8]
+	eor3	v6.16b, v21.16b, v26.16b, v27.16b
+	bit	v24.16b, v28.16b, v29.16b
+	ldr	q27, [x11, x8]
 	ldr	q28, [x10, x12]
+	ldr	q29, [x11, x12]
+	bit	v26.16b, v21.16b, v20.16b
+	ldr	q20, [x10, x14]
+	eor	v21.16b, v25.16b, v28.16b
+	eor	v28.16b, v27.16b, v29.16b
+	bit	v25.16b, v12.16b, v21.16b
+	eor	v21.16b, v12.16b, v21.16b
 	ldr	q29, [x10, x13]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v0.16b, v29.16b
-	eor	v0.16b, v0.16b, v29.16b
-	ldr	q30, [x11, x12]
-	ldr	q31, [x11, x13]
-	eor	v31.16b, v30.16b, v31.16b
-	bit	v30.16b, v6.16b, v31.16b
-	eor	v6.16b, v6.16b, v31.16b
-	ldr	q29, [x10, x8]
-	ldr	q31, [x10, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v12.16b, v31.16b
-	eor	v12.16b, v12.16b, v31.16b
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v1.16b, v29.16b
-	eor	v1.16b, v1.16b, v29.16b
-	ldr	q31, [x11, x8]
-	ldr	q29, [x11, x9]
-	eor	v29.16b, v31.16b, v29.16b
-	bit	v31.16b, v13.16b, v29.16b
-	eor	v13.16b, v13.16b, v29.16b
-	eor	v31.16b, v30.16b, v31.16b
-	bit	v30.16b, v7.16b, v31.16b
-	eor	v7.16b, v7.16b, v31.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	mov	v22.16b, v26.16b
-	mov	v23.16b, v27.16b
+	bit	v27.16b, v13.16b, v28.16b
+	eor	v28.16b, v13.16b, v28.16b
+	ldr	q30, [x11, x14]
+	eor	v31.16b, v22.16b, v25.16b
+	eor3	v25.16b, v1.16b, v22.16b, v25.16b
+	bit	v22.16b, v1.16b, v31.16b
+	eor	v31.16b, v23.16b, v27.16b
+	eor3	v27.16b, v7.16b, v23.16b, v27.16b
+	eor	v29.16b, v20.16b, v29.16b
+	bit	v23.16b, v7.16b, v31.16b
+	bit	v20.16b, v21.16b, v29.16b
+	eor	v12.16b, v21.16b, v29.16b
+	ldr	q21, [x11, x13]
+	eor3	v1.16b, v25.16b, v24.16b, v20.16b
+	eor	v20.16b, v24.16b, v20.16b
+	bit	v24.16b, v25.16b, v20.16b
+	eor	v20.16b, v30.16b, v21.16b
+	eor	v21.16b, v22.16b, v24.16b
+	bit	v30.16b, v28.16b, v20.16b
+	eor	v13.16b, v28.16b, v20.16b
+	bit	v22.16b, v2.16b, v21.16b
+	eor	v2.16b, v2.16b, v21.16b
+	eor3	v7.16b, v27.16b, v26.16b, v30.16b
+	eor	v20.16b, v26.16b, v30.16b
+	bit	v26.16b, v27.16b, v20.16b
+	eor	v20.16b, v23.16b, v26.16b
+	bit	v23.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
 	cmp	x17, #1
 	b.ne	.Lpos_rem8_2_labinius_fold_pass_h5_half
 	movi	v24.16b, #0
 	movi	v25.16b, #0
 	b	.Lpos_tail_labinius_fold_pass_h5_half
 .Lpos_rem8_2_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x15], #16
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor3	v30.16b, v0.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor3	v31.16b, v6.16b, v27.16b, v29.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	ldr	q28, [x10, x8]
-	ldr	q29, [x10, x9]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v12.16b, v29.16b
-	eor	v12.16b, v12.16b, v29.16b
-	eor3	v29.16b, v1.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v1.16b, v28.16b
+	ldp	x12, x13, [x15], #16
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q24, [x10, x14]
+	ldr	q25, [x11, x14]
+	ldr	q20, [x10, x22]
+	ldr	q21, [x11, x22]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ubfx	x22, x13, #16, #16
+	ldr	q26, [x10, x8]
+	ldr	q27, [x10, x12]
 	ldr	q28, [x11, x8]
-	ldr	q1, [x11, x9]
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v13.16b, v1.16b
-	eor	v13.16b, v13.16b, v1.16b
-	eor	v28.16b, v27.16b, v28.16b
-	bit	v27.16b, v7.16b, v28.16b
-	eor	v7.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldr	q28, [x10, x12]
-	ldr	q1, [x10, x13]
-	eor3	v0.16b, v30.16b, v28.16b, v1.16b
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v30.16b, v1.16b
-	ldr	q30, [x11, x12]
-	ldr	q1, [x11, x13]
-	eor3	v6.16b, v31.16b, v30.16b, v1.16b
-	eor	v1.16b, v30.16b, v1.16b
-	bit	v30.16b, v31.16b, v1.16b
-	ldr	q31, [x10, x8]
-	ldr	q1, [x10, x9]
-	eor	v1.16b, v31.16b, v1.16b
-	bit	v31.16b, v12.16b, v1.16b
-	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v29.16b, v28.16b, v31.16b
-	eor	v31.16b, v28.16b, v31.16b
-	bit	v28.16b, v29.16b, v31.16b
-	ldr	q29, [x11, x8]
-	ldr	q31, [x11, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v13.16b, v31.16b
-	eor	v13.16b, v13.16b, v31.16b
-	eor	v29.16b, v30.16b, v29.16b
-	bit	v30.16b, v7.16b, v29.16b
-	eor	v7.16b, v7.16b, v29.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	eor	v26.16b, v22.16b, v26.16b
-	bit	v22.16b, v3.16b, v26.16b
-	eor	v3.16b, v3.16b, v26.16b
-	mov	v24.16b, v22.16b
-	eor	v27.16b, v23.16b, v27.16b
-	bit	v23.16b, v9.16b, v27.16b
-	eor	v9.16b, v9.16b, v27.16b
-	mov	v25.16b, v23.16b
+	ldr	q29, [x11, x12]
+	ubfx	x12, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v30.16b, v0.16b, v24.16b, v20.16b
+	eor	v20.16b, v24.16b, v20.16b
+	eor	v27.16b, v26.16b, v27.16b
+	eor	v29.16b, v28.16b, v29.16b
+	bit	v24.16b, v0.16b, v20.16b
+	eor	v20.16b, v25.16b, v21.16b
+	eor3	v21.16b, v6.16b, v25.16b, v21.16b
+	bit	v26.16b, v12.16b, v27.16b
+	bit	v28.16b, v13.16b, v29.16b
+	eor	v12.16b, v12.16b, v27.16b
+	ldr	q31, [x10, x14]
+	eor	v29.16b, v13.16b, v29.16b
+	ldr	q13, [x10, x22]
+	bit	v25.16b, v6.16b, v20.16b
+	eor	v20.16b, v24.16b, v26.16b
+	ldr	q27, [x11, x14]
+	eor3	v26.16b, v1.16b, v24.16b, v26.16b
+	bit	v24.16b, v1.16b, v20.16b
+	eor	v20.16b, v25.16b, v28.16b
+	ldr	q1, [x11, x22]
+	eor3	v28.16b, v7.16b, v25.16b, v28.16b
+	bit	v25.16b, v7.16b, v20.16b
+	eor	v20.16b, v31.16b, v13.16b
+	ldr	q7, [x10, x12]
+	eor3	v0.16b, v30.16b, v31.16b, v13.16b
+	bit	v31.16b, v30.16b, v20.16b
+	eor	v20.16b, v27.16b, v1.16b
+	ldr	q30, [x10, x13]
+	eor3	v6.16b, v21.16b, v27.16b, v1.16b
+	bit	v27.16b, v21.16b, v20.16b
+	ldr	q20, [x11, x12]
+	ldr	q21, [x11, x13]
+	eor	v30.16b, v7.16b, v30.16b
+	bit	v7.16b, v12.16b, v30.16b
+	eor	v12.16b, v12.16b, v30.16b
+	eor	v21.16b, v20.16b, v21.16b
+	eor3	v1.16b, v26.16b, v31.16b, v7.16b
+	eor	v30.16b, v31.16b, v7.16b
+	bit	v20.16b, v29.16b, v21.16b
+	eor	v13.16b, v29.16b, v21.16b
+	bit	v31.16b, v26.16b, v30.16b
+	eor3	v7.16b, v28.16b, v27.16b, v20.16b
+	eor	v20.16b, v27.16b, v20.16b
+	eor	v21.16b, v24.16b, v31.16b
+	bit	v27.16b, v28.16b, v20.16b
+	bit	v24.16b, v2.16b, v21.16b
+	eor	v2.16b, v2.16b, v21.16b
+	eor	v20.16b, v25.16b, v27.16b
+	eor	v21.16b, v22.16b, v24.16b
+	bit	v25.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
+	bit	v24.16b, v3.16b, v21.16b
+	eor	v3.16b, v3.16b, v21.16b
+	eor	v20.16b, v23.16b, v25.16b
+	bit	v25.16b, v9.16b, v20.16b
+	eor	v9.16b, v9.16b, v20.16b
 	cmp	x17, #2
 	b.ne	.Lpos_rem8_3_labinius_fold_pass_h5_half
 	movi	v22.16b, #0
 	movi	v23.16b, #0
 	b	.Lpos_tail_labinius_fold_pass_h5_half
 .Lpos_rem8_3_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x15, #0]
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor3	v30.16b, v0.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor3	v31.16b, v6.16b, v27.16b, v29.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	ldr	q28, [x10, x8]
-	ldr	q29, [x10, x9]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v12.16b, v29.16b
-	eor	v12.16b, v12.16b, v29.16b
-	eor3	v29.16b, v1.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v1.16b, v28.16b
+	ldp	x12, x13, [x15, #0]
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q22, [x10, x14]
+	ldr	q23, [x11, x14]
+	ldr	q20, [x10, x22]
+	ldr	q21, [x11, x22]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ubfx	x22, x13, #16, #16
+	ldr	q26, [x10, x8]
+	ldr	q27, [x10, x12]
 	ldr	q28, [x11, x8]
-	ldr	q1, [x11, x9]
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v13.16b, v1.16b
-	eor	v13.16b, v13.16b, v1.16b
-	eor	v28.16b, v27.16b, v28.16b
-	bit	v27.16b, v7.16b, v28.16b
-	eor	v7.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldr	q28, [x10, x12]
-	ldr	q1, [x10, x13]
-	eor3	v0.16b, v30.16b, v28.16b, v1.16b
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v30.16b, v1.16b
-	ldr	q30, [x11, x12]
-	ldr	q1, [x11, x13]
-	eor3	v6.16b, v31.16b, v30.16b, v1.16b
-	eor	v1.16b, v30.16b, v1.16b
-	bit	v30.16b, v31.16b, v1.16b
-	ldr	q31, [x10, x8]
-	ldr	q1, [x10, x9]
-	eor	v1.16b, v31.16b, v1.16b
-	bit	v31.16b, v12.16b, v1.16b
-	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v29.16b, v28.16b, v31.16b
-	eor	v31.16b, v28.16b, v31.16b
-	bit	v28.16b, v29.16b, v31.16b
-	ldr	q29, [x11, x8]
-	ldr	q31, [x11, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v13.16b, v31.16b
-	eor	v13.16b, v13.16b, v31.16b
-	eor	v29.16b, v30.16b, v29.16b
-	bit	v30.16b, v7.16b, v29.16b
-	eor	v7.16b, v7.16b, v29.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	mov	v22.16b, v26.16b
-	mov	v23.16b, v27.16b
+	ldr	q29, [x11, x12]
+	ubfx	x12, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v30.16b, v0.16b, v22.16b, v20.16b
+	eor	v20.16b, v22.16b, v20.16b
+	eor	v27.16b, v26.16b, v27.16b
+	eor	v29.16b, v28.16b, v29.16b
+	bit	v22.16b, v0.16b, v20.16b
+	eor	v20.16b, v23.16b, v21.16b
+	eor3	v21.16b, v6.16b, v23.16b, v21.16b
+	bit	v26.16b, v12.16b, v27.16b
+	bit	v28.16b, v13.16b, v29.16b
+	eor	v12.16b, v12.16b, v27.16b
+	ldr	q31, [x10, x14]
+	eor	v29.16b, v13.16b, v29.16b
+	ldr	q13, [x10, x22]
+	bit	v23.16b, v6.16b, v20.16b
+	eor	v20.16b, v22.16b, v26.16b
+	ldr	q27, [x11, x14]
+	eor3	v26.16b, v1.16b, v22.16b, v26.16b
+	bit	v22.16b, v1.16b, v20.16b
+	eor	v20.16b, v23.16b, v28.16b
+	ldr	q1, [x11, x22]
+	eor3	v28.16b, v7.16b, v23.16b, v28.16b
+	bit	v23.16b, v7.16b, v20.16b
+	eor	v20.16b, v31.16b, v13.16b
+	ldr	q7, [x10, x12]
+	eor3	v0.16b, v30.16b, v31.16b, v13.16b
+	bit	v31.16b, v30.16b, v20.16b
+	eor	v20.16b, v27.16b, v1.16b
+	ldr	q30, [x10, x13]
+	eor3	v6.16b, v21.16b, v27.16b, v1.16b
+	bit	v27.16b, v21.16b, v20.16b
+	ldr	q20, [x11, x12]
+	ldr	q21, [x11, x13]
+	eor	v30.16b, v7.16b, v30.16b
+	bit	v7.16b, v12.16b, v30.16b
+	eor	v12.16b, v12.16b, v30.16b
+	eor	v21.16b, v20.16b, v21.16b
+	eor3	v1.16b, v26.16b, v31.16b, v7.16b
+	eor	v30.16b, v31.16b, v7.16b
+	bit	v20.16b, v29.16b, v21.16b
+	eor	v13.16b, v29.16b, v21.16b
+	bit	v31.16b, v26.16b, v30.16b
+	eor3	v7.16b, v28.16b, v27.16b, v20.16b
+	eor	v20.16b, v27.16b, v20.16b
+	eor	v21.16b, v22.16b, v31.16b
+	bit	v27.16b, v28.16b, v20.16b
+	bit	v22.16b, v2.16b, v21.16b
+	eor	v2.16b, v2.16b, v21.16b
+	eor	v20.16b, v23.16b, v27.16b
+	bit	v23.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
 .Lpos_tail_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x4], #32
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor3	v30.16b, v0.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor3	v31.16b, v6.16b, v27.16b, v29.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	ldr	q28, [x10, x8]
-	ldr	q29, [x10, x9]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v12.16b, v29.16b
-	eor	v12.16b, v12.16b, v29.16b
-	eor3	v29.16b, v1.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v1.16b, v28.16b
-	ldr	q28, [x11, x8]
-	ldr	q1, [x11, x9]
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v13.16b, v1.16b
-	eor	v13.16b, v13.16b, v1.16b
-	eor	v28.16b, v27.16b, v28.16b
-	bit	v27.16b, v7.16b, v28.16b
-	eor	v7.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldr	q28, [x10, x12]
-	ldr	q1, [x10, x13]
-	eor3	v0.16b, v30.16b, v28.16b, v1.16b
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v30.16b, v1.16b
-	ldr	q30, [x11, x12]
-	ldr	q1, [x11, x13]
-	eor3	v6.16b, v31.16b, v30.16b, v1.16b
-	eor	v1.16b, v30.16b, v1.16b
-	bit	v30.16b, v31.16b, v1.16b
-	ldr	q31, [x10, x8]
-	ldr	q1, [x10, x9]
-	eor	v1.16b, v31.16b, v1.16b
-	bit	v31.16b, v12.16b, v1.16b
-	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v29.16b, v28.16b, v31.16b
-	eor	v31.16b, v28.16b, v31.16b
-	bit	v28.16b, v29.16b, v31.16b
+	ldp	x12, x13, [x4], #32
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q20, [x10, x14]
+	ldr	q21, [x11, x14]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ldr	q26, [x10, x22]
+	ldr	q27, [x11, x22]
+	ubfx	x22, x13, #16, #16
+	ldr	q28, [x10, x14]
+	ldr	q29, [x10, x22]
+	eor3	v30.16b, v0.16b, v20.16b, v26.16b
+	eor	v26.16b, v20.16b, v26.16b
+	bit	v20.16b, v0.16b, v26.16b
+	eor	v26.16b, v21.16b, v27.16b
+	eor3	v27.16b, v6.16b, v21.16b, v27.16b
+	bit	v21.16b, v6.16b, v26.16b
+	eor	v26.16b, v28.16b, v29.16b
+	ldr	q31, [x11, x14]
+	ubfx	x14, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v0.16b, v30.16b, v28.16b, v29.16b
+	ldr	q29, [x10, x8]
+	ldr	q6, [x10, x12]
+	bit	v28.16b, v30.16b, v26.16b
+	eor	v26.16b, v29.16b, v6.16b
+	bit	v29.16b, v12.16b, v26.16b
+	eor	v12.16b, v12.16b, v26.16b
+	ldr	q30, [x11, x22]
+	eor3	v26.16b, v1.16b, v20.16b, v29.16b
+	eor	v29.16b, v20.16b, v29.16b
+	bit	v20.16b, v1.16b, v29.16b
 	ldr	q29, [x11, x8]
-	ldr	q31, [x11, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v13.16b, v31.16b
-	eor	v13.16b, v13.16b, v31.16b
-	eor	v29.16b, v30.16b, v29.16b
-	bit	v30.16b, v7.16b, v29.16b
-	eor	v7.16b, v7.16b, v29.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
+	ldr	q1, [x11, x12]
+	eor	v1.16b, v29.16b, v1.16b
+	bit	v29.16b, v13.16b, v1.16b
+	eor	v13.16b, v13.16b, v1.16b
+	eor	v1.16b, v21.16b, v29.16b
+	eor3	v29.16b, v7.16b, v21.16b, v29.16b
+	bit	v21.16b, v7.16b, v1.16b
+	eor	v7.16b, v31.16b, v30.16b
+	eor3	v6.16b, v27.16b, v31.16b, v30.16b
+	bit	v31.16b, v27.16b, v7.16b
+	ldr	q27, [x10, x14]
+	ldr	q30, [x10, x13]
 	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	eor	v26.16b, v22.16b, v26.16b
-	bit	v22.16b, v3.16b, v26.16b
-	eor	v3.16b, v3.16b, v26.16b
-	eor	v27.16b, v23.16b, v27.16b
-	bit	v23.16b, v9.16b, v27.16b
-	eor	v9.16b, v9.16b, v27.16b
+	bit	v27.16b, v12.16b, v30.16b
+	eor	v12.16b, v12.16b, v30.16b
+	ldr	q30, [x11, x14]
+	eor3	v1.16b, v26.16b, v28.16b, v27.16b
+	eor	v27.16b, v28.16b, v27.16b
+	bit	v28.16b, v26.16b, v27.16b
+	ldr	q27, [x11, x13]
+	eor	v28.16b, v20.16b, v28.16b
+	bit	v20.16b, v2.16b, v28.16b
+	eor	v2.16b, v2.16b, v28.16b
+	eor	v27.16b, v30.16b, v27.16b
+	eor	v20.16b, v22.16b, v20.16b
+	bit	v30.16b, v13.16b, v27.16b
+	bit	v22.16b, v3.16b, v20.16b
+	eor	v13.16b, v13.16b, v27.16b
+	eor	v3.16b, v3.16b, v20.16b
+	eor3	v7.16b, v29.16b, v31.16b, v30.16b
+	eor	v20.16b, v31.16b, v30.16b
 	eor	v22.16b, v24.16b, v22.16b
+	bit	v31.16b, v29.16b, v20.16b
 	bit	v24.16b, v4.16b, v22.16b
 	eor	v4.16b, v4.16b, v22.16b
-	mvn	v20.16b, v24.16b
-	eor	v23.16b, v25.16b, v23.16b
-	bit	v25.16b, v10.16b, v23.16b
-	eor	v10.16b, v10.16b, v23.16b
-	mvn	v21.16b, v25.16b
-	stp	q20, q21, [sp, #96]
+	eor	v20.16b, v21.16b, v31.16b
+	mvn	v22.16b, v24.16b
+	bit	v21.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
+	eor	v20.16b, v23.16b, v21.16b
+	bit	v23.16b, v9.16b, v20.16b
+	eor	v9.16b, v9.16b, v20.16b
+	eor	v20.16b, v25.16b, v23.16b
+	bit	v25.16b, v10.16b, v20.16b
+	eor	v10.16b, v10.16b, v20.16b
+	mvn	v20.16b, v25.16b
+	stp	q22, q20, [sp, #96]
 	add	x8, x16, #4
 	add	x9, x20, #4
 	lsr	x8, x8, #3
@@ -2492,315 +2486,309 @@ labinius_fold_pass_h5_half:
 	movi	v25.16b, #0xff
 	b	.Lneg_tail_labinius_fold_pass_h5_half
 .Lneg_rem8_nz_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x19], #16
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor3	v30.16b, v0.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor3	v31.16b, v6.16b, v27.16b, v29.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	ldr	q28, [x10, x8]
-	ldr	q29, [x10, x9]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v12.16b, v29.16b
-	eor	v12.16b, v12.16b, v29.16b
-	eor3	v29.16b, v1.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v1.16b, v28.16b
+	ldp	x12, x13, [x19], #16
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q22, [x10, x14]
+	ldr	q23, [x11, x14]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ldr	q20, [x10, x22]
+	ldr	q21, [x11, x22]
+	ubfx	x22, x13, #16, #16
+	ldr	q24, [x10, x14]
+	ldr	q25, [x10, x22]
+	ldr	q26, [x11, x14]
+	ldr	q27, [x11, x22]
+	ubfx	x14, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v28.16b, v0.16b, v22.16b, v20.16b
+	eor	v20.16b, v22.16b, v20.16b
+	bit	v22.16b, v0.16b, v20.16b
+	eor	v20.16b, v23.16b, v21.16b
+	eor	v29.16b, v24.16b, v25.16b
+	eor3	v21.16b, v6.16b, v23.16b, v21.16b
+	eor3	v0.16b, v28.16b, v24.16b, v25.16b
+	bit	v23.16b, v6.16b, v20.16b
+	eor	v20.16b, v26.16b, v27.16b
+	ldr	q25, [x10, x8]
+	eor3	v6.16b, v21.16b, v26.16b, v27.16b
+	bit	v24.16b, v28.16b, v29.16b
+	ldr	q27, [x10, x12]
 	ldr	q28, [x11, x8]
-	ldr	q1, [x11, x9]
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v13.16b, v1.16b
-	eor	v13.16b, v13.16b, v1.16b
-	eor	v28.16b, v27.16b, v28.16b
-	bit	v27.16b, v7.16b, v28.16b
-	eor	v7.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldr	q28, [x10, x12]
-	ldr	q1, [x10, x13]
-	eor3	v0.16b, v30.16b, v28.16b, v1.16b
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v30.16b, v1.16b
-	ldr	q30, [x11, x12]
-	ldr	q1, [x11, x13]
-	eor3	v6.16b, v31.16b, v30.16b, v1.16b
-	eor	v1.16b, v30.16b, v1.16b
-	bit	v30.16b, v31.16b, v1.16b
-	ldr	q31, [x10, x8]
-	ldr	q1, [x10, x9]
-	eor	v1.16b, v31.16b, v1.16b
-	bit	v31.16b, v12.16b, v1.16b
-	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v29.16b, v28.16b, v31.16b
-	eor	v31.16b, v28.16b, v31.16b
-	bit	v28.16b, v29.16b, v31.16b
-	ldr	q29, [x11, x8]
-	ldr	q31, [x11, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v13.16b, v31.16b
-	eor	v13.16b, v13.16b, v31.16b
-	eor	v29.16b, v30.16b, v29.16b
-	bit	v30.16b, v7.16b, v29.16b
-	eor	v7.16b, v7.16b, v29.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	mov	v22.16b, v26.16b
-	mov	v23.16b, v27.16b
+	bit	v26.16b, v21.16b, v20.16b
+	ldr	q20, [x11, x12]
+	ldr	q21, [x10, x14]
+	eor	v27.16b, v25.16b, v27.16b
+	bit	v25.16b, v12.16b, v27.16b
+	eor	v27.16b, v12.16b, v27.16b
+	eor	v20.16b, v28.16b, v20.16b
+	ldr	q29, [x10, x13]
+	eor3	v30.16b, v1.16b, v22.16b, v25.16b
+	bit	v28.16b, v13.16b, v20.16b
+	eor	v20.16b, v13.16b, v20.16b
+	eor	v25.16b, v22.16b, v25.16b
+	bit	v22.16b, v1.16b, v25.16b
+	eor	v25.16b, v23.16b, v28.16b
+	ldr	q31, [x11, x14]
+	eor3	v28.16b, v7.16b, v23.16b, v28.16b
+	eor	v29.16b, v21.16b, v29.16b
+	bit	v23.16b, v7.16b, v25.16b
+	ldr	q25, [x11, x13]
+	bit	v21.16b, v27.16b, v29.16b
+	eor	v12.16b, v27.16b, v29.16b
+	eor3	v1.16b, v30.16b, v24.16b, v21.16b
+	eor	v21.16b, v24.16b, v21.16b
+	bit	v24.16b, v30.16b, v21.16b
+	eor	v21.16b, v31.16b, v25.16b
+	eor	v24.16b, v22.16b, v24.16b
+	bit	v31.16b, v20.16b, v21.16b
+	eor	v13.16b, v20.16b, v21.16b
+	bit	v22.16b, v2.16b, v24.16b
+	eor	v2.16b, v2.16b, v24.16b
+	eor3	v7.16b, v28.16b, v26.16b, v31.16b
+	eor	v20.16b, v26.16b, v31.16b
+	bit	v26.16b, v28.16b, v20.16b
+	eor	v20.16b, v23.16b, v26.16b
+	bit	v23.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
 	cmp	x17, #1
 	b.ne	.Lneg_rem8_2_labinius_fold_pass_h5_half
 	movi	v24.16b, #0xff
 	movi	v25.16b, #0xff
 	b	.Lneg_tail_labinius_fold_pass_h5_half
 .Lneg_rem8_2_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x19], #16
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor3	v30.16b, v0.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor3	v31.16b, v6.16b, v27.16b, v29.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	ldr	q28, [x10, x8]
-	ldr	q29, [x10, x9]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v12.16b, v29.16b
-	eor	v12.16b, v12.16b, v29.16b
-	eor3	v29.16b, v1.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v1.16b, v28.16b
+	ldp	x12, x13, [x19], #16
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q24, [x10, x14]
+	ldr	q25, [x11, x14]
+	ldr	q20, [x10, x22]
+	ldr	q21, [x11, x22]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ubfx	x22, x13, #16, #16
+	ldr	q26, [x10, x8]
+	ldr	q27, [x10, x12]
 	ldr	q28, [x11, x8]
-	ldr	q1, [x11, x9]
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v13.16b, v1.16b
-	eor	v13.16b, v13.16b, v1.16b
-	eor	v28.16b, v27.16b, v28.16b
-	bit	v27.16b, v7.16b, v28.16b
-	eor	v7.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldr	q28, [x10, x12]
-	ldr	q1, [x10, x13]
-	eor3	v0.16b, v30.16b, v28.16b, v1.16b
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v30.16b, v1.16b
-	ldr	q30, [x11, x12]
-	ldr	q1, [x11, x13]
-	eor3	v6.16b, v31.16b, v30.16b, v1.16b
-	eor	v1.16b, v30.16b, v1.16b
-	bit	v30.16b, v31.16b, v1.16b
-	ldr	q31, [x10, x8]
-	ldr	q1, [x10, x9]
-	eor	v1.16b, v31.16b, v1.16b
-	bit	v31.16b, v12.16b, v1.16b
-	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v29.16b, v28.16b, v31.16b
-	eor	v31.16b, v28.16b, v31.16b
-	bit	v28.16b, v29.16b, v31.16b
-	ldr	q29, [x11, x8]
-	ldr	q31, [x11, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v13.16b, v31.16b
-	eor	v13.16b, v13.16b, v31.16b
-	eor	v29.16b, v30.16b, v29.16b
-	bit	v30.16b, v7.16b, v29.16b
-	eor	v7.16b, v7.16b, v29.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	eor	v26.16b, v22.16b, v26.16b
-	bit	v22.16b, v3.16b, v26.16b
-	eor	v3.16b, v3.16b, v26.16b
-	mov	v24.16b, v22.16b
-	eor	v27.16b, v23.16b, v27.16b
-	bit	v23.16b, v9.16b, v27.16b
-	eor	v9.16b, v9.16b, v27.16b
-	mov	v25.16b, v23.16b
+	ldr	q29, [x11, x12]
+	ubfx	x12, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v30.16b, v0.16b, v24.16b, v20.16b
+	eor	v20.16b, v24.16b, v20.16b
+	eor	v27.16b, v26.16b, v27.16b
+	eor	v29.16b, v28.16b, v29.16b
+	bit	v24.16b, v0.16b, v20.16b
+	eor	v20.16b, v25.16b, v21.16b
+	eor3	v21.16b, v6.16b, v25.16b, v21.16b
+	bit	v26.16b, v12.16b, v27.16b
+	bit	v28.16b, v13.16b, v29.16b
+	eor	v12.16b, v12.16b, v27.16b
+	ldr	q31, [x10, x14]
+	eor	v29.16b, v13.16b, v29.16b
+	ldr	q13, [x10, x22]
+	bit	v25.16b, v6.16b, v20.16b
+	eor	v20.16b, v24.16b, v26.16b
+	ldr	q27, [x11, x14]
+	eor3	v26.16b, v1.16b, v24.16b, v26.16b
+	bit	v24.16b, v1.16b, v20.16b
+	eor	v20.16b, v25.16b, v28.16b
+	ldr	q1, [x11, x22]
+	eor3	v28.16b, v7.16b, v25.16b, v28.16b
+	bit	v25.16b, v7.16b, v20.16b
+	eor	v20.16b, v31.16b, v13.16b
+	ldr	q7, [x10, x12]
+	eor3	v0.16b, v30.16b, v31.16b, v13.16b
+	bit	v31.16b, v30.16b, v20.16b
+	eor	v20.16b, v27.16b, v1.16b
+	ldr	q30, [x10, x13]
+	eor3	v6.16b, v21.16b, v27.16b, v1.16b
+	bit	v27.16b, v21.16b, v20.16b
+	ldr	q20, [x11, x12]
+	ldr	q21, [x11, x13]
+	eor	v30.16b, v7.16b, v30.16b
+	bit	v7.16b, v12.16b, v30.16b
+	eor	v12.16b, v12.16b, v30.16b
+	eor	v21.16b, v20.16b, v21.16b
+	eor3	v1.16b, v26.16b, v31.16b, v7.16b
+	eor	v30.16b, v31.16b, v7.16b
+	bit	v20.16b, v29.16b, v21.16b
+	eor	v13.16b, v29.16b, v21.16b
+	bit	v31.16b, v26.16b, v30.16b
+	eor3	v7.16b, v28.16b, v27.16b, v20.16b
+	eor	v20.16b, v27.16b, v20.16b
+	eor	v21.16b, v24.16b, v31.16b
+	bit	v27.16b, v28.16b, v20.16b
+	bit	v24.16b, v2.16b, v21.16b
+	eor	v2.16b, v2.16b, v21.16b
+	eor	v20.16b, v25.16b, v27.16b
+	eor	v21.16b, v22.16b, v24.16b
+	bit	v25.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
+	bit	v24.16b, v3.16b, v21.16b
+	eor	v3.16b, v3.16b, v21.16b
+	eor	v20.16b, v23.16b, v25.16b
+	bit	v25.16b, v9.16b, v20.16b
+	eor	v9.16b, v9.16b, v20.16b
 	cmp	x17, #2
 	b.ne	.Lneg_rem8_3_labinius_fold_pass_h5_half
 	movi	v22.16b, #0xff
 	movi	v23.16b, #0xff
 	b	.Lneg_tail_labinius_fold_pass_h5_half
 .Lneg_rem8_3_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x19, #0]
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor3	v30.16b, v0.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor3	v31.16b, v6.16b, v27.16b, v29.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	ldr	q28, [x10, x8]
-	ldr	q29, [x10, x9]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v12.16b, v29.16b
-	eor	v12.16b, v12.16b, v29.16b
-	eor3	v29.16b, v1.16b, v26.16b, v28.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v1.16b, v28.16b
+	ldp	x12, x13, [x19, #0]
+	and	x14, x12, #0xffff
+	ubfx	x22, x12, #16, #16
+	ubfx	x8, x12, #32, #16
+	ldr	q22, [x10, x14]
+	ldr	q23, [x11, x14]
+	ldr	q20, [x10, x22]
+	ldr	q21, [x11, x22]
+	lsr	x12, x12, #48
+	and	x14, x13, #0xffff
+	ubfx	x22, x13, #16, #16
+	ldr	q26, [x10, x8]
+	ldr	q27, [x10, x12]
 	ldr	q28, [x11, x8]
-	ldr	q1, [x11, x9]
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v13.16b, v1.16b
-	eor	v13.16b, v13.16b, v1.16b
-	eor	v28.16b, v27.16b, v28.16b
-	bit	v27.16b, v7.16b, v28.16b
-	eor	v7.16b, v7.16b, v28.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	lsr	x9, x22, #48
-	ldr	q28, [x10, x12]
-	ldr	q1, [x10, x13]
-	eor3	v0.16b, v30.16b, v28.16b, v1.16b
-	eor	v1.16b, v28.16b, v1.16b
-	bit	v28.16b, v30.16b, v1.16b
-	ldr	q30, [x11, x12]
-	ldr	q1, [x11, x13]
-	eor3	v6.16b, v31.16b, v30.16b, v1.16b
-	eor	v1.16b, v30.16b, v1.16b
-	bit	v30.16b, v31.16b, v1.16b
-	ldr	q31, [x10, x8]
-	ldr	q1, [x10, x9]
-	eor	v1.16b, v31.16b, v1.16b
-	bit	v31.16b, v12.16b, v1.16b
-	eor	v12.16b, v12.16b, v1.16b
-	eor3	v1.16b, v29.16b, v28.16b, v31.16b
-	eor	v31.16b, v28.16b, v31.16b
-	bit	v28.16b, v29.16b, v31.16b
-	ldr	q29, [x11, x8]
-	ldr	q31, [x11, x9]
-	eor	v31.16b, v29.16b, v31.16b
-	bit	v29.16b, v13.16b, v31.16b
-	eor	v13.16b, v13.16b, v31.16b
-	eor	v29.16b, v30.16b, v29.16b
-	bit	v30.16b, v7.16b, v29.16b
-	eor	v7.16b, v7.16b, v29.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	mov	v22.16b, v26.16b
-	mov	v23.16b, v27.16b
+	ldr	q29, [x11, x12]
+	ubfx	x12, x13, #32, #16
+	lsr	x13, x13, #48
+	eor3	v30.16b, v0.16b, v22.16b, v20.16b
+	eor	v20.16b, v22.16b, v20.16b
+	eor	v27.16b, v26.16b, v27.16b
+	eor	v29.16b, v28.16b, v29.16b
+	bit	v22.16b, v0.16b, v20.16b
+	eor	v20.16b, v23.16b, v21.16b
+	eor3	v21.16b, v6.16b, v23.16b, v21.16b
+	bit	v26.16b, v12.16b, v27.16b
+	bit	v28.16b, v13.16b, v29.16b
+	eor	v12.16b, v12.16b, v27.16b
+	ldr	q31, [x10, x14]
+	eor	v29.16b, v13.16b, v29.16b
+	ldr	q13, [x10, x22]
+	bit	v23.16b, v6.16b, v20.16b
+	eor	v20.16b, v22.16b, v26.16b
+	ldr	q27, [x11, x14]
+	eor3	v26.16b, v1.16b, v22.16b, v26.16b
+	bit	v22.16b, v1.16b, v20.16b
+	eor	v20.16b, v23.16b, v28.16b
+	ldr	q1, [x11, x22]
+	eor3	v28.16b, v7.16b, v23.16b, v28.16b
+	bit	v23.16b, v7.16b, v20.16b
+	eor	v20.16b, v31.16b, v13.16b
+	ldr	q7, [x10, x12]
+	eor3	v0.16b, v30.16b, v31.16b, v13.16b
+	bit	v31.16b, v30.16b, v20.16b
+	eor	v20.16b, v27.16b, v1.16b
+	ldr	q30, [x10, x13]
+	eor3	v6.16b, v21.16b, v27.16b, v1.16b
+	bit	v27.16b, v21.16b, v20.16b
+	ldr	q20, [x11, x12]
+	ldr	q21, [x11, x13]
+	eor	v30.16b, v7.16b, v30.16b
+	bit	v7.16b, v12.16b, v30.16b
+	eor	v12.16b, v12.16b, v30.16b
+	eor	v21.16b, v20.16b, v21.16b
+	eor3	v1.16b, v26.16b, v31.16b, v7.16b
+	eor	v30.16b, v31.16b, v7.16b
+	bit	v20.16b, v29.16b, v21.16b
+	eor	v13.16b, v29.16b, v21.16b
+	bit	v31.16b, v26.16b, v30.16b
+	eor3	v7.16b, v28.16b, v27.16b, v20.16b
+	eor	v20.16b, v27.16b, v20.16b
+	eor	v21.16b, v22.16b, v31.16b
+	bit	v27.16b, v28.16b, v20.16b
+	bit	v22.16b, v2.16b, v21.16b
+	eor	v2.16b, v2.16b, v21.16b
+	eor	v20.16b, v23.16b, v27.16b
+	bit	v23.16b, v8.16b, v20.16b
+	eor	v8.16b, v8.16b, v20.16b
 .Lneg_tail_labinius_fold_pass_h5_half:
-	ldp	x14, x22, [x4, #-16]
-	and	x12, x14, #0xffff
-	ubfx	x13, x14, #16, #16
-	ubfx	x8, x14, #32, #16
-	lsr	x9, x14, #48
-	ldr	q26, [x10, x12]
-	ldr	q27, [x11, x12]
-	ldr	q28, [x10, x13]
-	ldr	q29, [x11, x13]
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v0.16b, v28.16b
-	eor	v0.16b, v0.16b, v28.16b
-	eor	v29.16b, v27.16b, v29.16b
-	bit	v27.16b, v6.16b, v29.16b
-	eor	v6.16b, v6.16b, v29.16b
+	ldp	x12, x13, [x4, #-16]
+	ubfx	x14, x12, #32, #16
+	lsr	x22, x12, #48
+	and	x8, x12, #0xffff
+	ldr	q20, [x10, x8]
+	ldr	q21, [x11, x8]
+	ldr	q26, [x10, x14]
+	ubfx	x12, x12, #16, #16
+	and	x8, x13, #0xffff
+	ldr	q27, [x10, x12]
+	ldr	q28, [x11, x14]
+	ldr	q29, [x11, x12]
+	ubfx	x12, x13, #16, #16
+	ubfx	x13, x13, #32, #16
+	eor	v30.16b, v20.16b, v27.16b
+	eor3	v27.16b, v0.16b, v20.16b, v27.16b
+	bit	v20.16b, v0.16b, v30.16b
+	eor	v30.16b, v21.16b, v29.16b
+	eor3	v29.16b, v6.16b, v21.16b, v29.16b
+	bit	v21.16b, v6.16b, v30.16b
 	ldr	q30, [x10, x8]
-	ldr	q31, [x11, x8]
-	ldr	q28, [x10, x9]
-	ldr	q29, [x11, x9]
-	eor	v28.16b, v30.16b, v28.16b
-	bit	v30.16b, v12.16b, v28.16b
-	eor	v12.16b, v12.16b, v28.16b
-	eor	v29.16b, v31.16b, v29.16b
-	bit	v31.16b, v13.16b, v29.16b
-	eor	v13.16b, v13.16b, v29.16b
-	eor	v30.16b, v26.16b, v30.16b
-	bit	v26.16b, v1.16b, v30.16b
-	eor	v1.16b, v1.16b, v30.16b
-	eor	v31.16b, v27.16b, v31.16b
-	bit	v27.16b, v7.16b, v31.16b
-	eor	v7.16b, v7.16b, v31.16b
-	and	x12, x22, #0xffff
-	ubfx	x13, x22, #16, #16
-	ubfx	x8, x22, #32, #16
-	ldr	q28, [x10, x12]
-	ldr	q29, [x10, x13]
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v0.16b, v29.16b
-	eor	v0.16b, v0.16b, v29.16b
-	ldr	q30, [x11, x12]
-	ldr	q31, [x11, x13]
-	eor	v31.16b, v30.16b, v31.16b
-	bit	v30.16b, v6.16b, v31.16b
-	eor	v6.16b, v6.16b, v31.16b
-	ldr	q29, [x10, x8]
-	ldr	q31, [x11, x8]
-	eor	v12.16b, v29.16b, v12.16b
-	bit	v29.16b, v0.16b, v12.16b
-	eor	v0.16b, v0.16b, v12.16b
-	eor	v13.16b, v31.16b, v13.16b
-	bit	v31.16b, v6.16b, v13.16b
-	eor	v6.16b, v6.16b, v13.16b
-	eor	v29.16b, v28.16b, v29.16b
-	bit	v28.16b, v1.16b, v29.16b
-	eor	v1.16b, v1.16b, v29.16b
-	eor	v31.16b, v30.16b, v31.16b
-	bit	v30.16b, v7.16b, v31.16b
-	eor	v7.16b, v7.16b, v31.16b
-	eor	v28.16b, v26.16b, v28.16b
-	bit	v26.16b, v2.16b, v28.16b
-	eor	v2.16b, v2.16b, v28.16b
-	eor	v30.16b, v27.16b, v30.16b
-	bit	v27.16b, v8.16b, v30.16b
-	eor	v8.16b, v8.16b, v30.16b
-	eor	v26.16b, v22.16b, v26.16b
-	bit	v22.16b, v3.16b, v26.16b
-	eor	v3.16b, v3.16b, v26.16b
-	eor	v27.16b, v23.16b, v27.16b
-	bit	v23.16b, v9.16b, v27.16b
-	eor	v9.16b, v9.16b, v27.16b
-	eor	v22.16b, v24.16b, v22.16b
-	bit	v24.16b, v4.16b, v22.16b
-	eor	v4.16b, v4.16b, v22.16b
-	eor	v23.16b, v25.16b, v23.16b
-	bit	v25.16b, v10.16b, v23.16b
-	eor	v10.16b, v10.16b, v23.16b
-	ldp	q20, q21, [sp, #96]
-	eor	v20.16b, v24.16b, v20.16b
+	ldr	q31, [x10, x12]
+	ldr	q6, [x10, x22]
+	ldr	q0, [x11, x22]
+	eor	v6.16b, v26.16b, v6.16b
+	eor	v0.16b, v28.16b, v0.16b
+	bit	v26.16b, v12.16b, v6.16b
+	eor	v12.16b, v12.16b, v6.16b
+	bit	v28.16b, v13.16b, v0.16b
+	eor	v13.16b, v13.16b, v0.16b
+	eor	v6.16b, v20.16b, v26.16b
+	eor3	v26.16b, v1.16b, v20.16b, v26.16b
+	bit	v20.16b, v1.16b, v6.16b
+	eor	v6.16b, v30.16b, v31.16b
+	eor3	v31.16b, v27.16b, v30.16b, v31.16b
+	eor	v1.16b, v21.16b, v28.16b
+	eor3	v28.16b, v7.16b, v21.16b, v28.16b
+	bit	v30.16b, v27.16b, v6.16b
+	ldr	q27, [x11, x8]
+	bit	v21.16b, v7.16b, v1.16b
+	ldr	q7, [x11, x12]
+	ldr	q6, [x10, x13]
+	eor	v1.16b, v27.16b, v7.16b
+	eor	v12.16b, v6.16b, v12.16b
+	eor3	v7.16b, v29.16b, v27.16b, v7.16b
+	bit	v6.16b, v31.16b, v12.16b
+	eor	v0.16b, v31.16b, v12.16b
+	bit	v27.16b, v29.16b, v1.16b
+	ldr	q29, [x11, x13]
+	eor3	v1.16b, v26.16b, v30.16b, v6.16b
+	eor	v31.16b, v30.16b, v6.16b
+	bit	v30.16b, v26.16b, v31.16b
+	ldp	q26, q31, [sp, #96]
+	eor	v30.16b, v20.16b, v30.16b
+	eor	v12.16b, v29.16b, v13.16b
+	bit	v20.16b, v2.16b, v30.16b
+	eor	v2.16b, v2.16b, v30.16b
+	bit	v29.16b, v7.16b, v12.16b
+	eor	v6.16b, v7.16b, v12.16b
+	eor	v20.16b, v22.16b, v20.16b
+	eor3	v7.16b, v28.16b, v27.16b, v29.16b
+	eor	v29.16b, v27.16b, v29.16b
+	bit	v22.16b, v3.16b, v20.16b
+	eor	v3.16b, v3.16b, v20.16b
+	bit	v27.16b, v28.16b, v29.16b
+	eor	v20.16b, v24.16b, v22.16b
+	eor	v22.16b, v21.16b, v27.16b
+	bit	v24.16b, v4.16b, v20.16b
+	eor	v4.16b, v4.16b, v20.16b
+	bit	v21.16b, v8.16b, v22.16b
+	eor	v8.16b, v8.16b, v22.16b
+	eor	v20.16b, v24.16b, v26.16b
+	eor	v21.16b, v23.16b, v21.16b
 	bit	v24.16b, v5.16b, v20.16b
 	eor	v5.16b, v5.16b, v20.16b
-	eor	v21.16b, v25.16b, v21.16b
-	bit	v25.16b, v11.16b, v21.16b
-	eor	v11.16b, v11.16b, v21.16b
+	bit	v23.16b, v9.16b, v21.16b
+	eor	v9.16b, v9.16b, v21.16b
+	eor	v20.16b, v25.16b, v23.16b
+	bit	v25.16b, v10.16b, v20.16b
+	eor	v10.16b, v10.16b, v20.16b
+	eor	v20.16b, v25.16b, v31.16b
+	bit	v25.16b, v11.16b, v20.16b
+	eor	v11.16b, v11.16b, v20.16b
 	cmp	x21, #3
 	b.lo	.Lntail_s012_labinius_fold_pass_h5_half
 	b.hi	.Lntail_s45_labinius_fold_pass_h5_half
@@ -2878,56 +2866,56 @@ labinius_fold_pass_h5_half:
 	eor	v16.16b, v16.16b, v24.16b
 	eor	v19.16b, v19.16b, v25.16b
 .Lntail_flush_labinius_fold_pass_h5_half:
-	ldp	q20, q21, [x6, #0]
-	ldp	q22, q23, [x6, #32]
-	ldp	q24, q27, [x6, #64]
-	ldp	q28, q29, [x6, #96]
-	ldp	q30, q31, [x6, #128]
-	and	v25.16b, v20.16b, v14.16b
-	and	v26.16b, v27.16b, v17.16b
-	eor	v20.16b, v20.16b, v14.16b
-	eor	v27.16b, v27.16b, v17.16b
-	eor	v14.16b, v21.16b, v15.16b
-	eor	v17.16b, v28.16b, v18.16b
-	bit	v21.16b, v25.16b, v14.16b
-	bit	v28.16b, v26.16b, v17.16b
-	eor	v25.16b, v14.16b, v25.16b
-	eor	v26.16b, v17.16b, v26.16b
-	stp	q20, q25, [x6], #160
-	eor	v15.16b, v22.16b, v16.16b
-	eor	v18.16b, v29.16b, v19.16b
-	bit	v22.16b, v21.16b, v15.16b
-	bit	v29.16b, v28.16b, v18.16b
-	eor	v21.16b, v15.16b, v21.16b
-	eor	v28.16b, v18.16b, v28.16b
-	and	v25.16b, v23.16b, v22.16b
-	and	v20.16b, v30.16b, v29.16b
-	eor	v23.16b, v23.16b, v22.16b
-	eor	v30.16b, v30.16b, v29.16b
-	stp	q21, q23, [x6, #-128]
-	eor	v24.16b, v24.16b, v25.16b
-	eor	v31.16b, v31.16b, v20.16b
-	stp	q24, q27, [x6, #-96]
-	stp	q26, q28, [x6, #-64]
-	stp	q30, q31, [x6, #-32]
-	mvn	v0.16b, v0.16b
-	mvn	v1.16b, v1.16b
-	mvn	v2.16b, v2.16b
-	mvn	v3.16b, v3.16b
-	mvn	v4.16b, v4.16b
-	mvn	v5.16b, v5.16b
-	mvn	v6.16b, v6.16b
-	mvn	v7.16b, v7.16b
-	mvn	v8.16b, v8.16b
-	mvn	v9.16b, v9.16b
-	mvn	v10.16b, v10.16b
-	mvn	v11.16b, v11.16b
-	stp	q0, q1, [x5], #192
-	stp	q2, q3, [x5, #-160]
-	stp	q4, q5, [x5, #-128]
-	stp	q6, q7, [x5, #-96]
-	stp	q8, q9, [x5, #-64]
-	stp	q10, q11, [x5, #-32]
+	mvn	v20.16b, v0.16b
+	mvn	v21.16b, v1.16b
+	mvn	v22.16b, v2.16b
+	mvn	v23.16b, v3.16b
+	ldp	q24, q25, [x6, #0]
+	ldp	q27, q26, [x6, #64]
+	mvn	v28.16b, v4.16b
+	mvn	v29.16b, v5.16b
+	mvn	v30.16b, v6.16b
+	mvn	v31.16b, v7.16b
+	ldp	q0, q1, [x6, #32]
+	ldp	q2, q3, [x6, #96]
+	mvn	v4.16b, v8.16b
+	mvn	v5.16b, v9.16b
+	ldp	q6, q7, [x6, #128]
+	stp	q20, q21, [x5], #192
+	mvn	v20.16b, v10.16b
+	mvn	v21.16b, v11.16b
+	stp	q22, q23, [x5, #-160]
+	stp	q28, q29, [x5, #-128]
+	stp	q30, q31, [x5, #-96]
+	and	v22.16b, v24.16b, v14.16b
+	and	v23.16b, v26.16b, v17.16b
+	stp	q4, q5, [x5, #-64]
+	eor	v24.16b, v24.16b, v14.16b
+	eor	v28.16b, v25.16b, v15.16b
+	stp	q20, q21, [x5, #-32]
+	eor	v20.16b, v26.16b, v17.16b
+	eor	v21.16b, v2.16b, v18.16b
+	eor	v26.16b, v0.16b, v16.16b
+	eor	v29.16b, v3.16b, v19.16b
+	bit	v25.16b, v22.16b, v28.16b
+	eor	v22.16b, v28.16b, v22.16b
+	bit	v2.16b, v23.16b, v21.16b
+	eor	v21.16b, v21.16b, v23.16b
+	bit	v0.16b, v25.16b, v26.16b
+	eor	v23.16b, v26.16b, v25.16b
+	stp	q24, q22, [x6], #160
+	bit	v3.16b, v2.16b, v29.16b
+	eor	v22.16b, v29.16b, v2.16b
+	and	v24.16b, v1.16b, v0.16b
+	eor	v25.16b, v1.16b, v0.16b
+	and	v26.16b, v6.16b, v3.16b
+	eor	v28.16b, v6.16b, v3.16b
+	stp	q21, q22, [x6, #-64]
+	eor	v21.16b, v27.16b, v24.16b
+	stp	q23, q25, [x6, #-128]
+	eor	v22.16b, v7.16b, v26.16b
+	stp	q21, q20, [x6, #-96]
+	stp	q28, q22, [x6, #-32]
 	add	x0, x0, #32
 	subs	x7, x7, #1
 	b.ne	.Lpair_labinius_fold_pass_h5_half

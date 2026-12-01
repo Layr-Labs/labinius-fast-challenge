@@ -1139,15 +1139,24 @@ pub mod neon {
         challenges.iter().map(|c| c.weight).sum::<usize>() <= i16::MAX as usize
     }
 
+    /// Maximum terms per group: at most `GROUP` columns * 32 positions * 2 (with negacyclic wrap).
+    const MAX_GROUP_TERMS: usize = GROUP * 32 * 2;
+
+    #[repr(align(64))]
     pub struct Group {
         first: usize,
         columns: usize,
-        leaves: Vec<[u16; 3]>,
-        list: [Vec<u16>; 2],
-        /// Per quad: positive `[lo, hi)`, negative `[lo, hi)`.
-        win: Vec<[u16; 4]>,
-        tail: Vec<[[u16; SUB]; 2]>,
         fasm_ok: bool,
+        pos_len: usize,
+        #[cfg_attr(not(test), allow(dead_code))]
+        neg_len: usize,
+        /// Per quad: positive `[lo, hi)`, negative `[lo, hi)`.
+        win: [[u16; 4]; QUADS],
+        tail: [[[u16; SUB]; 2]; QUADS],
+        /// Contiguous positive (`0..pos_len`) then negative (`pos_len..pos_len+neg_len`) offsets.
+        list_buf: [core::mem::MaybeUninit<u16>; MAX_GROUP_TERMS],
+        /// Per slot: `[active_pos + active_neg, guard_neg]`, read only during planning.
+        leaves: [[u16; 2]; SLOTS],
     }
 
     pub fn groups(columns: usize) -> usize {
@@ -1187,91 +1196,140 @@ pub mod neon {
     }
 
     impl Group {
-        pub fn of(challenges: &[Challenge], g: usize) -> Group {
+        #[inline(always)]
+        fn pos_ptr(&self) -> *const u16 {
+            self.list_buf.as_ptr().cast()
+        }
+
+        #[inline(always)]
+        fn neg_ptr(&self) -> *const u16 {
+            unsafe { self.list_buf.as_ptr().add(self.pos_len).cast() }
+        }
+
+        #[cfg(test)]
+        fn list_slice(&self, sign: usize) -> &[u16] {
+            unsafe {
+                if sign == 0 {
+                    core::slice::from_raw_parts(self.pos_ptr(), self.pos_len)
+                } else {
+                    core::slice::from_raw_parts(self.neg_ptr(), self.neg_len)
+                }
+            }
+        }
+
+        /// Initialize `dst` in place with zero heap allocations: single pass over `cs` buffering
+        /// `(tagged_key, off)` on stack, flat scatter into `list_buf`, and O(1) telescoping `leaves`.
+        unsafe fn init(challenges: &[Challenge], g: usize, dst: &mut core::mem::MaybeUninit<Group>) {
             let n = challenges.len();
             let first = group_first(n, g);
             let cs = &challenges[first..group_first(n, g + 1)];
+            debug_assert!(cs.len() <= GROUP);
             let mut start = [[0u16; KEYS + 1]; 2];
-            let mut paired = [(0, 0); GROUP];
+            let mut raw = [core::mem::MaybeUninit::<(u16, u16)>::uninit(); MAX_GROUP_TERMS];
+            let mut n_raw = 0usize;
             for (jl, c) in cs.iter().enumerate() {
-                paired[jl] = lag81_pairs(c, GUARD + jl * STRIDE + BIAS_PLANES);
-            }
-            let each = |f: &mut dyn FnMut(usize, usize, u16)| {
-                for (jl, c) in cs.iter().enumerate() {
-                    let col = (GUARD + jl * STRIDE + BIAS_PLANES) as i32;
-                    let (moved, removed) = paired[jl];
-                    for t in 0..c.weight {
-                        if (removed >> t) & 1 == 1 {
-                            continue;
-                        }
-                        let moved = (moved >> t) & 1 == 1;
-                        let p = c.positions[t] as usize + usize::from(moved) * Q162;
-                        let negative = ((c.signs >> t) & 1 == 1) ^ (p % 2 == 1) ^ moved;
-                        let m = p as i32;
-                        f(negative as usize, (m + KEY0) as usize, (8 * (col - m)) as u16);
-                        if p + WORD_BITS > SLOTS {
-                            let m = m - SLOTS as i32;
-                            f(!negative as usize, (m + KEY0) as usize, (8 * (col - m)) as u16);
-                        }
+                let col_usize = GUARD + jl * STRIDE + BIAS_PLANES;
+                let col = col_usize as i32;
+                let (moved_mask, removed_mask) = lag81_pairs(c, col_usize);
+                for t in 0..c.weight {
+                    if (removed_mask >> t) & 1 == 1 {
+                        continue;
+                    }
+                    let moved = (moved_mask >> t) & 1 == 1;
+                    let p = c.positions[t] as usize + usize::from(moved) * Q162;
+                    let negative = ((c.signs >> t) & 1 == 1) ^ (p % 2 == 1) ^ moved;
+                    let m = p as i32;
+                    let sign = negative as usize;
+                    let key = (m + KEY0) as usize;
+                    let off = (8 * (col - m)) as u16;
+                    start[sign][key + 1] += 1;
+                    raw.get_unchecked_mut(n_raw).write((((sign as u16) << 15) | (key as u16), off));
+                    n_raw += 1;
+                    if p + WORD_BITS > SLOTS {
+                        let m2 = m - SLOTS as i32;
+                        let sign2 = (!negative) as usize;
+                        let key2 = (m2 + KEY0) as usize;
+                        let off2 = (8 * (col - m2)) as u16;
+                        start[sign2][key2 + 1] += 1;
+                        raw.get_unchecked_mut(n_raw).write((((sign2 as u16) << 15) | (key2 as u16), off2));
+                        n_raw += 1;
                     }
                 }
-            };
-            each(&mut |sign, key, _| start[sign][key + 1] += 1);
+            }
             for st in start.iter_mut() {
                 for k in 0..KEYS {
                     st[k + 1] += st[k];
                 }
             }
+            let pos_len = start[0][KEYS] as usize;
+            let neg_len = start[1][KEYS] as usize;
+            debug_assert_eq!(pos_len + neg_len, n_raw);
+            debug_assert!(n_raw <= MAX_GROUP_TERMS);
+
+            let out = dst.as_mut_ptr();
+            core::ptr::addr_of_mut!((*out).first).write(first);
+            core::ptr::addr_of_mut!((*out).columns).write(cs.len());
+            core::ptr::addr_of_mut!((*out).pos_len).write(pos_len);
+            core::ptr::addr_of_mut!((*out).neg_len).write(neg_len);
+
+            let list_ptr = core::ptr::addr_of_mut!((*out).list_buf) as *mut u16;
             let mut at = start;
-            let mut list = [vec![0u16; start[0][KEYS] as usize], vec![0u16; start[1][KEYS] as usize]];
-            each(&mut |sign, key, off| {
-                list[sign][at[sign][key] as usize] = off;
-                at[sign][key] += 1;
-            });
+            let pos_off = pos_len as u16;
+            for x in at[1].iter_mut() {
+                *x += pos_off;
+            }
+            for i in 0..n_raw {
+                let (tk, off) = raw.get_unchecked(i).assume_init();
+                let sign = (tk >> 15) as usize;
+                let key = (tk & 0x7fff) as usize;
+                let idx = *at.get_unchecked(sign).get_unchecked(key) as usize;
+                *at.get_unchecked_mut(sign).get_unchecked_mut(key) = (idx + 1) as u16;
+                list_ptr.add(idx).write(off);
+            }
+
             // A term at m reaches quad q ([4q ..= 4q+3]) when 4q - 127 <= m <= 4q + 3.
-            let win: Vec<[u16; 4]> = (0..QUADS)
-                .map(|q| {
-                    let lo = 4 * q;
-                    let hi = (4 * q + 3 + KEY0 as usize + 1).min(KEYS);
-                    [start[0][lo], start[0][hi], start[1][lo], start[1][hi]]
-                })
-                .collect();
-            let tail = win
-                .iter()
-                .enumerate()
-                .map(|(q, w)| {
-                    core::array::from_fn(|sign| {
-                        let (lo, hi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
-                        let full = lo + (hi - lo) / SUB * SUB;
-                        let pad = pad_zero(cs.len()) + 4 * sign;
-                        let pad = (8 * (BIAS_PLANES + pad) - 32 * q) as u16;
-                        core::array::from_fn(|k| if full + k < hi { list[sign][full + k] } else { pad })
+            let win_ptr = core::ptr::addr_of_mut!((*out).win) as *mut [u16; 4];
+            let tail_ptr = core::ptr::addr_of_mut!((*out).tail) as *mut [[u16; SUB]; 2];
+            let pad0 = pad_zero(cs.len());
+            let mut fasm_ok = true;
+            for q in 0..QUADS {
+                let lo = 4 * q;
+                let hi = (4 * q + 3 + KEY0 as usize + 1).min(KEYS);
+                let w = [start[0][lo], start[0][hi], start[1][lo], start[1][hi]];
+                win_ptr.add(q).write(w);
+                fasm_ok &= (w[1] - w[0]) as usize / SUB < 112 && (w[3] - w[2]) as usize / SUB < 104;
+                let t = core::array::from_fn(|sign| {
+                    let (wlo, whi) = (w[2 * sign] as usize, w[2 * sign + 1] as usize);
+                    let full = wlo + (whi - wlo) / SUB * SUB;
+                    let pad = (8 * (BIAS_PLANES + pad0 + 4 * sign) - 32 * q) as u16;
+                    let base = if sign == 0 { 0 } else { pos_len };
+                    core::array::from_fn(|k| {
+                        if full + k < whi { *list_ptr.add(base + full + k) } else { pad }
                     })
-                })
-                .collect();
-            let leaves = (0..SLOTS).map(|s| {
+                });
+                tail_ptr.add(q).write(t);
+            }
+            core::ptr::addr_of_mut!((*out).fasm_ok).write(fasm_ok);
+
+            // Telescoping O(1) active/guard counts per slot:
+            // terms active at slot s have m in [s - 127, s], i.e. key in [s, s + 128).
+            let leaves_ptr = core::ptr::addr_of_mut!((*out).leaves) as *mut [u16; 2];
+            for s in 0..SLOTS {
                 let q = s / 4;
-                let k = s % 4;
-                let guard = |sign: usize| -> u16 {
-                    let mut sum = 0u16;
-                    // Terms above s: m in (s+1) ..= (4q+3)
-                    for m in (s as i32 + 1)..=(4 * q as i32 + 3) {
-                        let idx = (m + KEY0) as usize;
-                        if idx < KEYS { sum += start[sign][idx + 1] - start[sign][idx]; }
-                    }
-                    // Terms below s - 127: m in (4q-127) ..= (s-128)
-                    for m in (4 * q as i32 - 127)..=(s as i32 - 128) {
-                        let idx = (m + KEY0) as usize;
-                        if idx < KEYS { sum += start[sign][idx + 1] - start[sign][idx]; }
-                    }
-                    let _ = k;
-                    sum
-                };
-                let [p0, p1, n0, n1] = win[q];
-                [p1 - p0 - guard(0), n1 - n0 - guard(1), guard(1)]
-            }).collect();
-            let fasm_ok = win.iter().all(|w| (w[1] - w[0]) as usize / SUB < 112 && (w[3] - w[2]) as usize / SUB < 104);
-            Group { first, columns: cs.len(), leaves, list, win, tail, fasm_ok }
+                let [_, _, n0, n1] = *win_ptr.add(q);
+                let active_pos = start[0][s + WORD_BITS] - start[0][s];
+                let active_neg = start[1][s + WORD_BITS] - start[1][s];
+                let guard_neg = (n1 - n0) - active_neg;
+                leaves_ptr.add(s).write([active_pos + active_neg, guard_neg]);
+            }
+        }
+
+        pub fn of(challenges: &[Challenge], g: usize) -> Group {
+            let mut slot = core::mem::MaybeUninit::<Group>::uninit();
+            unsafe {
+                Self::init(challenges, g, &mut slot);
+                slot.assume_init()
+            }
         }
     }
 
@@ -1294,27 +1352,31 @@ pub mod neon {
         (core::array::from_fn(|i| neg[i / 4]), safe)
     }
 
+    #[repr(C, align(64))]
+    struct WsBuf {
+        planes: [u64; BIAS_PLANES + PLANES + 1],
+        lo: [V; PAIRS * LO],
+        hi: [V; PAIRS * HI],
+        tmp: [V; 64],
+    }
+
     pub struct Workspace {
-        planes: Vec<u64>,
-        lo: Vec<V>,
-        hi: Vec<V>,
-        tmp: Vec<V>,
+        buf: Box<WsBuf>,
         counts: Vec<[uint16x8_t; 8]>,
     }
 
     impl Workspace {
         pub fn new() -> Workspace { Self::width(HI) }
 
-        fn width(h: usize) -> Workspace {
-            unsafe {
-                let planes = vec![0u64; BIAS_PLANES + PLANES + 1];
-                Workspace {
-                    planes,
-                    lo: vec![vdupq_n_u8(0); PAIRS * LO],
-                    hi: vec![vdupq_n_u8(0); PAIRS * h],
-                    tmp: vec![vdupq_n_u8(0); 64],
-                    counts: Vec::new(),
-                }
+        fn width(_h: usize) -> Workspace {
+            let layout = std::alloc::Layout::new::<WsBuf>();
+            let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut WsBuf };
+            if ptr.is_null() {
+                std::alloc::handle_alloc_error(layout);
+            }
+            Workspace {
+                buf: unsafe { Box::from_raw(ptr) },
+                counts: Vec::new(),
             }
         }
     }
@@ -1390,6 +1452,42 @@ pub mod neon {
     }
 
     #[inline(always)]
+    unsafe fn store_pair_plane<const LO_OFF: usize, const HI_OFF: usize>(dst: *mut u64, u0: V, u1: V) {
+        core::arch::asm!(
+            "stp {u0:d}, {u1:d}, [{dst}, #{lo}]",
+            "trn2 {t:v}.2d, {u0:v}.2d, {u1:v}.2d",
+            "str {t:q}, [{dst}, #{hi}]",
+            dst = in(reg) dst,
+            u0 = in(vreg) u0,
+            u1 = in(vreg) u1,
+            t = lateout(vreg) _,
+            lo = const LO_OFF,
+            hi = const HI_OFF,
+            options(nostack, preserves_flags),
+        );
+    }
+
+    #[inline(always)]
+    unsafe fn slice_pass2_paired(dst: *mut u64, tmp: *const V) {
+        for p in 0..4 {
+            let i = 2 * p;
+            let r0: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
+            let r1: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * (i + 1) + g));
+            let c0 = t8(r0);
+            let c1 = t8(r1);
+            let d = dst.add(i);
+            store_pair_plane::<0, 512>(d, c0[0], c1[0]);
+            store_pair_plane::<64, 576>(d, c0[1], c1[1]);
+            store_pair_plane::<128, 640>(d, c0[2], c1[2]);
+            store_pair_plane::<192, 704>(d, c0[3], c1[3]);
+            store_pair_plane::<256, 768>(d, c0[4], c1[4]);
+            store_pair_plane::<320, 832>(d, c0[5], c1[5]);
+            store_pair_plane::<384, 896>(d, c0[6], c1[6]);
+            store_pair_plane::<448, 960>(d, c0[7], c1[7]);
+        }
+    }
+
+    #[inline(always)]
     unsafe fn slice_pf(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
         let m33 = vdupq_n_u8(0x33);
         let m55 = vdupq_n_u8(0x55);
@@ -1422,15 +1520,7 @@ pub mod neon {
                 *tmp.add(8 * i + g) = x;
             }
         }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
-            }
-        }
+        slice_pass2_paired(dst, tmp);
     }
 
     #[inline(always)]
@@ -1459,15 +1549,7 @@ pub mod neon {
                 *tmp.add(8 * i + g) = x;
             }
         }
-        for i in 0..8 {
-            let r: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let c = t8(r);
-            for (k, &x) in c.iter().enumerate() {
-                let u = vreinterpretq_u64_u8(x);
-                *dst.add(8 * k + i) = vgetq_lane_u64::<0>(u);
-                *dst.add(8 * (k + 8) + i) = vgetq_lane_u64::<1>(u);
-            }
-        }
+        slice_pass2_paired(dst, tmp);
     }
 
     #[inline(always)]
@@ -1805,8 +1887,8 @@ pub mod neon {
         let (mut genuine, mut fixed, mut total) = ([0i32; SLOTS], [0i32; SLOTS], [0i32; SLOTS]);
         let mut checkpoints = Vec::new();
         for (j, g) in groups.iter().enumerate() {
-            for (s, &[pos, neg, guard]) in g.leaves.iter().enumerate() {
-                let (var, guard) = (i32::from(pos) + i32::from(neg), i32::from(guard));
+            for (s, &[var, guard]) in g.leaves.iter().enumerate() {
+                let (var, guard) = (i32::from(var), i32::from(guard));
                 genuine[s] += var;
                 fixed[s] += guard;
                 total[s] += var + 2 * guard;
@@ -2248,12 +2330,11 @@ pub mod neon {
         out: *mut RingElement,
     ) -> (Option<usize>, bool) {
         let z = vdupq_n_u8(0);
-        ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
-        ws.hi[..PAIRS * HIGH].fill(z);
-        let halo = ws.planes.as_mut_ptr();
+        ws.buf.lo.fill(z);
+        ws.buf.hi[..PAIRS * HIGH].fill(z);
+        let halo = ws.buf.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
-        let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
+        let (lo, hi, tmp) = (ws.buf.lo.as_mut_ptr(), ws.buf.hi.as_mut_ptr(), ws.buf.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut claimed = None;
         let mut failed = z;
@@ -2286,9 +2367,9 @@ pub mod neon {
                 let be = base.wrapping_add(32 * q);
                 pass::<HIGH>(
                     be,
-                    g.list[0].as_ptr().add(w[0] as usize),
+                    g.pos_ptr().add(w[0] as usize),
                     (w[1] - w[0]) as usize / SUB,
-                    g.list[1].as_ptr().add(w[2] as usize),
+                    g.neg_ptr().add(w[2] as usize),
                     (w[3] - w[2]) as usize / SUB,
                     g.tail.get_unchecked(q),
                     lo.add(2 * LO * q),
@@ -2408,8 +2489,8 @@ pub mod neon {
         for (j, g) in groups.iter().enumerate() {
             if span_len > 0 {
                 let mut fits = true;
-                for (s, &[pos, neg, guard]) in g.leaves.iter().enumerate() {
-                    let (var, guard) = (i32::from(pos) + i32::from(neg), i32::from(guard));
+                for (s, &[var, guard]) in g.leaves.iter().enumerate() {
+                    let (var, guard) = (i32::from(var), i32::from(guard));
                     let r_lo = previous_low[s] + (fixed[s] + guard) / 64;
                     let r_hi = previous_high[s] + (genuine[s] + var + fixed[s] + guard + 63) / 64;
                     let first = 0.max(r_hi - modulus + 1);
@@ -2423,8 +2504,8 @@ pub mod neon {
                     span_len = 0;
                 }
             }
-            for (s, &[pos, neg, guard]) in g.leaves.iter().enumerate() {
-                let (var, guard) = (i32::from(pos) + i32::from(neg), i32::from(guard));
+            for (s, &[var, guard]) in g.leaves.iter().enumerate() {
+                let (var, guard) = (i32::from(var), i32::from(guard));
                 genuine[s] += var;
                 fixed[s] += guard;
                 total[s] += var + 2 * guard;
@@ -2449,9 +2530,9 @@ pub mod neon {
             let be = base.wrapping_add(32 * q);
             pass::<HIGH>(
                 be,
-                g.list[0].as_ptr().add(w[0] as usize),
+                g.pos_ptr().add(w[0] as usize),
                 (w[1] - w[0]) as usize / SUB,
-                g.list[1].as_ptr().add(w[2] as usize),
+                g.neg_ptr().add(w[2] as usize),
                 (w[3] - w[2]) as usize / SUB,
                 g.tail.get_unchecked(q),
                 lo.add(2 * LO * q),
@@ -2572,12 +2653,11 @@ pub mod neon {
         out: *mut RingElement,
     ) -> bool {
         let z = vdupq_n_u8(0);
-        ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
-        ws.hi[..PAIRS * HIGH].fill(z);
-        let halo = ws.planes.as_mut_ptr();
+        ws.buf.lo.fill(z);
+        ws.buf.hi[..PAIRS * HIGH].fill(z);
+        let halo = ws.buf.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
-        let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
+        let (lo, hi, tmp) = (ws.buf.lo.as_mut_ptr(), ws.buf.hi.as_mut_ptr(), ws.buf.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut failed = z;
         let mut check_at = 0;
@@ -2608,7 +2688,7 @@ pub mod neon {
             if use_fasm {
                 #[cfg(target_os = "linux")]
                 labinius_fold_pass_h5_half(
-                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                    base, g.pos_ptr(), g.neg_ptr(),
                     g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
                 );
             } else {
@@ -2643,12 +2723,11 @@ pub mod neon {
         checkpoints: &[Checkpoint], bounded: bool, block: usize, ws: &mut Workspace, out_i32: *mut i32,
     ) -> bool {
         let z = vdupq_n_u8(0);
-        ws.lo.fill(z);
-        if ws.hi.len() < PAIRS * HIGH { ws.hi.resize(PAIRS * HIGH, z); }
-        ws.hi[..PAIRS * HIGH].fill(z);
-        let halo = ws.planes.as_mut_ptr();
+        ws.buf.lo.fill(z);
+        ws.buf.hi[..PAIRS * HIGH].fill(z);
+        let halo = ws.buf.planes.as_mut_ptr();
         let planes = halo.add(BIAS_PLANES);
-        let (lo, hi, tmp) = (ws.lo.as_mut_ptr(), ws.hi.as_mut_ptr(), ws.tmp.as_mut_ptr());
+        let (lo, hi, tmp) = (ws.buf.lo.as_mut_ptr(), ws.buf.hi.as_mut_ptr(), ws.buf.tmp.as_mut_ptr());
         let src = |column: usize, block: usize| words.add(column * column_words + block * LANES) as *const u8;
         let mut failed = z;
         let mut check_at = 0;
@@ -2675,7 +2754,7 @@ pub mod neon {
             if use_fasm {
                 #[cfg(target_os = "linux")]
                 labinius_fold_pass_h5_half(
-                    base, g.list[0].as_ptr(), g.list[1].as_ptr(),
+                    base, g.pos_ptr(), g.neg_ptr(),
                     g.win.as_ptr(), g.tail.as_ptr(), lo, hi, QUADS,
                 );
             } else {
@@ -2696,17 +2775,31 @@ pub mod neon {
         true
     }
 
+    fn build_groups_par(challenges: &[Challenge], pool: &crate::par::Pool) -> Vec<Group> {
+        let ngroups = groups(challenges.len());
+        let mut built: Vec<core::mem::MaybeUninit<Group>> = Vec::with_capacity(ngroups);
+        let built_addr = built.as_mut_ptr() as usize;
+        pool.run(ngroups, |g| unsafe {
+            Group::init(challenges, g, &mut *(built_addr as *mut core::mem::MaybeUninit<Group>).add(g));
+        });
+        // SAFETY: `pool.run(ngroups, ...)` initialized every disjoint slot `0..ngroups`.
+        unsafe {
+            built.set_len(ngroups);
+            let ptr = built.as_mut_ptr().cast::<Group>();
+            let cap = built.capacity();
+            core::mem::forget(built);
+            Vec::from_raw_parts(ptr, ngroups, cap)
+        }
+    }
+
     pub unsafe fn fold_into_i32(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize, out_i32: *mut i32) {
-        use std::sync::OnceLock;
         assert!(column_words % LANES == 0 && words.len() == challenges.len() * column_words && fits(challenges));
         assert!((out_i32 as usize) % 4 == 0);
         let blocks = column_words / LANES;
-        let ngroups = groups(challenges.len());
-        let built: Vec<OnceLock<Group>> = (0..ngroups).map(|_| OnceLock::new()).collect();
         let workers = threads.clamp(1, blocks.max(1));
         let pool = crate::par::pool();
-        pool.run(ngroups, |g| { let _ = built[g].set(Group::of(challenges, g)); });
-        let groups: Vec<&Group> = built.iter().map(|g| g.get().unwrap()).collect();
+        let built = build_groups_par(challenges, pool);
+        let groups: Vec<&Group> = built.iter().collect();
         let (bias, bounded) = schedule_bounds(&groups);
         let plan = if threads == 8 && column_words == 16384 && challenges.len() == 1024 {
             plan_greedy::<5, 16>(&groups).or_else(|| plan::<5, 16, 3>(&groups))
@@ -2738,20 +2831,15 @@ pub mod neon {
         });
     }
     pub fn fold(words: &[u128], column_words: usize, challenges: &[Challenge], threads: usize) -> Vec<RingElement> {
-        use std::sync::OnceLock;
         assert!(column_words % LANES == 0, "a column is whole blocks");
         assert_eq!(words.len(), challenges.len() * column_words, "one challenge per column");
         assert!(fits(challenges), "the counters would overflow");
         let elements = column_words / 4;
         let blocks = column_words / LANES;
-        let ngroups = groups(challenges.len());
-        let built: Vec<OnceLock<Group>> = (0..ngroups).map(|_| OnceLock::new()).collect();
         let workers = threads.clamp(1, blocks.max(1));
         let pool = crate::par::pool();
-        pool.run(ngroups, |g| {
-            let _ = built[g].set(Group::of(challenges, g));
-        });
-        let groups: Vec<&Group> = built.iter().map(|g| g.get().expect("every group is built")).collect();
+        let built = build_groups_par(challenges, pool);
+        let groups: Vec<&Group> = built.iter().collect();
         let (bias, bounded) = schedule_bounds(&groups);
         let plan = if threads == 8 && column_words == 16384 && challenges.len() == 1024 {
             plan_greedy::<5, 16>(&groups).or_else(|| plan::<5, 16, 3>(&groups))
@@ -2808,6 +2896,45 @@ pub mod neon {
                 let b = planes[q].to_le_bytes();
                 for l in 0..LANES {
                     assert_eq!((b[l / 8] >> (l % 8)) & 1, ((words[l] >> q) & 1) as u8, "q {q} l {l}");
+                }
+            }
+        }
+
+        #[test]
+        fn slice_pass2_stpd_matches_reference() {
+            let mut x = 0xCAFE_BABE_1357_9BDFu128;
+            let mut tmp = vec![unsafe { vdupq_n_u8(0) }; 64];
+            let pf_buf = vec![0u128; LANES];
+            for &(case_id, offset) in &[(0usize, 0usize), (1, 1), (2, 3), (3, 7), (4, 131)] {
+                let words: Vec<u128> = (0..LANES)
+                    .map(|l| match case_id {
+                        0 => 0u128,
+                        1 => u128::MAX,
+                        2 => 1u128 << ((l * 3 + 5) & 127),
+                        3 => if l % 2 == 0 { 0x5555_AAAA_3333_CCCC_0F0F_F0F0_00FF_FF00 } else { !0x5555_AAAA_3333_CCCC_0F0F_F0F0_00FF_FF00 },
+                        _ => next(&mut x),
+                    })
+                    .collect();
+                let sentinel = 0xDEAD_BEEF_CAFE_F00Du64;
+                let mut buf_s = vec![sentinel; offset + WORD_BITS + 8];
+                let mut buf_p = vec![sentinel; offset + WORD_BITS + 8];
+                unsafe {
+                    slice(words.as_ptr() as *const u8, buf_s.as_mut_ptr().add(offset), tmp.as_mut_ptr());
+                    slice_pf(
+                        words.as_ptr() as *const u8,
+                        pf_buf.as_ptr() as *const u8,
+                        buf_p.as_mut_ptr().add(offset),
+                        tmp.as_mut_ptr(),
+                    );
+                }
+                assert_eq!(buf_s, buf_p, "slice vs slice_pf mismatch case {case_id} off {offset}");
+                for &g in &buf_s[..offset] { assert_eq!(g, sentinel); }
+                for &g in &buf_s[offset + WORD_BITS..] { assert_eq!(g, sentinel); }
+                for q in 0..WORD_BITS {
+                    let b = buf_s[offset + q].to_le_bytes();
+                    for l in 0..LANES {
+                        assert_eq!((b[l / 8] >> (l % 8)) & 1, ((words[l] >> q) & 1) as u8, "case {case_id} off {offset} q {q} l {l}");
+                    }
                 }
             }
         }
@@ -2894,7 +3021,7 @@ pub mod neon {
                 for q in 0..QUADS {
                     for sign in 0..2 {
                         let w = group.win[q];
-                        let mut got: Vec<u16> = group.list[sign][w[2 * sign] as usize..w[2 * sign + 1] as usize].to_vec();
+                        let mut got: Vec<u16> = group.list_slice(sign)[w[2 * sign] as usize..w[2 * sign + 1] as usize].to_vec();
                         let mut want = Vec::new();
                         for (jl, c) in challenges[first..end].iter().enumerate() {
                             let col = (GUARD + jl * STRIDE + BIAS_PLANES) as i32;
@@ -2926,7 +3053,7 @@ pub mod neon {
                         let full = lo + (hi - lo) / SUB * SUB;
                         let pad = (8 * (BIAS_PLANES + (pad_zero(group.columns) + 4 * sign)) - 32 * q) as u16;
                         for k in 0..SUB {
-                            let e = if full + k < hi { group.list[sign][full + k] } else { pad };
+                            let e = if full + k < hi { group.list_slice(sign)[full + k] } else { pad };
                             assert_eq!(group.tail[q][sign][k], e, "tail of group {g} quad {q} sign {sign}");
                         }
                         got.sort_unstable();
@@ -2985,9 +3112,121 @@ pub mod neon {
         }
 
         #[test]
+        fn group_leaves_and_flat_build_match_reference() {
+            let mut x = 0x55AA_1234_9876_FEDC_u128;
+            let challenges: Vec<Challenge> = (0..1024)
+                .map(|j| challenge(&mut x, if j < 6 { [0, 1, 2, 7, 28, 32][j] } else { 28 }))
+                .collect();
+            let par_groups = build_groups_par(&challenges, crate::par::pool());
+            assert_eq!(par_groups.len(), groups(challenges.len()));
+            for (g, group) in par_groups.iter().enumerate() {
+                let seq = Group::of(&challenges, g);
+                assert_eq!(group.first, seq.first);
+                assert_eq!(group.columns, seq.columns);
+                assert_eq!(group.fasm_ok, seq.fasm_ok);
+                assert_eq!(group.win, seq.win);
+                assert_eq!(group.tail, seq.tail);
+                assert_eq!(group.leaves, seq.leaves);
+                assert_eq!(group.list_slice(0), seq.list_slice(0));
+                assert_eq!(group.list_slice(1), seq.list_slice(1));
+                // Independent brute-force check of telescoping `leaves` against per-slot active/guard counts.
+                let (first, end) = (group_first(challenges.len(), g), group_first(challenges.len(), g + 1));
+                let mut counts = [[0u16; KEYS]; 2];
+                for (jl, c) in challenges[first..end].iter().enumerate() {
+                    let (moved_m, removed_m) = lag81_pairs(c, GUARD + jl * STRIDE + BIAS_PLANES);
+                    for t in 0..c.weight {
+                        if (removed_m >> t) & 1 == 1 { continue; }
+                        let moved = (moved_m >> t) & 1 == 1;
+                        let p = c.positions[t] as usize + usize::from(moved) * Q162;
+                        let neg = ((c.signs >> t) & 1 == 1) ^ (p % 2 == 1) ^ moved;
+                        let m = p as i32;
+                        counts[neg as usize][(m + KEY0) as usize] += 1;
+                        if p + WORD_BITS > SLOTS {
+                            counts[(!neg) as usize][(m - SLOTS as i32 + KEY0) as usize] += 1;
+                        }
+                    }
+                }
+                for s in 0..SLOTS {
+                    let q = s / 4;
+                    let guard = |sign: usize| -> u16 {
+                        let mut sum = 0u16;
+                        for m in (s as i32 + 1)..=(4 * q as i32 + 3) {
+                            let idx = (m + KEY0) as usize;
+                            if idx < KEYS { sum += counts[sign][idx]; }
+                        }
+                        for m in (4 * q as i32 - 127)..=(s as i32 - 128) {
+                            let idx = (m + KEY0) as usize;
+                            if idx < KEYS { sum += counts[sign][idx]; }
+                        }
+                        sum
+                    };
+                    let [p0, p1, n0, n1] = group.win[q];
+                    let want = [(p1 - p0 - guard(0)) + (n1 - n0 - guard(1)), guard(1)];
+                    assert_eq!(group.leaves[s], want, "group {g} slot {s}");
+                }
+            }
+        }
+
+        #[test]
         fn neon_fold_full_width() {
             check(1024, 128, |_| 28, 0, 7);
             check(1024, 128, |_| 28, 1, 8);
+        }
+
+        #[cfg(target_os = "linux")]
+        #[test]
+        fn fold_pass_h5_asm_matches_fallback_all_rem_paths() {
+            let mut x = 0x1357_2468_ACED_BEEF_u128;
+            let words: Vec<u128> = (0..1024 * 128).map(|_| next(&mut x)).collect();
+            let challenges: Vec<Challenge> = (0..1024)
+                .map(|j| challenge(&mut x, [0, 1, 5, 13, 22, 28, 31][j % 7]))
+                .collect();
+            let ng = groups(challenges.len());
+            let mut ws_asm = Workspace::width(5);
+            let mut ws_ref = Workspace::width(5);
+            let z = unsafe { vdupq_n_u8(0) };
+            // Pre-populate lo/hi with non-zero state so every rem8/tail/ntail_flush path is exercised.
+            for (a, b) in ws_asm.buf.lo.iter_mut().zip(ws_ref.buf.lo.iter_mut()) {
+                let v: V = unsafe { core::mem::transmute(next(&mut x)) };
+                *a = v; *b = v;
+            }
+            for (a, b) in ws_asm.buf.hi[..PAIRS * 5].iter_mut().zip(ws_ref.buf.hi[..PAIRS * 5].iter_mut()) {
+                let v: V = unsafe { core::mem::transmute(next(&mut x)) };
+                *a = v; *b = v;
+            }
+            let _ = z;
+            for g_idx in 0..ng {
+                let g = Group::of(&challenges, g_idx);
+                if !g.fasm_ok { continue; }
+                unsafe {
+                    let halo = ws_asm.buf.planes.as_mut_ptr();
+                    let planes = halo.add(BIAS_PLANES);
+                    let tmp = ws_asm.buf.tmp.as_mut_ptr();
+                    for jl in 0..g.columns {
+                        let dst = planes.add(GUARD + jl * STRIDE);
+                        slice(words.as_ptr().add((g.first + jl) * 128) as *const u8, dst, tmp);
+                    }
+                    let padding = planes.add(pad_zero(g.columns));
+                    for k in 0..4 { padding.add(k).write(0u64); }
+                    for k in 4..8 { padding.add(k).write(u64::MAX); }
+                    let base = halo.cast::<u8>();
+                    labinius_fold_pass_h5_half(
+                        base, g.pos_ptr(), g.neg_ptr(),
+                        g.win.as_ptr(), g.tail.as_ptr(),
+                        ws_asm.buf.lo.as_mut_ptr(), ws_asm.buf.hi.as_mut_ptr(), QUADS,
+                    );
+                    pass_group_fallback::<5>(
+                        base, &g,
+                        ws_ref.buf.lo.as_mut_ptr(), ws_ref.buf.hi.as_mut_ptr(),
+                    );
+                }
+                let lo_a: &[[u8; 16]] = unsafe { core::slice::from_raw_parts(ws_asm.buf.lo.as_ptr().cast(), PAIRS * LO) };
+                let lo_r: &[[u8; 16]] = unsafe { core::slice::from_raw_parts(ws_ref.buf.lo.as_ptr().cast(), PAIRS * LO) };
+                let hi_a: &[[u8; 16]] = unsafe { core::slice::from_raw_parts(ws_asm.buf.hi.as_ptr().cast(), PAIRS * 5) };
+                let hi_r: &[[u8; 16]] = unsafe { core::slice::from_raw_parts(ws_ref.buf.hi.as_ptr().cast(), PAIRS * 5) };
+                assert_eq!(lo_a, lo_r, "lo mismatch at group {g_idx}");
+                assert_eq!(hi_a, hi_r, "hi mismatch at group {g_idx}");
+            }
         }
     }
 }

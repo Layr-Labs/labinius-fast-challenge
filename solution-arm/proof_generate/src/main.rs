@@ -90,7 +90,7 @@ const PADDED: usize = BLOCK + ROW + BLOCK;
 /// Output blocks per column, covering the raw product.
 const BLOCKS: usize = RAW.div_ceil(BLOCK);
 /// How many blocks ahead [`add_block`] prefetches each group's table window; 0 disables it.
-const PREFETCH_BLOCKS: usize = 7;
+const PREFETCH_BLOCKS: usize = 5;
 
 #[cfg(test)]
 #[derive(Serialize)]
@@ -138,6 +138,10 @@ fn threads() -> usize {
 }
 
 /// The read-only file mapping avoids a 256 MiB copy. Other platforms retain the owned path.
+// SAFETY: the mapping is read-only and owned by the value; the set-up thread hands it to `main`.
+#[cfg(all(target_os = "linux", target_endian = "little"))]
+unsafe impl Send for Table {}
+
 enum Table {
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     Mapped { ptr: *mut u8, len: usize, span: usize },
@@ -1060,6 +1064,7 @@ fn select_batch_scheduler() -> bool {
 pub extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 {
     extern "C" {
         fn signal(signum: i32, handler: usize) -> usize;
+        fn _exit(status: i32) -> !;
     }
     const SIGPIPE: i32 = 13;
     const SIG_IGN: usize = 1;
@@ -1071,7 +1076,7 @@ pub extern "C" fn main(argc: i32, argv: *const *const core::ffi::c_char) -> i32 
             .collect()
     };
     run(args);
-    0
+    unsafe { _exit(0) }
 }
 
 #[cfg(not(all(target_os = "linux", not(test))))]
@@ -1100,19 +1105,38 @@ fn run(args: Vec<String>) {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
-    let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
-        ntt::neon::sms::map_key(&SMS_DATA.0);
+    // The set-up thread first: it creates and maps the proof file, then maps the key and the
+    // witness table, while this thread starts the worker pool. Starting the seven workers is the
+    // longest serial step before the commitment, and the mappings do not depend on it.
+    static EARLY: std::sync::Mutex<Option<Table>> = std::sync::Mutex::new(None);
+    static EARLY_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let table_path = args[4].clone();
+    let certified = cfg!(target_arch = "aarch64") && modulus == MODULUS;
+    let output = Output::start(&args[2], modulus, move || {
+        #[cfg(target_arch = "aarch64")]
+        if certified {
+            ntt::neon::sms::map_key(&SMS_DATA.0);
+        }
+        *EARLY.lock().unwrap() = Some(read_table(&table_path));
+        EARLY_READY.store(true, std::sync::atomic::Ordering::Release);
+    });
+    #[cfg(target_arch = "aarch64")]
+    if certified {
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
     let mut timer = Timer(entered, Vec::with_capacity(12));
     timer.lap("startup");
-    let values = read_table(&args[4]);
-    timer.lap("table");
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
+    // The worker pool: the commit runs on it.
     labinius::par::pool();
     timer.lap("pool");
+    // What is left of the set-up thread's work, if anything: the commit reads the key mapping
+    // and the table from its first instruction. A spin on the flag, not a join: the thread's own
+    // exit (its stack released, the wake-up of a joiner) is not something to wait for here.
+    while !EARLY_READY.load(std::sync::atomic::Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let values = EARLY.lock().unwrap().take().expect("the set-up thread maps the table");
+    timer.lap("table");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]
     {

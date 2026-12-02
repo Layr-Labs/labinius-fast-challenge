@@ -2411,7 +2411,7 @@ const MATERIALIZE_AHEAD: usize = 32;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
-const BIND_LEAD: usize = 100;
+const BIND_LEAD: usize = 108;
 
 /// Broadcast an `F162` weight into two AOS-4-lane ZMM vectors (`[e01, e2]`):
 /// `e01` repeats `(w0, w1)` across all four 128-bit lanes and `e2` broadcasts `w2`.
@@ -7003,5 +7003,7 @@ static LAYOUT_PAD_1792: [u8; 1792] = [0u8; 1792];
 static MAIN_PROBE_745_139: [u8; 745] = [0u8; 745];
 
 // resubmission marker q1 (comment only; the compiled code is unchanged)
+
+// resubmission marker 2 (comment only; the compiled code is unchanged)
 
 // resubmission marker 2 (comment only; the compiled code is unchanged)

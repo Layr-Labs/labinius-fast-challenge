@@ -939,11 +939,11 @@ mod tests {
         assert_eq!(all_patterns(2), 81.0 * 80.0 / 2.0 * 36.0);
     }
 
-    /// The gate simulator's decisions on its own demanded lane-classes (`ORACLE=file,...`, one
+    /// A reference model's decisions on its own demanded lane-classes (`ORACLE=file,...`, one
     /// line per case: `s t mass outcome reveals` and 81 x `a b u v`): the port decides the same.
     #[test]
     #[ignore]
-    fn matches_gate_simulator() {
+    fn matches_reference_model() {
         let files = std::env::var("ORACLE").expect("ORACLE=cases.txt,...");
         for path in files.split(',') {
             let text = std::fs::read_to_string(path).unwrap();
@@ -971,7 +971,7 @@ mod tests {
                 });
                 if fixed != k { wrong += 1; }
                 let code = match out { Outcome::Accepted(s) => s as i32, Outcome::Repaired => 3 };
-                // The simulator counts reveal steps; a class repair is its step 2 plus the class.
+                // The reference counts reveal steps; a class repair is its step 2 plus the class.
                 let steps = if code == 3 { 2 } else { code };
                 n += 1;
                 if code == res && steps == rev { same += 1; } else { eprintln!("differs: python {res}/{rev}, port {code}/{steps}"); }

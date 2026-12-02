@@ -15,5 +15,5 @@ fn main() {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
     let digits = codec::encode_all(&a, elements, threads);
     assert!(codec::check(&a, &digits));
-    std::fs::write(&out, codec::pack6(&digits, elements)).expect("write the image");
+    std::fs::write(&out, codec::pack7(&digits, elements)).expect("write the image");
 }

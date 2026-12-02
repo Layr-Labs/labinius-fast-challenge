@@ -112,6 +112,7 @@ macro_rules! vpdpwssd {
 ///   started from `mean_side[bank][class]`, and the facet mass.
 ///
 /// `lanes` masks the demand to the valid word lanes (columns of the group, banks in use).
+#[inline(never)]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
 unsafe fn ipass_a_syndrome<const HIGH: bool>(
     b: &mut Batch32,

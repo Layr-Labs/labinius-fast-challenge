@@ -32,7 +32,7 @@ pub const SITES: usize = MATE / 4;
 pub const PIVOT: i16 = 7200;
 /// The guard's energy gap, in units of `P^2 / 32`: an accepted pattern beats every other pattern
 /// of its syndrome by more than `MARGIN / 32`.
-pub const MARGIN_32NDS: i64 = 12;
+pub const MARGIN_32NDS: i64 = 25;
 pub const MARGIN: i64 = MARGIN_32NDS * P_SQUARE;
 /// A zero-syndrome class whose mass is at most this skips the ranking: its gap is proven.
 pub const MASS_LIMIT: i32 = ((160 * P_SQUARE - MARGIN - 1 - 160 * P as i64 * PIVOT as i64) / (128 * P as i64)) as i32;

@@ -15,11 +15,11 @@ pub const P: u16 = 9721;
 pub use crate::repair176_runtime::{Public as RepairPublic,Key as RepairKeys};
 pub const TAIL_MODULUS:u32=pair_codec::M as u32;
 pub const MODULUS:u128=P as u128*TAIL_MODULUS as u128;
-pub const STREAMS:usize=6;
+pub const STREAMS:usize=5;
 pub const DIGITS:usize=STREAMS-1;
 const _: () = assert!(DIGITS == pair_codec::DIGITS && side_decode::P == P as i32);
 pub const fn digit_weight(d:usize)->(i32,i32){let(u,v)=pair_codec::WEIGHTS[d];(u as i32,v as i32)}
-// Digits 0..3 use exact signed word weights; the fifth adds its high-word correction. Certify
+// Digits 0..2 use exact signed word weights; the fourth adds its high-word correction. Certify
 // the specialization at compile time.
 const _: () = {
     let mut d=0;
@@ -29,7 +29,7 @@ const _: () = {
         let mut k=0;
         while k<3 {
             let x=weights[k];
-            if d<4 {assert!(x>=i16::MIN as i32 && x<=i16::MAX as i32);}
+            if d<3 {assert!(x>=i16::MIN as i32 && x<=i16::MAX as i32);}
             let high=(x-x as i16 as i32)/65536;
             assert!(high>=i16::MIN as i32 && high<=i16::MAX as i32);
             k+=1;
@@ -39,11 +39,11 @@ const _: () = {
 };
 /// Pair batches per reconstruction chunk; the build certifies the wrong-accept bound of the
 /// public matrix's chunks (`SmsKeyData::risk_per_column`).
-pub const CHUNK_PAIRS: usize = 208;
+pub const CHUNK_PAIRS: usize = 48;
 /// `repair.limits` holds, per digit and chunk, the two side syndromes of the integer chunk mean
 /// for each of the four classes (`side_decode::mean_side`).
 pub const LIMIT_ROWS: usize = 8;
-const FOLD_PAIRS:usize=80;
+const FOLD_PAIRS:usize=48;
 fn folds_in_chunk(np:usize,c:usize)->usize{let r=chunk_range(np,c);(r.end-r.start).div_ceil(FOLD_PAIRS)}
 fn folds_in_range(np:usize,r:core::ops::Range<usize>)->usize{(chunk_at(np,r.start)..chunk_at(np,r.end)).map(|c|folds_in_chunk(np,c)).sum()}
 /// The index of the chunk that starts at pair batch `b` (a chunk boundary; `np` gives the count).
@@ -458,10 +458,11 @@ static FOLD: Fold = Fold({
 include!("sms_slot_gen.rs");
 include!("sms_wide16_gen.rs");
 include!("sms_wide16_s6_gen.rs");
+include!("sms_wide16_s5_gen.rs");
 // The fused final inverse pass of the zero-syndrome digit codec.
 include!("sms_syndrome.rs");
 // The parent SMS module supplies the identical P9721 slot macros.
-const _: () = assert!((STREAMS == 7 || STREAMS == 6) && LOCK == 8);
+const _: () = assert!((STREAMS == 7 || STREAMS == 6 || STREAMS == 5) && LOCK == 8);
 
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
@@ -725,7 +726,7 @@ impl<const RED: bool, const FIRST: bool> WideSink<RED, FIRST> {
 /// accumulators, keys and biases use `S`-stream strides.
 #[inline(always)]
 unsafe fn wide16_rows<const S: usize, const RED: bool, const FIRST: bool>(kp: *const u32, accp: *mut i32, bias: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
-    const { assert!(LOCK == 8 && (S == 6 || S == 7)); }
+    const { assert!(LOCK == 8 && (S == 5 || S == 6 || S == 7)); }
     let cnt = r1.saturating_sub(r0);
     if cnt == 0 {
         return;
@@ -769,7 +770,9 @@ unsafe fn wide16_rows<const S: usize, const RED: bool, const FIRST: bool>(kp: *c
         };
     }
     let _ = (b, fold_m, fold_x);
-    if S == 7 {
+    if S == 5 {
+        dispatch!(sms_wide16_s5);
+    } else if S == 7 {
         dispatch!(sms_wide16);
     } else {
         dispatch!(sms_wide16_s6);
@@ -778,11 +781,12 @@ unsafe fn wide16_rows<const S: usize, const RED: bool, const FIRST: bool>(kp: *c
 
 /// A chunk's last step: the sink's MACs and fold, stream 0 back to the accumulators, and the
 /// digits packed as `i16` residues into the rows the chunk's reconstruction reads: digits (0, 1),
-/// (2, 3) and, for seven streams, (4, 5) into `pend[0..3]`. With six streams digit 4 goes alone into
-/// bank `BANK` of `pend[2]` (the even words for 0, the odd ones for 1); the other bank is kept.
+/// (2, 3) into `pend[0..2]` for five streams; for seven streams also (4, 5) into `pend[2]`. With
+/// six streams digit 4 goes alone into bank `BANK` of `pend[2]` (the even words for 0, the odd
+/// ones for 1); the other bank is kept.
 #[inline(always)]
 unsafe fn wide16_drain_rows<const S: usize, const BANK: usize>(kp: *const u32, accp: *mut i32, pendp: *const i32, blk: usize, w0: *const i16, r0: usize, r1: usize) {
-    const { assert!(LOCK == 8 && (S == 6 || S == 7) && BANK < 2 && (S == 6 || BANK == 0)); }
+    const { assert!(LOCK == 8 && (S == 5 || S == 6 || S == 7) && BANK < 2 && (S == 6 || BANK == 0)); }
     let cnt = r1.saturating_sub(r0);
     if cnt == 0 {
         return;
@@ -791,7 +795,6 @@ unsafe fn wide16_drain_rows<const S: usize, const BANK: usize>(kp: *const u32, a
     let j0 = 27 * blk + r0;
     let p0 = ((*pend.add(0)).v.as_mut_ptr() as *mut __m512i).add(j0);
     let p1 = ((*pend.add(1)).v.as_mut_ptr() as *mut __m512i).add(j0);
-    let p2 = ((*pend.add(2)).v.as_mut_ptr() as *mut __m512i).add(j0);
     let fold_m = _mm512_load_si512(FOLD.0.as_ptr() as *const __m512i);
     let fold_x = _mm512_load_si512(FOLD.0.as_ptr().add(16) as *const __m512i);
     let recip = _mm512_set1_epi16(FOLDED_RECIP);
@@ -802,6 +805,34 @@ unsafe fn wide16_drain_rows<const S: usize, const BANK: usize>(kp: *const u32, a
     let wl = w0.add(32 * r0 + 4 * 27 * 32);
     let wh = w0.add(32 * r0 + 12 * 27 * 32);
     let mask_val: u32 = 0xAAAA_AAAA;
+    if S == 5 {
+        core::arch::asm!(
+            concat!("kmovd k1, {m:e}\n", sms_wide16_s5!(drain)),
+            m = in(reg) mask_val,
+            a = inout(reg) a0 => _,
+            k = inout(reg) k0 => _,
+            k2 = inout(reg) k20 => _,
+            wl = inout(reg) wl => _,
+            wh = inout(reg) wh => _,
+            p0 = inout(reg) p0 => _,
+            p1 = inout(reg) p1 => _,
+            cnt = inout(reg) cnt => _,
+            in("zmm27") fold_m,
+            in("zmm28") fold_x,
+            in("zmm29") recip,
+            in("zmm30") q16,
+            out("zmm0") _, out("zmm1") _, out("zmm2") _, out("zmm3") _,
+            out("zmm4") _, out("zmm5") _, out("zmm6") _, out("zmm7") _,
+            out("zmm8") _, out("zmm9") _, out("zmm10") _, out("zmm11") _,
+            out("zmm12") _, out("zmm13") _, out("zmm14") _, out("zmm15") _,
+            out("zmm16") _, out("zmm17") _, out("zmm18") _, out("zmm19") _,
+            out("zmm20") _, out("zmm21") _, out("zmm22") _, out("zmm23") _,
+            out("zmm24") _, out("zmm25") _, out("zmm26") _,
+            out("k1") _, options(nostack)
+        );
+        return;
+    }
+    let p2 = ((*pend.add(2)).v.as_mut_ptr() as *mut __m512i).add(j0);
     macro_rules! drain {
         ($m:ident, $setup:expr, [$($named:tt)*], [$($regs:tt)*]) => {
             core::arch::asm!(
@@ -958,8 +989,8 @@ const LOW_UPDATE_BOUND:i64=4*RECON_BOUND*32768;
 const HIGH_UPDATE_BOUND:i64={let mut largest=0i64;let mut d=0;while d<DIGITS{let(u,v)=digit_weight(d);let w=[u,v,u+v];let mut k=0;while k<3{let hi=((w[k]as i64-w[k]as i16 as i64)/65536).abs();if hi>largest{largest=hi;}k+=1;}d+=1;}4*RECON_BOUND*largest+(LOW_UPDATE_BOUND+131070)/65536};
 const HIGH_LIMIT:i64=1<<26;
 const _:()={assert!(LOW_UPDATE_BOUND+65535<i32::MAX as i64);assert!((2*chunk_count(4096))as i64*HIGH_UPDATE_BOUND<HIGH_LIMIT);};
-// Digits 0..3 take the low-word pass.
-const _:()={let mut d=0;while d<4{let(u,v)=digit_weight(d);let w=[u,v,u+v,-v];let mut k=0;while k<4{assert!(w[k]>=i16::MIN as i32&&w[k]<=i16::MAX as i32);k+=1;}d+=1;}};
+// Digits 0..2 take the low-word pass.
+const _:()={let mut d=0;while d<3{let(u,v)=digit_weight(d);let w=[u,v,u+v,-v];let mut k=0;while k<4{assert!(w[k]>=i16::MIN as i32&&w[k]<=i16::MAX as i32);k+=1;}d+=1;}};
 
 #[inline(always)]
 unsafe fn split_add(lo:__m512i,hi:__m512i,low:__m512i,high:__m512i)->(__m512i,__m512i){
@@ -1009,7 +1040,7 @@ unsafe fn reconstruct_banks(pd:&mut Batch32,banks:[BankJob;2],keys:&SmsKeys,cols
  let sides=banks.map(|b|b.map_or([[0i16;2];4],|(d,c)|mean_side_of(data.limits,d,c,nc)));
  let mut lanes=0u32;for col in 0..g{for bank in 0..2{if banks[bank].is_some(){lanes|=1<<(2*col+bank);}}}
  let mut out=core::mem::MaybeUninit::<SyndromeOut>::uninit();
- let high=banks.iter().flatten().any(|&(d,_)|d>=4);
+ let high=banks.iter().flatten().any(|&(d,_)|d>=3);
  if high{ipass_a_syndrome::<true>(pd,weights,&sides,side_decode::PIVOT,side_decode::MASS_LIMIT as u16,lanes,total,&mut *out.as_mut_ptr());}
  else{ipass_a_syndrome::<false>(pd,weights,&sides,side_decode::PIVOT,side_decode::MASS_LIMIT as u16,lanes,total,&mut *out.as_mut_ptr());}
  let out=out.assume_init_ref();
@@ -1031,8 +1062,8 @@ unsafe fn decode_demanded(pd:&Batch32,out:&SyndromeOut,banks:[BankJob;2],keys:&S
  }}
 }
 
-/// The three paired inverses of a chunk: digits (0, 1), (2, 3), and digit 4 in bank 0 alone.
-const PIECES:[[Option<usize>;2];3]=[[Some(0),Some(1)],[Some(2),Some(3)],[Some(4),None]];
+/// The two paired inverses of a chunk: digits (0, 1) and (2, 3), both full pairs.
+const PIECES:[[Option<usize>;2];2]=[[Some(0),Some(1)],[Some(2),Some(3)]];
 
 /// Per-worker scratch, allocated once and reused by every group the worker takes.
 struct SmsWorker {
@@ -1048,7 +1079,7 @@ impl SmsWorker {
     fn new() -> Self {
         SmsWorker {
             acc: zeroed_slice(1),
-            pend: zeroed_slice(3),
+            pend: zeroed_slice(PIECES.len()),
             total: zeroed_slice(1),
             idx: zeroed_slice(19),
             // Six padded tail blocks of 16 batches (`r3pair_blk_vecs`): 6 x (16 x 27 + 5) vectors.
@@ -2416,7 +2447,7 @@ impl Slot {
         }
         let piece = (s & FJ_PIECE) as usize;
         f_piece(&mut *self.fj_args.get(), piece);
-        self.fj.store(if piece + 1 < 3 { FJ_READY | (piece as u32 + 1) } else { FJ_DONE }, Release);
+        self.fj.store(if piece + 1 < PIECES.len() { FJ_READY | (piece as u32 + 1) } else { FJ_DONE }, Release);
         (*self.events).count(me);
         true
     }
@@ -3305,9 +3336,9 @@ pub(crate) fn certify_relocated_pairs(pairs:&[u32]){assert_eq!(pairs.len()%LOCK,
 #[cfg(test)]mod fold_window_tests {
  use super::*;
  #[test]fn counts_short_chunk_folds(){
-  assert_eq!(folds_in_chunk(320,0),2);assert_eq!(folds_in_chunk(320,1),2);
-  assert_eq!(folds_in_range(320,0..160),2);assert_eq!(folds_in_range(320,160..320),2);assert_eq!(folds_in_range(320,0..320),4);
-  assert_eq!(folds_in_range(256,0..256),4);assert_eq!(folds_in_range(512,0..512),8);
+  assert_eq!(folds_in_chunk(320,0),1);assert_eq!(folds_in_chunk(320,1),1);
+  assert_eq!(folds_in_range(320,0..160),4);assert_eq!(folds_in_range(320,160..320),4);assert_eq!(folds_in_range(320,0..320),8);
+  assert_eq!(folds_in_range(256,0..256),6);assert_eq!(folds_in_range(512,0..512),12);
  }
  #[test]#[should_panic(expected="public key exceeds relocated 8-pair step range")]
  fn rejects_insufficient_public_step_margin(){
@@ -3521,7 +3552,7 @@ mod wide16_streams {
                             let want: [i16; 32] = core::array::from_fn(|word| {
                                 let (lane, bank) = (word / 2, word % 2);
                                 let s = 1 + 2 * d + bank;
-                                if !in_range || (S == 6 && d == 2 && bank != BANK) {
+                                if !in_range || (S == 5 && d == 2) || (S == 6 && d == 2 && bank != BANK) {
                                     poison
                                 } else if S == 6 && d == 2 {
                                     residue(folded(5, lane))
@@ -3540,6 +3571,10 @@ mod wide16_streams {
     #[test]
     fn six_and_seven_streams_match_the_scalar_sink() {
         unsafe {
+            sink::<5, false, false>();
+            sink::<5, false, true>();
+            sink::<5, true, false>();
+            sink::<5, true, true>();
             sink::<6, false, false>();
             sink::<6, false, true>();
             sink::<6, true, false>();
@@ -3619,6 +3654,7 @@ mod wide16_streams {
     #[test]
     fn six_and_seven_stream_drains_match_the_scalar_packing() {
         unsafe {
+            drain::<5, 0>();
             drain::<6, 0>();
             drain::<6, 1>();
             drain::<7, 0>();

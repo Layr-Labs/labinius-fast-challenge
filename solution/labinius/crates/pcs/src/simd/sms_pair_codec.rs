@@ -14,18 +14,18 @@
 #![allow(clippy::needless_range_loop)]
 
 /// Digit rows.
-pub const DIGITS: usize = 5;
-/// Integer coordinates of a pair's digit vector: `(a_0, b_0, ..., a_4, b_4)`.
+pub const DIGITS: usize = 4;
+/// Integer coordinates of a pair's digit vector: `(a_0, b_0, ..., a_3, b_3)`.
 pub const DIM: usize = 2 * DIGITS;
 pub const N: usize = 648;
 pub const HALF: usize = N / 2;
 /// The tail modulus.
 pub const M: i64 = 55 * (1 << 16);
-/// Largest digit magnitude of a shaped row (6-bit two's complement images).
-pub const CAP: i32 = 31;
-/// The pair weights `(u, v)` = `u + v w`. Digits 1..3 have `u`, `v` and `u + v` in i16, so their
-/// reconstruction products need no high words; digit 4 is unrestricted.
-pub const WEIGHTS: [(i64, i64); DIGITS] = [(1, 0), (-18392, -3496), (-3396, 7001), (18479, 11903), (-873757, -1634186)];
+/// Largest digit magnitude of a shaped row (7-bit two's complement images; `2 * CAP <= 127` for i8 repair dots).
+pub const CAP: i32 = 48;
+/// The pair weights `(u, v)` = `u + v w`. Digits 0..2 have `u`, `v`, `-v` and `u + v` in i16, so
+/// piece 0 (`[0, 1]`) needs no high words; digit 3 is unrestricted (`|high| <= 13`).
+pub const WEIGHTS: [(i64, i64); DIGITS] = [(1, 0), (-22185, 24771), (19381, -21813), (-460207, -395350)];
 /// The side modulus: `X^4 -> -2` and `X^4 -> -1/2` evaluate every class polynomial in F_487.
 pub const R: i32 = 487;
 /// Sites (pairs) per coefficient class.
@@ -640,41 +640,39 @@ pub fn short_vectors(k: &Kernel, bound: i64) -> Vec<[i64; DIM]> {
 /// total norms.
 pub fn side_bases(k: &Kernel, weights: &[(i64, i64); DIGITS], pool: usize, count: usize) -> Vec<[Pair; DIGITS]> {
     let target = det(&k.rows).abs();
-    let mut bound = 400;
+    let mut bound = 2400;
     let mut short = short_vectors(k, bound);
     while short.len() < pool {
-        bound += 100;
+        bound += 400;
         short = short_vectors(k, bound);
     }
     short.truncate(pool);
-    let mut found: Vec<((i64, i64), [usize; 5])> = Vec::new();
+    let mut found: Vec<((i64, i64), [usize; 4])> = Vec::new();
     let n = short.len();
     for a in 0..n {
         for b in a + 1..n {
             for c in b + 1..n {
                 for d in c + 1..n {
-                    for e in d + 1..n {
-                        let idx = [a, b, c, d, e];
-                        let key = (norm(&short[e]), idx.iter().map(|&i| norm(&short[i])).sum::<i64>());
-                        if found.len() == count && key >= found[count - 1].0 {
-                            continue;
-                        }
-                        let mut m = [[0i64; DIM]; DIM];
-                        for (t, &i) in idx.iter().enumerate() {
-                            m[2 * t] = short[i];
-                            m[2 * t + 1] = rotate(short[i]);
-                        }
-                        if det(&m).abs() != target {
-                            continue;
-                        }
-                        let basis: [Pair; DIGITS] = idx.map(|i| short[i].map(|x| x as i32));
-                        if SideField::new(basis, weights).is_none() {
-                            continue;
-                        }
-                        found.push((key, idx));
-                        found.sort_unstable();
-                        found.truncate(count);
+                    let idx = [a, b, c, d];
+                    let key = (norm(&short[d]), idx.iter().map(|&i| norm(&short[i])).sum::<i64>());
+                    if found.len() == count && key >= found[count - 1].0 {
+                        continue;
                     }
+                    let mut m = [[0i64; DIM]; DIM];
+                    for (t, &i) in idx.iter().enumerate() {
+                        m[2 * t] = short[i];
+                        m[2 * t + 1] = rotate(short[i]);
+                    }
+                    if det(&m).abs() != target {
+                        continue;
+                    }
+                    let basis: [Pair; DIGITS] = idx.map(|i| short[i].map(|x| x as i32));
+                    if SideField::new(basis, weights).is_none() {
+                        continue;
+                    }
+                    found.push((key, idx));
+                    found.sort_unstable();
+                    found.truncate(count);
                 }
             }
         }
@@ -802,15 +800,15 @@ pub fn encode_all(a: &[u128], elements: usize, threads: usize) -> Vec<[i8; DIGIT
 
 /// Ring elements of the public matrix.
 pub const PUBLIC_ELEMENTS: usize = 4096;
-/// The offline digit image of the public matrix (`encode_all`, then [`pack6`]); the build checks
+/// The offline digit image of the public matrix (`encode_all`, then [`pack7`]); the build checks
 /// it against the matrix (congruence, cap and zero syndromes) before using it.
-const IMAGE: &[u8] = include_bytes!("pair-digits6.bin");
+const IMAGE: &[u8] = include_bytes!("pair-digits7.bin");
 
 /// Shaped digits of `a` (`[e * N + m][d]`): the public image when it matches, else encoded here.
 pub fn build_digits(a: &[u128], elements: usize) -> Vec<[i8; DIGITS]> {
     assert_eq!(a.len(), elements * N);
-    if elements == PUBLIC_ELEMENTS && IMAGE.len() == (DIGITS * elements * N * 6).div_ceil(8) {
-        let d = unpack6(IMAGE, elements);
+    if elements == PUBLIC_ELEMENTS && IMAGE.len() == (DIGITS * elements * N * 7).div_ceil(8) {
+        let d = unpack7(IMAGE, elements);
         if check(a, &d) {
             return d;
         }
@@ -821,38 +819,38 @@ pub fn build_digits(a: &[u128], elements: usize) -> Vec<[i8; DIGITS]> {
     d
 }
 
-/// The 6-bit image: digit `d` of coefficient `m` of element `e` at bit `6 ((d E + e) N + m)`.
-pub fn pack6(digits: &[[i8; DIGITS]], elements: usize) -> Vec<u8> {
+/// The 7-bit image: digit `d` of coefficient `m` of element `e` at bit `7 ((d E + e) N + m)`.
+pub fn pack7(digits: &[[i8; DIGITS]], elements: usize) -> Vec<u8> {
     let total = DIGITS * elements * N;
-    let mut out = vec![0u8; (total * 6).div_ceil(8) + 1];
+    let mut out = vec![0u8; (total * 7).div_ceil(8) + 1];
     for d in 0..DIGITS {
         for e in 0..elements {
             for m in 0..N {
                 let index = (d * elements + e) * N + m;
                 let v = digits[e * N + m][d];
-                assert!((-32..=31).contains(&v), "6-bit image digit range");
-                let bits = (v as u8 & 63) as u16;
-                let (k, shift) = (index * 6 / 8, index * 6 % 8);
+                assert!((-64..=63).contains(&v), "7-bit image digit range");
+                let bits = (v as u8 & 127) as u16;
+                let (k, shift) = (index * 7 / 8, index * 7 % 8);
                 let w = bits << shift;
                 out[k] |= w as u8;
                 out[k + 1] |= (w >> 8) as u8;
             }
         }
     }
-    out.truncate((total * 6).div_ceil(8));
+    out.truncate((total * 7).div_ceil(8));
     out
 }
 
-pub fn unpack6(image: &[u8], elements: usize) -> Vec<[i8; DIGITS]> {
+pub fn unpack7(image: &[u8], elements: usize) -> Vec<[i8; DIGITS]> {
     let mut out = vec![[0i8; DIGITS]; elements * N];
     for d in 0..DIGITS {
         for e in 0..elements {
             for m in 0..N {
                 let index = (d * elements + e) * N + m;
-                let (k, shift) = (index * 6 / 8, index * 6 % 8);
+                let (k, shift) = (index * 7 / 8, index * 7 % 8);
                 let w = (image[k] as u16 | (image.get(k + 1).copied().unwrap_or(0) as u16) << 8) >> shift;
-                let v = (w & 63) as i8;
-                out[e * N + m][d] = if v >= 32 { v - 64 } else { v };
+                let v = (w & 127) as i16;
+                out[e * N + m][d] = (if v >= 64 { v - 128 } else { v }) as i8;
             }
         }
     }
@@ -921,8 +919,8 @@ mod tests {
         let mut out = vec![[0i8; DIGITS]; N];
         codec.element(&a, &mut out);
         assert!(check(&a, &out));
-        let img = pack6(&out, 1);
-        assert_eq!(unpack6(&img, 1), out);
+        let img = pack7(&out, 1);
+        assert_eq!(unpack7(&img, 1), out);
     }
 
     /// `cargo test --release pair_codec_quality -- --ignored --nocapture`: G, E[d^2] and the
@@ -991,7 +989,7 @@ mod tests {
         let mut sets = vec![WEIGHTS];
         while sets.len() < trials {
             let mut w = [(1i64, 0i64); DIGITS];
-            for d in 1..4 {
+            for d in 1..3 {
                 loop {
                     let u = (xs(&mut s) % 65536) as i64 - 32768;
                     let v = (xs(&mut s) % 65536) as i64 - 32768;
@@ -1001,7 +999,7 @@ mod tests {
                     }
                 }
             }
-            w[4] = ((xs(&mut s) % M as u64) as i64 - M / 2, (xs(&mut s) % M as u64) as i64 - M / 2);
+            w[3] = ((xs(&mut s) % M as u64) as i64 - M / 2, (xs(&mut s) % M as u64) as i64 - M / 2);
             sets.push(w);
         }
         let results = std::sync::Mutex::new(Vec::new());

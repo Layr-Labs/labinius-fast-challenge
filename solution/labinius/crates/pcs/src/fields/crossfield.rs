@@ -2425,7 +2425,7 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 24;
+const MATERIALIZE_AHEAD: usize = 25;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
@@ -4333,7 +4333,7 @@ pub unsafe fn split_row_partials_into_with_pages(
     // Group columns in 8-column chunks (128 chunks at n_col=10, measured 0.05 ms faster than 4-column
     // chunks and 0.11 ms faster than 2-column ones) to absorb the output populate's late worker without
     // end-of-phase load imbalance while still building most of `col_tree` (levels 9..7) L1D-hot.
-    let g_bits = n_col.min(3);
+    let g_bits = n_col.min(2);
     let group_cols = 1usize << g_bits;
     let col_groups = columns >> g_bits;
     // The last `fine_groups` groups are handed out one column at a time, so the runners finish

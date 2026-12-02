@@ -741,9 +741,11 @@ unsafe fn ir2(y0: __m512i, y1: __m512i, zp: __m512i, z: __m512i, q: __m512i) -> 
 /// of level 0 already leave `|a1| < 0.75 q` and `|a0| < 1.5 q`.
 #[inline(always)]
 unsafe fn center(x: __m512i, q: __m512i, half: __m512i, nhalf: __m512i) -> __m512i {
+    // `x > half` implies `x - q >= -half == nhalf` for all i16, so `hi` and `lo` are disjoint
+    // and can execute in parallel off `x` (cutting the critical path from 8 to 5 cycles).
     let hi = _mm512_cmpgt_epi16_mask(x, half);
-    let x = _mm512_mask_sub_epi16(x, hi, x, q);
     let lo = _mm512_cmplt_epi16_mask(x, nhalf);
+    let x = _mm512_mask_sub_epi16(x, hi, x, q);
     _mm512_mask_add_epi16(x, lo, x, q)
 }
 

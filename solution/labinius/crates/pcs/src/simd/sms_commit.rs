@@ -466,7 +466,7 @@ const _: () = assert!((STREAMS == 7 || STREAMS == 6) && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 5;
+const PREFETCH_SLOTS: usize = 4;
 /// Key prefetch distance of the wide (16-batch) sink: its loop asm hard-codes 4 rows ahead.
 const WIDE_PREFETCH_SLOTS: usize = 4;
 
@@ -2235,7 +2235,7 @@ struct UnitShared<'a> {
 /// job's blocks); the other, which only takes any while it has no unit to run, one.
 const TAIL_BLOCKS: u32 = 6;
 const TAILS_FIRST_TAKES: u32 = 6;
-const UNITS_FIRST_TAKES: u32 = 1;
+const UNITS_FIRST_TAKES: u32 = 2;
 /// A slot holds no unit; a thread is inside its unit; its unit is suspended on a posted job.
 const SLOT_EMPTY: u32 = 0;
 const SLOT_RUNNING: u32 = 1;

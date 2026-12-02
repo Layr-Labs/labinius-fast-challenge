@@ -429,41 +429,36 @@ unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
     let wk = work.as_mut_ptr();
     let u = core::ptr::addr_of_mut!((*wk).u).cast::<u64>();
     let v = core::ptr::addr_of_mut!((*wk).v).cast::<u64>();
-    macro_rules! transpose16 {
-        ($h:expr) => {{
-            let mut r: [__m512i; 16] = core::array::from_fn(|row| {
-                let lane = 16 * $h + ROW_LANE[row];
-                _mm512_loadu_si512(cols[lane >> 1].add(4 * (lane & 1)) as *const __m512i)
-            });
-            macro_rules! stage {
-                ($lo:ident, $hi:ident) => {{
-                    let n: [__m512i; 16] = core::array::from_fn(|j| {
-                        let (x, y) = (r[j / 2], r[j / 2 + 8]);
-                        if j % 2 == 0 { $lo(x, y) } else { $hi(x, y) }
-                    });
-                    r = n;
-                }};
-            }
-            stage!(_mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
-            stage!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
-            stage!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
-            stage!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
-            r
-        }};
+    let mut g: MaybeUninit<[[__m512i; 16]; 2]> = MaybeUninit::uninit();
+    let gp = g.as_mut_ptr() as *mut [__m512i; 16];
+    for h in 0..core::hint::black_box(2usize) {
+        let mut r: [__m512i; 16] = core::array::from_fn(|row| {
+            let lane = 16 * h + ROW_LANE[row];
+            _mm512_loadu_si512(cols[lane >> 1].add(4 * (lane & 1)) as *const __m512i)
+        });
+        macro_rules! stage {
+            ($lo:ident, $hi:ident) => {{
+                let n: [__m512i; 16] = core::array::from_fn(|j| {
+                    let (x, y) = (r[j / 2], r[j / 2 + 8]);
+                    if j % 2 == 0 { $lo(x, y) } else { $hi(x, y) }
+                });
+                r = n;
+            }};
+        }
+        stage!(_mm512_unpacklo_epi8, _mm512_unpackhi_epi8);
+        stage!(_mm512_unpacklo_epi16, _mm512_unpackhi_epi16);
+        stage!(_mm512_unpacklo_epi32, _mm512_unpackhi_epi32);
+        stage!(_mm512_unpacklo_epi64, _mm512_unpackhi_epi64);
+        gp.add(h).write(r);
     }
-    let mut g0: MaybeUninit<[__m512i; 16]> = MaybeUninit::uninit();
-    g0.write(transpose16!(0usize));
-    let g1 = transpose16!(1usize);
-    let g0 = g0.assume_init_ref();
+    let g = g.assume_init_ref();
     let ident = _mm512_set1_epi64(GF_IDENT);
     let qt = _mm512_load_si512(BYTE_TR.0.as_ptr() as *const __m512i);
     let iu = _mm512_load_si512(LANE_IU.0.as_ptr() as *const __m512i);
     let iv = _mm512_load_si512(LANE_IV.0.as_ptr() as *const __m512i);
-    for b in 0..16 {
-        let a = g0[b];
-        let c = g1[b];
-        let tu = _mm512_permutex2var_epi64(a, iu, c);
-        let tv = _mm512_permutex2var_epi64(a, iv, c);
+    for b in 0..core::hint::black_box(16usize) {
+        let tu = _mm512_permutex2var_epi64(g[0][b], iu, g[1][b]);
+        let tv = _mm512_permutex2var_epi64(g[0][b], iv, g[1][b]);
         let mu = _mm512_permutexvar_epi8(qt, _mm512_gf2p8affine_epi64_epi8::<0>(ident, tu));
         let mv = _mm512_permutexvar_epi8(qt, _mm512_gf2p8affine_epi64_epi8::<0>(ident, tv));
         _mm512_store_si512(u.add(8 * b) as *mut __m512i, mu);

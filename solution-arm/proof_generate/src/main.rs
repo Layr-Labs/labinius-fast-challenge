@@ -491,25 +491,49 @@ fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
     let mut out = vec![F162::ZERO; COLUMNS];
     #[cfg(target_arch = "aarch64")]
     {
-        let pre = cf::LiftedEq::from_point_par(p0);
-        let pre = &pre;
-        labinius::par::for_each(
-            out.chunks_mut(ROW_BATCH).zip(values.chunks(ROW_BATCH * COLUMN_LEN)),
-            |(block, columns)| {
-                for (quad, cols) in block.chunks_exact_mut(4).zip(columns.chunks_exact(4 * COLUMN_LEN)) {
-                    let cs: [&[B128]; 4] = core::array::from_fn(|c| &cols[c * COLUMN_LEN..][..COLUMN_LEN]);
-                    quad.copy_from_slice(&cf::dot_lifted4_pre(pre, cs));
+        // Tensor-factor eq(p0) = eq(p0[..h]) (x) eq(p0[h..]) with h = 9:
+        // `low_eq` is 256 LiftedPairs = 20 KiB (100% L1D-resident across all 1024 columns),
+        // eliminating the 655 KiB `LiftedEq::from_point_par` allocation, its parallel barrier,
+        // and ~168 MiB of L2 cache traffic across the 256 column quads.
+        const H_LOW: usize = 9;
+        const LOW_LEN: usize = 1 << H_LOW;
+        debug_assert_eq!(p0.len(), ROW_LOG);
+        debug_assert_eq!(COLUMNS % 4, 0);
+        let low_eq = cf::LiftedEq::new(&eq_table(&p0[..H_LOW]));
+        let high = eq_table(&p0[H_LOW..]);
+        let workers = labinius::par::threads().clamp(1, COLUMNS / 4);
+        let quads_total = COLUMNS / 4;
+        let out_addr = out.as_mut_ptr() as usize;
+        let val_addr = values.as_ptr() as usize;
+        let (low_eq_ref, high_ref) = (&low_eq, &high);
+        labinius::par::pool().run(workers, |w| {
+            let q_lo = quads_total * w / workers;
+            let q_hi = quads_total * (w + 1) / workers;
+            unsafe {
+                let out_ptr = out_addr as *mut F162;
+                let val_ptr = val_addr as *const B128;
+                for q in q_lo..q_hi {
+                    let c_base = 4 * q;
+                    let mut tot = [F162::ZERO; 4];
+                    for (hi_idx, &hval) in high_ref.iter().enumerate() {
+                        let off = hi_idx * LOW_LEN;
+                        let cs: [&[B128]; 4] = core::array::from_fn(|c| {
+                            core::slice::from_raw_parts(
+                                val_ptr.add((c_base + c) * COLUMN_LEN + off),
+                                LOW_LEN,
+                            )
+                        });
+                        let part = cf::dot_lifted4_pre(low_eq_ref, cs);
+                        for c in 0..4 {
+                            tot[c] += hval * part[c];
+                        }
+                    }
+                    for c in 0..4 {
+                        out_ptr.add(c_base + c).write(tot[c]);
+                    }
                 }
-                let quads = block.len() / 4 * 4;
-                let (block, columns) = (&mut block[quads..], &columns[(quads * COLUMN_LEN).min(columns.len())..]);
-                for (pair, cols) in block.chunks_exact_mut(2).zip(columns.chunks_exact(2 * COLUMN_LEN)) {
-                    let (c0, c1) = cols.split_at(COLUMN_LEN);
-                    let [v0, v1] = cf::dot_lifted2_pre(pre, c0, c1);
-                    pair[0] = v0;
-                    pair[1] = v1;
-                }
-            },
-        );
+            }
+        });
         return out;
     }
     #[cfg(not(target_arch = "aarch64"))]
@@ -1046,6 +1070,33 @@ fn select_batch_scheduler() -> bool {
     unsafe { sched_setscheduler(0, SCHED_BATCH, &SchedParam { priority: 0 }) == 0 }
 }
 
+/// Grow the main thread's stack mapping by 1 MiB once while single-threaded, avoiding ~100
+/// stack-extension `mmap_lock` write faults during `prove`.
+#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+fn extend_stack() {
+    #[repr(C)]
+    struct Rlimit {
+        cur: u64,
+        max: u64,
+    }
+    extern "C" {
+        fn getrlimit(resource: i32, rlim: *mut Rlimit) -> i32;
+    }
+    const RLIMIT_STACK: i32 = 3;
+    let mut limit = Rlimit { cur: 0, max: 0 };
+    if unsafe { getrlimit(RLIMIT_STACK, &mut limit) } != 0 || limit.cur < (4 << 20) {
+        return;
+    }
+    unsafe {
+        core::arch::asm!(
+            "sub sp, sp, #256, lsl #12",
+            "strb wzr, [sp]",
+            "add sp, sp, #256, lsl #12",
+            options(preserves_flags)
+        );
+    }
+}
+
 /// The process entry on Linux. With `#![no_main]` glibc's start-up calls this C `main` directly
 /// instead of the Rust runtime's `lang_start` wrapper, whose set-up the prover does not use and
 /// which sits between `execve` and the first phase: a `ppoll` of the standard descriptors, a
@@ -1081,12 +1132,8 @@ fn main() {
 
 fn run(args: Vec<String>) {
     let entered = std::time::Instant::now();
-    // Select the policy before `Output::start` and the worker pool create threads: Linux threads
-    // inherit their creator's scheduling policy. The escape hatch also makes A/B runs direct.
-    #[cfg(target_os = "linux")]
-    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
-        let _ = select_batch_scheduler();
-    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    extend_stack();
     assert!(
         args.len() == 5 || args.len() == 7,
         "usage: labinius-fast --prove FILE --table FILE [--modulus Q]"
@@ -1100,9 +1147,11 @@ fn run(args: Vec<String>) {
     } else {
         MODULUS
     };
-    // the output's set-up thread first: it runs while this thread maps the key and the table
+    // Start output file creation/fallocate on its background thread while this thread maps the
+    // key (zero-syscall AT_PHDR) and witness table, then spawns the raw pthread worker pool.
     let output = Output::start(&args[2], modulus);
-    #[cfg(target_arch = "aarch64")] if modulus == ntt::neon::sms::MODULUS {
+    #[cfg(target_arch = "aarch64")]
+    if modulus == ntt::neon::sms::MODULUS {
         ntt::neon::sms::map_key(&SMS_DATA.0);
         let _ = ntt::neon::sms::BETWEEN.set(output.between());
     }
@@ -1110,8 +1159,13 @@ fn run(args: Vec<String>) {
     timer.lap("startup");
     let values = read_table(&args[4]);
     timer.lap("table");
-    // The worker pool, while the output thread faults the commitment buffer: the commit runs on it.
     labinius::par::pool();
+    // Apply `SCHED_BATCH` to the main thread after pool creation so workers are placed on idle
+    // CPUs under the default policy first; each raw pool worker sets `SCHED_BATCH` on itself.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("LABINIUS_NORMAL_SCHED").is_none() {
+        let _ = select_batch_scheduler();
+    }
     timer.lap("pool");
     let proof = prove(&seed, modulus, &values, &mut timer, &output);
     #[cfg(target_os = "linux")]

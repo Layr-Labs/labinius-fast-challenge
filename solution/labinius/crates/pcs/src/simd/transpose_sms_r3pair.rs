@@ -3,6 +3,7 @@ pub(crate) struct SmsR3PairIndex32 {
     pub(crate) r0: [[u16; 32]; 27],
     pub(crate) r12: [[[u8; 32]; 2]; 27],
 }
+#[allow(dead_code)]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
@@ -15,12 +16,39 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
 }
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_first_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+) {
+    slice_b128_cols16_sms_r3pair_compact_pair_first_into(cols, out);
+}
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_r3pair_pf_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+    pf_b128: usize,
+) {
+    slice_b128_cols16_sms_r3pair_compact_pair_first_pf_into(cols, out, pf_b128);
+}
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_into(
     cols: &[*const crate::fields::scalar::B128; 16],
     prev: &mut SmsR3PairIndex32,
     out: &mut SmsR3PairIndex32,
 ) {
     slice_b128_cols16_sms_r3pair_compact_pair_second_into(cols, prev, out);
+}
+#[inline]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_pf_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    prev: &mut SmsR3PairIndex32,
+    out: &mut SmsR3PairIndex32,
+    pf_b128: usize,
+) {
+    slice_b128_cols16_sms_r3pair_compact_pair_second_pf_into(cols, prev, out, pf_b128);
 }
 #[cfg(test)]
 mod r3pair_index_guard {
@@ -66,6 +94,59 @@ mod r3pair_index_guard {
                     for lane in 0..32 {
                         assert_eq!(got.r12[r][0][lane] as u16, want.rows[27 + r][lane], "fixture={fixture} r={r} b=0 lane={lane}");
                         assert_eq!(got.r12[r][1][lane] as u16, want.rows[54 + r][lane], "fixture={fixture} r={r} b=1 lane={lane}");
+                    }
+                }
+            }
+        }
+    }
+    #[test]
+    fn paired_direct_pq_matches_standalone_interleave() {
+        unsafe {
+            let mut state = 0x9e37_79b9_7f4a_7c15u128;
+            for fixture in 0..520 {
+                let mut cols_a = [[crate::fields::scalar::B128(0); 8]; 16];
+                let mut cols_b = [[crate::fields::scalar::B128(0); 8]; 16];
+                for col in 0..16 {
+                    for w in 0..8 {
+                        if fixture < 512 {
+                            cols_a[col][w].0 = if w == fixture % 8 { 1u128 << (fixture / 4) } else { 0 };
+                            let fb = (fixture + 137) % 512;
+                            cols_b[col][w].0 = if w == fb % 8 { 1u128 << (fb / 4) } else { 0 };
+                        } else {
+                            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                            cols_a[col][w].0 = if fixture == 512 { 0 } else if fixture == 513 { u128::MAX } else { state };
+                            state ^= state << 13; state ^= state >> 7; state ^= state << 17;
+                            cols_b[col][w].0 = if fixture == 512 { u128::MAX } else if fixture == 513 { 0 } else { state };
+                        }
+                    }
+                }
+                let ptrs_a = core::array::from_fn(|i| cols_a[i].as_ptr());
+                let ptrs_b = core::array::from_fn(|i| cols_b[i].as_ptr());
+                let mut ref_a = SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 32]; 2]; 27] };
+                let mut ref_b = SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 32]; 2]; 27] };
+                slice_b128_cols16_r3pair_into(&ptrs_a, &mut ref_a);
+                slice_b128_cols16_r3pair_into(&ptrs_b, &mut ref_b);
+                let mut got_a = SmsR3PairIndex32 { r0: [[0xa5a5; 32]; 27], r12: [[[0xa5; 32]; 2]; 27] };
+                let mut got_b = SmsR3PairIndex32 { r0: [[0x5a5a; 32]; 27], r12: [[[0x5a; 32]; 2]; 27] };
+                if fixture & 1 == 0 {
+                    slice_b128_cols16_r3pair_pair_first_into(&ptrs_a, &mut got_a);
+                    slice_b128_cols16_r3pair_pair_second_into(&ptrs_b, &mut got_a, &mut got_b);
+                } else {
+                    slice_b128_cols16_r3pair_pf_into(&ptrs_a, &mut got_a, 0);
+                    slice_b128_cols16_r3pair_pair_second_pf_into(&ptrs_b, &mut got_a, &mut got_b, 0);
+                }
+                assert!(got_a.r0 == ref_a.r0, "fixture={fixture} r0_a");
+                assert!(got_b.r0 == ref_b.r0, "fixture={fixture} r0_b");
+                for s in 0..27 {
+                    let pa = got_a.r12[s].as_ptr() as *const u8;
+                    let pb = got_b.r12[s].as_ptr() as *const u8;
+                    for g in 0..4 {
+                        for i in 0..8 {
+                            assert_eq!(*pa.add(16 * g + i), ref_a.r12[s][0][8 * g + i], "fix={fixture} s={s} pA g={g} i={i}");
+                            assert_eq!(*pa.add(16 * g + 8 + i), ref_b.r12[s][0][8 * g + i], "fix={fixture} s={s} pB g={g} i={i}");
+                            assert_eq!(*pb.add(16 * g + i), ref_a.r12[s][1][8 * g + i], "fix={fixture} s={s} qA g={g} i={i}");
+                            assert_eq!(*pb.add(16 * g + 8 + i), ref_b.r12[s][1][8 * g + i], "fix={fixture} s={s} qB g={g} i={i}");
+                        }
                     }
                 }
             }

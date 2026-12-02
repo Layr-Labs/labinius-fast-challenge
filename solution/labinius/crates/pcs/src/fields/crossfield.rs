@@ -2713,7 +2713,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
-const BIND_STRETCH: usize = 2496;
+const BIND_STRETCH: usize = 2560;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -7003,5 +7003,7 @@ static LAYOUT_PAD_1792: [u8; 1792] = [0u8; 1792];
 static MAIN_PROBE_745_139: [u8; 745] = [0u8; 745];
 
 // resubmission marker q1 (comment only; the compiled code is unchanged)
+
+// resubmission marker 2 (comment only; the compiled code is unchanged)
 
 // resubmission marker 2 (comment only; the compiled code is unchanged)

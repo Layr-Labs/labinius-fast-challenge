@@ -7005,3 +7005,7 @@ static MAIN_PROBE_745_139: [u8; 745] = [0u8; 745];
 // resubmission marker q1 (comment only; the compiled code is unchanged)
 
 // resubmission marker 2 (comment only; the compiled code is unchanged)
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_895_207: [u8; 895] = [0u8; 895];

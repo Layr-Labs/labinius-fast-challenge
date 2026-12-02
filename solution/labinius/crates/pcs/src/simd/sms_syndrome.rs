@@ -185,8 +185,8 @@ unsafe fn ipass_a_syndrome<const HIGH: bool>(
                 let (lo0, hi0) = split_add(_mm512_load_si512(t0), _mm512_load_si512(h0), l0, g0);
                 _mm512_store_si512(t0, lo0);
                 _mm512_store_si512(h0, hi0);
-                let l1 = _mm512_add_epi32(_mm512_madd_epi16(a, wv), _mm512_madd_epi16(b, ws));
-                let g1 = _mm512_add_epi32(_mm512_madd_epi16(a, hv), _mm512_madd_epi16(b, hs));
+                let l1 = vpdpwssd!(_mm512_madd_epi16(a, wv), b, ws);
+                let g1 = vpdpwssd!(_mm512_madd_epi16(a, hv), b, hs);
                 let (lo1, hi1) = split_add(_mm512_load_si512(t1), _mm512_load_si512(h1), l1, g1);
                 _mm512_store_si512(t1, lo1);
                 _mm512_store_si512(h1, hi1);

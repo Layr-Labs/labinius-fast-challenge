@@ -914,3 +914,7 @@ mod tests {
         }
     }
 }
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_3732_68: [u8; 3732] = [0u8; 3732];

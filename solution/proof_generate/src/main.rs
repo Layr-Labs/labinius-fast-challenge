@@ -368,6 +368,9 @@ mod huge {
     /// A fresh (zero, untouched) huge page: the next of the reserved range, or a mapping of
     /// its own once that is used up (or was never reserved); 0 on failure.
     unsafe fn bump_page() -> usize {
+        if LENT.load(Ordering::Relaxed) != 0 {
+            BUMPS_AFTER_LEND.fetch_add(1, Ordering::Relaxed);
+        }
         let end = ARENA_END.load(Ordering::Acquire);
         if end != 0 {
             let at = ARENA_AT.fetch_add(HUGE, Ordering::Relaxed);
@@ -378,6 +381,60 @@ mod huge {
         map(HUGE) as usize
     }
 
+    /// Per-thread tallies (a slot per thread, threads beyond `SLOTS` share): the bytes of live
+    /// medium blocks in each huge page of the reserved range, and the carves in progress. Each
+    /// slot has its own cache lines, so the counting adds no sharing between the threads.
+    #[repr(C, align(128))]
+    struct Slot {
+        live: [core::sync::atomic::AtomicIsize; ARENA_CHUNKS],
+        carving: core::sync::atomic::AtomicUsize,
+    }
+    const SLOTS: usize = 16;
+    static SLOT: [Slot; SLOTS] = [const {
+        Slot {
+            live: [const { core::sync::atomic::AtomicIsize::new(0) }; ARENA_CHUNKS],
+            carving: core::sync::atomic::AtomicUsize::new(0),
+        }
+    }; SLOTS];
+    static NEXT_SLOT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    std::thread_local! {
+        static MY_SLOT: core::cell::Cell<usize> = const { core::cell::Cell::new(usize::MAX) };
+    }
+    #[inline]
+    fn slot() -> &'static Slot {
+        let k = MY_SLOT.with(|c| {
+            let v = c.get();
+            if v != usize::MAX {
+                v
+            } else {
+                let v = NEXT_SLOT.fetch_add(1, Ordering::Relaxed) % SLOTS;
+                c.set(v);
+                v
+            }
+        });
+        &SLOT[k]
+    }
+    /// Huge pages faulted for carving after [`lend`] (diagnostics).
+    pub static BUMPS_AFTER_LEND: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+    /// Pages of the reserved range lent out ([`lend`], bit p = page p): no block is carved from,
+    /// or kept on a free list in, a lent page again.
+    static LENT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
+    /// The reserved range's page holding `p`, if any.
+    #[inline]
+    fn arena_page(p: usize) -> Option<usize> {
+        let end = ARENA_END.load(Ordering::Acquire);
+        let base = end.wrapping_sub(ARENA_CHUNKS * HUGE);
+        (end != 0 && p >= base && p < end).then(|| (p - base) / HUGE)
+    }
+
+    #[inline]
+    fn live_add(p: usize, bytes: isize) {
+        if let Some(k) = arena_page(p) {
+            slot().live[k].fetch_add(bytes, Ordering::Relaxed);
+        }
+    }
+
     /// A medium block for `size` bytes at `align`, and whether it is fresh (still zero).
     unsafe fn medium_alloc(size: usize, align: usize) -> (*mut u8, bool) {
         let (bytes, i) = class(size);
@@ -386,17 +443,22 @@ mod huge {
         let head = *list.head.get();
         if !head.is_null() && head as usize % align == 0 {
             *list.head.get() = *(head as *mut *mut u8);
+            live_add(head as usize, bytes as isize);
             list.lock.unlock();
             return (head, false);
         }
         list.lock.unlock();
+        let me = slot();
+        me.carving.fetch_add(1, Ordering::SeqCst);
         let align = align.max(GAP);
         let (at0, end, dirty) = CARVE.get();
         let mut at = (at0 + align - 1) & !(align - 1);
         let (mut end, mut dirty) = (end, dirty);
-        if end == 0 || at + bytes > end {
+        let lent = end != 0 && arena_page(at0).is_some_and(|k| LENT.load(Ordering::SeqCst) & (1 << k) != 0);
+        if end == 0 || at + bytes > end || lent {
             let (chunk, held_data) = fresh_chunk();
             if chunk == 0 {
+                me.carving.fetch_sub(1, Ordering::SeqCst);
                 return (core::ptr::null_mut(), false);
             }
             at = chunk;
@@ -404,15 +466,101 @@ mod huge {
             dirty = held_data;
         }
         CARVE.set((at + bytes + GAP, end, dirty));
+        live_add(at, bytes as isize);
+        me.carving.fetch_sub(1, Ordering::SeqCst);
         (at as *mut u8, !dirty)
     }
 
     unsafe fn medium_free(p: *mut u8, size: usize) {
-        let list = &FREE[class(size).1];
+        let (bytes, i) = class(size);
+        let list = &FREE[i];
         list.lock.lock();
+        live_add(p as usize, -(bytes as isize));
         *(p as *mut *mut u8) = *list.head.get();
         *list.head.get() = p;
         list.lock.unlock();
+    }
+
+    /// Lend up to `max` faulted huge pages of the reserved range that hold no live block (the
+    /// commitment's buffers, freed by now): their free blocks leave the free lists, their spare
+    /// chunks leave the spares, and no carving resumes in them. The pages stay mapped (released
+    /// with the range at the end) and are the caller's from here on, contents not zero.
+    pub fn lend(max: usize) -> Vec<usize> {
+        let end = ARENA_END.load(Ordering::Acquire);
+        if end == 0 || max == 0 {
+            return Vec::new();
+        }
+        let base = end - ARENA_CHUNKS * HUGE;
+        if base % HUGE != 0 {
+            return Vec::new();
+        }
+        let faulted = (ARENA_AT.load(Ordering::Relaxed).min(end) - base) / HUGE;
+        if faulted == 0 {
+            return Vec::new();
+        }
+        let all: u32 = if faulted >= 32 { u32::MAX } else { (1u32 << faulted) - 1 };
+        LENT.store(all, Ordering::SeqCst);
+        while SLOT.iter().any(|s| s.carving.load(Ordering::SeqCst) != 0) {
+            core::hint::spin_loop();
+        }
+        for list in &FREE {
+            list.lock.lock();
+        }
+        let in_lent = |p: usize| arena_page(p).is_some_and(|k| all & (1 << k) != 0);
+        unsafe {
+            for list in &FREE {
+                // Rebuild the list without the blocks in the candidate pages (order kept).
+                let mut out: *mut u8 = core::ptr::null_mut();
+                let mut tail: *mut *mut u8 = &mut out;
+                let mut node = *list.head.get();
+                while !node.is_null() {
+                    let next = *(node as *mut *mut u8);
+                    if !in_lent(node as usize) {
+                        *tail = node;
+                        tail = node as *mut *mut u8;
+                    }
+                    node = next;
+                }
+                *tail = core::ptr::null_mut();
+                *list.head.get() = out;
+            }
+        }
+        // Free pages: lent up to `max`; one more stays as spare chunks for the threads whose
+        // carving chunk was in a lent page (else the first of them faults a fresh page).
+        let mut pages = Vec::new();
+        let mut lent = 0u32;
+        let mut spare_pages = Vec::new();
+        for k in (0..faulted).rev() {
+            let live: isize = SLOT.iter().map(|s| s.live[k].load(Ordering::Relaxed)).sum();
+            if live != 0 {
+                continue;
+            }
+            if pages.len() < max {
+                pages.push(base + k * HUGE);
+                lent |= 1 << k;
+            } else if spare_pages.is_empty() {
+                spare_pages.push(base + k * HUGE);
+                lent |= 1 << k;
+            }
+        }
+        for list in &FREE {
+            list.lock.unlock();
+        }
+        for slot in &SPARE {
+            let entry = slot.load(Ordering::Relaxed);
+            if entry != 0 && arena_page(entry & !1).is_some_and(|k| lent & (1 << k) != 0) {
+                let _ = slot.compare_exchange(entry, 0, Ordering::AcqRel, Ordering::Relaxed);
+            }
+        }
+        // Pages not lent may be carved again; their dropped free blocks are simply not reused.
+        LENT.store(lent, Ordering::SeqCst);
+        for &page in &spare_pages {
+            for c in [page, page + CHUNK] {
+                push_spare(c | 1);
+            }
+        }
+        pages.sort_unstable();
+        pages
     }
 
     #[inline]
@@ -2091,6 +2239,17 @@ impl Output {
         }
     }
 
+    /// The whole huge pages of the mapped proof file's folded-witness region (at most `max`):
+    /// the fold rewrites every byte of that region, so until the fold they may hold scratch
+    /// data. Their population runs on an idle worker meanwhile and preserves what they hold.
+    fn scratch_pages(&self, max: usize) -> Vec<usize> {
+        let Some(m) = self.state.mapped() else { return Vec::new() };
+        let layout = self.state.layout;
+        let lo = (m.addr + layout.folded_at() + POPULATE_CHUNK - 1) & !(POPULATE_CHUNK - 1);
+        let hi = (m.addr + layout.len()) & !(POPULATE_CHUNK - 1);
+        (lo..hi.max(lo)).step_by(POPULATE_CHUNK).take(max).collect()
+    }
+
     /// The commitment region of the mapped proof file, once the setup's idle work is over
     /// (stopped if it is not), when it has the expected length.
     fn commitment_into(&self, bytes: usize) -> Option<CommitmentData> {
@@ -2125,7 +2284,7 @@ impl Output {
         let job = labinius::par::pool().idle(1 + nf + nr, move |i| {
             if i == 0 {
                 worker_state.chunk(0);
-                let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes) / POPULATE_CHUNK + 1;
+                let first_k = (worker_state.layout.commitment_at() + worker_state.layout.commitment_bytes).div_ceil(POPULATE_CHUNK) + 1;
                 for k in first_k..=chunks {
                     worker_state.chunk(k);
                 }
@@ -2815,6 +2974,20 @@ fn prove_table(
         let release = (lo..hi.max(lo)).step_by(POPULATE_CHUNK).map(|o| (o, POPULATE_CHUNK.min(hi - o)));
         output.populate(first, release.collect(), workers);
     }
+    // `V_tr`'s last tiles go to the proof file's folded-witness pages, which are populated
+    // anyway and are not written before the fold: `split_buf` then faults fewer pages.
+    // Before them, the reserved range's pages the commitment's buffers held (free by now).
+    let v_tr_tail: Vec<usize> = match (output, v_tr_page0) {
+        #[cfg(target_os = "linux")]
+        (Some(o), Some(_)) => {
+            let mut pages = huge::lend(V_TR_ARENA_PAGES);
+            pages.extend(o.scratch_pages(V_TR_FILE_PAGES));
+            pages
+        }
+        _ => Vec::new(),
+    };
+    let tail_used = !v_tr_tail.is_empty();
+    let v_tr_tail_len = v_tr_tail.len();
     let mut t = match (&tail_lift, &commitment) {
         (Some(tl), CommitmentData::Mapped(_)) => {
             let mut t = tl.head.clone();
@@ -2839,7 +3012,7 @@ fn prove_table(
         None
     } else {
         unsafe {
-            cf::split_row_partials_into_with_page0(
+            cf::split_row_partials_into_with_pages(
                 &hi,
                 values,
                 COLUMN_LOG as usize,
@@ -2849,6 +3022,7 @@ fn prove_table(
                 col_tree,
                 split_buf,
                 v_tr_page0,
+                &v_tr_tail,
                 None,
             )
         }
@@ -2882,7 +3056,9 @@ fn prove_table(
                     let (saddr, slen) = folded_rows.region();
                     let r_bytes = (COLUMNS * (1usize << split_n_lo) * 3 * 8 + POPULATE_CHUNK - 1) & !(POPULATE_CHUNK - 1);
                     if let Some((base, map_len)) = huge::extent(saddr, slen) {
-                        if map_len > r_bytes {
+                        // (With `V_tr`'s last tiles in the proof file, `split_buf` past `R` was
+                        // never faulted: the fold gets `R`'s first pages after the row instead.)
+                        if map_len > r_bytes && !tail_used {
                             huge::donate(base + r_bytes, map_len - r_bytes);
                         }
                     }
@@ -2903,7 +3079,9 @@ fn prove_table(
     let switch_time = clock.elapsed();
     let pre_fold = labinius::par::pool().idle(1, move |_| {
         labinius::challenge::warm();
-        labinius::fold::prewarm(COLUMNS, workers);
+        if !tail_used {
+            labinius::fold::prewarm(COLUMNS, workers);
+        }
     });
     let point = EvaluationPoint::msb_first(&p, &coords);
     let row = RowEvaluation::of(match &folded_rows {
@@ -2917,10 +3095,18 @@ fn prove_table(
             {
                 let (addr, bytes) = fr.region();
                 if let Some((base, len)) = huge::extent(addr, bytes) {
-                    let r_bytes = (COLUMNS * (1usize << split_n_lo) * 3 * 8 + POPULATE_CHUNK - 1) & !(POPULATE_CHUNK - 1);
+                    // `R`'s part in `split_buf` (the rest is in the pages lent for `V_tr`).
+                    let r_bytes = (fr.r_scratch_bytes() + POPULATE_CHUNK - 1) & !(POPULATE_CHUNK - 1);
                     if r_bytes < len {
+                        // `R` is spent: its first pages become the fold's carve chunks (in place
+                        // of `split_buf`'s top, which `V_tr` no longer faults).
+                        let give = if tail_used { FOLD_FROM_R.min(r_bytes) } else { 0 };
+                        if give > 0 {
+                            huge::donate(base, give);
+                            spend(base, give);
+                        }
                         if let Ok(mut r) = R_EARLY.lock() {
-                            *r = Some((base, r_bytes));
+                            *r = Some((base + give, r_bytes - give));
                         }
                         spend(base + r_bytes, len - r_bytes);
                     } else {
@@ -2934,7 +3120,38 @@ fn prove_table(
         }
     }
     let row_time = clock.elapsed();
+    // The fold's first-read blocks, prefetched by the idle workers while this thread samples
+    // the challenges (the main thread used to issue them itself, before the sampling).
+    #[cfg(target_arch = "x86_64")]
+    let fold_prefetch = {
+        const PF_BLOCKS: usize = 16;
+        const PF_CHUNKS: usize = 16;
+        let at = values.as_ptr() as usize;
+        let col_words = COLUMN_LEN / 128;
+        let blocks = col_words / 512;
+        labinius::par::pool().idle(PF_CHUNKS, move |c| unsafe {
+            use core::arch::x86_64::{_mm_prefetch, _MM_HINT_T2};
+            let lo = blocks.saturating_sub(PF_BLOCKS);
+            let per = (blocks - lo).div_ceil(PF_CHUNKS);
+            let (b0, b1) = ((lo + c * per).min(blocks), (lo + (c + 1) * per).min(blocks));
+            for b in b0..b1 {
+                for j in 0..32usize {
+                    let base = (at + (j * col_words + b * 512) * core::mem::size_of::<B128>()) as *const i8;
+                    for k in 0..128 {
+                        _mm_prefetch::<_MM_HINT_T2>(base.add(k * 64));
+                    }
+                }
+            }
+        })
+    };
+    // The fold's buffers, carved from the donated pages, while this thread samples.
+    let fold_warm = tail_used.then(|| labinius::par::pool().idle(1, move |_| labinius::fold::prewarm(COLUMNS, workers)));
     let challenges = folding_challenges(&mut t, &row);
+    #[cfg(target_arch = "x86_64")]
+    labinius::par::pool().quiesce(fold_prefetch);
+    if let Some(job) = fold_warm {
+        labinius::par::pool().quiesce(job);
+    }
     let challenge_time = clock.elapsed();
     let folded = output.and_then(|o| o.folded_into(values, &challenges, workers)).unwrap_or_else(|| {
         FoldedData::Owned(FoldedWitness::of(labinius::fold::fold_witness_bitsliced(
@@ -2979,7 +3196,7 @@ fn prove_table(
         folded,
     };
     let encode_time = clock.elapsed();
-    let _ = PROFILE.set(format!("labinius-profile load_us={} matrix_us={} setup_us={} commit_us={} recombine_us={} partials_us={} switch_us={} row_us={} challenges_us={} fold_us={} encode_us={} total_us={} threads={} fold_gfni={}{}{}\n",
+    let _ = PROFILE.set(format!("labinius-profile load_us={} matrix_us={} setup_us={} commit_us={} recombine_us={} partials_us={} switch_us={} row_us={} challenges_us={} fold_us={} encode_us={} total_us={} threads={} fold_gfni={} vtr_borrowed={} fresh_after_lend={}{}{}\n",
         load_time.as_micros(), matrix_time.as_micros(), (setup_time-matrix_time).as_micros(),
         (commit_time-setup_time).as_micros(), (recombine_time-commit_time).as_micros(),
         (partials_time-recombine_time).as_micros(), (switch_time-partials_time).as_micros(),
@@ -2987,9 +3204,19 @@ fn prove_table(
         (fold_time-challenge_time).as_micros(), (encode_time-fold_time).as_micros(),
         encode_time.as_micros(), workers,
         labinius::fold::FOLD_USED_GFNI.load(std::sync::atomic::Ordering::Relaxed),
+        v_tr_tail_len,
+        huge::BUMPS_AFTER_LEND.load(std::sync::atomic::Ordering::Relaxed),
         labinius::simd::commit::sms::worker_report(workers), labinius::fold::fold_report(workers)));
     proof
 }
+
+/// Whole huge pages of the proof file's folded-witness region that hold `V_tr`'s last tiles.
+const V_TR_FILE_PAGES: usize = 4;
+/// Huge pages of the allocator's reserved range (the commitment's buffers) that hold `V_tr`'s
+/// tiles before those.
+const V_TR_ARENA_PAGES: usize = 3;
+/// Bytes of `R`'s pages handed to the fold once the row evaluation has read them.
+const FOLD_FROM_R: usize = 6 << 20;
 
 /// The run's `labinius-profile` line, written with the others at the end: stderr is unbuffered,
 /// and a formatted line goes out as one `write` per piece.
@@ -3054,6 +3281,26 @@ fn yield_to_everything_else() {
         }
     }
     idle(0);
+}
+
+/// Keep the C allocator's heap as it grows: no trimming on free.
+///
+/// Blocks below 64 KB come from glibc (the larger ones from [`huge`]). glibc gives the top of its
+/// heap back to the kernel (`brk` down, or `MADV_DONTNEED` in a thread's arena) when a free
+/// leaves more than 128 KB there, and the next allocations fault the pages in again. Each such
+/// shrink takes the address-space lock for writing and ends with a TLB shootdown on every CPU
+/// the process runs on. The switch's steps free and allocate tens of KB between dispatches on
+/// the main thread, with seven workers spinning: traced, the main thread alone spent 30-40 us
+/// after several of them. The run's small-block heap stays a few MB at most.
+#[cfg(target_os = "linux")]
+fn keep_heap() {
+    extern "C" {
+        fn mallopt(param: i32, value: i32) -> i32;
+    }
+    const M_TRIM_THRESHOLD: i32 = -1;
+    unsafe {
+        mallopt(M_TRIM_THRESHOLD, i32::MAX);
+    }
 }
 
 /// Grow the main thread's stack mapping by 1 MiB now, with one fault.
@@ -3124,6 +3371,8 @@ fn main() {
 fn run(main_ns: u128, args: Vec<String>) {
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     extend_stack();
+    #[cfg(target_os = "linux")]
+    keep_heap();
     #[cfg(target_os = "linux")]
     huge::reserve();
     assert!(

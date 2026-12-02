@@ -47,7 +47,14 @@ fn main() {
     )
     .expect("write the commitment's linker script");
     println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", dir.join("commit-text.ld").display());
+    // The code segment filled out to its 2 MiB boundary (zero bytes after `.fini`, in the file),
+    // so its mapping covers a whole huge page: the code is just under 2 MiB, and the read-only
+    // data's segment already starts at the next 2 MiB boundary, so no address moves.
+    std::fs::write(dir.join("text-pad.ld"), "SECTIONS\n{\n  .text.pad :\n  {\n    BYTE(0);\n    . = ALIGN(0x200000);\n  }\n}\nINSERT AFTER .fini;\n")
+        .expect("write the code segment's padding script");
+    println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", dir.join("text-pad.ld").display());
     static_link(&dir);
+    whole_write_link(&dir);
     println!("cargo:rerun-if-changed=../native_diagnostics");
     let (image, tail, hybrid, pairs) = images();
     std::fs::write(dir.join("pair-key.bin"), pairs).expect("write the column-pair key image");
@@ -62,6 +69,61 @@ fn main() {
     std::fs::write(dir.join("sms-means.bin"), means).expect("write exact public means");
     std::fs::write(dir.join("sms-limits.bin"), limits).expect("write repair thresholds");
     std::fs::write(dir.join("sms-parity.bin"), parity).expect("write public parity bitmap");
+}
+
+/// Have the linked binary written to its path in one `write`, so its page cache comes in 2 MiB
+/// folios throughout. `ld` writes the output section by section, input section by input section;
+/// the filesystem sizes each new page-cache folio after the write that creates it, so the 32 MiB
+/// key image (one input section) lands in 2 MiB folios but `.text` and the small read-only tables
+/// (thousands of small writes) land in 4 KiB and small folios. Those take whatever physical pages
+/// are free when the binary is linked, and with them their cache sets: measured, a fresh build of
+/// the same bytes ran its commitment ~0.5 ms slower in all of its runs, depending on the host's
+/// memory state at link time. Rewritten whole, every 2 MiB-aligned span of the file is one folio
+/// at a 2 MiB-aligned physical address, the same placement in every build.
+///
+/// gcc finds `ld` in the `-B` directory first: there a wrapper runs the system `ld` and then copies
+/// the output with one large `dd` block into a new file that replaces it (same bytes, same mode).
+/// If anything in the copy fails, the linked output is left as `ld` wrote it.
+fn whole_write_link(out: &std::path::Path) {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    let cc = env::var("RUSTC_LINKER").or_else(|_| env::var("CC")).unwrap_or_else(|_| "cc".into());
+    let Some(real) = std::process::Command::new(&cc)
+        .arg("-print-prog-name=ld")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .and_then(|name| {
+            let p = PathBuf::from(&name);
+            if p.is_absolute() {
+                Some(p)
+            } else {
+                env::var_os("PATH").and_then(|path| env::split_paths(&path).map(|d| d.join(&name)).find(|c| c.is_file()))
+            }
+        })
+    else {
+        println!("cargo:warning=whole-write link: system ld not found");
+        return;
+    };
+    let dir = out.join("whole-write-ld");
+    std::fs::create_dir_all(&dir).expect("create the linker wrapper directory");
+    let wrapper = dir.join("ld");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\"{}\" \"$@\" || exit $?\nout=a.out\nprev=\nfor a in \"$@\"; do\n  [ \"$prev\" = \"-o\" ] && out=\"$a\"\n  prev=\"$a\"\ndone\n[ -f \"$out\" ] || exit 0\ntmp=\"$out.whole.$$\"\nif dd if=\"$out\" of=\"$tmp\" bs=256M status=none && chmod --reference=\"$out\" \"$tmp\" && mv -f \"$tmp\" \"$out\"; then :; else rm -f \"$tmp\"; fi\nexit 0\n",
+            real.display()
+        ),
+    )
+    .expect("write the linker wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("make the linker wrapper executable");
+    }
+    println!("cargo:rustc-link-arg-bins=-B{}/", dir.display());
 }
 
 /// Link the prover statically on linux-gnu: no `ld.so`, no shared libc, libm and libgcc_s to map

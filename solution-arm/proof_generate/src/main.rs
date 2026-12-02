@@ -220,6 +220,10 @@ fn load_table(path: &str, n: usize) -> Table {
             // spawns and mapping-lock contention at start-up.
             unsafe {
                 table_sys::madvise(base as *mut u8, 16 * n, 14);
+                // MADV_WILLNEED (3): start asynchronous readahead of the table
+                // while the key/pool start-up runs, so the commit's first sweep
+                // faults fewer pages synchronously.
+                table_sys::madvise(base as *mut u8, 16 * n, 3);
             }
             return Table::Mapped { ptr, len: n, span };
         }

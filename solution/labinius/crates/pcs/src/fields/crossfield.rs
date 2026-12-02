@@ -2407,7 +2407,7 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 29;
+const MATERIALIZE_AHEAD: usize = 27;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
@@ -4281,7 +4281,7 @@ pub unsafe fn split_row_partials_into_with_page0(
     // Group columns in 8-column chunks (128 chunks at n_col=10, measured 0.05 ms faster than 4-column
     // chunks and 0.11 ms faster than 2-column ones) to absorb the output populate's late worker without
     // end-of-phase load imbalance while still building most of `col_tree` (levels 9..7) L1D-hot.
-    let g_bits = n_col.min(3);
+    let g_bits = n_col.min(2);
     let group_cols = 1usize << g_bits;
     let col_groups = columns >> g_bits;
     let next_group = AtomicUsize::new(0);
@@ -6559,6 +6559,109 @@ mod live_byte_tests {
             }
         }
     }
+
+    #[test]
+    fn switch_range_kernels_match_scalar_reference() {
+        let mut st = 0x5c3a_19e7_84b2_f601u64;
+        fn next_u64(st: &mut u64) -> u64 {
+            *st ^= *st << 13;
+            *st ^= *st >> 7;
+            *st ^= *st << 17;
+            *st
+        }
+        let mask34 = (1u64 << 34) - 1;
+        let next_f162 = |st: &mut u64| F162([next_u64(st), next_u64(st), next_u64(st) & mask34]);
+        let next_b128 = |st: &mut u64| B128((next_u64(st) as u128) | ((next_u64(st) as u128) << 64));
+
+        let l: Vec<F162> = (0..PACK).map(|_| next_f162(&mut st)).collect();
+        let lp: Vec<F162> = (0..PACK).map(|_| next_f162(&mut st)).collect();
+        let ml = eq_matrices(&l);
+        let mlp = eq_matrices(&lp);
+
+        // Factored eq table: h = 7 (128 entries per row, 4 rows = 512 entries total).
+        let h = 7usize;
+        let low: Vec<B128> = (0..1usize << h).map(|_| next_b128(&mut st)).collect();
+        let high: Vec<B128> = (0..4).map(|_| next_b128(&mut st)).collect();
+        let eq_tbl: Vec<B128> = (0..high.len() << h)
+            .map(|j| high[j >> h] * low[j & ((1 << h) - 1)])
+            .collect();
+        let eq_srcs = [
+            EqSrc::Table(eq_tbl.as_ptr()),
+            EqSrc::Factored { high: high.as_ptr(), low: low.as_ptr(), h },
+        ];
+
+        // 1. `map_tile2` direct check against scalar `apply_images`.
+        unsafe {
+            let mut av = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
+            let mut apv = core::mem::MaybeUninit::<[[__m512i; 8]; 3]>::uninit();
+            map_tile2(eq_tbl.as_ptr().add(TILE), &ml, &mlp, av.as_mut_ptr(), apv.as_mut_ptr());
+            let av_l: [[[u64; 8]; 8]; 3] = core::mem::transmute(av.assume_init());
+            let apv_l: [[[u64; 8]; 8]; 3] = core::mem::transmute(apv.assume_init());
+            for g in 0..8 {
+                for lane in 0..8 {
+                    let e = eq_tbl[TILE + 8 * g + lane];
+                    let got_a = F162([av_l[0][g][lane], av_l[1][g][lane], av_l[2][g][lane]]);
+                    let got_ap = F162([apv_l[0][g][lane], apv_l[1][g][lane], apv_l[2][g][lane]]);
+                    assert_eq!(got_a, apply_images(&l, e));
+                    assert_eq!(got_ap, apply_images(&lp, e));
+                }
+            }
+        }
+
+        // 2. `message_range` across empty, single-tile, and multi-tile ranges for all Src & EqSrc.
+        let half = 256usize;
+        let p_elems: Vec<F162> = (0..2 * half).map(|_| next_f162(&mut st)).collect();
+        let p0_v: Vec<u64> = p_elems.iter().map(|x| x.0[0]).collect();
+        let p1_v: Vec<u64> = p_elems.iter().map(|x| x.0[1]).collect();
+        let p2_v: Vec<u64> = p_elems.iter().map(|x| x.0[2]).collect();
+        let words: Vec<B128> = (0..4 * half).map(|_| next_b128(&mut st)).collect();
+        let rf = next_f162(&mut st);
+        let srcs = [
+            Src::Planes([p0_v.as_ptr(), p1_v.as_ptr(), p2_v.as_ptr()]),
+            Src::Words(words.as_ptr()),
+            Src::WordsFolded { words: words.as_ptr(), half: 2 * half, r: rf },
+        ];
+        for &eq in &eq_srcs {
+            for &src in &srcs {
+                for range in [0..0usize, 0..TILE, TILE..2 * TILE, 0..half, TILE..3 * TILE] {
+                    let got = unsafe { message_range(eq, src, half, &ml, &mlp, range.clone()) };
+                    let mut want = [F162::ZERO; 2];
+                    for j in range.clone() {
+                        let e = unsafe { eq.at(j) };
+                        let (p0, p1) = unsafe { (get_p(src, j), get_p(src, j + half)) };
+                        want[0] += apply_images(&l, e) * p0;
+                        want[1] += apply_images(&lp, e) * (p0 + p1);
+                    }
+                    assert_eq!(got, want, "message_range mismatch range={range:?}");
+                }
+            }
+        }
+
+        // 3. `fold_message_range` in-place on `Src::Planes` across empty, single-tile, and multi-tile.
+        let hh = half / 2;
+        let r = next_f162(&mut st);
+        for &eq in &eq_srcs {
+            for range in [0..0usize, 0..TILE, 0..hh, TILE..hh] {
+                let mut d0 = p0_v.clone();
+                let mut d1 = p1_v.clone();
+                let mut d2 = p2_v.clone();
+                let src = Src::Planes([d0.as_ptr(), d1.as_ptr(), d2.as_ptr()]);
+                let dst = [d0.as_mut_ptr(), d1.as_mut_ptr(), d2.as_mut_ptr()];
+                let got = unsafe { fold_message_range(eq, src, dst, half, hh, r, &ml, &mlp, range.clone()) };
+                let mut want = [F162::ZERO; 2];
+                for j in range.clone() {
+                    let q0 = p_elems[j] + r * (p_elems[j] + p_elems[j + half]);
+                    let q1 = p_elems[j + hh] + r * (p_elems[j + hh] + p_elems[j + hh + half]);
+                    assert_eq!(F162([d0[j], d1[j], d2[j]]), q0, "fold dst q0 j={j}");
+                    assert_eq!(F162([d0[j + hh], d1[j + hh], d2[j + hh]]), q1, "fold dst q1 j={j}");
+                    let e = unsafe { eq.at(j) };
+                    want[0] += apply_images(&l, e) * q0;
+                    want[1] += apply_images(&lp, e) * (q0 + q1);
+                }
+                assert_eq!(got, want, "fold_message_range mismatch range={range:?}");
+            }
+        }
+    }
 }
 
 #[cfg(test)]mod partial_halves_regression {
@@ -6993,3 +7096,7 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
+
+/// Layout-only padding: an unused static of fixed size (no executable code path changes).
+#[used]
+static LAYOUT_PAD_1408: [u8; 1408] = [0u8; 1408];

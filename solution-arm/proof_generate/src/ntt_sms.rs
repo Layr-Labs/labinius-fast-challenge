@@ -1621,7 +1621,7 @@ unsafe fn flush16_nozero(dev: &mut [int32x4_t], dev16: &[int16x8_t]) {
 }
 
 /// [`flush16_nozero`]'s prefetch distance in `dev` vectors (4 KiB).
-const FLUSH_AHEAD: usize = 256;
+const FLUSH_AHEAD: usize = 384;
 
 /// What [`repair`] needs at a chunk end: the batch's column words, the matrix and the chunk.
 struct Repair<'a> {

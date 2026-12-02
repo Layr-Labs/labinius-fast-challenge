@@ -93,14 +93,158 @@ unsafe fn syn_reduce(x: __m512i) -> __m512i {
     _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
 }
 
-/// `vpdpwssd acc, a, b` as one instruction (the compiler may split the intrinsic into `vpmaddwd` and
-/// `vpaddd`, two ALU uops instead of one). A macro, so the asm sits in an AVX-512 function.
-macro_rules! vpdpwssd {
-    ($acc:expr, $a:expr, $b:expr) => {{
+/// `vpdpwssd acc, a, dword ptr [ptr + off]{1to16}`: keeps broadcast weights out of ZMM registers.
+macro_rules! vpdpwssd_bc {
+    ($acc:expr, $a:expr, $ptr:expr) => {{
         let mut r: __m512i = $acc;
-        core::arch::asm!("vpdpwssd {r}, {a}, {b}", r = inout(zmm_reg) r, a = in(zmm_reg) $a, b = in(zmm_reg) $b, options(pure, nomem, nostack, preserves_flags));
+        core::arch::asm!(
+            "vpdpwssd {r}, {a}, dword ptr [{p}]{{1to16}}",
+            r = inout(zmm_reg) r,
+            a = in(zmm_reg) $a,
+            p = in(reg) $ptr,
+            options(pure, readonly, nostack, preserves_flags),
+        );
         r
     }};
+    ($acc:expr, $a:expr, $ptr:expr, $off:literal) => {{
+        let mut r: __m512i = $acc;
+        core::arch::asm!(
+            concat!("vpdpwssd {r}, {a}, dword ptr [{p} + ", $off, "]{{1to16}}"),
+            r = inout(zmm_reg) r,
+            a = in(zmm_reg) $a,
+            p = in(reg) $ptr,
+            options(pure, readonly, nostack, preserves_flags),
+        );
+        r
+    }};
+}
+
+/// One parity half (`parity == 0` -> classes `{0, 2}`, `parity == 1` -> classes `{1, 3}`) of
+/// [`ipass_a_syndrome`]. Keeping only two classes live cuts live syndrome/mass accumulators from
+/// 20 ZMMs to 10 ZMMs, and `{1to16}` broadcast operands keep pair-emit weights out of ZMMs,
+/// eliminating stack spills and shrinking code size ~9x while visiting each
+/// `ipass_a_sms_scaled_4` row exactly once across both halves.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vnni")]
+unsafe fn ipass_a_syndrome_parity<const HIGH: bool>(
+    b: &mut Batch32,
+    weights: [(i32, i32); 2],
+    mean_side: &[[[i16; 2]; 4]; 2],
+    pivot: i16,
+    mass_limit: u16,
+    lanes: u32,
+    total: &mut Total,
+    out: &mut SyndromeOut,
+    parity: usize,
+) {
+    let (q, half, nhalf, correction, zap, za, zbp, zb, kp, k) = gen_small::ipass_a_sms_consts();
+    let p = b.v.as_mut_ptr() as *mut __m512i;
+    let pack = |x: i32, y: i32| (x as u16 as u32 | ((y as u16 as u32) << 16)) as i32;
+    let low = |x: i32| x as i16 as i32;
+    let high = |x: i32| (x - x as i16 as i32) / 65536;
+    let [(u0, v0), (u1, v1)] = weights;
+    let (s0, s1) = (u0 + v0, u1 + v1);
+    if !HIGH {
+        debug_assert!([u0, v0, s0, -v0, u1, v1, s1, -v1].iter().all(|&w| low(w) == w));
+    }
+    let w_arr: [i32; 8] = [
+        pack(low(u0), low(u1)),
+        pack(low(-v0), low(-v1)),
+        pack(low(v0), low(v1)),
+        pack(low(s0), low(s1)),
+        pack(high(u0), high(u1)),
+        pack(high(-v0), high(-v1)),
+        pack(high(v0), high(v1)),
+        pack(high(s0), high(s1)),
+    ];
+    let wp = w_arr.as_ptr();
+    let mask16 = _mm512_set1_epi32(65535);
+    let pv = _mm512_set1_epi16(P as i16);
+    let excess_floor = _mm512_set1_epi16(pivot - 3);
+    let classes = [parity, parity + 2];
+    let mut syn = [[[_mm512_setzero_si512(); 2]; 2]; 2];
+    for slot in 0..2 {
+        let class = classes[slot];
+        for side in 0..2 {
+            let x = (mean_side[0][class][side] as i32 as u32 as u64) | ((mean_side[1][class][side] as i32 as u32 as u64) << 32);
+            syn[slot][side] = [_mm512_set1_epi64(x as i64); 2];
+        }
+    }
+    let mut mass = [_mm512_setzero_si512(); 2];
+    let site_w = SYN_SITE_WEIGHTS.0.as_ptr() as *const u32;
+    macro_rules! pair {
+        ($c:expr, $a:expr, $b:expr, $slot:literal) => {{
+            let c: usize = $c;
+            let site = c >> 2;
+            let (a, b) = ($a, $b);
+            let ab = _mm512_add_epi16(a, b);
+            let sum = _mm512_abs_epi16(ab);
+            let diff = _mm512_abs_epi16(_mm512_sub_epi16(a, b));
+            // `sum = |a + b|` and `diff = |a - b|` always have identical parity, so `sum + diff`
+            // is even and unsigned `vpavgw` computes `(sum + diff) >> 1` bit-exactly in 1 uop.
+            let score = _mm512_add_epi16(sum, _mm512_avg_epu16(sum, diff));
+            let flags = _mm512_cmpgt_epi16_mask(score, pv);
+            let (a, b, facet) = if flags == 0 {
+                (a, b, _mm512_max_epi16(score, diff))
+            } else {
+                syn_nearest_flagged(a, b, ab, score, diff, flags)
+            };
+            _mm512_store_si512(p.add(c), a);
+            _mm512_store_si512(p.add(c + 324), b);
+            mass[$slot] = _mm512_add_epi16(mass[$slot], _mm512_srli_epi16::<2>(_mm512_subs_epu16(facet, excess_floor)));
+            let lo = _mm512_unpacklo_epi16(a, b);
+            let hi = _mm512_unpackhi_epi16(a, b);
+            for side in 0..2 {
+                let sw = site_w.add(2 * site + side);
+                syn[$slot][side][0] = vpdpwssd_bc!(syn[$slot][side][0], lo, sw);
+                syn[$slot][side][1] = vpdpwssd_bc!(syn[$slot][side][1], hi, sw);
+            }
+            let t0 = total.t[c].as_mut_ptr().cast::<__m512i>();
+            let t1 = total.t[c + 324].as_mut_ptr().cast::<__m512i>();
+            if HIGH {
+                let h0 = total.hi[c].as_mut_ptr().cast::<__m512i>();
+                let h1 = total.hi[c + 324].as_mut_ptr().cast::<__m512i>();
+                let x0 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(t0), a, wp, 0), b, wp, 4);
+                let lo0 = _mm512_and_si512(x0, mask16);
+                let hi0 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_add_epi32(_mm512_load_si512(h0), _mm512_srai_epi32::<16>(x0)), a, wp, 16), b, wp, 20);
+                _mm512_store_si512(t0, lo0);
+                _mm512_store_si512(h0, hi0);
+                let x1 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(t1), a, wp, 8), b, wp, 12);
+                let lo1 = _mm512_and_si512(x1, mask16);
+                let hi1 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_add_epi32(_mm512_load_si512(h1), _mm512_srai_epi32::<16>(x1)), a, wp, 24), b, wp, 28);
+                _mm512_store_si512(t1, lo1);
+                _mm512_store_si512(h1, hi1);
+            } else {
+                _mm512_store_si512(t0, vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(t0), a, wp, 0), b, wp, 4));
+                _mm512_store_si512(t1, vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(t1), a, wp, 8), b, wp, 12));
+            }
+        }};
+    }
+    for g in 0..40 {
+        let i0 = 4 * g + parity;
+        let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, i0, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
+        pair!(i0, x0, x4, 0);
+        pair!(i0 + 162, x2, x6, 1);
+        let i1 = i0 + 2;
+        let (y0, y2, y4, y6) = gen_small::ipass_a_sms_scaled_4(p, i1, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
+        pair!(i1, y0, y4, 1);
+        pair!(i1 + 162, y2, y6, 0);
+    }
+    let i_last = 160 + parity;
+    let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, i_last, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
+    pair!(i_last, x0, x4, 0);
+    pair!(i_last + 162, x2, x6, 1);
+    let limit = _mm512_set1_epi16(mass_limit as i16);
+    for slot in 0..2 {
+        let class = classes[slot];
+        let s = _mm512_packs_epi32(syn_reduce(syn[slot][0][0]), syn_reduce(syn[slot][0][1]));
+        let t = _mm512_packs_epi32(syn_reduce(syn[slot][1][0]), syn_reduce(syn[slot][1][1]));
+        _mm512_store_si512(out.s[class].as_mut_ptr().cast(), s);
+        _mm512_store_si512(out.t[class].as_mut_ptr().cast(), t);
+        _mm512_store_si512(out.mass[class].as_mut_ptr().cast(), mass[slot]);
+        let dirty = _mm512_test_epi16_mask(_mm512_or_si512(s, t), _mm512_or_si512(s, t));
+        out.demand[class] = (dirty | _mm512_cmpgt_epu16_mask(mass[slot], limit)) & lanes;
+    }
 }
 
 /// The final inverse pass (`ipass_a_sms_scaled`) of a paired inverse fused with, for every pair
@@ -123,110 +267,8 @@ unsafe fn ipass_a_syndrome<const HIGH: bool>(
     total: &mut Total,
     out: &mut SyndromeOut,
 ) {
-    let (q, half, nhalf, correction, zap, za, zbp, zb, kp, k) = gen_small::ipass_a_sms_consts();
-    let p = b.v.as_mut_ptr() as *mut __m512i;
-    let pack = |x: i32, y: i32| _mm512_set1_epi32((x as u16 as u32 | ((y as u16 as u32) << 16)) as i32);
-    let low = |x: i32| x as i16 as i32;
-    let high = |x: i32| (x - x as i16 as i32) / 65536;
-    let [(u0, v0), (u1, v1)] = weights;
-    let (s0, s1) = (u0 + v0, u1 + v1);
-    if !HIGH {
-        debug_assert!([u0, v0, s0, -v0, u1, v1, s1, -v1].iter().all(|&w| low(w) == w));
-    }
-    let (wu, wv, ws, wnv) = (pack(low(u0), low(u1)), pack(low(v0), low(v1)), pack(low(s0), low(s1)), pack(low(-v0), low(-v1)));
-    let (hu, hv, hs) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)), pack(high(s0), high(s1)));
-    let pv = _mm512_set1_epi16(P as i16);
-    let excess_floor = _mm512_set1_epi16(pivot - 3);
-    // Syndrome accumulators: [class][side][unpacked half]; dword lane d of a 128-bit lane holds
-    // the word lane of bank d % 2.
-    let mut syn = [[[_mm512_setzero_si512(); 2]; 2]; 4];
-    for class in 0..4 {
-        for side in 0..2 {
-            let x = (mean_side[0][class][side] as i32 as u32 as u64) | ((mean_side[1][class][side] as i32 as u32 as u64) << 32);
-            syn[class][side] = [_mm512_set1_epi64(x as i64); 2];
-        }
-    }
-    let mut mass = [_mm512_setzero_si512(); 4];
-    let site_w = SYN_SITE_WEIGHTS.0.as_ptr() as *const u32;
-    // One pair (c, c + 324) of class `$class` (a constant, so the accumulators are fixed slots).
-    macro_rules! pair {
-        ($c:expr, $a:expr, $b:expr, $class:expr) => {{
-            let c: usize = $c;
-            let site = c >> 2;
-            let (a, b) = ($a, $b);
-            let ab = _mm512_add_epi16(a, b);
-            let sum = _mm512_abs_epi16(ab);
-            let diff = _mm512_abs_epi16(_mm512_sub_epi16(a, b));
-            // Square-centered inputs keep sum + diff <= 2P inside i16.
-            let score = _mm512_add_epi16(sum, _mm512_srli_epi16::<1>(_mm512_add_epi16(sum, diff)));
-            let flags = _mm512_cmpgt_epi16_mask(score, pv);
-            let (a, b, facet) = if flags == 0 {
-                (a, b, _mm512_max_epi16(score, diff))
-            } else {
-                syn_nearest_flagged(a, b, ab, score, diff, flags)
-            };
-            _mm512_store_si512(p.add(c), a);
-            _mm512_store_si512(p.add(c + 324), b);
-            mass[$class] = _mm512_add_epi16(mass[$class], _mm512_srli_epi16::<2>(_mm512_subs_epu16(facet, excess_floor)));
-            let lo = _mm512_unpacklo_epi16(a, b);
-            let hi = _mm512_unpackhi_epi16(a, b);
-            for side in 0..2 {
-                let w = _mm512_set1_epi32(*site_w.add(2 * site + side) as i32);
-                syn[$class][side][0] = vpdpwssd!(syn[$class][side][0], lo, w);
-                syn[$class][side][1] = vpdpwssd!(syn[$class][side][1], hi, w);
-            }
-            let t0 = total.t[c].as_mut_ptr().cast::<__m512i>();
-            let t1 = total.t[c + 324].as_mut_ptr().cast::<__m512i>();
-            if HIGH {
-                let h0 = total.hi[c].as_mut_ptr().cast::<__m512i>();
-                let h1 = total.hi[c + 324].as_mut_ptr().cast::<__m512i>();
-                let l0 = _mm512_sub_epi32(_mm512_madd_epi16(a, wu), _mm512_madd_epi16(b, wv));
-                let g0 = _mm512_sub_epi32(_mm512_madd_epi16(a, hu), _mm512_madd_epi16(b, hv));
-                let (lo0, hi0) = split_add(_mm512_load_si512(t0), _mm512_load_si512(h0), l0, g0);
-                _mm512_store_si512(t0, lo0);
-                _mm512_store_si512(h0, hi0);
-                let l1 = vpdpwssd!(_mm512_madd_epi16(a, wv), b, ws);
-                let g1 = vpdpwssd!(_mm512_madd_epi16(a, hv), b, hs);
-                let (lo1, hi1) = split_add(_mm512_load_si512(t1), _mm512_load_si512(h1), l1, g1);
-                _mm512_store_si512(t1, lo1);
-                _mm512_store_si512(h1, hi1);
-            } else {
-                _mm512_store_si512(t0, vpdpwssd!(vpdpwssd!(_mm512_load_si512(t0), a, wu), b, wnv));
-                _mm512_store_si512(t1, vpdpwssd!(vpdpwssd!(_mm512_load_si512(t1), a, wv), b, ws));
-            }
-        }};
-    }
-    // Iteration m makes rows m + 81 k; pair k is (row m + 81 k, row m + 81 k + 324), of class
-    // (m + k) mod 4. Four iterations at a time keep every class index a constant.
-    macro_rules! step {
-        ($m:expr, $r:literal) => {{
-            let m: usize = $m;
-            debug_assert_eq!(m % 4, $r);
-            let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, m, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
-            let (x1, x3, x5, x7) = gen_small::ipass_a_sms_scaled_4(p, m + 81, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
-            pair!(m, x0, x4, $r & 3);
-            pair!(m + 81, x1, x5, ($r + 1) & 3);
-            pair!(m + 162, x2, x6, ($r + 2) & 3);
-            pair!(m + 243, x3, x7, ($r + 3) & 3);
-        }};
-    }
-    for g in 0..20 {
-        step!(4 * g, 0);
-        step!(4 * g + 1, 1);
-        step!(4 * g + 2, 2);
-        step!(4 * g + 3, 3);
-    }
-    step!(80, 0);
-    let limit = _mm512_set1_epi16(mass_limit as i16);
-    for class in 0..4 {
-        let s = _mm512_packs_epi32(syn_reduce(syn[class][0][0]), syn_reduce(syn[class][0][1]));
-        let t = _mm512_packs_epi32(syn_reduce(syn[class][1][0]), syn_reduce(syn[class][1][1]));
-        _mm512_store_si512(out.s[class].as_mut_ptr().cast(), s);
-        _mm512_store_si512(out.t[class].as_mut_ptr().cast(), t);
-        _mm512_store_si512(out.mass[class].as_mut_ptr().cast(), mass[class]);
-        let dirty = _mm512_test_epi16_mask(_mm512_or_si512(s, t), _mm512_or_si512(s, t));
-        out.demand[class] = (dirty | _mm512_cmpgt_epu16_mask(mass[class], limit)) & lanes;
-    }
+    ipass_a_syndrome_parity::<HIGH>(b, weights, mean_side, pivot, mass_limit, lanes, total, out, 0);
+    ipass_a_syndrome_parity::<HIGH>(b, weights, mean_side, pivot, mass_limit, lanes, total, out, 1);
 }
 
 #[cfg(test)]

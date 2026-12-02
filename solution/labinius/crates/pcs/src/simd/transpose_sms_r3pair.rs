@@ -3,6 +3,7 @@ pub(crate) struct SmsR3PairIndex32 {
     pub(crate) r0: [[u16; 32]; 27],
     pub(crate) r12: [[[u8; 32]; 2]; 27],
 }
+#[cfg(test)]
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
@@ -12,15 +13,6 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
     // Emit rows 0..27 as 16-bit byte-split indices and paired rows 27..81 as compact 8-bit
     // 6-bit indices (256-bit YMM pairing), shrinking SmsR3PairIndex32 from 5184 B to 3456 B.
     slice_b128_cols16_sms_r3pair_compact_into(cols, out);
-}
-#[inline]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_into(
-    cols: &[*const crate::fields::scalar::B128; 16],
-    prev: &mut SmsR3PairIndex32,
-    out: &mut SmsR3PairIndex32,
-) {
-    slice_b128_cols16_sms_r3pair_compact_pair_second_into(cols, prev, out);
 }
 #[cfg(test)]
 mod r3pair_index_guard {
@@ -71,6 +63,58 @@ mod r3pair_index_guard {
             }
         }
     }
+    /// Independent single-batch indexing followed by the NTT consumer's byte order.
+    #[test]
+    fn raw_pair_matches_single_batches() {
+        use crate::fields::scalar::B128;
+        let blank = || SmsR3PairIndex32 { r0: [[0; 32]; 27], r12: [[[0; 32]; 2]; 27] };
+        let mut seed = 0x6c61_6269_6e69_7573u128;
+        for live in [1, 7, 15, 16] {
+            let mut columns = [[B128(0); 16]; 16];
+            for fixture in 0..5 {
+                for (c, col) in columns[..live].iter_mut().enumerate() {
+                    for (i, w) in col.iter_mut().enumerate() {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 7;
+                        seed ^= seed << 17;
+                        w.0 = match fixture {
+                            0 => 0,
+                            1 => u128::MAX,
+                            2 => if i < 8 { u128::MAX } else { 0 },
+                            3 => 1u128 << ((c * 7 + i * 17) % 128),
+                            _ => seed,
+                        };
+                    }
+                }
+                let mut refs = [blank(), blank()];
+                let mut got = [blank(), blank()];
+                let mut raw = [SmsRawRows::new(), SmsRawRows::new()];
+                unsafe {
+                    for h in 0..2 {
+                        let ptrs = columns.each_ref().map(|c| c.as_ptr().add(8 * h));
+                        slice_b128_cols16_r3pair_into(&ptrs, &mut refs[h]);
+                        slice_sms_raw(&ptrs, &mut got[h], &mut raw[h]);
+                    }
+                    let [first, second] = &mut got;
+                    finish_sms_pair(&raw[0], &raw[1], first, second);
+                }
+                for h in 0..2 {
+                    assert_eq!(got[h].r0, refs[h].r0);
+                }
+                for (kind, result) in got.iter().enumerate() {
+                    for row in 0..27 {
+                        let bytes = result.r12[row].as_flattened();
+                        for i in 0..64 {
+                            let batch = (i / 8) % 2;
+                            assert_eq!(bytes[i], refs[batch].r12[row][kind][(i / 16) * 8 + i % 8],
+                                "live={live} fixture={fixture} kind={kind} row={row} byte={i}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn exhaustive_gfni_and_pair_tags() {
         unsafe {

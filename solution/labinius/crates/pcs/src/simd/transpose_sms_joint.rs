@@ -162,31 +162,14 @@ pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_rows_into(
     slice_b128_cols16_sms_body::<true>(cols, out);
 }
 
-static SMS_PAIR_Q_LO: A64<[i64; 8]> = A64([0, 8, 1, 9, 2, 10, 3, 11]);
-static SMS_PAIR_Q_HI: A64<[i64; 8]> = A64([4, 12, 5, 13, 6, 14, 7, 15]);
+/// The 30 high-row vectors emitted by one batch. Some half-vectors contain
+/// padding. PAIR_RAW_OFF selects only the 54 halves used by the lookup.
+pub(crate) struct SmsRawRows([MaybeUninit<__m512i>; 30]);
 
-/// Compact variant emitting paired rows `27..81` directly into `out.r12` (`[[u8; 32]; 54]`)
-/// using 256-bit YMM pairing, halving store/reload traffic for the 6-bit pair indices.
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
-    cols: &[*const crate::fields::scalar::B128; 16],
-    out: &mut SmsR3PairIndex32,
-) {
-    slice_b128_cols16_sms_body_compact::<false>(cols, core::ptr::null_mut(), out);
-}
-
-/// Fused second-of-pair compact emitter: interleaves `(prev.r12, out.r12)` in-place using the
-/// freshly computed YMM `(p, q)` registers, eliminating `out.r12` store-reload STLF stalls and
-/// the separate `pack_r12_pair` pass.
-#[inline(never)]
-#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
-pub(crate) unsafe fn slice_b128_cols16_sms_r3pair_compact_pair_second_into(
-    cols: &[*const crate::fields::scalar::B128; 16],
-    prev: &mut SmsR3PairIndex32,
-    out: &mut SmsR3PairIndex32,
-) {
-    slice_b128_cols16_sms_body_compact::<true>(cols, prev as *mut SmsR3PairIndex32, out);
+impl SmsRawRows {
+    pub(crate) fn new() -> Self {
+        Self([MaybeUninit::uninit(); 30])
+    }
 }
 
 #[inline(always)]
@@ -419,11 +402,13 @@ unsafe fn uv_b128_to_sms_rows<const R3: bool>(u: *const u64, v: *const u64, out:
     uv_sms_step::<3, 8, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
     uv_sms_step::<3, 16, R3>(u, v, out, zero, ident, perm_odd, dup0, dup1, tag_or, matrix);
 }
-#[inline(always)]
-unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
+/// Emit the tagged low rows and retain the unpaired high rows for the next batch.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+pub(crate) unsafe fn slice_sms_raw(
     cols: &[*const crate::fields::scalar::B128; 16],
-    prev: *mut SmsR3PairIndex32,
     out: &mut SmsR3PairIndex32,
+    raw: &mut SmsRawRows,
 ) {
     let mut work: MaybeUninit<SmsWork> = MaybeUninit::uninit();
     let wk = work.as_mut_ptr();
@@ -464,8 +449,7 @@ unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
         _mm512_store_si512(u.add(8 * b) as *mut __m512i, mu);
         _mm512_store_si512(v.add(8 * b) as *mut __m512i, mv);
     }
-    let mut raw_n: MaybeUninit<[__m512i; 30]> = MaybeUninit::uninit();
-    let raw_p = raw_n.as_mut_ptr() as *mut __m512i;
+    let raw_p = raw.0.as_mut_ptr().cast::<__m512i>();
     let dup0 = _mm512_load_si512(SMS_JOINT_DUP0.0.as_ptr().cast());
     let or10 = _mm512_set1_epi8(0x10);
     let or10_odd = _mm512_set1_epi16(0x1000);
@@ -493,30 +477,60 @@ unsafe fn slice_b128_cols16_sms_body_compact<const PAIR_SECOND: bool>(
     uv_sms_step_compact_hi::<2, 16>(u, v, raw_p, ident, perm_s_even, perm_s1_even, k_nod);
     uv_sms_step_compact_hi::<3, 16>(u, v, raw_p, ident, perm_s_odd, perm_s1_odd, k_nod);
 
-    let raw_b = raw_p as *const u8;
+}
+
+/// The single-batch layout, used by the independent NTT and bounds tests.
+#[cfg(test)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
+unsafe fn slice_b128_cols16_sms_r3pair_compact_into(
+    cols: &[*const crate::fields::scalar::B128; 16],
+    out: &mut SmsR3PairIndex32,
+) {
+    let mut raw = SmsRawRows::new();
+    slice_sms_raw(cols, out, &mut raw);
+    let bytes = raw.0.as_ptr().cast::<u8>();
     let mask = _mm256_set1_epi8(0x15);
-    let swap = _mm256_set1_epi64x(0x0201080420108040u64 as i64);
-    let iq_lo = if PAIR_SECOND { _mm512_load_si512(SMS_PAIR_Q_LO.0.as_ptr().cast()) } else { _mm512_setzero_si512() };
-    let iq_hi = if PAIR_SECOND { _mm512_load_si512(SMS_PAIR_Q_HI.0.as_ptr().cast()) } else { _mm512_setzero_si512() };
-    for g in 0..core::hint::black_box(9usize) {
-        let base = 3 * g;
-        for d in 0..3 {
-            let slot = base + d;
-            let pair = *PAIR_RAW_OFF.get_unchecked(slot);
-            let a = _mm256_load_si256(raw_b.add(pair[0] as usize).cast());
-            let b = _mm256_load_si256(raw_b.add(pair[1] as usize).cast());
-            let q = _mm256_ternarylogic_epi64::<0xe4>(a, b, mask);
-            let w = _mm256_ternarylogic_epi64::<0xe4>(b, a, mask);
-            let p = _mm256_gf2p8affine_epi64_epi8::<0>(w, swap);
-            if PAIR_SECOND {
-                let va = _mm512_load_si512((*prev).r12[slot].as_ptr().cast());
-                let vb = _mm512_inserti64x4::<1>(_mm512_castsi256_si512(p), q);
-                _mm512_store_si512((*prev).r12[slot].as_mut_ptr().cast(), _mm512_permutex2var_epi64(va, iq_lo, vb));
-                _mm512_store_si512(out.r12[slot].as_mut_ptr().cast(), _mm512_permutex2var_epi64(va, iq_hi, vb));
-            } else {
-                _mm256_store_si256(out.r12[slot][0].as_mut_ptr().cast(), p);
-                _mm256_store_si256(out.r12[slot][1].as_mut_ptr().cast(), q);
-            }
+    let swap = _mm256_set1_epi64x(0x0201080420108040);
+    for (dst, offsets) in out.r12.iter_mut().zip(PAIR_RAW_OFF) {
+        let a = _mm256_load_si256(bytes.add(offsets[0] as usize).cast());
+        let b = _mm256_load_si256(bytes.add(offsets[1] as usize).cast());
+        let q = _mm256_ternarylogic_epi64::<0xe4>(a, b, mask);
+        let w = _mm256_ternarylogic_epi64::<0xe4>(b, a, mask);
+        let p = _mm256_gf2p8affine_epi64_epi8::<0>(w, swap);
+        _mm256_store_si256(dst[0].as_mut_ptr().cast(), p);
+        _mm256_store_si256(dst[1].as_mut_ptr().cast(), q);
+    }
+}
+
+/// Both batches have emitted their raw rows. Splice the corresponding halves
+/// into ZMMs, then form p and q for both batches with one Boolean map each.
+/// The consumer reads alternating eight-byte groups of the two batches.
+#[inline(never)]
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,gfni")]
+pub(crate) unsafe fn finish_sms_pair(
+    first: &SmsRawRows,
+    second: &SmsRawRows,
+    prev: &mut SmsR3PairIndex32,
+    out: &mut SmsR3PairIndex32,
+) {
+    let mask = _mm512_set1_epi8(0x15);
+    let swap = _mm512_set1_epi64(0x0201080420108040);
+    let order = _mm512_setr_epi64(0, 4, 1, 5, 2, 6, 3, 7);
+    let both = |offset: u16| {
+        let offset = usize::from(offset);
+        let lo = _mm256_load_si256(first.0.as_ptr().cast::<u8>().add(offset).cast());
+        let hi = _mm256_load_si256(second.0.as_ptr().cast::<u8>().add(offset).cast());
+        _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    };
+    for group in 0..core::hint::black_box(9usize) {
+        for i in 3 * group..3 * group + 3 {
+            let [lo, hi] = *PAIR_RAW_OFF.get_unchecked(i);
+            let (a, b) = (both(lo), both(hi));
+            let q = _mm512_ternarylogic_epi64::<0xe4>(a, b, mask);
+            let w = _mm512_ternarylogic_epi64::<0xe4>(b, a, mask);
+            let p = _mm512_gf2p8affine_epi64_epi8::<0>(w, swap);
+            _mm512_store_si512(prev.r12.get_unchecked_mut(i).as_mut_ptr().cast(), _mm512_permutexvar_epi64(order, p));
+            _mm512_store_si512(out.r12.get_unchecked_mut(i).as_mut_ptr().cast(), _mm512_permutexvar_epi64(order, q));
         }
     }
 }

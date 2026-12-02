@@ -1256,7 +1256,8 @@ unsafe fn slice_step_r3pair_full16(
             }
         }
         let o0 = idx.add(2 * m);
-        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        let mut raw0 = crate::simd::transpose_f162::SmsRawRows::new();
+        crate::simd::transpose_f162::slice_sms_raw(cols16, &mut *o0, &mut raw0);
         for p in cols16.iter_mut() {
             *p = p.add(8);
         }
@@ -1273,7 +1274,9 @@ unsafe fn slice_step_r3pair_full16(
                 _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
             }
         }
-        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
+        let mut raw1 = crate::simd::transpose_f162::SmsRawRows::new();
+        crate::simd::transpose_f162::slice_sms_raw(cols16, &mut *o0.add(1), &mut raw1);
+        crate::simd::transpose_f162::finish_sms_pair(&raw0, &raw1, &mut *o0, &mut *o0.add(1));
         for p in cols16.iter_mut() {
             *p = p.add(8);
         }
@@ -1308,7 +1311,8 @@ unsafe fn slice_step_r3pair_partial16(
             }
         }
         let o0 = idx.add(2 * m);
-        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        let mut raw0 = crate::simd::transpose_f162::SmsRawRows::new();
+        crate::simd::transpose_f162::slice_sms_raw(cols16, &mut *o0, &mut raw0);
         for p in cols16.iter_mut() {
             *p = p.add(8);
         }
@@ -1325,7 +1329,9 @@ unsafe fn slice_step_r3pair_partial16(
                 _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
             }
         }
-        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
+        let mut raw1 = crate::simd::transpose_f162::SmsRawRows::new();
+        crate::simd::transpose_f162::slice_sms_raw(cols16, &mut *o0.add(1), &mut raw1);
+        crate::simd::transpose_f162::finish_sms_pair(&raw0, &raw1, &mut *o0, &mut *o0.add(1));
         for p in cols16.iter_mut() {
             *p = p.add(8);
         }
@@ -1456,6 +1462,9 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         } else {
             // The producer requests each h once, in order. Partial groups use
             // enough zero words for all LOCK pointer advances.
+            // Even batches keep their raw high rows until the odd batch arrives;
+            // only the final paired layout of both is published.
+            let mut first_raw = crate::simd::transpose_f162::SmsRawRows::new();
             let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
                 if _h == 0 {
                     for p in &mut cols16[g..] {
@@ -1482,10 +1491,12 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                         _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
                     }
                 }
-                if _h & 1 == 1 {
-                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
+                if _h & 1 == 0 {
+                    crate::simd::transpose_f162::slice_sms_raw(&cols16, &mut *out, &mut first_raw);
                 } else {
-                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+                    let mut second_raw = crate::simd::transpose_f162::SmsRawRows::new();
+                    crate::simd::transpose_f162::slice_sms_raw(&cols16, &mut *out, &mut second_raw);
+                    crate::simd::transpose_f162::finish_sms_pair(&first_raw, &second_raw, &mut *out.sub(1), &mut *out);
                 }
                 for p in &mut cols16 { *p = p.add(8); }
             };

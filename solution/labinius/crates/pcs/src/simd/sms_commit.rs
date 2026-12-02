@@ -466,7 +466,7 @@ const _: () = assert!((STREAMS == 7 || STREAMS == 6) && LOCK == 8);
 /// Whether a group step prefetches the next step's witness words into L2.
 const INPUT_PREFETCH: bool = false;
 
-const PREFETCH_SLOTS: usize = 5;
+const PREFETCH_SLOTS: usize = 7;
 /// Key prefetch distance of the wide (16-batch) sink: its loop asm hard-codes 4 rows ahead.
 const WIDE_PREFETCH_SLOTS: usize = 4;
 
@@ -953,8 +953,7 @@ unsafe fn finish_stream_bank_blk(a: &mut SAcc, s: usize, out: &mut Batch32, blk:
 // v a + (u + v) b to its mate.
 const RECON_BOUND:i64=side_decode::RESIDUE_BOUND as i64;
 const LOW_CHUNK_BOUND:i64={let mut sum=0i64;let mut d=0;while d<DIGITS{let(u,v)=digit_weight(d);let(a,b,s)=((u as i16 as i64).abs(),(v as i16 as i64).abs(),((u+v) as i16 as i64).abs());let(x,y)=(a+b,b+s);sum+=if x>y{x}else{y};d+=1;}sum*RECON_BOUND};
-// Two chunks of digits 0..3 plus the paired fifth digit fit in signed i32 before `split_add` carries.
-const _:()=assert!(2*LOW_CHUNK_BOUND+65535<i32::MAX as i64);
+const _:()=assert!(LOW_CHUNK_BOUND+65535<i32::MAX as i64);
 const LOW_UPDATE_BOUND:i64=4*RECON_BOUND*32768;
 const HIGH_UPDATE_BOUND:i64={let mut largest=0i64;let mut d=0;while d<DIGITS{let(u,v)=digit_weight(d);let w=[u,v,u+v];let mut k=0;while k<3{let hi=((w[k]as i64-w[k]as i16 as i64)/65536).abs();if hi>largest{largest=hi;}k+=1;}d+=1;}4*RECON_BOUND*largest+(LOW_UPDATE_BOUND+131070)/65536};
 const HIGH_LIMIT:i64=1<<26;
@@ -962,6 +961,7 @@ const _:()={assert!(LOW_UPDATE_BOUND+65535<i32::MAX as i64);assert!((2*chunk_cou
 // Digits 0..3 take the low-word pass.
 const _:()={let mut d=0;while d<4{let(u,v)=digit_weight(d);let w=[u,v,u+v,-v];let mut k=0;while k<4{assert!(w[k]>=i16::MIN as i32&&w[k]<=i16::MAX as i32);k+=1;}d+=1;}};
 
+#[allow(dead_code)]
 #[inline(always)]
 unsafe fn split_add(lo:__m512i,hi:__m512i,low:__m512i,high:__m512i)->(__m512i,__m512i){
     let x=_mm512_add_epi32(lo,low);
@@ -1032,7 +1032,8 @@ unsafe fn decode_demanded(pd:&Batch32,out:&SyndromeOut,banks:[BankJob;2],keys:&S
  }}
 }
 
-/// The three paired inverses of a chunk: digits (0, 1), (2, 3), and digit 4 in bank 0 alone.
+/// The paired inverses of a chunk: digits (0, 1), (2, 3), and digit 4, which pairs with the
+/// digit 4 of the unit's previous or next chunk when there is one (`pend[2]` banks 0 and 1).
 const PIECES:[[Option<usize>;2];3]=[[Some(0),Some(1)],[Some(2),Some(3)],[Some(4),None]];
 
 /// Per-worker scratch, allocated once and reused by every group the worker takes.
@@ -1243,41 +1244,33 @@ unsafe fn slice_step_r3pair_full16(
     idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32,
     prefetch_next: bool,
 ) {
-    for l in 0..16 {
-        let p = cols16[l].wrapping_add(8).cast::<i8>();
-        _mm_prefetch::<_MM_HINT_T1>(p);
-        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-    }
-    for m in 0..8usize {
-        if m < 7 {
-            for l in 0..16 {
-                let p = cols16[l].wrapping_add(16).cast::<i8>();
-                _mm_prefetch::<_MM_HINT_T1>(p);
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-            }
-        }
+    for m in 0..7usize {
         let o0 = idx.add(2 * m);
-        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pf_into(cols16, &mut *o0, 16);
         for p in cols16.iter_mut() {
             *p = p.add(8);
         }
-        if m < 7 {
-            for l in 0..16 {
-                let p = cols16[l].wrapping_add(16).cast::<i8>();
-                _mm_prefetch::<_MM_HINT_T1>(p);
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-            }
-        } else if prefetch_next {
-            for l in 0..16 {
-                let p = cols16[l].wrapping_add(8).cast::<i8>();
-                _mm_prefetch::<_MM_HINT_T1>(p);
-                _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
-            }
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_pf_into(cols16, &mut *o0, &mut *o0.add(1), 16);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+    }
+    let o0 = idx.add(14);
+    if prefetch_next {
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pf_into(cols16, &mut *o0, 16);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
+        }
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_pf_into(cols16, &mut *o0, &mut *o0.add(1), 16);
+    } else {
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_first_into(cols16, &mut *o0);
+        for p in cols16.iter_mut() {
+            *p = p.add(8);
         }
         crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(cols16, &mut *o0, &mut *o0.add(1));
-        for p in cols16.iter_mut() {
-            *p = p.add(8);
-        }
+    }
+    for p in cols16.iter_mut() {
+        *p = p.add(8);
     }
 }
 
@@ -1309,7 +1302,7 @@ unsafe fn slice_step_r3pair_partial16(
             }
         }
         let o0 = idx.add(2 * m);
-        crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(cols16, &mut *o0);
+        crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_first_into(cols16, &mut *o0);
         for p in cols16.iter_mut() {
             *p = p.add(8);
         }
@@ -1374,9 +1367,8 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     };
     // Whether the step about to start had its quarter 0 staged during the step before it.
     let mut primed = false;
-    // Chunk index whose fifth digit (d = 4) is parked in bank 0 of `ws.pend[2]`, waiting to pair
-    // with the next chunk's fifth digit in bank 1 so the heavy `HIGH = true` inverse runs half as often.
-    let mut d4_held: Option<usize> = None;
+    // The chunk whose digit 4 waits in bank 0 of `pend[2]` for its successor's.
+    let mut pending4: Option<usize> = None;
     let mut b=range.start;
     let mut end=range.end;
     while b<end {
@@ -1426,12 +1418,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 }
             }
             let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16), *const i32) = if drain_step {
-                let df: unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16) = if d4_held.is_some() {
-                    wide_sink_blk27_drain::<1>
-                } else {
-                    wide_sink_blk27_drain::<0>
-                };
-                (df, ws.pend.as_mut_ptr() as *const i32)
+                (if pending4.is_some() { wide_sink_blk27_drain::<1> } else { wide_sink_blk27_drain::<0> }, ws.pend.as_mut_ptr() as *const i32)
             } else {
                 let ff = match (fold_now, first) {
                     (true, true) => wide_sink_blk27::<true, true>,
@@ -1494,7 +1481,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 if _h & 1 == 1 {
                     crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
                 } else {
-                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_into(&cols16, &mut *out);
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_first_into(&cols16, &mut *out);
                 }
                 for p in &mut cols16 { *p = p.add(8); }
             };
@@ -1527,22 +1514,24 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let drained = step == 16 && !first;
             let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
+            // Digit 4 fills one bank of `pend[2]`: a chunk whose successor this unit also takes
+            // leaves it there (bank 0) and the successor inverts both banks together.
+            let four = |more: bool, pending: &mut Option<usize>| -> [BankJob; 2] {
+                match pending.take() {
+                    Some(p) => [Some((4, p)), Some((4, chunk))],
+                    None if more => { *pending = Some(chunk); [None, None] }
+                    None => [Some((4, chunk)), None],
+                }
+            };
+            let bank4 = usize::from(pending4.is_some());
             // A unit in a slot that goes on with another chunk leaves this chunk's reconstruction
-            // to its core as background work (`Slot::f_post`). An even chunk parks digit 4 in
-            // bank 0 of `ws.pend[2]` (2 background pieces); the next chunk drains its digit 4
-            // into bank 1 of `ws.pend[2]` and pairs both chunks in one `HIGH = true` piece.
+            // to its core as background work (`Slot::f_post`): it reads only the drained rows and
+            // adds only into the totals, which the unit touches again at its next drain and at its
+            // rows, where it settles the work first. The claim comes first then.
             if let Some(s) = slot.filter(|_| drained && e < end) {
                 if claim(e) {
-                    let (d4, pieces) = if let Some(c0) = d4_held.take() {
-                        ([Some(c0), Some(chunk)], 3u8)
-                    } else {
-                        d4_held = Some(chunk);
-                        ([None, None], 2u8)
-                    };
                     s.f_post(FJob {
                         chunk,
-                        d4,
-                        pieces,
                         g,
                         pend: ws.pend.as_mut_ptr(),
                         total: ws.total.as_mut_ptr(),
@@ -1550,10 +1539,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                         cols: cols.as_ptr() as *const &'static [B128],
                         ncols: cols.len(),
                         flags: Vec::new(),
+                        four: four(true, &mut pending4),
                     });
                     b += step;
                     continue;
                 }
+                end = e;
+            }
+            let more = e < end && claim(e);
+            if e < end && !more {
                 end = e;
             }
             if let Some(s) = slot {
@@ -1561,56 +1555,29 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 // without one.)
                 s.f_settle();
             }
-            for piece in 0..2 {
-                let banks = PIECES[piece];
-                let pd = if drained { &mut ws.pend[piece] } else { &mut ws.pend[0] };
+            let four = four(more, &mut pending4);
+            for (piece, banks) in PIECES.iter().enumerate() {
+                let pd = if !drained && piece < 2 { &mut ws.pend[0] } else { &mut ws.pend[piece] };
+                let banks = if piece == 2 { four } else { banks.map(|b| b.map(|d| (d, chunk))) };
                 for blk in 0..4 {
                     if !drained {
-                        match banks {
-                            [Some(d0), Some(d1)] => finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + d0, 1 + d1, pd, blk),
-                            _ => unreachable!(),
+                        match piece {
+                            2 => finish_stream_bank_blk(&mut ws.acc[0], 5, pd, blk, bank4),
+                            _ => finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + 2 * piece, 2 + 2 * piece, pd, blk),
                         }
                     }
-                    gen_small::intt_sms_scaled_blk_9721(pd, blk);
-                }
-                reconstruct_banks(pd, banks.map(|b| b.map(|d| (d, chunk))), keys, cols, &mut ws.total[0], g, &mut repair_flags);
-            }
-            let cont = if e < end {
-                if claim(e) {
-                    true
-                } else {
-                    end = e;
-                    false
-                }
-            } else {
-                false
-            };
-            if let Some(c0) = d4_held.take() {
-                let pd = &mut ws.pend[2];
-                for blk in 0..4 {
-                    if !drained {
-                        finish_stream_bank_blk(&mut ws.acc[0], 1 + 4, pd, blk, 1);
+                    if banks.iter().any(Option::is_some) {
+                        gen_small::intt_sms_scaled_blk_9721(pd, blk);
                     }
-                    gen_small::intt_sms_scaled_blk_9721(pd, blk);
                 }
-                reconstruct_banks(pd, [Some((4, c0)), Some((4, chunk))], keys, cols, &mut ws.total[0], g, &mut repair_flags);
-            } else if cont && drained {
-                d4_held = Some(chunk);
-            } else {
-                let pd = if drained { &mut ws.pend[2] } else { &mut ws.pend[0] };
-                for blk in 0..4 {
-                    if !drained {
-                        finish_stream_bank_blk(&mut ws.acc[0], 1 + 4, pd, blk, 0);
-                    }
-                    gen_small::intt_sms_scaled_blk_9721(pd, blk);
+                if banks.iter().any(Option::is_some) {
+                    reconstruct_banks(pd, banks, keys, cols, &mut ws.total[0], g, &mut repair_flags);
                 }
-                reconstruct_banks(pd, [Some((4, chunk)), None], keys, cols, &mut ws.total[0], g, &mut repair_flags);
             }
             if !repair_flags.is_empty(){apply_repair_flags(&mut repair_flags,&mut ws.total[0]);}
         }
         b+=step;
     }
-    debug_assert!(d4_held.is_none());
     if let Some(s) = slot {
         s.f_settle();
     }
@@ -2269,8 +2236,6 @@ const FJ_PIECE: u32 = 0xf;
 /// digit pairs, the unit's totals, and what the repair of flagged coefficients reads.
 struct FJob {
     chunk: usize,
-    d4: [Option<usize>; 2],
-    pieces: u8,
     g: usize,
     pend: *mut Batch32,
     total: *mut Total,
@@ -2278,11 +2243,13 @@ struct FJob {
     cols: *const &'static [B128],
     ncols: usize,
     flags: Vec<RepairFlag>,
+    /// The banks of the digit-4 inverse (`pend[2]`); none: deferred to the next chunk.
+    four: [BankJob; 2],
 }
 
 impl FJob {
     fn none() -> Self {
-        FJob { chunk: 0, d4: [None, None], pieces: 0, g: 0, pend: core::ptr::null_mut(), total: core::ptr::null_mut(), keys: core::ptr::null(), cols: core::ptr::null(), ncols: 0, flags: Vec::new() }
+        FJob { chunk: 0, g: 0, pend: core::ptr::null_mut(), total: core::ptr::null_mut(), keys: core::ptr::null(), cols: core::ptr::null(), ncols: 0, flags: Vec::new(), four: [None, None] }
     }
 }
 
@@ -2292,18 +2259,16 @@ impl FJob {
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
 unsafe fn f_piece(j: &mut FJob, piece: usize) {
     let pd = &mut *j.pend.add(piece);
-    for blk in 0..4 {
-        gen_small::intt_sms_scaled_blk_9721(pd, blk);
-    }
+    let banks = if piece == 2 { j.four } else { PIECES[piece].map(|b| b.map(|d| (d, j.chunk))) };
     let keys = &*j.keys;
     let cols = core::slice::from_raw_parts(j.cols, j.ncols);
-    let banks = if piece < 2 {
-        PIECES[piece].map(|b| b.map(|d| (d, j.chunk)))
-    } else {
-        j.d4.map(|c| c.map(|ch| (4, ch)))
-    };
-    reconstruct_banks(pd, banks, keys, cols, &mut *j.total, j.g, &mut j.flags);
-    if piece + 1 == j.pieces as usize && !j.flags.is_empty() {
+    if banks.iter().any(Option::is_some) {
+        for blk in 0..4 {
+            gen_small::intt_sms_scaled_blk_9721(pd, blk);
+        }
+        reconstruct_banks(pd, banks, keys, cols, &mut *j.total, j.g, &mut j.flags);
+    }
+    if piece == PIECES.len() - 1 && !j.flags.is_empty() {
         apply_repair_flags(&mut j.flags, &mut *j.total);
     }
 }
@@ -2468,10 +2433,8 @@ impl Slot {
             return false;
         }
         let piece = (s & FJ_PIECE) as usize;
-        let job = &mut *self.fj_args.get();
-        let pieces = job.pieces as usize;
-        f_piece(job, piece);
-        self.fj.store(if piece + 1 < pieces { FJ_READY | (piece as u32 + 1) } else { FJ_DONE }, Release);
+        f_piece(&mut *self.fj_args.get(), piece);
+        self.fj.store(if piece + 1 < 3 { FJ_READY | (piece as u32 + 1) } else { FJ_DONE }, Release);
         (*self.events).count(me);
         true
     }

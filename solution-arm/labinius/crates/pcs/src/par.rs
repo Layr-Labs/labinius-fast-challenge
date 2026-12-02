@@ -188,7 +188,7 @@ mod tests {
 /// between dispatches and go away with the process.
 pub fn pool() -> &'static Pool {
     static POOL: std::sync::OnceLock<Pool> = std::sync::OnceLock::new();
-    POOL.get_or_init(|| Pool::new(threads()))
+    POOL.get_or_init(|| Pool::build(threads(), true))
 }
 //
 // `std::thread::scope` spawns a thread per task: a `clone`, a 2 MB stack mapping and its first
@@ -352,6 +352,12 @@ pub struct Pool {
 impl Pool {
     /// A pool of `width` runners: `width - 1` threads plus whoever calls [`run`](Self::run).
     pub fn new(width: usize) -> Pool {
+        Pool::build(width, false)
+    }
+
+    /// [`new`](Self::new); `process` for the process's pool, which is never dropped (its
+    /// workers are never joined) and so may start them without `std::thread`.
+    fn build(width: usize, process: bool) -> Pool {
         let width = width.max(1);
         // One per pool, alive as long as any of its workers: the process's pool is never
         // dropped, and a test pool's few hundred bytes are not worth reclaiming.
@@ -378,7 +384,16 @@ impl Pool {
         // through it — measured as a commitment run by seven runners, 12-26 ms slower, in about
         // a third of the runs.
         let start = epoch_of(shared.claim.load(Ordering::Acquire));
-        let handles = (1..width)
+        // The process's pool starts its workers without `std::thread` ([`raw`]); any it could
+        // not start that way, and every other pool's, are started here.
+        #[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+        let made = if process { raw::spawn(width - 1, shared, start) } else { 0 };
+        #[cfg(not(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu")))]
+        let made = {
+            let _ = process;
+            0
+        };
+        let handles = (1 + made..width)
             .map(|_| std::thread::spawn(move || worker(shared, start)))
             .collect();
         Pool {
@@ -588,6 +603,101 @@ fn idle_chunk(s: &Shared) -> bool {
     }
     s.idle_running.fetch_sub(1, Ordering::SeqCst);
     ran
+}
+
+/// The process pool's workers, started with `pthread_create` on stacks cut from one mapping.
+///
+/// `std::thread::spawn` maps each thread's stack and protects its guard page on the spawning
+/// thread, and every new `std` thread maps itself a signal stack (and protects its guard page)
+/// before it runs anything. Each of those calls takes the address-space lock in write mode, so
+/// with one spawn per worker they serialise against the first faults of the workers already up
+/// and against the table/key mappings being populated at the same time. Here the spawning thread
+/// maps every stack in one call before any worker exists, and a worker starts without any
+/// address-space call of its own.
+///
+/// Each stack is `std`'s default size (2 MiB) with one unused page below it. That page is not
+/// protected (an `mprotect` per worker is exactly the write-locked call this avoids); without a
+/// signal stack an overflow still ends the process. The workers are never joined: the process's
+/// pool is never dropped.
+#[cfg(all(target_os = "linux", target_arch = "aarch64", target_env = "gnu"))]
+mod raw {
+    use super::{worker, Shared};
+    use core::ffi::c_void;
+
+    const STACK: usize = 2 << 20;
+    /// The unused gap below each stack (one 64 KiB page on 64 KiB-page kernels, sixteen 4 KiB ones).
+    const GUARD: usize = 64 << 10;
+    const PROT_READ_WRITE: i32 = 3;
+    const MAP_PRIVATE: i32 = 0x02;
+    const MAP_ANONYMOUS: i32 = 0x20;
+    const MAP_STACK: i32 = 0x20000;
+    const MADV_NOHUGEPAGE: i32 = 15;
+
+    /// `pthread_attr_t` (64 bytes on aarch64 glibc).
+    #[repr(C, align(8))]
+    struct Attr([u8; 64]);
+
+    extern "C" {
+        fn mmap(addr: *mut c_void, len: usize, prot: i32, flags: i32, fd: i32, offset: i64) -> *mut c_void;
+        fn madvise(addr: *mut c_void, len: usize, advice: i32) -> i32;
+        fn pthread_attr_init(attr: *mut Attr) -> i32;
+        fn pthread_attr_setstack(attr: *mut Attr, stack: *mut c_void, size: usize) -> i32;
+        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+        fn pthread_create(
+            thread: *mut u64,
+            attr: *const Attr,
+            start: extern "C" fn(*mut c_void) -> *mut c_void,
+            arg: *mut c_void,
+        ) -> i32;
+    }
+
+    struct Start {
+        shared: &'static Shared,
+        epoch: u64,
+    }
+
+    extern "C" fn run(arg: *mut c_void) -> *mut c_void {
+        let start = unsafe { Box::from_raw(arg as *mut Start) };
+        let (shared, epoch) = (start.shared, start.epoch);
+        drop(start);
+        worker(shared, epoch);
+        core::ptr::null_mut()
+    }
+
+    /// Start up to `n` workers; returns how many started (the caller starts the rest).
+    pub(super) fn spawn(n: usize, shared: &'static Shared, epoch: u64) -> usize {
+        // A stack size asked for through the environment is honoured by `std`'s threads.
+        if n == 0 || std::env::var_os("RUST_MIN_STACK").is_some() {
+            return 0;
+        }
+        let slot = GUARD + STACK;
+        let base = unsafe {
+            mmap(core::ptr::null_mut(), n * slot, PROT_READ_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_STACK, -1, 0)
+        };
+        if base as isize == -1 || base.is_null() {
+            return 0;
+        }
+        unsafe { madvise(base, n * slot, MADV_NOHUGEPAGE) };
+        let mut made = 0;
+        while made < n {
+            let gap = base as usize + made * slot;
+            let arg = Box::into_raw(Box::new(Start { shared, epoch }));
+            let mut attr = Attr([0; 64]);
+            let mut thread = 0u64;
+            let started = unsafe {
+                pthread_attr_init(&mut attr) == 0
+                    && pthread_attr_setstack(&mut attr, (gap + GUARD) as *mut c_void, STACK) == 0
+                    && pthread_create(&mut thread, &attr, run, arg as *mut c_void) == 0
+            };
+            unsafe { pthread_attr_destroy(&mut attr) };
+            if !started {
+                drop(unsafe { Box::from_raw(arg) });
+                break;
+            }
+            made += 1;
+        }
+        made
+    }
 }
 
 impl Drop for Pool {

@@ -7273,3 +7273,7 @@ fn split_row_switch_and_row_eval_match_reference() {
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_3570_708: [u8; 3570] = [0u8; 3570];
+
+/// Layout probe: a used static of fixed size.
+#[used]
+static MAIN_PROBE_1490_719: [u8; 1490] = [0u8; 1490];

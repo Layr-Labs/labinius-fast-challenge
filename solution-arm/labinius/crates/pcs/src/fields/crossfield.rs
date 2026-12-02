@@ -914,3 +914,7 @@ mod tests {
         }
     }
 }
+
+/// Re-file marker: an unused static of fixed size; no code path reads it.
+#[used]
+static REFILE_PAD_371_9: [u8; 371] = [0u8; 371];

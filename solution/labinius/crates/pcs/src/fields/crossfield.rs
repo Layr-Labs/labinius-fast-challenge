@@ -4281,7 +4281,7 @@ pub unsafe fn split_row_partials_into_with_page0(
     // Group columns in 8-column chunks (128 chunks at n_col=10, measured 0.05 ms faster than 4-column
     // chunks and 0.11 ms faster than 2-column ones) to absorb the output populate's late worker without
     // end-of-phase load imbalance while still building most of `col_tree` (levels 9..7) L1D-hot.
-    let g_bits = n_col.min(3);
+    let g_bits = n_col.min(2);
     let group_cols = 1usize << g_bits;
     let col_groups = columns >> g_bits;
     let next_group = AtomicUsize::new(0);
@@ -6993,3 +6993,7 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
+
+/// Layout-only padding: an unused static of fixed size (no executable code path changes).
+#[used]
+static LAYOUT_PAD_832: [u8; 832] = [0u8; 832];

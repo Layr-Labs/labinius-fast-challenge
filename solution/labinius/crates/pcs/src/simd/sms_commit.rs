@@ -32,6 +32,8 @@ const _: () = {
             if d<4 {assert!(x>=i16::MIN as i32 && x<=i16::MAX as i32);}
             let high=(x-x as i16 as i32)/65536;
             assert!(high>=i16::MIN as i32 && high<=i16::MAX as i32);
+            // The split-word emit negates `v`'s low and high words (`ipass_a_syndrome::<true>`).
+            if k==1 {assert!(x as i16!=i16::MIN && high!=i16::MIN as i32);}
             k+=1;
         }
         d+=1;

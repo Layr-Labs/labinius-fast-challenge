@@ -135,6 +135,11 @@ unsafe fn ipass_a_syndrome<const HIGH: bool>(
     }
     let (wu, wv, ws, wnv) = (pack(low(u0), low(u1)), pack(low(v0), low(v1)), pack(low(s0), low(s1)), pack(low(-v0), low(-v1)));
     let (hu, hv, hs) = (pack(high(u0), high(u1)), pack(high(v0), high(v1)), pack(high(s0), high(s1)));
+    // `total[c] += u a - v b` in split words: the `- v b` halves are accumulated with the negated
+    // word weights, so each of `l0`, `g0` is one `vpmaddwd` + one `vpdpwssd` instead of two
+    // `vpmaddwd` + `vpsubd`. Exact (wrapping i32 either way) when no word weight is -2^15.
+    debug_assert!([v0, v1].iter().all(|&w| low(w) != i16::MIN as i32 && high(w) != i16::MIN as i32));
+    let (wnv_lo, hnv) = (pack(-low(v0), -low(v1)), pack(-high(v0), -high(v1)));
     let pv = _mm512_set1_epi16(P as i16);
     let excess_floor = _mm512_set1_epi16(pivot - 3);
     // Syndrome accumulators: [class][side][unpacked half]; dword lane d of a 128-bit lane holds
@@ -180,8 +185,8 @@ unsafe fn ipass_a_syndrome<const HIGH: bool>(
             if HIGH {
                 let h0 = total.hi[c].as_mut_ptr().cast::<__m512i>();
                 let h1 = total.hi[c + 324].as_mut_ptr().cast::<__m512i>();
-                let l0 = _mm512_sub_epi32(_mm512_madd_epi16(a, wu), _mm512_madd_epi16(b, wv));
-                let g0 = _mm512_sub_epi32(_mm512_madd_epi16(a, hu), _mm512_madd_epi16(b, hv));
+                let l0 = vpdpwssd!(_mm512_madd_epi16(a, wu), b, wnv_lo);
+                let g0 = vpdpwssd!(_mm512_madd_epi16(a, hu), b, hnv);
                 let (lo0, hi0) = split_add(_mm512_load_si512(t0), _mm512_load_si512(h0), l0, g0);
                 _mm512_store_si512(t0, lo0);
                 _mm512_store_si512(h0, hi0);

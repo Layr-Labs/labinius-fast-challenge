@@ -2407,7 +2407,7 @@ unsafe fn message_range(
 /// (reduction is linear, so the values are the same).
 /// Words ahead of the current eight that [`materialize_prefix_range`] prefetches in each stream
 /// (24 measured ~0.05 ms of the pass under 48, and 16 over it).
-const MATERIALIZE_AHEAD: usize = 29;
+const MATERIALIZE_AHEAD: usize = 28;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
@@ -6993,11 +6993,3 @@ fn split_row_switch_and_row_eval_match_reference() {
  }
 }
 }
-
-/// Layout-only padding: an unused static of fixed size (no executable code path changes).
-#[used]
-static LAYOUT_PAD_1792: [u8; 1792] = [0u8; 1792];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_745_139: [u8; 745] = [0u8; 745];

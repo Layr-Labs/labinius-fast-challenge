@@ -1422,7 +1422,7 @@ mod bitsliced {
     /// with 16 and 50 % with 8, where twice the pair calls cost what the hits save: 16 measured
     /// 0.3 ms per fold faster than 32, and 8 like 16. The qword offsets remain in u16:
     /// `(GUARD + COL_GROUP * STRIDE) * 8 <= 65535`.
-    const COL_GROUP: usize = 16;
+    const COL_GROUP: usize = 12;
     /// Parts of the column groups per block in the fold's dynamic task hand-out.
     const PARTS: usize = 2;
     /// Planes per column: the 128 direct planes and a zero guard, which is also the next

@@ -836,3 +836,6 @@ mod affinity_tests {
 }
 
 #[cfg(test)]mod parallel_grant_guards{use super::*;#[test]fn busy_and_single_task_grants_never_run_inline(){let pool=Pool::new(2);let count=std::sync::atomic::AtomicUsize::new(0);pool.run(2,|_|assert!(!pool.try_run_parallel(2,|_|{count.fetch_add(1,Ordering::Relaxed);})));assert_eq!(count.load(Ordering::Relaxed),0);assert!(pool.try_run_parallel(2,|_|{count.fetch_add(1,Ordering::Relaxed);}));assert_eq!(count.load(Ordering::Relaxed),2);assert!(!pool.try_run_parallel(1,|_|{count.fetch_add(1,Ordering::Relaxed);}));assert_eq!(count.load(Ordering::Relaxed),2);}}
+
+#[used]
+static ZARAR_REDRAW_032227_40: [u8; 8] = [3, 40, 0, 0, 0, 0, 0, 0];

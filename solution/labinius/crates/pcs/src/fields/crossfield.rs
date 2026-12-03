@@ -2731,7 +2731,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
-const BIND_STRETCH: usize = 2048;
+const BIND_STRETCH: usize = 2176;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -7273,7 +7273,3 @@ fn split_row_switch_and_row_eval_match_reference() {
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_3570_708: [u8; 3570] = [0u8; 3570];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1490_719: [u8; 1490] = [0u8; 1490];

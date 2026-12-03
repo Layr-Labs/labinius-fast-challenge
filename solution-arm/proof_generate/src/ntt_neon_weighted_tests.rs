@@ -264,6 +264,15 @@ fn weighted_lut_matches_scalar() {
                     }
                 }
             }
+            #[cfg(target_feature = "sve")]
+            {
+                let mut packed = [vdupq_n_u8(0); GROUPS];
+                let mut paired = [vdupq_n_s16(i16::MIN); N];
+                indices_contiguous_inline(ptrs[0], ptrs[4], &mut packed);
+                super::pass_lut_weighted_packed_inline(&packed, &mut paired);
+                let got: &[[i16; LANES]; N] = core::mem::transmute(&paired);
+                assert_eq!(*got, expected);
+            }
             let x = {
                 let mut x = [vdupq_n_s16(i16::MIN); N];
                 #[cfg(target_feature = "sve")]

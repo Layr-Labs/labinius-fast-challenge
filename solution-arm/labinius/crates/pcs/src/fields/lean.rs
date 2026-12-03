@@ -72,44 +72,6 @@ fn compose(map: &ByteTables, d: B128) -> Vec<F162> {
     out
 }
 
-/// Stack-allocated 4-bit nibble composition (`12 KiB`, zero heap allocation) used during
-/// prefix rounds where `ByteTables` is not needed for messages.
-fn compose_nibble(l: &[F162], d: B128) -> Vec<F162> {
-    assert_eq!(l.len(), PACK);
-    let mut lo = [[0u128; 16]; 32];
-    let mut top = [[0u64; 16]; 32];
-    for nb in 0..32 {
-        let tl = &mut lo[nb];
-        let tt = &mut top[nb];
-        for i in 0..4 {
-            let x = l[4 * nb + i];
-            let xl = x.0[0] as u128 | ((x.0[1] as u128) << 64);
-            let xt = x.0[2];
-            let n = 1usize << i;
-            for k in 0..n {
-                tl[n + k] = tl[k] ^ xl;
-                tt[n + k] = tt[k] ^ xt;
-            }
-        }
-    }
-    let mut out = Vec::with_capacity(PACK);
-    let mut v = d.0;
-    for _ in 0..PACK {
-        let mut acc_lo = 0u128;
-        let mut acc_top = 0u64;
-        let mut tmp = v;
-        for nb in 0..32 {
-            let idx = (tmp & 0xf) as usize;
-            acc_lo ^= lo[nb][idx];
-            acc_top ^= top[nb][idx];
-            tmp >>= 4;
-        }
-        out.push(F162([acc_lo as u64, (acc_lo >> 64) as u64, acc_top]));
-        v = mul_x(v);
-    }
-    out
-}
-
 struct EqFactors {
     high: Vec<B128>,
     low: Vec<B128>,
@@ -304,7 +266,7 @@ impl<'a> Switch<'a> {
             let lp = compose(&lt, prepared.inverses[0]);
             (Some(lt), lp)
         } else {
-            (None, compose_nibble(batch, prepared.inverses[0]))
+            (None, unsafe { neon::compose_map(batch, prepared.inverses[0]) })
         };
         let prefix_r = vec![F162::ZERO; prepared.prefix];
         let mut out = Self {
@@ -441,7 +403,7 @@ impl<'a> Switch<'a> {
                 && self.dense
                 && (self.words.len() >> self.prepared.prefix) <= self.dense_half;
             if self.round + 1 < self.prepared.prefix || next_direct_dense {
-                self.lp = compose_nibble(&self.l, self.prepared.inverses[self.round + 1]);
+                self.lp = unsafe { neon::compose_map(&self.l, self.prepared.inverses[self.round + 1]) };
             } else {
                 let lt = ByteTables::new(&self.l);
                 self.lp = compose(&lt, self.prepared.inverses[self.round + 1]);

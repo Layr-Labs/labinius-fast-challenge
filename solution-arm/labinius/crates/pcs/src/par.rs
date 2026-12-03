@@ -816,3 +816,6 @@ mod scheduling_tests {
         assert_eq!(hits.load(Ordering::Relaxed), count);
     }
 }
+
+#[used]
+static ZARAR_REDRAW_031815_3: [u8; 8] = [3, 3, 0, 0, 0, 0, 0, 0];

@@ -5331,11 +5331,36 @@ const REPLAY_SCALE_SCALED: [(i16, i16); 9] = [
     (-1518, -5117), (-1518, -5117), (-1518, -5117),
 ];
 
+// Only the packed 9721 producer feeds the table-reduction path. Its 72 first
+// level-4 inputs and eight level-5 anchors have rounded quotients in -3..=3.
+// The other 64 sites use the full signed-halfword table.
+#[cfg(target_feature = "sve")]
+#[repr(align(16))]
+struct Red13Corrections([[i16; 8]; 2]);
+
+#[cfg(target_feature = "sve")]
+static RED13_CORRECTIONS: Red13Corrections = {
+    const P: i16 = 9721;
+    Red13Corrections([
+        [0, -P, -2 * P, -3 * P, 0, 3 * P, 2 * P, P],
+        [-P, -2 * P, -3 * P, P.wrapping_mul(-4), P.wrapping_mul(4), 3 * P, 2 * P, P],
+    ])
+};
+
+macro_rules! red13_multiply {
+    ($original:literal, $table:literal) => { $original };
+}
+
+#[cfg(target_feature = "sve")]
+macro_rules! red13_table {
+    ($original:literal, $table:literal) => { $table };
+}
+
 /// Cross-node SSA-overlapped 6-node super-block for Level-4 `[1,1,1]` one-multiplier gauge
 /// (`20 -> 21 -> 22 -> 23 -> 24 -> 25`, single pinned `v15`, zero `bl`/`ret`, zero `ldr q15`
 /// inside loop, cross-node overlap = [34, 22, 45, 39, 41] instructions).
 macro_rules! forward_diagonal_loop6_ov40_body {
-    ($x:expr, $y:expr, $kern:expr; [$($ep:literal),*]; [$($op:tt)*]) => {{
+    ($x:expr, $y:expr, $kern:expr; $reduce:ident; [$($ep:literal),*]; [$($op:tt)*]) => {{
     let x = $x; let y = $y; let kern = $kern;
     core::arch::asm!(
         "ldr q15, [{kc}]",
@@ -5475,8 +5500,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v31.8h, v27.8h, v11.h[2]",
         "sqrdmulh v27.8h, v27.8h, v11.h[3]",
         "mls v31.8h, v27.8h, v15.h[0]",
-        "srshr v27.8h, v10.8h, #13",
-        "mls v10.8h, v27.8h, v15.h[0]",
+        $reduce!(
+            "srshr v27.8h, v10.8h, #13",
+            "cmge v27.8h, v10.8h, #0\nursra v27.8h, v10.8h, #13"
+        ),
+        $reduce!(
+            "mls v10.8h, v27.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #16]\ntbl z27.h, {{z14.h}}, z27.h\nadd v10.8h, v10.8h, v27.8h"
+        ),
         "add v27.8h, v13.8h, v31.8h",
         "sub v13.8h, v13.8h, v31.8h",
         "mls v31.8h, v13.8h, v15.h[2]",
@@ -5530,8 +5561,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v5.8h, v8.8h, v14.h[2]",
         "sqrdmulh v8.8h, v8.8h, v14.h[3]",
         "mls v5.8h, v8.8h, v15.h[0]",
-        "srshr v8.8h, v23.8h, #13",
-        "mls v23.8h, v8.8h, v15.h[0]",
+        $reduce!(
+            "srshr v8.8h, v23.8h, #13",
+            "cmge v8.8h, v23.8h, #0\nursra v8.8h, v23.8h, #13"
+        ),
+        $reduce!(
+            "mls v23.8h, v8.8h, v15.h[0]",
+            "ldr q11, [{corrections}, #16]\ntbl z8.h, {{z11.h}}, z8.h\nadd v23.8h, v23.8h, v8.8h"
+        ),
         "add v8.8h, v7.8h, v5.8h",
         "sub v7.8h, v7.8h, v5.8h",
         "mls v5.8h, v7.8h, v15.h[2]",
@@ -5586,8 +5623,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v22.8h, v16.8h, v4.h[2]",
         "sqrdmulh v16.8h, v16.8h, v4.h[3]",
         "mls v22.8h, v16.8h, v15.h[0]",
-        "srshr v16.8h, v26.8h, #13",
-        "mls v26.8h, v16.8h, v15.h[0]",
+        $reduce!(
+            "srshr v16.8h, v26.8h, #13",
+            "cmge v16.8h, v26.8h, #0\nursra v16.8h, v26.8h, #13"
+        ),
+        $reduce!(
+            "mls v26.8h, v16.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #16]\ntbl z16.h, {{z14.h}}, z16.h\nadd v26.8h, v26.8h, v16.8h"
+        ),
         "add v16.8h, v11.8h, v22.8h",
         "sub v11.8h, v11.8h, v22.8h",
         "mls v22.8h, v11.8h, v15.h[2]",
@@ -5889,8 +5932,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v23.8h, v2.8h, v8.h[2]",
         "sqrdmulh v2.8h, v2.8h, v8.h[3]",
         "mls v23.8h, v2.8h, v15.h[0]",
-        "srshr v2.8h, v11.8h, #13",
-        "mls v11.8h, v2.8h, v15.h[0]",
+        $reduce!(
+            "srshr v2.8h, v11.8h, #13",
+            "cmge v2.8h, v11.8h, #0\nursra v2.8h, v11.8h, #13"
+        ),
+        $reduce!(
+            "mls v11.8h, v2.8h, v15.h[0]",
+            "tbl z2.h, {{z14.h}}, z2.h\nadd v11.8h, v11.8h, v2.8h"
+        ),
         "add v2.8h, v9.8h, v23.8h",
         "sub v9.8h, v9.8h, v23.8h",
         "mls v23.8h, v9.8h, v15.h[2]",
@@ -5944,8 +5993,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v28.8h, v17.8h, v14.h[2]",
         "sqrdmulh v17.8h, v17.8h, v14.h[3]",
         "mls v28.8h, v17.8h, v15.h[0]",
-        "srshr v17.8h, v20.8h, #13",
-        "mls v20.8h, v17.8h, v15.h[0]",
+        $reduce!(
+            "srshr v17.8h, v20.8h, #13",
+            "cmge v17.8h, v20.8h, #0\nursra v17.8h, v20.8h, #13"
+        ),
+        $reduce!(
+            "mls v20.8h, v17.8h, v15.h[0]",
+            "ldr q13, [{corrections}, #16]\ntbl z17.h, {{z13.h}}, z17.h\nadd v20.8h, v20.8h, v17.8h"
+        ),
         "add v17.8h, v8.8h, v28.8h",
         "sub v8.8h, v8.8h, v28.8h",
         "mls v28.8h, v8.8h, v15.h[2]",
@@ -6000,8 +6055,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v1.8h, v25.8h, v14.h[2]",
         "sqrdmulh v25.8h, v25.8h, v14.h[3]",
         "mls v1.8h, v25.8h, v15.h[0]",
-        "srshr v25.8h, v21.8h, #13",
-        "mls v21.8h, v25.8h, v15.h[0]",
+        $reduce!(
+            "srshr v25.8h, v21.8h, #13",
+            "cmge v25.8h, v21.8h, #0\nursra v25.8h, v21.8h, #13"
+        ),
+        $reduce!(
+            "mls v21.8h, v25.8h, v15.h[0]",
+            "ldr q13, [{corrections}, #16]\ntbl z25.h, {{z13.h}}, z25.h\nadd v21.8h, v21.8h, v25.8h"
+        ),
         "add v25.8h, v12.8h, v1.8h",
         "sub v12.8h, v12.8h, v1.8h",
         "mls v1.8h, v12.8h, v15.h[2]",
@@ -6170,9 +6231,15 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "stp q28, q9, [{y}, #272]",
         "ldp q28, q9, [{x}, #208]",
         "mls v29.8h, v25.8h, v15.h[0]",
-        "srshr v25.8h, v23.8h, #13",
+        $reduce!(
+            "srshr v25.8h, v23.8h, #13",
+            "urshr v25.8h, v23.8h, #13"
+        ),
         "stp q4, q26, [{y}, #304]",
-        "srshr v26.8h, v16.8h, #13",
+        $reduce!(
+            "srshr v26.8h, v16.8h, #13",
+            "urshr v26.8h, v16.8h, #13"
+        ),
         "mul v4.8h, v2.8h, v15.h[4]",
         "sqrdmulh v2.8h, v2.8h, v15.h[5]",
         "sqadd v30.8h, v7.8h, v30.8h",
@@ -6185,40 +6252,82 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqadd v27.8h, v29.8h, v27.8h",
         "sqsub v31.8h, v29.8h, v31.8h",
         "sqsub v29.8h, v29.8h, v30.8h",
-        "srshr v30.8h, v18.8h, #13",
+        $reduce!(
+            "srshr v30.8h, v18.8h, #13",
+            "urshr v30.8h, v18.8h, #13"
+        ),
         "stp q24, q27, [{y}, #368]",
         "mul v24.8h, v17.8h, v15.h[4]",
         "sqrdmulh v17.8h, v17.8h, v15.h[5]",
         "mul v27.8h, v22.8h, v15.h[4]",
         "sqrdmulh v22.8h, v22.8h, v15.h[5]",
         "stp q31, q29, [{y}, #400]",
-        "srshr v29.8h, v13.8h, #13",
+        $reduce!(
+            "srshr v29.8h, v13.8h, #13",
+            "urshr v29.8h, v13.8h, #13"
+        ),
         "mul v31.8h, v5.8h, v15.h[4]",
         "sqrdmulh v5.8h, v5.8h, v15.h[5]",
-        "mls v16.8h, v26.8h, v15.h[0]",
-        "mls v23.8h, v25.8h, v15.h[0]",
-        "srshr v25.8h, v28.8h, #13",
+        $reduce!(
+            "mls v16.8h, v26.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #0]\ntbl z26.h, {{z14.h}}, z26.h\nadd v16.8h, v16.8h, v26.8h"
+        ),
+        $reduce!(
+            "mls v23.8h, v25.8h, v15.h[0]",
+            "tbl z25.h, {{z14.h}}, z25.h\nadd v23.8h, v23.8h, v25.8h"
+        ),
+        $reduce!(
+            "srshr v25.8h, v28.8h, #13",
+            "urshr v25.8h, v28.8h, #13"
+        ),
         "ldr q26, [{x}, #320]",
         "mls v24.8h, v17.8h, v15.h[0]",
         "mls v4.8h, v2.8h, v15.h[0]",
-        "srshr v17.8h, v12.8h, #13",
+        $reduce!(
+            "srshr v17.8h, v12.8h, #13",
+            "urshr v17.8h, v12.8h, #13"
+        ),
         "ldr q2, [{x}, #80]",
-        "mls v18.8h, v30.8h, v15.h[0]",
+        $reduce!(
+            "mls v18.8h, v30.8h, v15.h[0]",
+            "tbl z30.h, {{z14.h}}, z30.h\nadd v18.8h, v18.8h, v30.8h"
+        ),
         "mls v27.8h, v22.8h, v15.h[0]",
-        "srshr v22.8h, v19.8h, #13",
-        "srshr v30.8h, v9.8h, #13",
-        "mls v13.8h, v29.8h, v15.h[0]",
+        $reduce!(
+            "srshr v22.8h, v19.8h, #13",
+            "urshr v22.8h, v19.8h, #13"
+        ),
+        $reduce!(
+            "srshr v30.8h, v9.8h, #13",
+            "urshr v30.8h, v9.8h, #13"
+        ),
+        $reduce!(
+            "mls v13.8h, v29.8h, v15.h[0]",
+            "tbl z29.h, {{z14.h}}, z29.h\nadd v13.8h, v13.8h, v29.8h"
+        ),
         "mls v31.8h, v5.8h, v15.h[0]",
         "ldr q29, [{x}, #368]",
-        "mls v28.8h, v25.8h, v15.h[0]",
+        $reduce!(
+            "mls v28.8h, v25.8h, v15.h[0]",
+            "tbl z25.h, {{z14.h}}, z25.h\nadd v28.8h, v28.8h, v25.8h"
+        ),
         "add v25.8h, v8.8h, v16.8h",
         "sub v5.8h, v8.8h, v16.8h",
-        "mls v12.8h, v17.8h, v15.h[0]",
+        $reduce!(
+            "mls v12.8h, v17.8h, v15.h[0]",
+            "tbl z17.h, {{z14.h}}, z17.h\nadd v12.8h, v12.8h, v17.8h"
+        ),
         "add v17.8h, v10.8h, v23.8h",
         "sub v8.8h, v10.8h, v23.8h",
         "add {y}, {y}, #432",
-        "mls v19.8h, v22.8h, v15.h[0]",
-        "mls v9.8h, v30.8h, v15.h[0]",
+        $reduce!(
+            "mls v19.8h, v22.8h, v15.h[0]",
+            "tbl z22.h, {{z14.h}}, z22.h\nadd v19.8h, v19.8h, v22.8h"
+        ),
+        $reduce!(
+            "mls v9.8h, v30.8h, v15.h[0]",
+            "tbl z30.h, {{z14.h}}, z30.h\nadd v9.8h, v9.8h, v30.8h"
+        ),
         "sqsub v22.8h, v24.8h, v25.8h",
         "sqadd v30.8h, v24.8h, v25.8h",
         "ldr q25, [{x}, #128]",
@@ -6304,8 +6413,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqadd v2.8h, v26.8h, v2.8h",
         "sqsub v26.8h, v26.8h, v9.8h",
         "sqadd v29.8h, v29.8h, v9.8h",
-        "srshr v9.8h, v3.8h, #13",
-        "mls v3.8h, v9.8h, v15.h[0]",
+        $reduce!(
+            "srshr v9.8h, v3.8h, #13",
+            "urshr v9.8h, v3.8h, #13"
+        ),
+        $reduce!(
+            "mls v3.8h, v9.8h, v15.h[0]",
+            "tbl z9.h, {{z14.h}}, z9.h\nadd v3.8h, v3.8h, v9.8h"
+        ),
         "mul v9.8h, v25.8h, v15.h[4]",
         "sqrdmulh v25.8h, v25.8h, v15.h[5]",
         "mls v9.8h, v25.8h, v15.h[0]",
@@ -6324,8 +6439,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v17.8h, v5.8h, v10.h[2]",
         "sqrdmulh v5.8h, v5.8h, v10.h[3]",
         "mls v17.8h, v5.8h, v15.h[0]",
-        "srshr v5.8h, v30.8h, #13",
-        "mls v30.8h, v5.8h, v15.h[0]",
+        $reduce!(
+            "srshr v5.8h, v30.8h, #13",
+            "cmge v5.8h, v30.8h, #0\nursra v5.8h, v30.8h, #13"
+        ),
+        $reduce!(
+            "mls v30.8h, v5.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #16]\ntbl z5.h, {{z14.h}}, z5.h\nadd v30.8h, v30.8h, v5.8h"
+        ),
         "add v5.8h, v8.8h, v17.8h",
         "sub v8.8h, v8.8h, v17.8h",
         "mls v17.8h, v8.8h, v15.h[2]",
@@ -6379,8 +6500,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v23.8h, v18.8h, v2.h[2]",
         "sqrdmulh v18.8h, v18.8h, v2.h[3]",
         "mls v23.8h, v18.8h, v15.h[0]",
-        "srshr v18.8h, v16.8h, #13",
-        "mls v16.8h, v18.8h, v15.h[0]",
+        $reduce!(
+            "srshr v18.8h, v16.8h, #13",
+            "cmge v18.8h, v16.8h, #0\nursra v18.8h, v16.8h, #13"
+        ),
+        $reduce!(
+            "mls v16.8h, v18.8h, v15.h[0]",
+            "tbl z18.h, {{z14.h}}, z18.h\nadd v16.8h, v16.8h, v18.8h"
+        ),
         "add v18.8h, v13.8h, v23.8h",
         "sub v13.8h, v13.8h, v23.8h",
         "mls v23.8h, v13.8h, v15.h[2]",
@@ -6435,8 +6562,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v22.8h, v27.8h, v14.h[2]",
         "sqrdmulh v27.8h, v27.8h, v14.h[3]",
         "mls v22.8h, v27.8h, v15.h[0]",
-        "srshr v27.8h, v24.8h, #13",
-        "mls v24.8h, v27.8h, v15.h[0]",
+        $reduce!(
+            "srshr v27.8h, v24.8h, #13",
+            "urshr v27.8h, v24.8h, #13"
+        ),
+        $reduce!(
+            "mls v24.8h, v27.8h, v15.h[0]",
+            "ldr q7, [{corrections}, #0]\ntbl z27.h, {{z7.h}}, z27.h\nadd v24.8h, v24.8h, v27.8h"
+        ),
         "add v27.8h, v2.8h, v22.8h",
         "sub v2.8h, v2.8h, v22.8h",
         "mls v22.8h, v2.8h, v15.h[2]",
@@ -6580,7 +6713,10 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqsub v18.8h, v21.8h, v18.8h",
         "sub v21.8h, v30.8h, v0.8h",
         "mls v28.8h, v23.8h, v15.h[0]",
-        "srshr v23.8h, v7.8h, #13",
+        $reduce!(
+            "srshr v23.8h, v7.8h, #13",
+            "urshr v23.8h, v7.8h, #13"
+        ),
         "mls v25.8h, v27.8h, v15.h[2]",
         "stp q26, q16, [{y}, #192]",
         "mul v16.8h, v3.8h, v15.h[4]",
@@ -6594,7 +6730,10 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqsub v21.8h, v9.8h, v21.8h",
         "sub v9.8h, v20.8h, v31.8h",
         "mla v24.8h, v1.8h, v15.h[0]",
-        "srshr v1.8h, v13.8h, #13",
+        $reduce!(
+            "srshr v1.8h, v13.8h, #13",
+            "urshr v1.8h, v13.8h, #13"
+        ),
         "sqrdmulh v22.8h, v22.8h, v15.h[5]",
         "stp q0, q21, [{y}, #256]",
         "mul v21.8h, v8.8h, v15.h[4]",
@@ -6606,7 +6745,10 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqsub v28.8h, v28.8h, v9.8h",
         "ldr q9, [{x}, #64]",
         "mla v25.8h, v27.8h, v15.h[0]",
-        "srshr v27.8h, v29.8h, #13",
+        $reduce!(
+            "srshr v27.8h, v29.8h, #13",
+            "urshr v27.8h, v29.8h, #13"
+        ),
         "stp q20, q31, [{y}, #288]",
         "mul v20.8h, v5.8h, v15.h[4]",
         "sqrdmulh v31.8h, v5.8h, v15.h[5]",
@@ -6616,37 +6758,64 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqsub v24.8h, v2.8h, v24.8h",
         "sqsub v2.8h, v2.8h, v5.8h",
         "ldp q5, q11, [{x}, #352]",
-        "mls v7.8h, v23.8h, v15.h[0]",
+        $reduce!(
+            "mls v7.8h, v23.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #0]\ntbl z23.h, {{z14.h}}, z23.h\nadd v7.8h, v7.8h, v23.8h"
+        ),
         "mls v16.8h, v26.8h, v15.h[0]",
-        "srshr v23.8h, v6.8h, #13",
+        $reduce!(
+            "srshr v23.8h, v6.8h, #13",
+            "urshr v23.8h, v6.8h, #13"
+        ),
         "stp q28, q22, [{y}, #320]",
         "ldp q22, q26, [{x}, #80]",
-        "mls v13.8h, v1.8h, v15.h[0]",
+        $reduce!(
+            "mls v13.8h, v1.8h, v15.h[0]",
+            "tbl z1.h, {{z14.h}}, z1.h\nadd v13.8h, v13.8h, v1.8h"
+        ),
         "mul v28.8h, v10.8h, v15.h[4]",
         "stp q24, q2, [{y}, #352]",
         "ldp q24, q1, [{x}, #240]",
         "mls v21.8h, v0.8h, v15.h[0]",
         "sqrdmulh v0.8h, v10.8h, v15.h[5]",
-        "srshr v2.8h, v4.8h, #13",
+        $reduce!(
+            "srshr v2.8h, v4.8h, #13",
+            "urshr v2.8h, v4.8h, #13"
+        ),
         "sub v10.8h, v17.8h, v25.8h",
         "sqadd v17.8h, v3.8h, v17.8h",
         "sqsub v25.8h, v3.8h, v25.8h",
         "sqsub v3.8h, v3.8h, v10.8h",
         "stp q17, q25, [{y}, #384]",
         "ldp q17, q25, [{x}, #384]",
-        "mls v29.8h, v27.8h, v15.h[0]",
+        $reduce!(
+            "mls v29.8h, v27.8h, v15.h[0]",
+            "tbl z27.h, {{z14.h}}, z27.h\nadd v29.8h, v29.8h, v27.8h"
+        ),
         "mls v20.8h, v31.8h, v15.h[0]",
-        "srshr v27.8h, v8.8h, #13",
+        $reduce!(
+            "srshr v27.8h, v8.8h, #13",
+            "urshr v27.8h, v8.8h, #13"
+        ),
         "ldp q31, q10, [{x}, #112]",
-        "mls v6.8h, v23.8h, v15.h[0]",
+        $reduce!(
+            "mls v6.8h, v23.8h, v15.h[0]",
+            "tbl z23.h, {{z14.h}}, z23.h\nadd v6.8h, v6.8h, v23.8h"
+        ),
         "sub v23.8h, v19.8h, v7.8h",
         "add v19.8h, v7.8h, v19.8h",
         "mls v28.8h, v0.8h, v15.h[0]",
-        "mls v4.8h, v2.8h, v15.h[0]",
+        $reduce!(
+            "mls v4.8h, v2.8h, v15.h[0]",
+            "tbl z2.h, {{z14.h}}, z2.h\nadd v4.8h, v4.8h, v2.8h"
+        ),
         "sqsub v0.8h, v16.8h, v23.8h",
         "sqadd v23.8h, v16.8h, v23.8h",
         "ldr q2, [{x}, #272]",
-        "mls v8.8h, v27.8h, v15.h[0]",
+        $reduce!(
+            "mls v8.8h, v27.8h, v15.h[0]",
+            "tbl z27.h, {{z14.h}}, z27.h\nadd v8.8h, v8.8h, v27.8h"
+        ),
         "mla v7.8h, v19.8h, v15.h[2]",
         "sqrdmulh v19.8h, v19.8h, v15.h[3]",
         "sub v27.8h, v12.8h, v13.8h",
@@ -6698,10 +6867,16 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mls v4.8h, v5.8h, v15.h[0]",
         "sub v22.8h, v11.8h, v8.8h",
         "add v5.8h, v8.8h, v11.8h",
-        "srshr v11.8h, v24.8h, #13",
+        $reduce!(
+            "srshr v11.8h, v24.8h, #13",
+            "urshr v11.8h, v24.8h, #13"
+        ),
         "mla v8.8h, v5.8h, v15.h[2]",
         "sqrdmulh v5.8h, v5.8h, v15.h[3]",
-        "mls v24.8h, v11.8h, v15.h[0]",
+        $reduce!(
+            "mls v24.8h, v11.8h, v15.h[0]",
+            "tbl z11.h, {{z14.h}}, z11.h\nadd v24.8h, v24.8h, v11.8h"
+        ),
         "add v3.8h, v3.8h, v4.8h",
         "sqsub v4.8h, v7.8h, v4.8h",
         "sqsub v7.8h, v9.8h, v22.8h",
@@ -6717,20 +6892,32 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqrdmulh v17.8h, v17.8h, v15.h[3]",
         "ldr q8, [{c}, #0]",
         "mls v11.8h, v26.8h, v15.h[0]",
-        "srshr v26.8h, v1.8h, #13",
+        $reduce!(
+            "srshr v26.8h, v1.8h, #13",
+            "urshr v26.8h, v1.8h, #13"
+        ),
         "mls v24.8h, v17.8h, v15.h[0]",
         "mul v17.8h, v31.8h, v15.h[4]",
-        "mls v1.8h, v26.8h, v15.h[0]",
+        $reduce!(
+            "mls v1.8h, v26.8h, v15.h[0]",
+            "tbl z26.h, {{z14.h}}, z26.h\nadd v1.8h, v1.8h, v26.8h"
+        ),
         "sqrdmulh v26.8h, v31.8h, v15.h[5]",
         "sqsub v31.8h, v11.8h, v5.8h",
         "sqadd v5.8h, v11.8h, v5.8h",
         "add v11.8h, v11.8h, v24.8h",
         "sqsub v24.8h, v31.8h, v24.8h",
-        "srshr v31.8h, v2.8h, #13",
+        $reduce!(
+            "srshr v31.8h, v2.8h, #13",
+            "urshr v31.8h, v2.8h, #13"
+        ),
         "mls v17.8h, v26.8h, v15.h[0]",
         "sub v26.8h, v25.8h, v1.8h",
         "add v25.8h, v1.8h, v25.8h",
-        "mls v2.8h, v31.8h, v15.h[0]",
+        $reduce!(
+            "mls v2.8h, v31.8h, v15.h[0]",
+            "tbl z31.h, {{z14.h}}, z31.h\nadd v2.8h, v2.8h, v31.8h"
+        ),
         "mla v1.8h, v25.8h, v15.h[2]",
         "ldr q14, [{c}, #16]",
         "sqrdmulh v31.8h, v25.8h, v15.h[3]",
@@ -6757,8 +6944,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v6.8h, v24.8h, v8.h[2]",
         "sqrdmulh v24.8h, v24.8h, v8.h[3]",
         "mls v6.8h, v24.8h, v15.h[0]",
-        "srshr v24.8h, v0.8h, #13",
-        "mls v0.8h, v24.8h, v15.h[0]",
+        $reduce!(
+            "srshr v24.8h, v0.8h, #13",
+            "cmge v24.8h, v0.8h, #0\nursra v24.8h, v0.8h, #13"
+        ),
+        $reduce!(
+            "mls v0.8h, v24.8h, v15.h[0]",
+            "ldr q13, [{corrections}, #16]\ntbl z24.h, {{z13.h}}, z24.h\nadd v0.8h, v0.8h, v24.8h"
+        ),
         "add v24.8h, v10.8h, v6.8h",
         "sub v10.8h, v10.8h, v6.8h",
         "mls v6.8h, v10.8h, v15.h[2]",
@@ -6812,8 +7005,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v28.8h, v11.8h, v7.h[2]",
         "sqrdmulh v11.8h, v11.8h, v7.h[3]",
         "mls v28.8h, v11.8h, v15.h[0]",
-        "srshr v11.8h, v16.8h, #13",
-        "mls v16.8h, v11.8h, v15.h[0]",
+        $reduce!(
+            "srshr v11.8h, v16.8h, #13",
+            "urshr v11.8h, v16.8h, #13"
+        ),
+        $reduce!(
+            "mls v16.8h, v11.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #0]\ntbl z11.h, {{z14.h}}, z11.h\nadd v16.8h, v16.8h, v11.8h"
+        ),
         "add v11.8h, v8.8h, v28.8h",
         "sub v8.8h, v8.8h, v28.8h",
         "mls v28.8h, v8.8h, v15.h[2]",
@@ -6868,8 +7067,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v18.8h, v5.8h, v9.h[2]",
         "sqrdmulh v5.8h, v5.8h, v9.h[3]",
         "mls v18.8h, v5.8h, v15.h[0]",
-        "srshr v5.8h, v23.8h, #13",
-        "mls v23.8h, v5.8h, v15.h[0]",
+        $reduce!(
+            "srshr v5.8h, v23.8h, #13",
+            "cmge v5.8h, v23.8h, #0\nursra v5.8h, v23.8h, #13"
+        ),
+        $reduce!(
+            "mls v23.8h, v5.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #16]\ntbl z5.h, {{z14.h}}, z5.h\nadd v23.8h, v23.8h, v5.8h"
+        ),
         "add v5.8h, v7.8h, v18.8h",
         "sub v7.8h, v7.8h, v18.8h",
         "mls v18.8h, v7.8h, v15.h[2]",
@@ -7170,8 +7375,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v22.8h, v24.8h, v11.h[2]",
         "sqrdmulh v24.8h, v24.8h, v11.h[3]",
         "mls v22.8h, v24.8h, v15.h[0]",
-        "srshr v24.8h, v30.8h, #13",
-        "mls v30.8h, v24.8h, v15.h[0]",
+        $reduce!(
+            "srshr v24.8h, v30.8h, #13",
+            "cmge v24.8h, v30.8h, #0\nursra v24.8h, v30.8h, #13"
+        ),
+        $reduce!(
+            "mls v30.8h, v24.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #16]\ntbl z24.h, {{z14.h}}, z24.h\nadd v30.8h, v30.8h, v24.8h"
+        ),
         "add v24.8h, v12.8h, v22.8h",
         "sub v12.8h, v12.8h, v22.8h",
         "mls v22.8h, v12.8h, v15.h[2]",
@@ -7225,8 +7436,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v1.8h, v25.8h, v14.h[2]",
         "sqrdmulh v25.8h, v25.8h, v14.h[3]",
         "mls v1.8h, v25.8h, v15.h[0]",
-        "srshr v25.8h, v13.8h, #13",
-        "mls v13.8h, v25.8h, v15.h[0]",
+        $reduce!(
+            "srshr v25.8h, v13.8h, #13",
+            "cmge v25.8h, v13.8h, #0\nursra v25.8h, v13.8h, #13"
+        ),
+        $reduce!(
+            "mls v13.8h, v25.8h, v15.h[0]",
+            "ldr q11, [{corrections}, #16]\ntbl z25.h, {{z11.h}}, z25.h\nadd v13.8h, v13.8h, v25.8h"
+        ),
         "add v25.8h, v7.8h, v1.8h",
         "sub v7.8h, v7.8h, v1.8h",
         "mls v1.8h, v7.8h, v15.h[2]",
@@ -7281,8 +7498,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v0.8h, v23.8h, v14.h[2]",
         "sqrdmulh v23.8h, v23.8h, v14.h[3]",
         "mls v0.8h, v23.8h, v15.h[0]",
-        "srshr v23.8h, v29.8h, #13",
-        "mls v29.8h, v23.8h, v15.h[0]",
+        $reduce!(
+            "srshr v23.8h, v29.8h, #13",
+            "cmge v23.8h, v29.8h, #0\nursra v23.8h, v29.8h, #13"
+        ),
+        $reduce!(
+            "mls v29.8h, v23.8h, v15.h[0]",
+            "ldr q13, [{corrections}, #16]\ntbl z23.h, {{z13.h}}, z23.h\nadd v29.8h, v29.8h, v23.8h"
+        ),
         "add v23.8h, v9.8h, v0.8h",
         "sub v9.8h, v9.8h, v0.8h",
         "mls v0.8h, v9.8h, v15.h[2]",
@@ -7585,8 +7808,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v12.8h, v10.8h, v4.h[2]",
         "sqrdmulh v10.8h, v10.8h, v4.h[3]",
         "mls v12.8h, v10.8h, v15.h[0]",
-        "srshr v10.8h, v22.8h, #13",
-        "mls v22.8h, v10.8h, v15.h[0]",
+        $reduce!(
+            "srshr v10.8h, v22.8h, #13",
+            "cmge v10.8h, v22.8h, #0\nursra v10.8h, v22.8h, #13"
+        ),
+        $reduce!(
+            "mls v22.8h, v10.8h, v15.h[0]",
+            "ldr q14, [{corrections}, #16]\ntbl z10.h, {{z14.h}}, z10.h\nadd v22.8h, v22.8h, v10.8h"
+        ),
         "add v10.8h, v20.8h, v12.8h",
         "sub v20.8h, v20.8h, v12.8h",
         "mls v12.8h, v20.8h, v15.h[2]",
@@ -7640,8 +7869,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v21.8h, v3.8h, v6.h[2]",
         "sqrdmulh v3.8h, v3.8h, v6.h[3]",
         "mls v21.8h, v3.8h, v15.h[0]",
-        "srshr v3.8h, v9.8h, #13",
-        "mls v9.8h, v3.8h, v15.h[0]",
+        $reduce!(
+            "srshr v3.8h, v9.8h, #13",
+            "cmge v3.8h, v9.8h, #0\nursra v3.8h, v9.8h, #13"
+        ),
+        $reduce!(
+            "mls v9.8h, v3.8h, v15.h[0]",
+            "tbl z3.h, {{z14.h}}, z3.h\nadd v9.8h, v9.8h, v3.8h"
+        ),
         "add v3.8h, v13.8h, v21.8h",
         "sub v13.8h, v13.8h, v21.8h",
         "mls v21.8h, v13.8h, v15.h[2]",
@@ -7696,8 +7931,14 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v2.8h, v18.8h, v11.h[2]",
         "sqrdmulh v18.8h, v18.8h, v11.h[3]",
         "mls v2.8h, v18.8h, v15.h[0]",
-        "srshr v18.8h, v0.8h, #13",
-        "mls v0.8h, v18.8h, v15.h[0]",
+        $reduce!(
+            "srshr v18.8h, v0.8h, #13",
+            "cmge v18.8h, v0.8h, #0\nursra v18.8h, v0.8h, #13"
+        ),
+        $reduce!(
+            "mls v0.8h, v18.8h, v15.h[0]",
+            "tbl z18.h, {{z14.h}}, z18.h\nadd v0.8h, v0.8h, v18.8h"
+        ),
         "add v18.8h, v6.8h, v2.8h",
         "sub v6.8h, v6.8h, v2.8h",
         "mls v2.8h, v6.8h, v15.h[2]",
@@ -8008,11 +8249,16 @@ macro_rules! forward_diagonal_loop6_ov40_body {
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_loop6_ov40_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
     let status: u64;
-    forward_diagonal_loop6_ov40_body!(x, y, kern; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
+    forward_diagonal_loop6_ov40_body!(x, y, kern; red13_multiply; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
     status
 }
 
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) {
-    forward_diagonal_loop6_ov40_body!(x, y, kern; []; []);
+    #[cfg(target_feature = "sve")]
+    forward_diagonal_loop6_ov40_body!(x, y, kern; red13_table; []; [
+        corrections = in(reg) RED13_CORRECTIONS.0.as_ptr(),
+    ]);
+    #[cfg(not(target_feature = "sve"))]
+    forward_diagonal_loop6_ov40_body!(x, y, kern; red13_multiply; []; []);
 }

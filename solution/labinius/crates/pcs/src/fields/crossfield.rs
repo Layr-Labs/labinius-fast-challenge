@@ -2429,7 +2429,7 @@ const MATERIALIZE_AHEAD: usize = 24;
 /// Words before a sweep's end from which [`materialize_prefix_range`] requests the first lines
 /// of the next sweep's blocks: every sweep starts four streams, and their first lines used to
 /// be demand misses that the L2 streamer had to be trained on again.
-const BIND_LEAD: usize = 96;
+const BIND_LEAD: usize = 112;
 
 /// Broadcast an `F162` weight into two AOS-4-lane ZMM vectors (`[e01, e2]`):
 /// `e01` repeats `(w0, w1)` across all four 128-bit lanes and `e2` broadcasts `w2`.
@@ -7273,7 +7273,3 @@ fn split_row_switch_and_row_eval_match_reference() {
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_3570_708: [u8; 3570] = [0u8; 3570];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1490_719: [u8; 1490] = [0u8; 1490];

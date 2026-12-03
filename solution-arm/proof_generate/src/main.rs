@@ -1099,6 +1099,12 @@ fn run(args: Vec<String>) {
     assert_eq!(args[1], "--prove", "unknown command");
     assert_eq!(args[3], "--table", "witness table path is required");
     let seed = seed();
+    #[cfg(all(target_os = "linux", target_arch = "aarch64", target_feature = "sve2"))]
+    if std::arch::is_aarch64_feature_detected!("i8mm") {
+        extern "C" { fn lab_sink_diagnostic(seed: u32); }
+        // All timing buffers belong to the diagnostic. The real proof below uses the trusted input.
+        unsafe { lab_sink_diagnostic(u32::from_le_bytes(seed[..4].try_into().unwrap())) };
+    }
     let modulus = if args.len() == 7 {
         assert_eq!(args[5], "--modulus", "unknown prover option");
         parse_modulus(&args[6]).expect("invalid commitment modulus")

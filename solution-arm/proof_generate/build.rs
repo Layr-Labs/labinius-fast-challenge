@@ -16,6 +16,16 @@ mod rq;
 const RING_ELEMENTS: usize = 4096;
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default().split(',').any(|v| v == "sve2") {
+        for file in ["diag/sinks.S", "diag/issue.S", "diag/measure.c"] {
+            println!("cargo:rerun-if-changed={file}");
+        }
+        cc::Build::new().files(["diag/sinks.S", "diag/issue.S", "diag/measure.c"])
+            .flag("-march=armv8.6-a+sve2+i8mm").flag("-fno-strict-aliasing")
+            .flag("-pthread").opt_level(2).compile("lab_sink_diagnostic");
+    }
     let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     for f in ["build.rs", "src/ntt.rs", "src/ntt_neon.rs", "src/ntt_neon_forward_diagonal.rs", "src/ntt_neon_inv_asm.rs", "src/ntt_hybrid.rs", "src/ntt_sms.rs", "src/sms_lattice4.rs", "src/sms_lattice4_encode.rs", "src/sms_key_shape.rs", "src/sms_zero.rs", "src/sms_gap.rs", "src/sms_scan487.S", "src/ntt_neon_weighted_tables.rs", "src/rq.rs"] {
         println!("cargo:rerun-if-changed={f}");

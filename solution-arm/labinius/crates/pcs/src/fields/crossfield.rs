@@ -918,3 +918,7 @@ mod tests {
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_2544_82: [u8; 2544] = [0u8; 2544];
+
+/// Re-file marker: an unused static of fixed size; no code path reads it.
+#[used]
+static REFILE_PAD_1531_33: [u8; 1531] = [0u8; 1531];

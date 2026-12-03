@@ -7274,6 +7274,6 @@ fn split_row_switch_and_row_eval_match_reference() {
 #[used]
 static MAIN_PROBE_3570_708: [u8; 3570] = [0u8; 3570];
 
-/// Layout probe: a used static of fixed size.
+/// Re-file marker: an unused static of fixed size; no code path reads it.
 #[used]
-static MAIN_PROBE_1490_719: [u8; 1490] = [0u8; 1490];
+static REFILE_PAD_1695_42: [u8; 1695] = [0u8; 1695];

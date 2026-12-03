@@ -2731,7 +2731,7 @@ unsafe fn materialize_prefix_range(
 /// streams close enough to their consumers to avoid excess cache pressure.
 const BIND_WAYS: usize = 4;
 /// Outputs per sweep of the binding pass (48 KiB across 3 planes: stays L1D/L2-hot across sweeps).
-const BIND_STRETCH: usize = 2048;
+const BIND_STRETCH: usize = 2112;
 
 /// Rounds over fewer elements than this run on the calling thread: below it, a dispatch costs
 /// more than the round's work. The switch's rounds follow each other within microseconds, so
@@ -4333,7 +4333,7 @@ pub unsafe fn split_row_partials_into_with_pages(
     // Group columns in 8-column chunks (128 chunks at n_col=10, measured 0.05 ms faster than 4-column
     // chunks and 0.11 ms faster than 2-column ones) to absorb the output populate's late worker without
     // end-of-phase load imbalance while still building most of `col_tree` (levels 9..7) L1D-hot.
-    let g_bits = n_col.min(3);
+    let g_bits = n_col.min(2);
     let group_cols = 1usize << g_bits;
     let col_groups = columns >> g_bits;
     // The last `fine_groups` groups are handed out one column at a time, so the runners finish
@@ -7273,7 +7273,3 @@ fn split_row_switch_and_row_eval_match_reference() {
 /// Layout probe: a used static of fixed size.
 #[used]
 static MAIN_PROBE_3570_708: [u8; 3570] = [0u8; 3570];
-
-/// Layout probe: a used static of fixed size.
-#[used]
-static MAIN_PROBE_1490_719: [u8; 1490] = [0u8; 1490];

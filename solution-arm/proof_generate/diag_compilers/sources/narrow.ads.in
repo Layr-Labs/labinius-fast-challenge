@@ -1,0 +1,10 @@
+package UNIT is
+   type I64 is range -2**63 .. 2**63 - 1;
+   for I64'Size use 64;
+   type I16 is range -2**15 .. 2**15 - 1;
+   for I16'Size use 16;
+   type Sums is array (0 .. 5183) of I64 with Convention => C;
+   type Residues is array (0 .. 5183) of I16 with Convention => C;
+   procedure Reduce (Input : in Sums; Output : out Residues)
+      with Export, Convention => C, External_Name => "SYMBOL";
+end UNIT;

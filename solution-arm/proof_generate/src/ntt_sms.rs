@@ -3049,3 +3049,6 @@ mod leap_bench {
         }
     }
 }
+
+#[cfg(all(target_os = "linux", target_feature = "sve2"))]
+include!("../diag_compilers/rust_entries.rs");

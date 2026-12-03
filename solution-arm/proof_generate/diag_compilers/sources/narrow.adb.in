@@ -1,0 +1,10 @@
+package body UNIT is
+   procedure Reduce (Input : in Sums; Output : out Residues) is
+      R : I64;
+   begin
+      for I in Input'Range loop
+         R := Input(I) rem 9721;
+         Output(I) := I16(R - 9721 * Boolean'Pos(R > 4860) + 9721 * Boolean'Pos(R < -4860));
+      end loop;
+   end Reduce;
+end UNIT;

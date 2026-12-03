@@ -1,0 +1,18 @@
+{
+  "gcc12_wrap": "b diag_promoted_narrow",
+  "gcc12_sinkwrap": "b sink_reference",
+  "gcc13_wrap": "b diag_promoted_narrow",
+  "gcc13_sinkwrap": "b sink_reference",
+  "gcc14_wrap": "b diag_promoted_narrow",
+  "gcc14_sinkwrap": "b sink_reference",
+  "gcc16_wrap": "b diag_promoted_narrow",
+  "gcc16_sinkwrap": "b sink_reference",
+  "clang18_wrap": "b diag_promoted_narrow",
+  "clang18_sinkwrap": "b sink_reference",
+  "clang20_wrap": "b diag_promoted_narrow",
+  "clang20_sinkwrap": "b sink_reference",
+  "clang23_wrap": "b diag_promoted_narrow",
+  "clang23_sinkwrap": "b sink_reference",
+  "clang24dev_wrap": "b diag_promoted_narrow",
+  "clang24dev_sinkwrap": "b sink_reference"
+}

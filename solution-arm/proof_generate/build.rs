@@ -16,6 +16,30 @@ mod rq;
 const RING_ELEMENTS: usize = 4096;
 
 fn main() {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux")
+        && env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("aarch64")
+        && env::var("CARGO_CFG_TARGET_FEATURE").unwrap_or_default().split(',').any(|v| v == "sve2") {
+        println!("cargo:rerun-if-changed=diag_compilers");
+        let mut build = cc::Build::new();
+        build.files(["diag_compilers/bench.c","diag_compilers/native_scalar.c","diag_compilers/native_neon.c","diag_compilers/native_packed.c"]).flag("-mcpu=neoverse-v2").flag("-msve-vector-bits=128").flag("-pthread").opt_level(3);
+        let mut paths: Vec<_> = std::fs::read_dir("diag_compilers/generated").unwrap()
+            .map(|entry| entry.unwrap().path()).collect();
+        paths.sort();
+        build.files(paths);
+        if let Ok(o) = build.get_compiler().to_command().arg("--version").output() {
+            if let Some(line) = String::from_utf8_lossy(&o.stdout).lines().next() {
+                println!("cargo:warning=compdiag compiler {}", line);
+            }
+        }
+        if let Ok(o) = std::process::Command::new(env::var_os("RUSTC").unwrap()).arg("-vV").output() {
+            for line in String::from_utf8_lossy(&o.stdout).lines() {
+                if line.starts_with("rustc ") || line.starts_with("LLVM version:") {
+                    println!("cargo:warning=compdiag compiler {}", line);
+                }
+            }
+        }
+        build.compile("lab_compiler_diag");
+    }
     let dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     for f in ["build.rs", "src/ntt.rs", "src/ntt_neon.rs", "src/ntt_neon_forward_diagonal.rs", "src/ntt_neon_inv_asm.rs", "src/ntt_hybrid.rs", "src/ntt_sms.rs", "src/sms_lattice4.rs", "src/sms_lattice4_encode.rs", "src/sms_key_shape.rs", "src/sms_zero.rs", "src/sms_gap.rs", "src/sms_scan487.S", "src/ntt_neon_weighted_tables.rs", "src/rq.rs"] {
         println!("cargo:rerun-if-changed={f}");

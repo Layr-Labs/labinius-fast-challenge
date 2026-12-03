@@ -38,7 +38,15 @@ pub(super) const PASS: usize = 10;
 /// `0..8` in bits `0..8`.
 #[inline(always)]
 unsafe fn patterns(p: *const B128, out: &mut [u8; 128]) {
-    let mut v: [uint8x16_t; 8] = core::array::from_fn(|i| vld1q_u8(p.add(i) as *const u8));
+    let rows = core::array::from_fn(|i| vld1q_u8(p.add(i) as *const u8));
+    for (i, v) in transpose_bytes(rows).into_iter().enumerate() {
+        vst1q_u8(out.as_mut_ptr().add(16 * i), v);
+    }
+}
+
+/// Transpose sixteen independent 8 by 8 bit matrices, one per byte lane.
+#[inline(always)]
+unsafe fn transpose_bytes(mut v: [uint8x16_t; 8]) -> [uint8x16_t; 8] {
     let m1 = vdupq_n_u8(0x55);
     for i in [0usize, 2, 4, 6] {
         let (x, y) = (v[i], v[i + 1]);
@@ -56,9 +64,7 @@ unsafe fn patterns(p: *const B128, out: &mut [u8; 128]) {
         v[i] = vsliq_n_u8::<4>(x, y);
         v[i + 4] = vsriq_n_u8::<4>(y, x);
     }
-    for (t, vt) in v.iter().enumerate() {
-        vst1q_u8(out.as_mut_ptr().add(16 * t), *vt);
-    }
+    v
 }
 
 /// `t[s]` = the sum of the rows `e[i]` over the set bits `i` of `s`.
@@ -623,44 +629,75 @@ pub(super) unsafe fn fold_b128_node(
     }
 }
 
-/// Two 64 x 64 bit transposes at once, one per lane: afterwards bit `j` of lane `h` of `x[b]` is
-/// bit `b` of lane `h` of the input `x[j]` (two register-blocked 8-row passes covering stages
-/// 32/16/8 and 4/2/1, cutting memory traffic 3x with zero register spills).
+/// Transpose two 64 by 64 bit matrices, one per lane. The first pass exchanges 32-,
+/// 16- and 8-bit subwords. The second transposes the remaining byte-sized tiles.
 #[inline(never)]
 unsafe fn transpose64x2(x: &mut [uint64x2_t; 64]) {
-    macro_rules! swap {
-        ($a:expr, $b:expr, $s:literal, $m:expr) => {{
-            let t = vandq_u64(veorq_u64(vshrq_n_u64::<$s>($a), $b), $m);
-            $b = veorq_u64($b, t);
-            $a = veorq_u64($a, vshlq_n_u64::<$s>(t));
+    // TRN1 and TRN2 exchange alternating subwords at each byte-aligned stage.
+    macro_rules! trn {
+        ($a:ident, $b:ident, $op:ident) => {{
+            // All three element widths are views of the same 128-bit register.
+            let pair = $op(core::mem::transmute($a), core::mem::transmute($b));
+            $a = core::mem::transmute(pair.0);
+            $b = core::mem::transmute(pair.1);
         }};
     }
-    let m32 = vdupq_n_u64(0x0000_0000_FFFF_FFFF);
-    let m16 = vdupq_n_u64(0x0000_FFFF_0000_FFFF);
-    let m8 = vdupq_n_u64(0x00FF_00FF_00FF_00FF);
     for i in 0..8 {
         let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7) = (
             x[i], x[i + 8], x[i + 16], x[i + 24], x[i + 32], x[i + 40], x[i + 48], x[i + 56],
         );
-        swap!(r0, r4, 32, m32); swap!(r1, r5, 32, m32); swap!(r2, r6, 32, m32); swap!(r3, r7, 32, m32);
-        swap!(r0, r2, 16, m16); swap!(r1, r3, 16, m16); swap!(r4, r6, 16, m16); swap!(r5, r7, 16, m16);
-        swap!(r0, r1, 8, m8);   swap!(r2, r3, 8, m8);   swap!(r4, r5, 8, m8);   swap!(r6, r7, 8, m8);
+        trn!(r0, r4, vtrnq_u32); trn!(r1, r5, vtrnq_u32); trn!(r2, r6, vtrnq_u32); trn!(r3, r7, vtrnq_u32);
+        trn!(r0, r2, vtrnq_u16); trn!(r1, r3, vtrnq_u16); trn!(r4, r6, vtrnq_u16); trn!(r5, r7, vtrnq_u16);
+        trn!(r0, r1, vtrnq_u8);  trn!(r2, r3, vtrnq_u8);  trn!(r4, r5, vtrnq_u8);  trn!(r6, r7, vtrnq_u8);
         x[i] = r0; x[i + 8] = r1; x[i + 16] = r2; x[i + 24] = r3;
         x[i + 32] = r4; x[i + 40] = r5; x[i + 48] = r6; x[i + 56] = r7;
     }
-    let m4 = vdupq_n_u64(0x0F0F_0F0F_0F0F_0F0F);
-    let m2 = vdupq_n_u64(0x3333_3333_3333_3333);
-    let m1 = vdupq_n_u64(0x5555_5555_5555_5555);
-    for blk in (0..64).step_by(8) {
-        let (mut r0, mut r1, mut r2, mut r3, mut r4, mut r5, mut r6, mut r7) = (
-            x[blk], x[blk + 1], x[blk + 2], x[blk + 3], x[blk + 4], x[blk + 5], x[blk + 6], x[blk + 7],
-        );
-        swap!(r0, r4, 4, m4); swap!(r1, r5, 4, m4); swap!(r2, r6, 4, m4); swap!(r3, r7, 4, m4);
-        swap!(r0, r2, 2, m2); swap!(r1, r3, 2, m2); swap!(r4, r6, 2, m2); swap!(r5, r7, 2, m2);
-        swap!(r0, r1, 1, m1); swap!(r2, r3, 1, m1); swap!(r4, r5, 1, m1); swap!(r6, r7, 1, m1);
-        x[blk] = r0; x[blk + 1] = r1; x[blk + 2] = r2; x[blk + 3] = r3;
-        x[blk + 4] = r4; x[blk + 5] = r5; x[blk + 6] = r6; x[blk + 7] = r7;
+    for block in x.chunks_exact_mut(8) {
+        let rows = core::array::from_fn(|i| vreinterpretq_u8_u64(block[i]));
+        for (dst, bits) in block.iter_mut().zip(transpose_bytes(rows)) {
+            *dst = vreinterpretq_u64_u8(bits);
+        }
     }
+}
+
+/// Compose the binary-linear column map `l` with multiplication by `d` in GHASH.
+/// Each output bit of `l` is a linear form on 128 input bits. Its 128 coefficients
+/// are the sequence of high bits of `u, X*u, ..., X^127*u` for a unique field element
+/// `u`. Composing the form with `d` replaces `u` by `u*d`.
+///
+/// # Safety
+/// The CPU must support PMULL, as checked during `Prepared` construction.
+#[target_feature(enable = "aes")]
+pub(super) unsafe fn compose_map(l: &[F162], d: B128) -> Vec<F162> {
+    assert_eq!(l.len(), 128);
+    // For P=X^128+R, R=X^7+X^2+X+1, the reversed coefficient sequence
+    // is floor(X^128*u/P). Its inverse is u=v XOR floor(v*R/X^128).
+    // The correction affects only the low seven bits, so it is self-inverse.
+    let zero = vdupq_n_u64(0);
+    let r = vdupq_n_u64(0x87);
+    let factor = ghash_factor(core::mem::transmute(d), r, zero);
+    let twist = |v| veorq_u64(v, vextq_u64::<1>(pmul_hi(v, r), zero));
+    // Reverse the column order on load and store so each form already has its
+    // coefficients in decreasing degree after the transpose.
+    let mut planes: [[uint64x2_t; 64]; 3] = core::array::from_fn(|limb| {
+        core::array::from_fn(|i| {
+            vcombine_u64(vcreate_u64(l[127 - i].0[limb]), vcreate_u64(l[63 - i].0[limb]))
+        })
+    });
+    for (plane, bits) in planes.iter_mut().zip([64, 64, 34]) {
+        transpose64x2(plane);
+        for form in &mut plane[..bits] {
+            *form = twist(ghash_mul_factor(factor, twist(*form), r, zero));
+        }
+        transpose64x2(plane);
+    }
+    let front = (0..64).rev().map(|i| {
+        F162(planes.each_ref().map(|p| vgetq_lane_u64::<1>(p[i])))
+    });
+    let back = (0..64).rev().map(|i| {
+        F162(planes.each_ref().map(|p| vgetq_lane_u64::<0>(p[i])))
+    });
+    front.chain(back).collect()
 }
 
 /// The 128 x 128 bit transpose written directly into `out`: bit `j` of `out[b]` is bit `b` of
@@ -1679,6 +1716,29 @@ pub(super) unsafe fn fold_dense_message(
     out
 }
 
+/// Limbs of `h` and `h*X^64 mod P`, paired for PMULL and PMULL2.
+#[inline(always)]
+unsafe fn ghash_factor(h: uint64x2_t, r: uint64x2_t, zero: uint64x2_t) -> [uint64x2_t; 2] {
+    let g = veorq_u64(vextq_u64::<1>(zero, h), pmul_hi(h, r));
+    [whole(vtrn1q_u64(h, g)), whole(vtrn2q_u64(h, g))]
+}
+
+#[inline(always)]
+unsafe fn ghash_mul_factor(
+    [lo, hi]: [uint64x2_t; 2], b: uint64x2_t, r: uint64x2_t, zero: uint64x2_t,
+) -> uint64x2_t {
+    let b = whole(b);
+    let p0 = pmul_lo(lo, b);
+    let p1 = pmul_hi(lo, b);
+    let mid = veorq_u64(pmul_lo(hi, b), pmul_hi(hi, b));
+    let red = pmul_hi(mid, r);
+    #[cfg(target_feature = "sha3")]
+    let t = veor3q_u64(p0, p1, red);
+    #[cfg(not(target_feature = "sha3"))]
+    let t = veorq_u64(veorq_u64(p0, p1), red);
+    veorq_u64(t, vextq_u64::<1>(zero, mid))
+}
+
 /// Fill `out[i] = high[(start + i) >> shift] * low[(start + i) & mask]` in GF(2^128)
 /// (`x^128 + x^7 + x^2 + x + 1`) using pure NEON `pmull`/`pmull2` with hoisted
 /// `(h, h * x^64 mod P)` per contiguous `low` run: 5 `pmull` + 4 vector ALU ops per element,
@@ -1704,38 +1764,15 @@ pub(super) unsafe fn eq_fill(high: &[B128], low: &[B128], start: usize, out: &mu
         let lo_idx = j & mask;
         let run = (low_len - lo_idx).min(n - done);
         let h = whole(vld1q_u64(high.as_ptr().add(hi_idx) as *const u64));
-        // g = h * x^64 mod (x^128 + 0x87) = (h0 << 64) ^ pmull(h1, 0x87).
-        let g = veorq_u64(vextq_u64::<1>(zero, h), pmul_hi(h, r));
-        // Pack v_lo = [h0, g0] and v_hi = [h1, g1] so pmul_lo reads lane 0 and pmul_hi lane 1.
-        let v_lo = whole(vtrn1q_u64(h, g));
-        let v_hi = whole(vtrn2q_u64(h, g));
+        let factor = ghash_factor(h, r, zero);
         let mut src = low.as_ptr().add(lo_idx) as *const u64;
         let mut dst = out.as_mut_ptr().add(done) as *mut u64;
         let mut rem = run;
-        macro_rules! mul_one {
-            ($b:expr) => {{
-                let b = whole($b);
-                let p0 = pmul_lo(v_lo, b);
-                let p1 = pmul_hi(v_lo, b);
-                let m0 = pmul_lo(v_hi, b);
-                let m1 = pmul_hi(v_hi, b);
-                let mid = veorq_u64(m0, m1);
-                let red = pmul_hi(mid, r);
-                let shift_mid = vextq_u64::<1>(zero, mid);
-                let t = {
-                    #[cfg(target_feature = "sha3")]
-                    { veor3q_u64(p0, p1, red) }
-                    #[cfg(not(target_feature = "sha3"))]
-                    { veorq_u64(veorq_u64(p0, p1), red) }
-                };
-                veorq_u64(t, shift_mid)
-            }};
-        }
         while rem >= 2 {
             let b0 = vld1q_u64(src);
             let b1 = vld1q_u64(src.add(2));
-            let o0 = mul_one!(b0);
-            let o1 = mul_one!(b1);
+            let o0 = ghash_mul_factor(factor, b0, r, zero);
+            let o1 = ghash_mul_factor(factor, b1, r, zero);
             vst1q_u64(dst, o0);
             vst1q_u64(dst.add(2), o1);
             src = src.add(4);
@@ -1744,7 +1781,7 @@ pub(super) unsafe fn eq_fill(high: &[B128], low: &[B128], start: usize, out: &mu
         }
         if rem != 0 {
             let b0 = vld1q_u64(src);
-            vst1q_u64(dst, mul_one!(b0));
+            vst1q_u64(dst, ghash_mul_factor(factor, b0, r, zero));
         }
         done += run;
     }
@@ -2070,6 +2107,20 @@ mod tests {
         fn f162(&mut self) -> F162 {
             let (a, b) = (self.next(), self.next());
             F162([a as u64, (a >> 64) as u64, (b as u64) & ((1 << 34) - 1)])
+        }
+    }
+
+    #[test]
+    fn composed_map_matches_each_basis_vector() {
+        if !pmull() { return; }
+        let mut rng = Rng(0xd03c_a664_2757_44c2_9c82_0550_a215_7e21);
+        let columns: Vec<_> = (0..128).map(|_| rng.f162()).collect();
+        let table = ByteTables::new(&columns);
+        for d in [0, 1, 0x87, 1 << 63, 1 << 64, 1 << 127, u128::MAX, rng.next()] {
+            let composed = unsafe { compose_map(&columns, B128(d)) };
+            for i in 0..128 {
+                assert_eq!(composed[i], table.apply(B128(d) * B128(1 << i)), "d={d:#x} i={i}");
+            }
         }
     }
 

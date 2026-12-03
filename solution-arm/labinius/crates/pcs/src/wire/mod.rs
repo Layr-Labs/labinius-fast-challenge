@@ -444,7 +444,25 @@ pub fn unpack_row_evaluation(bytes: &[u8], count: usize) -> Result<RowEvaluation
 /// `F162` elements at 162 bits each, contiguously: `ceil(162 n / 8)` bytes.
 pub fn pack_f162(values: &[F162]) -> Vec<u8> {
     let mut w = BitWriter::with_capacity(f162_bytes(values.len()));
-    for x in values {
+    // Four 162-bit values end on a byte boundary. Emit their 81 bytes together.
+    let (quads, tail) = values.as_chunks::<4>();
+    for quad in quads {
+        let mut block = [0u8; 81];
+        let mut carry = 0u8;
+        for (i, &F162([lo, mid, hi])) in quad.iter().enumerate() {
+            let shift = 2 * i;
+            let low = (u128::from(mid) << 64 | u128::from(lo)) << shift;
+            let high = (u128::from(hi & ((1u64 << 34) - 1)) << 64 | u128::from(mid)) << shift;
+            let rest = (high >> 64) as u64;
+            let start = 20 * i;
+            block[start..start + 16].copy_from_slice(&(low | u128::from(carry)).to_le_bytes());
+            block[start + 16..start + 20].copy_from_slice(&(rest as u32).to_le_bytes());
+            carry = (rest >> 32) as u8;
+        }
+        block[80] = carry;
+        w.bytes.extend_from_slice(&block);
+    }
+    for x in tail {
         w.put_wide(x.0[0], 64);
         w.put_wide(x.0[1], 64);
         w.put_wide(x.0[2], F162_BITS - 128);

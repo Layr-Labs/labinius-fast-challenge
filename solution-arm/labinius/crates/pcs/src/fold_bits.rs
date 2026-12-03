@@ -1357,7 +1357,7 @@ pub mod neon {
         planes: [u64; BIAS_PLANES + PLANES + 1],
         lo: [V; PAIRS * LO],
         hi: [V; PAIRS * HI],
-        tmp: [V; 64],
+        tmp: [V; 6 * 7],
     }
 
     pub struct Workspace {
@@ -1468,88 +1468,74 @@ pub mod neon {
     }
 
     #[inline(always)]
-    unsafe fn slice_pass2_paired(dst: *mut u64, tmp: *const V) {
-        for p in 0..4 {
-            let i = 2 * p;
-            let r0: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * i + g));
-            let r1: [V; 8] = core::array::from_fn(|g| *tmp.add(8 * (i + 1) + g));
-            let c0 = t8(r0);
-            let c1 = t8(r1);
-            let d = dst.add(i);
-            store_pair_plane::<0, 512>(d, c0[0], c1[0]);
-            store_pair_plane::<64, 576>(d, c0[1], c1[1]);
-            store_pair_plane::<128, 640>(d, c0[2], c1[2]);
-            store_pair_plane::<192, 704>(d, c0[3], c1[3]);
-            store_pair_plane::<256, 768>(d, c0[4], c1[4]);
-            store_pair_plane::<320, 832>(d, c0[5], c1[5]);
-            store_pair_plane::<384, 896>(d, c0[6], c1[6]);
-            store_pair_plane::<448, 960>(d, c0[7], c1[7]);
+    unsafe fn slice_pair(dst: *mut u64, r0: [V; 8], r1: [V; 8]) {
+        let c0 = t8(r0);
+        let c1 = t8(r1);
+        store_pair_plane::<0, 512>(dst, c0[0], c1[0]);
+        store_pair_plane::<64, 576>(dst, c0[1], c1[1]);
+        store_pair_plane::<128, 640>(dst, c0[2], c1[2]);
+        store_pair_plane::<192, 704>(dst, c0[3], c1[3]);
+        store_pair_plane::<256, 768>(dst, c0[4], c1[4]);
+        store_pair_plane::<320, 832>(dst, c0[5], c1[5]);
+        store_pair_plane::<384, 896>(dst, c0[6], c1[6]);
+        store_pair_plane::<448, 960>(dst, c0[7], c1[7]);
+    }
+
+    #[inline(always)]
+    unsafe fn slice_eight<const PREFETCH: bool>(p: *const u8, pf: *const u8) -> [V; 8] {
+        if PREFETCH {
+            core::arch::asm!(
+                "prfm pldl2strm, [{p}]", "prfm pldl2strm, [{p}, #64]",
+                p = in(reg) pf,
+                options(nostack, preserves_flags, readonly)
+            );
+        }
+        let m33 = vdupq_n_u8(0x33);
+        let m55 = vdupq_n_u8(0x55);
+        bit_trn8(core::array::from_fn(|i| vld1q_u8(p.add(16 * i))), m33, m55)
+    }
+
+    #[inline(always)]
+    unsafe fn slice_tile<const PREFETCH: bool>(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
+        let mut even = [vdupq_n_u8(0); 8];
+        let mut odd = even;
+        // A fixed group index keeps the first pair in registers until slice_pair uses it.
+        // Lay out the other three pairs consecutively for paired stores and reloads.
+        macro_rules! stage {
+            ($($g:literal),+) => { $( {
+                let row = slice_eight::<PREFETCH>(src.add(128 * $g), pf.wrapping_add(128 * $g));
+                even[$g] = row[0];
+                odd[$g] = row[1];
+                for i in 2..8 {
+                    *tmp.add(6 * $g + i - 2) = row[i];
+                }
+            } )+ };
+        }
+        stage!(0, 1, 2, 3, 4, 5, 6);
+        let last = slice_eight::<PREFETCH>(src.add(7 * 128), pf.wrapping_add(7 * 128));
+        even[7] = last[0];
+        odd[7] = last[1];
+        slice_pair(dst, even, odd);
+        for p in 1..4 {
+            let i = p * 2;
+            for g in 0..7 {
+                even[g] = *tmp.add(6 * g + i - 2);
+                odd[g] = *tmp.add(6 * g + i - 1);
+            }
+            even[7] = last[i];
+            odd[7] = last[i + 1];
+            slice_pair(dst.add(i), even, odd);
         }
     }
 
     #[inline(always)]
     unsafe fn slice_pf(src: *const u8, pf: *const u8, dst: *mut u64, tmp: *mut V) {
-        let m33 = vdupq_n_u8(0x33);
-        let m55 = vdupq_n_u8(0x55);
-        for g in 0..8 {
-            let pp = pf.wrapping_add(128 * g);
-            core::arch::asm!(
-                "prfm pldl2strm, [{p}]",
-                "prfm pldl2strm, [{p}, #64]",
-                p = in(reg) pp,
-                options(nostack, preserves_flags, readonly)
-            );
-            let p = src.add(128 * g);
-            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
-            for i in 0..4 {
-                let (x, y) = (a[i], a[i + 4]);
-                a[i] = vsliq_n_u8::<4>(x, y);
-                a[i + 4] = vsriq_n_u8::<4>(y, x);
-            }
-            for i in [0, 1, 4, 5] {
-                let (x, y) = (a[i], a[i + 2]);
-                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
-                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
-            }
-            for i in [0, 2, 4, 6] {
-                let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
-                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
-            }
-            for (i, &x) in a.iter().enumerate() {
-                *tmp.add(8 * i + g) = x;
-            }
-        }
-        slice_pass2_paired(dst, tmp);
+        slice_tile::<true>(src, pf, dst, tmp);
     }
 
     #[inline(always)]
     pub unsafe fn slice(src: *const u8, dst: *mut u64, tmp: *mut V) {
-        let m33 = vdupq_n_u8(0x33);
-        let m55 = vdupq_n_u8(0x55);
-        for g in 0..8 {
-            let p = src.add(128 * g);
-            let mut a: [V; 8] = core::array::from_fn(|i| vld1q_u8(p.add(16 * i)));
-            for i in 0..4 {
-                let (x, y) = (a[i], a[i + 4]);
-                a[i] = vsliq_n_u8::<4>(x, y);
-                a[i + 4] = vsriq_n_u8::<4>(y, x);
-            }
-            for i in [0, 1, 4, 5] {
-                let (x, y) = (a[i], a[i + 2]);
-                a[i] = vbslq_u8(m33, x, vshlq_n_u8::<2>(y));
-                a[i + 2] = vbslq_u8(m33, vshrq_n_u8::<2>(x), y);
-            }
-            for i in [0, 2, 4, 6] {
-                let (x, y) = (a[i], a[i + 1]);
-                a[i] = vbslq_u8(m55, x, vaddq_u8(y, y));
-                a[i + 1] = vbslq_u8(m55, vshrq_n_u8::<1>(x), y);
-            }
-            for (i, &x) in a.iter().enumerate() {
-                *tmp.add(8 * i + g) = x;
-            }
-        }
-        slice_pass2_paired(dst, tmp);
+        slice_tile::<false>(src, src, dst, tmp);
     }
 
     #[inline(always)]

@@ -385,10 +385,22 @@ pub(super) fn dot_lifted2(a: &[F162], b0: &[B128], b1: &[B128]) -> [F162; 2] {
     }
 }
 
-/// Pre-expanded Karatsuba pairs `[a0, a1, a0^a1, a0^a2, a1^a2]` of an `F162` eq table,
-/// avoiding repeated `vld3q_u64` permutes and Karatsuba XORs across all 1,024 witness columns.
-#[repr(C, align(16))]
-pub struct LiftedPair(pub [[u64; 2]; 5]);
+/// One aligned cache line holds both rows of the equality weights as four Karatsuba operands.
+/// The remaining operand, `a0 ^ a1`, is reconstructed once for all columns in a batch.
+#[repr(C, align(64))]
+pub struct LiftedPair(pub [[u64; 2]; 4]);
+
+impl LiftedPair {
+    fn new([a0, a1, a2]: [u64; 3], [b0, b1, b2]: [u64; 3]) -> Self {
+        Self([[a0, b0], [a1, b1], [a0 ^ a2, b0 ^ b2], [a1 ^ a2, b1 ^ b2]])
+    }
+
+    #[inline(always)]
+    unsafe fn operands(&self) -> [uint64x2_t; 5] {
+        let uint64x2x4_t(a0, a1, a02, a12) = vld1q_u64_x4(self.0.as_ptr().cast());
+        [a0, a1, x2(a0, a1), a02, a12]
+    }
+}
 
 pub struct LiftedEq {
     pub pairs: Vec<LiftedPair>,
@@ -400,21 +412,13 @@ impl LiftedEq {
         let n = a.len() / 2;
         let mut pairs = Vec::with_capacity(n);
         for i in 0..n {
-            let e0 = a[2 * i].0;
-            let e1 = a[2 * i + 1].0;
-            pairs.push(LiftedPair([
-                [e0[0], e1[0]],
-                [e0[1], e1[1]],
-                [e0[0] ^ e0[1], e1[0] ^ e1[1]],
-                [e0[0] ^ e0[2], e1[0] ^ e1[2]],
-                [e0[1] ^ e0[2], e1[1] ^ e1[2]],
-            ]));
+            pairs.push(LiftedPair::new(a[2 * i].0, a[2 * i + 1].0));
         }
         let tail = (2 * n < a.len()).then(|| a[2 * n]);
         Self { pairs, tail }
     }
     /// Parallel fused `eq_table(ps)` + Karatsuba pair expansion directly into `LiftedPair`s,
-    /// eliminating the intermediate `393 KiB` `eq` buffer and single-threaded `655 KiB` fill.
+    /// eliminating the intermediate `393 KiB` `eq` buffer and single-threaded fill.
     pub fn from_point_par(ps: &[F162]) -> Self {
         fn eq_doubling_local(ps: &[F162]) -> Vec<F162> {
             let mut t = vec![F162::ZERO; 1 << ps.len()];
@@ -456,13 +460,7 @@ impl LiftedEq {
                     let hi = *high.get_unchecked(b0 >> h);
                     let e0 = (*low.get_unchecked(b0 & mask) * hi).0;
                     let e1 = (*low.get_unchecked((b0 + 1) & mask) * hi).0;
-                    out.add(idx).write(LiftedPair([
-                        [e0[0], e1[0]],
-                        [e0[1], e1[1]],
-                        [e0[0] ^ e0[1], e1[0] ^ e1[1]],
-                        [e0[0] ^ e0[2], e1[0] ^ e1[2]],
-                        [e0[1] ^ e0[2], e1[1] ^ e1[2]],
-                    ]));
+                    out.add(idx).write(LiftedPair::new(e0, e1));
                 }
             }
         });
@@ -479,12 +477,10 @@ pub(super) fn dot_lifted2_pre(eq: &LiftedEq, b0: &[B128], b1: &[B128]) -> [F162;
     unsafe {
         let mut acc0 = [vdupq_n_u64(0); 5];
         let mut acc1 = [vdupq_n_u64(0); 5];
-        let mut ep = eq.pairs.as_ptr() as *const u64;
         let mut p0 = b0.as_ptr() as *const u64;
         let mut p1 = b1.as_ptr() as *const u64;
-        for _ in 0..pairs {
-            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| vld1q_u64(ep.add(2 * k)));
-            ep = ep.add(10);
+        for pair in &eq.pairs {
+            let ka = pair.operands();
             let bb = vld2q_u64(p0);
             p0 = p0.add(4);
             let kb = [bb.0, bb.1, x2(bb.0, bb.1), bb.0, bb.1];
@@ -517,11 +513,9 @@ pub(super) fn dot_lifted4_pre(eq: &LiftedEq, b: [&[B128]; 4]) -> [F162; 4] {
     debug_assert!(b.iter().all(|c| c.len() == 2 * pairs + usize::from(eq.tail.is_some())));
     unsafe {
         let mut acc = [[vdupq_n_u64(0); 5]; 4];
-        let mut ep = eq.pairs.as_ptr() as *const u64;
         let mut ps: [*const u64; 4] = b.map(|c| c.as_ptr() as *const u64);
-        for _ in 0..pairs {
-            let ka: [uint64x2_t; 5] = core::array::from_fn(|k| whole(vld1q_u64(ep.add(2 * k))));
-            ep = ep.add(10);
+        for pair in &eq.pairs {
+            let ka = pair.operands();
             for c in 0..4 {
                 let bb = vld2q_u64(ps[c]);
                 ps[c] = ps[c].add(4);
@@ -2168,7 +2162,7 @@ mod tests {
     #[test]
     fn lifted_eq_from_point_par_matches_eq_table() {
         let mut rng = Rng(0x2468_ace0_1357_9bdf_fedc_ba98_7654_3210);
-        for vars in [1usize, 4, 8, 10, 14] {
+        for vars in [0usize, 1, 4, 8, 10, 14] {
             let ps: Vec<F162> = (0..vars).map(|_| rng.f162()).collect();
             let eq = crate::eval::eq_table(&ps);
             let want = LiftedEq::new(&eq);
@@ -2184,7 +2178,9 @@ mod tests {
     #[test]
     fn dot_lifted_pre_matches_reference() {
         let mut rng = Rng(0x1357_9bdf_2468_ace0_fedc_ba98_7654_3210);
-        for n in [0usize, 1, 2, 3, 7, 16, 63, 64, 257] {
+        assert_eq!(core::mem::size_of::<LiftedPair>(), 64);
+        assert_eq!(core::mem::align_of::<LiftedPair>(), 64);
+        for n in [0usize, 1, 2, 3, 7, 16, 63, 64, 257, 16384] {
             let eq: Vec<F162> = (0..n).map(|_| rng.f162()).collect();
             let cols: [Vec<B128>; 4] = core::array::from_fn(|_| (0..n).map(|_| B128(rng.next())).collect());
             let pre = LiftedEq::new(&eq);

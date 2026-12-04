@@ -616,6 +616,45 @@ struct WideSinkDyn {
     /// step's is to be staged during this one.
     primed: bool,
     prime: bool,
+    /// Per column of the group, the table words of the slicing pass the next step runs, which
+    /// every `rows` call prefetches a few lines of ([`table_prefetch`]); null: none.
+    pf: [*const i8; 16],
+}
+
+/// Table lines each wide-sink `rows` call prefetches into L2 for the next step's slicing pass
+/// (24 calls a step: the first `24 * TABLE_PF_LINES / 16` of each column's 32 lines). The
+/// slicing pass is a burst of sixteen back-to-back slices that otherwise fetches all 512 lines
+/// from DRAM only two slices ahead. These few lines per call are issued a step earlier, before
+/// the call's lazily run tail block (whose data is already near), so their DRAM latency overlaps
+/// the step's compute without holding most of the line fill buffers at once.
+const TABLE_PF_LINES: usize = 12;
+
+/// Prefetches lines `TABLE_PF_LINES * blk ..` of the next pass's table words, column-minor
+/// (line 0 of every column first), so the earliest batches of the pass arrive first.
+#[inline(always)]
+unsafe fn table_prefetch(pf: &[*const i8; 16], blk: usize) {
+    let v0 = TABLE_PF_LINES * blk;
+    for i in 0..TABLE_PF_LINES {
+        let v = v0 + i;
+        let line = v / 16;
+        if line < 32 {
+            _mm_prefetch::<_MM_HINT_T1>(pf[v % 16].wrapping_add(64 * line));
+        }
+    }
+}
+impl WideSinkDyn {
+    /// Before every sink call: a few lines of the next slicing pass's table words, then any
+    /// lazily claimed tail block whose output this call reads (so its output is consumed from L1
+    /// right after it is written instead of being read back from L2).
+    #[inline(always)]
+    unsafe fn before_rows(&mut self, blk: usize, w0: *const i16) {
+        if !self.pf[0].is_null() {
+            table_prefetch(&self.pf, blk);
+        }
+        if !self.slot.is_null() {
+            (*self.slot).lazy_before_rows(w0);
+        }
+    }
 }
 impl vb::SliceSink<16> for WideSinkDyn {
     #[inline(always)]
@@ -626,9 +665,15 @@ impl vb::SliceSink<16> for WideSinkDyn {
     unsafe fn post_tails(&mut self, k: usize, wbuf: *mut i16) {
         (*self.slot).post(k, wbuf)
     }
+    /// Claims the awaited quarter's six tail blocks for lazy execution in `rows`
+    /// ([`Slot::claim_lazy`]); falls back to the help-first wait when any block was already
+    /// claimed elsewhere (or lazy tails are off).
     #[inline(always)]
     unsafe fn await_tails(&mut self, k: usize) {
-        (*self.slot).wait(k)
+        let s = &*self.slot;
+        if !s.claim_lazy(k) {
+            s.wait(k)
+        }
     }
     #[inline(always)]
     unsafe fn primed(&mut self) -> bool {
@@ -642,10 +687,12 @@ impl vb::SliceSink<16> for WideSinkDyn {
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; 16], r0: usize, r1: usize) {
         debug_assert!(r0 == 0 && r1 == 27);
         debug_assert!(w.iter().enumerate().all(|(h, &p)| p == w[0].wrapping_add(32 * 27 * h)));
+        self.before_rows(blk, w[0]);
         (self.f)(self.k, self.acc, self.b, blk, w[0]);
     }
     #[inline(always)]
     unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        self.before_rows(blk, w0);
         (self.f)(self.k, self.acc, self.b, blk, w0);
     }
 }
@@ -1326,13 +1373,36 @@ unsafe fn slice_step_r3pair_partial16(
     }
 }
 
+/// Whether a unit in a slot hands a chunk's reconstruction to its core as background work
+/// ([`Slot::f_post`]) instead of running it right after the chunk's drain step. Since a unit runs
+/// its own tails (help-first wait) the sibling is almost never free to take it, so the unit ran
+/// it itself at the next chunk's drain, 12 steps later, with the drained rows (124 KB) evicted
+/// from L2 by the keys streamed meanwhile. Run inline the rows are still hot.
+const BACKGROUND_RECON: bool = false;
+
 /// Commits a group of up to 16 columns across the pair batches `range` and writes its `2 g` rows
 /// to `dst`. `sync(b_done)` is called at every [`PP`] boundary so hyperthread siblings can share
 /// the key stream in L2. `claim(b)` is called at every chunk boundary `b` inside the range before
 /// that chunk starts: `false` ends the group there (another runner took the rest). Returns the
 /// end reached.
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
-unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, mut sync: F, mut claim: C) -> usize {
+unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, sync: F, claim: C) -> usize {
+    group_ext(cols, keys, np, range, out, ws, dst, slot, false, None, sync, claim).0
+}
+
+/// The next unit's columns (pointer and count) and first pair batch, for a cross-unit prime.
+type NextCols = Option<(*const &'static [B128], usize, usize)>;
+
+/// [`group`] with cross-unit priming for a unit in a slot. `primed_in`: the range's first step
+/// had its first quarter (and its slices) staged by the slot's previous unit. `next_unit` is
+/// called once, at the start of the range's last 16-batch step: it takes the slot's next unit
+/// and returns its columns and start if that unit's first step (16 batches) is to be staged
+/// now; the step's source then slices that unit's first step after its own (the producer's
+/// `prime`, exactly as at a chunk end inside a range). Staging writes only the staging buffers
+/// and the slices, never the accumulators, totals or rows. Returns the end reached and whether
+/// the last step staged the next unit's first quarter.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn group_ext<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, primed_in: bool, mut next_unit: Option<&mut dyn FnMut() -> NextCols>, mut sync: F, mut claim: C) -> (usize, bool) {
     let g = cols.len();
     let mut repair_flags=Vec::<RepairFlag>::new();
     assert!(g >= 1 && g <= 16 && (np / 2) % LOCK == 0 && ((np / 2) % CHUNK_PAIRS) % LOCK == 0 && 2 * np == keys.elements);
@@ -1365,8 +1435,15 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     } else {
         core::ptr::null_mut()
     };
-    // Whether the step about to start had its quarter 0 staged during the step before it.
-    let mut primed = false;
+    // Whether the step about to start had its quarter 0 staged during the step before it
+    // (`primed_in`: the range's first step, by the slot's previous unit).
+    debug_assert!(!primed_in || !w2.is_null());
+    let mut primed = primed_in;
+    // Whether the range's last step staged the next unit's first quarter (cross-unit prime).
+    let mut primed_next = false;
+    // A unit in a slot that has already claimed the chunk after the current one (at the start of
+    // the current chunk's drain step), so the chunk end must not claim again.
+    let mut claimed_next = false;
     // The chunk whose digit 4 waits in bank 0 of `pend[2]` for its successor's.
     let mut pending4: Option<usize> = None;
     let mut b=range.start;
@@ -1375,6 +1452,23 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let local=b%hl;let ic=local%CHUNK_PAIRS;
         let limit=(FOLD_PAIRS-ic%FOLD_PAIRS).min(CHUNK_PAIRS-ic).min(hl-local).min(end-b);
         let step=if bench_mode()==0 && limit>=16 {16}else{8};
+        // Early claim: a unit in a slot claims the chunk after the current one at the start of
+        // the current chunk's last (drain) step instead of after it. The drain step can then
+        // stage the next chunk's first quarter like every other step, so the next chunk starts
+        // primed instead of with a cold slice + stage + tail bubble (which both slots of a core
+        // otherwise hit at the same moment, starving the tails thread). A failed claim ends the
+        // range at this chunk's end exactly as before.
+        if slot.is_some() && step == 16 && bench_mode() == 0 && b + 16 < end {
+            let l = (b + 16) - (b + 15) / hl * hl;
+            let starts_chunk = (b - b / hl * hl) % CHUNK_PAIRS == 0;
+            if !starts_chunk && (l % CHUNK_PAIRS == 0 || l == hl) {
+                if claim(b + 16) {
+                    claimed_next = true;
+                } else {
+                    end = b + 16;
+                }
+            }
+        }
         // The next step's witness words (16 columns x 1 KB, 256 KB apart): the hardware
         // prefetchers only follow some of the sixteen streams, and the table comes from DRAM.
         if INPUT_PREFETCH && b + LOCK < end {
@@ -1383,6 +1477,17 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 for line in 0..(8 * LOCK * 16) / 64 {
                     _mm_prefetch::<_MM_HINT_T1>(p.add(64 * line));
                 }
+            }
+        }
+        // Cross-unit prime: at the start of the range's last step a unit in a slot takes its
+        // slot's next unit and stages that unit's first quarter during this step, as a chunk end
+        // inside a range stages the next chunk's (`claimed_next`). The next unit then starts
+        // primed instead of with a cold slice, stage and tail bubble, which the core's two slots
+        // (adjacent units over one key range) otherwise hit at the same moment.
+        let mut cross: NextCols = None;
+        if slot.is_some() && !w2.is_null() && step == 16 && bench_mode() == 0 && b + 16 == end {
+            if let Some(f) = next_unit.as_deref_mut() {
+                cross = f();
             }
         }
         let idx = ws.idx.as_mut_ptr();
@@ -1429,26 +1534,69 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 (ff, bias)
             };
             // A unit that stages a quarter ahead stages the next step's first quarter during this
-            // step, unless the step ends its chunk (the reconstruction and the claim of the next
-            // chunk come first) or its range.
-            let prime = !w2.is_null() && b + 16 < end && { let l = (b + 16) - (b + 15) / hl * hl; l % CHUNK_PAIRS != 0 && l != hl };
+            // step, unless the step ends its range, or ends its chunk without the next chunk
+            // already claimed (claimed early above).
+            // A range's last step that took the slot's next unit stages that unit's first quarter.
+            let prime = !w2.is_null() && (cross.is_some() || (b + 16 < end && (claimed_next || { let l = (b + 16) - (b + 15) / hl * hl; l % CHUNK_PAIRS != 0 && l != hl })));
+            // Spread L2 prefetch ([`table_prefetch`]) of the pass the next step slices: when this
+            // step primes, its own source slices `b + 16` and the next step's slices `b + 32`; with
+            // a cross-unit prime, the next unit's second step. Hints only: nothing computed changes.
+            let pf: [*const i8; 16] = {
+                let at: NextCols = if TABLE_PF_LINES == 0 || !prime {
+                    None
+                } else if let Some((ncp, nn, ns)) = cross {
+                    Some((ncp, nn, ns + 16))
+                } else if b + 48 <= end {
+                    Some((cols.as_ptr() as *const &'static [B128], g, b + 32))
+                } else {
+                    None
+                };
+                match at {
+                    Some((cp, n, start)) => {
+                        let cs = core::slice::from_raw_parts(cp, n);
+                        core::array::from_fn(|l| if l < n { cs[l].as_ptr().wrapping_add(8 * start) as *const i8 } else { ZERO64.as_ptr() as *const i8 })
+                    }
+                    None => [core::ptr::null(); 16],
+                }
+            };
+            // With a cross-unit prime the batch source moves on to the next unit's columns once
+            // this step's own slices are done (at once if this step was primed itself): fill
+            // call `switch_at` slices the next unit's first step.
+            let switch_at = if primed { 0usize } else { 1 };
+            let mut calls = 0usize;
+            let mut cur_g = g;
             let mut b_cur = b_src;
             let mut fill_all = |dst_idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
-                let pf_next = b_cur + 16 < end;
-                if g == 16 {
+                let mut in_next = false;
+                if let Some((ncp, nn, ns)) = cross {
+                    if calls == switch_at {
+                        let ncols = core::slice::from_raw_parts(ncp, nn);
+                        cur_g = nn;
+                        for l in 0..16 {
+                            cols16[l] = if l < nn { ncols[l].as_ptr().add(8 * ns) } else { ZERO64.as_ptr() };
+                        }
+                    }
+                    in_next = calls >= switch_at;
+                }
+                calls += 1;
+                let pf_next = in_next || b_cur + 16 < end;
+                if cur_g == 16 {
                     slice_step_r3pair_full16(&mut cols16, dst_idx, pf_next);
                 } else {
-                    slice_step_r3pair_partial16(&mut cols16, g, ZERO64.as_ptr(), dst_idx, pf_next);
+                    slice_step_r3pair_partial16(&mut cols16, cur_g, ZERO64.as_ptr(), dst_idx, pf_next);
                 }
                 b_cur += 16;
             };
             vb::ntt_bin_batch32_r3pair_source_batch::<P, 16, true, true, _, _>(
                 idx,
                 w,
-                &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime },
+                &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime, pf },
                 &mut fill_all,
             );
             primed = prime;
+            if cross.is_some() {
+                primed_next = prime;
+            }
         } else {
             // The producer requests each h once, in order. Partial groups use
             // enough zero words for all LOCK pointer advances.
@@ -1524,29 +1672,35 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 }
             };
             let bank4 = usize::from(pending4.is_some());
-            // A unit in a slot that goes on with another chunk leaves this chunk's reconstruction
-            // to its core as background work (`Slot::f_post`): it reads only the drained rows and
-            // adds only into the totals, which the unit touches again at its next drain and at its
-            // rows, where it settles the work first. The claim comes first then.
-            if let Some(s) = slot.filter(|_| drained && e < end) {
-                if claim(e) {
-                    s.f_post(FJob {
-                        chunk,
-                        g,
-                        pend: ws.pend.as_mut_ptr(),
-                        total: ws.total.as_mut_ptr(),
-                        keys: keys as *const SmsKeys as *const SmsKeys<'static>,
-                        cols: cols.as_ptr() as *const &'static [B128],
-                        ncols: cols.len(),
-                        flags: Vec::new(),
-                        four: four(true, &mut pending4),
-                    });
-                    b += step;
-                    continue;
+            // Whether this chunk's drain step already claimed the chunk after it (early claim; the
+            // drain step then primed that chunk's first quarter).
+            let pre_claimed = core::mem::take(&mut claimed_next);
+            // With BACKGROUND_RECON a unit in a slot that goes on with another chunk leaves this
+            // chunk's reconstruction to its core as background work (`Slot::f_post`). Otherwise
+            // (default) it runs below at once, on the rows the drain step just wrote (still in
+            // L2); it touches neither the staging buffers nor the slices, so a primed next step is
+            // unaffected.
+            if BACKGROUND_RECON {
+                if let Some(s) = slot.filter(|_| drained && e < end) {
+                    if pre_claimed || claim(e) {
+                        s.f_post(FJob {
+                            chunk,
+                            g,
+                            pend: ws.pend.as_mut_ptr(),
+                            total: ws.total.as_mut_ptr(),
+                            keys: keys as *const SmsKeys as *const SmsKeys<'static>,
+                            cols: cols.as_ptr() as *const &'static [B128],
+                            ncols: cols.len(),
+                            flags: Vec::new(),
+                            four: four(true, &mut pending4),
+                        });
+                        b += step;
+                        continue;
+                    }
+                    end = e;
                 }
-                end = e;
             }
-            let more = e < end && claim(e);
+            let more = e < end && (pre_claimed || claim(e));
             if e < end && !more {
                 end = e;
             }
@@ -1594,7 +1748,7 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             *done += len;
         }
     }
-    end
+    (end, primed_next)
 }
 
 /// Benchmark-only phase isolation (`SMS_MODE`): 0 everything, 1 no accumulation, 2 accumulation
@@ -2195,33 +2349,196 @@ struct UnitShared<'a> {
     locks: &'a [std::sync::Mutex<usize>],
     spans: &'a [std::sync::atomic::AtomicU64],
     complete: &'a [std::sync::atomic::AtomicBool],
+    /// The work queue: units in hand-out order, the next to hand out, per core the unit its last
+    /// claim left for its other slot, and the spans' publication tags.
+    schedule: &'a [(usize, core::ops::Range<usize>)],
+    next: &'a std::sync::atomic::AtomicUsize,
+    pending: &'a [std::sync::Mutex<Option<usize>>],
+    tags: &'a std::sync::atomic::AtomicU64,
+}
+
+/// A unit for a slot of core `core_idx`: the next of the queue (the core's two slots take
+/// adjacent units, two column groups over one key range), then one another core's claim left
+/// over, then the later half of the unstarted chunks of the unit with the most. Called by an
+/// idle thread for an empty slot, and on a unit's stack at the start of its last step.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn acquire_unit(sh: &UnitShared, core_idx: usize) -> Option<(usize, core::ops::Range<usize>)> {
+    use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+    let units = sh.schedule.len();
+    let unit = {
+        let mut left = sh.pending[core_idx].lock().unwrap();
+        match left.take() {
+            Some(u) => Some(u),
+            None if sh.next.load(Relaxed) < units => {
+                let u = sh.next.fetch_add(2, Relaxed);
+                if u + 1 < units {
+                    *left = Some(u + 1);
+                }
+                (u < units).then_some(u)
+            }
+            None => None,
+        }
+    };
+    if let Some(u) = unit.or_else(|| sh.pending.iter().find_map(|p| p.lock().unwrap().take())) {
+        let (gi, ref range) = sh.schedule[u];
+        return Some((gi, range.clone()));
+    }
+    let np = sh.np;
+    let mut best: Option<(usize, usize, u64)> = None;
+    for (w, sp) in sh.spans.iter().enumerate() {
+        let s = sp.load(Acquire);
+        let (_, nx, limit) = span_unpack(s);
+        if nx < limit && best.map_or(true, |(left, _, _)| limit - nx > left) {
+            best = Some((limit - nx, w, s));
+        }
+    }
+    let (_, w, s) = best?;
+    let (gi, nx, limit) = span_unpack(s);
+    let mut cuts = vec![nx];
+    while *cuts.last().unwrap() < limit {
+        cuts.push(chunk_range(np, chunk_at(np, *cuts.last().unwrap())).end);
+    }
+    let split = cuts[(cuts.len() - 1) / 2];
+    if sh.spans[w].compare_exchange(s, (s & !0xFFFF) | split as u64, AcqRel, Relaxed).is_ok() {
+        STOLEN.fetch_add(1, Relaxed);
+        Some((gi, split..limit))
+    } else {
+        None
+    }
+}
+
+/// Publishes slot `index`'s unit (group `gi` over `range`, its first chunk started) as idle
+/// threads see it, with a fresh tag.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn publish_span(sh: &UnitShared, index: usize, gi: usize, range: &core::ops::Range<usize>) {
+    use std::sync::atomic::Ordering::{Relaxed, Release};
+    let first = chunk_range(sh.np, chunk_at(sh.np, range.start)).end;
+    sh.spans[index].store(span_pack(gi, sh.tags.fetch_add(1, Relaxed), first, range.end), Release);
 }
 
 /// Tail blocks of a quarter, and how many of them a thread takes at a time: the one that takes
 /// tails first, all a job has left (one locked instruction per job, behind the stores of a whole
 /// job's blocks); the other, which only takes any while it has no unit to run, one.
 const TAIL_BLOCKS: u32 = 6;
+/// Whether a unit that owns its whole awaited job runs each tail block right before the sink
+/// rows that read it ([`Slot::claim_lazy`]) instead of all six before any rows.
+const LAZY_TAILS: bool = true;
+const TB: usize = TAIL_BLOCKS as usize;
+/// The bytes a wide-sink `rows` call reads from its first witness pointer: 16 batches x 27 rows
+/// (see `sms_wide16`: every load is within `[w0, w0 + 16 * 27 * 64)`).
+const SINK_READ_BYTES: isize = 16 * 27 * 64;
+
+/// A quarter whose six tail blocks its unit claimed at its await without running them yet: the
+/// posted staging buffer and quarter, and bit `j` set while block `j` has not run.
+#[derive(Clone, Copy)]
+struct LazyTails {
+    buf: *mut i16,
+    k: usize,
+    left: u8,
+}
+
+static TAIL_SPANS: std::sync::OnceLock<Option<[(isize, isize); TB]>> = std::sync::OnceLock::new();
+static TAIL_SPANS_PROBING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Per tail block `j`, the byte span `[lo, hi)` of a posted staging buffer that
+/// `vb::r3pair_tail_block::<16>` writes ([`probe_tail_spans`]). The first caller probes; until the
+/// probe is done other callers get `None` (no lazy tails) instead of waiting for it.
+fn tail_spans() -> Option<&'static [(isize, isize); TB]> {
+    if let Some(s) = TAIL_SPANS.get() {
+        return s.as_ref();
+    }
+    if TAIL_SPANS_PROBING.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        return None;
+    }
+    TAIL_SPANS.get_or_init(|| unsafe { probe_tail_spans() }).as_ref()
+}
+
+/// Runs each tail block (quarters 0..4) on a scratch staging buffer filled with a fixed
+/// pseudo-random pattern and records the lowest and highest 64-byte vector it changed (union
+/// over quarters). `None` unless every block writes something and the six spans are disjoint.
+unsafe fn probe_tail_spans() -> Option<[(isize, isize); TB]> {
+    const BLOCKS: usize = 6 * 16 + 2;
+    const VECS: usize = BLOCKS * 27;
+    let mut buf: Box<[Blk27]> = zeroed_slice(BLOCKS);
+    let mut pattern: Box<[Blk27]> = zeroed_slice(BLOCKS);
+    let mut s = 0x9e37_79b9_7f4a_7c15u64;
+    for b in pattern.iter_mut() {
+        for v in b.0.iter_mut() {
+            s = s.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            *v = ((s >> 48) as u16 as i16) >> 2;
+        }
+    }
+    let p = buf.as_mut_ptr() as *mut i16;
+    let q = pattern.as_ptr() as *const i16;
+    let mut spans = [(isize::MAX, isize::MIN); TB];
+    for k in 0..4usize {
+        for j in 0..TB {
+            core::ptr::copy_nonoverlapping(q, p, VECS * 32);
+            vb::r3pair_tail_block::<16>(p, k, j);
+            let (mut lo, mut hi) = (isize::MAX, isize::MIN);
+            for v in 0..VECS {
+                let a = core::slice::from_raw_parts(p.add(32 * v) as *const i16, 32);
+                let b = core::slice::from_raw_parts(q.add(32 * v), 32);
+                if a != b {
+                    lo = lo.min(64 * v as isize);
+                    hi = hi.max(64 * (v as isize + 1));
+                }
+            }
+            if lo >= hi {
+                return None;
+            }
+            spans[j] = (spans[j].0.min(lo), spans[j].1.max(hi));
+        }
+    }
+    for a in 0..TB {
+        for b in a + 1..TB {
+            if spans[a].0 < spans[b].1 && spans[b].0 < spans[a].1 {
+                return None;
+            }
+        }
+    }
+    drop(buf);
+    Some(spans)
+}
 const TAILS_FIRST_TAKES: u32 = 6;
 const UNITS_FIRST_TAKES: u32 = 2;
+/// Blocks a unit claims at a time of the job it is about to wait on ([`Slot::wait`]): all that
+/// are left, in one locked add. The staging data is the unit thread's own (it has just written
+/// it), so running the whole job locally beats splitting it with a thread on another core, and
+/// one claim per quarter instead of six drops five store-buffer drains, `done` stores and event
+/// counts per quarter. Blocks the sibling already took stay its own (the wait then suspends).
+const HELP_TAKES: u32 = TAIL_BLOCKS;
 /// A slot holds no unit; a thread is inside its unit; its unit is suspended on a posted job.
 const SLOT_EMPTY: u32 = 0;
 const SLOT_RUNNING: u32 = 1;
 const SLOT_WAITING: u32 = 2;
+/// TSC cycles after which a suspended unit whose job is complete may be resumed by the thread
+/// that did not run it last although that one is not busy elsewhere (it lost its CPU).
+const FOREIGN_RESUME_TSC: isize = 2_000_000;
 /// Bytes of a unit's stack and of the guard page below it.
 const UNIT_STACK: usize = 512 << 10;
 const UNIT_GUARD: usize = 4096;
 
+/// One hyperthread's event counter on a 128-byte line pair of its own. Only its own thread
+/// writes it; the other thread of the core reads it (and sleeps on it) only while it has nothing
+/// to do. So the counting stores stay in the writer's L1 even where the two "siblings" are
+/// separate cores: no false sharing with the sibling's counter, and no RFO stall at the next
+/// locked block claim.
+#[repr(align(128))]
+struct EventLine(std::sync::atomic::AtomicUsize);
+
 /// A core's two event counters, one per hyperthread: each counts what it does that its sibling
 /// may be waiting for (a posted or completed job, a unit suspended or finished) with a plain
 /// store, after the stores that make it visible; an idle thread sleeps on its sibling's.
-#[repr(align(128))]
-struct CoreEvents([std::sync::atomic::AtomicUsize; 2]);
+struct CoreEvents([EventLine; 2]);
 
 impl CoreEvents {
+    /// Bumps hyperthread `me`'s own counter (a plain load and store on its private line).
     #[inline(always)]
     fn count(&self, me: usize) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
-        self.0[me].store(self.0[me].load(Relaxed).wrapping_add(1), Release);
+        let c = &self.0[me].0;
+        c.store(c.load(Relaxed).wrapping_add(1), Release);
     }
 }
 
@@ -2351,6 +2668,8 @@ struct Slot {
     top: *mut u8,
     unit: core::cell::UnsafeCell<Option<UnitArgs>>,
     ws: core::cell::UnsafeCell<Option<SmsWorker>>,
+    /// Per job: its quarter's lazily claimed tail blocks not yet run ([`Slot::claim_lazy`]).
+    lazy: core::cell::UnsafeCell<[LazyTails; 2]>,
     #[cfg(test)]
     test_stall: std::sync::atomic::AtomicBool,
 }
@@ -2372,6 +2691,7 @@ impl Slot {
             top,
             unit: core::cell::UnsafeCell::new(None),
             ws: core::cell::UnsafeCell::new(None),
+            lazy: core::cell::UnsafeCell::new([LazyTails { buf: core::ptr::null_mut(), k: 0, left: 0 }; 2]),
             #[cfg(test)]
             test_stall: std::sync::atomic::AtomicBool::new(false),
         }
@@ -2382,24 +2702,132 @@ impl Slot {
     #[inline]
     unsafe fn post(&self, k: usize, wbuf: *mut i16) {
         use std::sync::atomic::Ordering::{Relaxed, Release};
+        // A quarter lazily claimed on this job before has had all its rows: its staging buffer
+        // was restaged for this one, so whatever it left unrun is not needed.
+        (*self.lazy.get())[k & 1].left = 0;
         let (job, events, me) = (&self.jobs[k & 1], &*self.events, self.on.load(Relaxed) as usize);
         job.quarter.store(k, Relaxed);
         job.blocks.store(wbuf, Relaxed);
         job.done[0].store(0, Relaxed);
         job.done[1].store(0, Relaxed);
-        // Later than every job posted before it on this core, up to a tie with one posted from
-        // the sibling at the same moment.
-        job.seq.store(events.0[0].load(Relaxed).wrapping_add(events.0[1].load(Relaxed)), Relaxed);
+        // Later than every job posted before it on this core (the invariant TSC is common to
+        // both threads), without reading the sibling's event line on every post.
+        job.seq.store(core::arch::x86_64::_rdtsc() as usize, Relaxed);
         job.next.store(0, Release);
         events.count(me);
     }
 
     /// Called on the unit's stack: returns once quarter `k`'s tails are complete, on whichever
-    /// thread of the core resumes the unit if it has to give its thread back meanwhile.
+    /// thread of the core resumes the unit if it has to give its thread back meanwhile. The fast
+    /// path (job complete) stays inline in the producer; the help path is out of line.
     #[inline]
     unsafe fn wait(&self, k: usize) {
         if !self.jobs[k & 1].complete() {
-            self.suspend(k & 1);
+            self.help_then_wait(k & 1);
+        }
+    }
+
+    /// Help-first wait on job `job`: the thread running the unit (`self.on`, read now since the
+    /// unit may have changed threads since its last wait) claims in one locked add
+    /// ([`HELP_TAKES`]) and runs every block of the awaited job that no thread has claimed yet,
+    /// on the staging data it has
+    /// just written (still in its own caches). Only blocks still in flight on the sibling make it
+    /// give its thread back ([`Slot::suspend`]); the runner resumes it only once the job is
+    /// complete, so this returns only with the job complete. Nothing thread-local is held across
+    /// the suspend.
+    #[inline(never)]
+    unsafe fn help_then_wait(&self, job: usize) {
+        use std::sync::atomic::Ordering::{Acquire, Relaxed};
+        let j = &self.jobs[job];
+        #[cfg(test)]
+        if self.test_stall.load(Acquire) {
+            // Tests: the injected stall goes through the suspend path as before.
+            self.suspend(job);
+            return;
+        }
+        let (me, events) = (self.on.load(Relaxed) as usize, &*self.events);
+        // Each successful claim advances `next`; a failed one finds it at TAIL_BLOCKS or past.
+        while j.next.load(Acquire) < TAIL_BLOCKS {
+            j.run(me, HELP_TAKES, events);
+        }
+        if !j.complete() {
+            self.suspend(job);
+        }
+    }
+
+    /// Called on the unit's stack at its await of quarter `k`: if no thread has claimed any of
+    /// the job's blocks, claims all six in one compare-and-swap and records them as lazy, to run
+    /// one at a time right before the sink rows that read them ([`Slot::lazy_before_rows`]).
+    /// Returns `false` (the caller then waits as before) if lazy tails are off or unprobed yet,
+    /// or another thread got a block first.
+    #[inline]
+    unsafe fn claim_lazy(&self, k: usize) -> bool {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed};
+        if !LAZY_TAILS {
+            return false;
+        }
+        #[cfg(test)]
+        if self.test_stall.load(Acquire) {
+            return false;
+        }
+        let i = k & 1;
+        let job = &self.jobs[i];
+        if job.next.load(Acquire) != 0 || tail_spans().is_none() {
+            return false;
+        }
+        if job.next.compare_exchange(0, TAIL_BLOCKS, AcqRel, Acquire).is_err() {
+            return false;
+        }
+        (*self.lazy.get())[i] = LazyTails { buf: job.blocks.load(Relaxed), k: job.quarter.load(Relaxed), left: (1u8 << TAIL_BLOCKS) - 1 };
+        true
+    }
+
+    /// Called on the unit's stack before every sink `rows` call: runs any lazily claimed tail
+    /// block whose output the call reads (fast path: nothing pending).
+    #[inline(always)]
+    unsafe fn lazy_before_rows(&self, w0: *const i16) {
+        let pending = {
+            let l = &*self.lazy.get();
+            l[0].left | l[1].left
+        };
+        if pending != 0 {
+            self.lazy_trigger(w0);
+        }
+    }
+
+    /// Runs every pending lazy tail block whose probed write span ([`tail_spans`]) overlaps the
+    /// bytes `[w0, w0 + SINK_READ_BYTES)` the sink is about to read, and counts it done.
+    #[inline(never)]
+    unsafe fn lazy_trigger(&self, w0: *const i16) {
+        use std::sync::atomic::Ordering::{Relaxed, Release};
+        let spans = match TAIL_SPANS.get() {
+            Some(Some(s)) => Some(s),
+            _ => None,
+        };
+        let me = self.on.load(Relaxed) as usize;
+        let lazy = &mut *self.lazy.get();
+        for i in 0..2 {
+            let e = lazy[i];
+            if e.left == 0 {
+                continue;
+            }
+            let lo = (w0 as isize).wrapping_sub(e.buf as isize);
+            let hi = lo.wrapping_add(SINK_READ_BYTES);
+            let mut left = e.left;
+            for j in 0..TB {
+                // Without spans (unreachable: entries exist only once probed) run them all.
+                let hit = match spans {
+                    Some(s) => s[j].0 < hi && lo < s[j].1,
+                    None => true,
+                };
+                if left & (1u8 << j) != 0 && hit {
+                    vb::r3pair_tail_block::<16>(e.buf, e.k, j);
+                    left &= !(1u8 << j);
+                    let d = &self.jobs[i].done[me];
+                    d.store(d.load(Relaxed) + 1, Release);
+                }
+            }
+            lazy[i].left = left;
         }
     }
 
@@ -2500,9 +2928,12 @@ impl Slot {
     }
 }
 
-/// A unit's stack starts here (through `labinius_sms_unit_boot`): commits the slot's unit with
-/// [`group`], whose sink gives the thread back whenever it needs a job that is not complete,
-/// and never returns.
+/// A unit's stack starts here (through `labinius_sms_unit_boot`): commits the slot's units with
+/// [`group_ext`], whose sink gives the thread back whenever it needs a job that is not complete,
+/// and never returns. At the start of a unit's last step it takes the slot's next unit
+/// ([`acquire_unit`]) and publishes its span (the old span has no chunk left to claim or steal
+/// by then). The last step stages the next unit's first quarter, and the next unit runs here, on
+/// the same stack, scratch and jobs, starting primed. Without a next unit the slot empties.
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 unsafe extern "C" fn unit_main(arg: *mut u8) -> ! {
     use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
@@ -2510,30 +2941,55 @@ unsafe extern "C" fn unit_main(arg: *mut u8) -> ! {
     let u = (*slot.unit.get()).take().expect("a unit to run");
     let sh = &*u.shared;
     let (g, np) = (16usize, sh.np);
-    let lo = u.gi * g;
-    let n = g.min(sh.columns.len() - lo);
-    let span = &sh.spans[u.index];
+    let (index, core_idx) = (u.index, u.index / 2);
+    let span = &sh.spans[index];
     let ws = (*slot.ws.get()).get_or_insert_with(SmsWorker::new);
-    group(&sh.columns[lo..lo + n], sh.keys, np, u.range.clone(), RowsOut::Part(&sh.locks[u.gi]), ws, (sh.dst as *mut [u32; N]).add(2 * lo), Some(slot), |_| {}, |e| {
-        // Chunk boundary `e` = the span's next: start the chunk after it unless a thief has
-        // cut the range there.
-        let mut s = span.load(Acquire);
-        loop {
-            let (_, next, limit) = span_unpack(s);
-            debug_assert_eq!(next, e);
-            if e >= limit {
-                return false;
-            }
-            let ne = chunk_range(np, chunk_at(np, e)).end;
-            match span.compare_exchange_weak(s, (s & !0xFFFF_0000) | (ne as u64) << 16, AcqRel, Acquire) {
-                Ok(_) => return true,
-                Err(x) => s = x,
-            }
+    let (mut gi, mut range, mut primed) = (u.gi, u.range, false);
+    loop {
+        let lo = gi * g;
+        let n = g.min(sh.columns.len() - lo);
+        let mut ahead: Option<(usize, core::ops::Range<usize>)> = None;
+        let primed_next = {
+            let mut next_unit = || -> NextCols {
+                let (ngi, nrange) = acquire_unit(sh, core_idx)?;
+                publish_span(sh, index, ngi, &nrange);
+                let nlo = ngi * g;
+                let nn = g.min(sh.columns.len() - nlo);
+                let first = chunk_range(np, chunk_at(np, nrange.start));
+                let start = nrange.start;
+                ahead = Some((ngi, nrange));
+                // Only a first step of 16 pair batches is primed (always at the fixed shape).
+                (first.end - first.start >= 16).then(|| (sh.columns[nlo..nlo + nn].as_ptr(), nn, start))
+            };
+            group_ext(&sh.columns[lo..lo + n], sh.keys, np, range.clone(), RowsOut::Part(&sh.locks[gi]), ws, (sh.dst as *mut [u32; N]).add(2 * lo), Some(slot), primed, Some(&mut next_unit as &mut dyn FnMut() -> NextCols), |_| {}, |e| {
+                // Chunk boundary `e` = the span's next: start the chunk after it unless a thief
+                // has cut the range there.
+                let mut s = span.load(Acquire);
+                loop {
+                    let (_, next, limit) = span_unpack(s);
+                    debug_assert_eq!(next, e);
+                    if e >= limit {
+                        return false;
+                    }
+                    let ne = chunk_range(np, chunk_at(np, e)).end;
+                    match span.compare_exchange_weak(s, (s & !0xFFFF_0000) | (ne as u64) << 16, AcqRel, Acquire) {
+                        Ok(_) => return true,
+                        Err(x) => s = x,
+                    }
+                }
+            })
+            .1
+        };
+        if ahead.is_none() {
+            span.store(0, Release);
         }
-    });
-    span.store(0, Release);
-    if *sh.locks[u.gi].lock().unwrap() == np {
-        sh.complete[u.gi].store(true, Release);
+        if *sh.locks[gi].lock().unwrap() == np {
+            sh.complete[gi].store(true, Release);
+        }
+        let Some((ngi, nrange)) = ahead else { break };
+        gi = ngi;
+        range = nrange;
+        primed = primed_next;
     }
     let st = slot.stack.get();
     (*st).finished = true;
@@ -2565,7 +3021,6 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
     let cores = workers / 2;
     let groups = columns.len().div_ceil(16);
     let schedule = unit_schedule(np, groups, 0);
-    let units = schedule.len();
     assert!(groups < 1 << 12 && np < 1 << 16);
     // The units' stacks: one mapping (pages come as they are touched), a guard page below each.
     let per = UNIT_GUARD + UNIT_STACK;
@@ -2582,13 +3037,13 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
     // Per slot: the unit it holds as idle threads see it (span_pack; 0: none).
     let spans: Vec<AtomicU64> = (0..2 * cores).map(|_| AtomicU64::new(0)).collect();
     let tags = AtomicU64::new(1);
-    let events: Vec<CoreEvents> = (0..cores).map(|_| CoreEvents([AtomicUsize::new(1), AtomicUsize::new(1)])).collect();
+    let events: Vec<CoreEvents> = (0..cores).map(|_| CoreEvents([EventLine(AtomicUsize::new(1)), EventLine(AtomicUsize::new(1))])).collect();
     let slots: Vec<Slot> = (0..2 * cores).map(|s| Slot::new(&events[s / 2], (map as usize + (s + 1) * per) as *mut u8)).collect();
-    let shared = UnitShared { keys, columns, np, dst, locks: &locks, spans: &spans, complete: &complete };
-    let shared_ptr = &shared as *const UnitShared as *const UnitShared<'static> as usize;
     let next = AtomicUsize::new(0);
     // Per core: the unit its last claim left for its other slot.
     let pending: Vec<std::sync::Mutex<Option<usize>>> = (0..cores).map(|_| std::sync::Mutex::new(None)).collect();
+    let shared = UnitShared { keys, columns, np, dst, locks: &locks, spans: &spans, complete: &complete, schedule: &schedule, next: &next, pending: &pending, tags: &tags };
+    let shared_ptr = &shared as *const UnitShared as *const UnitShared<'static> as usize;
     let tids: Vec<AtomicI32> = (0..2 * cores).map(|_| AtomicI32::new(0)).collect();
     let moved: Vec<AtomicBool> = (0..2 * cores).map(|_| AtomicBool::new(false)).collect();
     let rescue = std::env::var_os("LABINIUS_NO_RESCUE").is_none();
@@ -2620,52 +3075,11 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
         let mine = &slots[2 * core..2 * core + 2];
         let events = &events[core];
         // What the sibling counts: this thread sleeps on it when it finds nothing to do.
-        let event = &events.0[me ^ 1];
+        let event = &events.0[me ^ 1].0;
         let mut ran = 0u32;
-        // A unit for a slot of this core: the next of the queue (the core's two slots take
-        // adjacent units, two column groups over one key range), then one another core's claim
-        // left over, then the later half of the unstarted chunks of the unit with the most.
-        let acquire = || -> Option<(usize, core::ops::Range<usize>)> {
-            let unit = {
-                let mut left = pending[core].lock().unwrap();
-                match left.take() {
-                    Some(u) => Some(u),
-                    None if next.load(Relaxed) < units => {
-                        let u = next.fetch_add(2, Relaxed);
-                        if u + 1 < units {
-                            *left = Some(u + 1);
-                        }
-                        (u < units).then_some(u)
-                    }
-                    None => None,
-                }
-            };
-            if let Some(u) = unit.or_else(|| pending.iter().find_map(|p| p.lock().unwrap().take())) {
-                let (gi, ref range) = schedule[u];
-                return Some((gi, range.clone()));
-            }
-            let mut best: Option<(usize, usize, u64)> = None;
-            for (w, sp) in spans.iter().enumerate() {
-                let s = sp.load(Acquire);
-                let (_, nx, limit) = span_unpack(s);
-                if nx < limit && best.map_or(true, |(left, _, _)| limit - nx > left) {
-                    best = Some((limit - nx, w, s));
-                }
-            }
-            let (_, w, s) = best?;
-            let (gi, nx, limit) = span_unpack(s);
-            let mut cuts = vec![nx];
-            while *cuts.last().unwrap() < limit {
-                cuts.push(chunk_range(np, chunk_at(np, *cuts.last().unwrap())).end);
-            }
-            let split = cuts[(cuts.len() - 1) / 2];
-            if spans[w].compare_exchange(s, (s & !0xFFFF) | split as u64, AcqRel, Relaxed).is_ok() {
-                STOLEN.fetch_add(1, Relaxed);
-                Some((gi, split..limit))
-            } else {
-                None
-            }
-        };
+        let sh = unsafe { &*(shared_ptr as *const UnitShared<'static>) };
+        // A unit for a slot of this core ([`acquire_unit`]: queue, left-over claims, steals).
+        let acquire = || acquire_unit(sh, core);
         // Tail blocks of the core's oldest posted job that has one left.
         let tail = || -> bool {
             let mut best: Option<(&TailJob, usize)> = None;
@@ -2681,19 +3095,42 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
             }
             best.is_some_and(|(job, _)| unsafe { job.run(me, want, events) })
         };
-        // A stretch of unit work: a suspended unit whose awaited job is complete (the longest
-        // posted first), or a new unit for an empty slot.
+        // A stretch of unit work: a suspended unit whose awaited job is complete, or a new unit
+        // for an empty slot. A suspended unit is resumed by the thread that ran it last: its
+        // working set (accumulators, staging, totals: ~1 MB) is in that thread's caches, and
+        // where a core's two threads do not share L1/L2 the other one would pull it over (and the
+        // unit would bounce between them quarter by quarter). The other thread takes it only
+        // while its runner is inside the core's other unit, or once its job has long been posted
+        // (a runner that lost its CPU). A thread whose own unit is suspended starts no other
+        // unit: the sibling is finishing that unit's tails and this thread resumes it next.
         let advance = |ran: &mut u32| -> bool {
-            let mut pick: Option<(usize, usize)> = None;
+            let mut pick: Option<(usize, bool, usize)> = None;
+            let mut own_waiting = false;
             for (i, s) in mine.iter().enumerate() {
-                if s.state.load(Acquire) == SLOT_WAITING && s.ready() {
-                    let q = s.jobs[s.waits_on.load(Relaxed) as usize & 1].seq.load(Relaxed);
-                    if pick.map_or(true, |(_, b)| q < b) {
-                        pick = Some((i, q));
+                if s.state.load(Acquire) != SLOT_WAITING {
+                    continue;
+                }
+                let runner = s.on.load(Relaxed) as usize;
+                let own = runner == me;
+                own_waiting |= own;
+                if !s.ready() {
+                    continue;
+                }
+                let q = s.jobs[s.waits_on.load(Relaxed) as usize & 1].seq.load(Relaxed);
+                if !own {
+                    let other = &mine[i ^ 1];
+                    let runner_busy = other.state.load(Acquire) == SLOT_RUNNING && other.on.load(Relaxed) as usize == runner;
+                    #[allow(unused_unsafe)]
+                    let now = unsafe { core::arch::x86_64::_rdtsc() } as usize;
+                    if !runner_busy && (now.wrapping_sub(q) as isize) < FOREIGN_RESUME_TSC {
+                        continue;
                     }
                 }
+                if pick.map_or(true, |(_, po, pq)| (own && !po) || (own == po && q < pq)) {
+                    pick = Some((i, own, q));
+                }
             }
-            if let Some((i, _)) = pick {
+            if let Some((i, _, _)) = pick {
                 let s = &mine[i];
                 if s.state.compare_exchange(SLOT_WAITING, SLOT_RUNNING, AcqRel, Acquire).is_ok() {
                     // The slot is this thread's now, what its unit waits on is settled: the
@@ -2706,6 +3143,9 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
                 }
                 return true;
             }
+            if own_waiting {
+                return false;
+            }
             for i in 0..2 {
                 let s = &mine[i];
                 if s.state.load(Acquire) == SLOT_EMPTY && s.state.compare_exchange(SLOT_EMPTY, SLOT_RUNNING, AcqRel, Acquire).is_ok() {
@@ -2715,8 +3155,7 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
                         return false;
                     };
                     let index = 2 * core + i;
-                    let first = chunk_range(np, chunk_at(np, range.start)).end;
-                    spans[index].store(span_pack(gi, tags.fetch_add(1, Relaxed), first, range.end), Release);
+                    publish_span(sh, index, gi, &range);
                     *ran += 1;
                     #[cfg(test)]
                     if TEST_STALL_WORKER.load(Relaxed) == worker + 1 && *ran == 1 {
@@ -2739,7 +3178,12 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
             // A posted reconstruction piece: before single tail blocks for the thread that takes
             // unit work first, after tails and unit work for the other.
             let fjob = || mine.iter().any(|s| unsafe { s.f_step(me) });
-            let did = if tails_first { tail() || advance(&mut ran) || fjob() } else { advance(&mut ran) || fjob() || tail() };
+            // Unit work first for both threads: a unit this thread can run (its own resumed, or a
+            // new one, which at the end steals unstarted chunks from other cores) before tail
+            // blocks of the sibling's unit, whose data lives in the sibling's caches. Tail help
+            // remains for a thread that has nothing else to do.
+            let _ = tails_first;
+            let did = advance(&mut ran) || fjob() || tail();
             if did {
                 out_of_work = None;
                 continue;
@@ -2794,7 +3238,10 @@ fn commit_roles(keys: &SmsKeys, columns: &[&[B128]], np: usize, workers: usize, 
             WORKER_GROUPS[worker].store(ran, Relaxed);
         }
     });
-    drop(slots);
+    // The slots and their units' scratch (about 1 MB per slot) are left allocated like the
+    // stacks below: freeing the large buffers munmaps them, a TLB shootdown on every CPU between
+    // the commitment and the next phase, on the critical path. The prover exits through `_exit`.
+    core::mem::forget(slots);
     // The unit stacks (2 * cores * (UNIT_GUARD + UNIT_STACK), about 4 MB) are left mapped: an
     // munmap here is a TLB shootdown on every CPU between the commitment and the partials, on
     // the critical path. The prover exits through `_exit`, which tears the mapping down with the

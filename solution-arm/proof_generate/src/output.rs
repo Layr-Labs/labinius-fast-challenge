@@ -255,6 +255,7 @@ const CHUNK: usize = 2 << 20;
 struct State {
     /// Output mapping (or fallback commitment heap buffer) is ready for commit workers.
     buffer_ready: std::sync::atomic::AtomicBool,
+    setup_done: std::sync::atomic::AtomicBool,
     path: String,
     layout: Layout,
     map: OnceLock<Option<Mapped>>,
@@ -315,6 +316,7 @@ impl Output {
         let claimed = (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect();
         let state = Arc::new(State {
             buffer_ready: std::sync::atomic::AtomicBool::new(false),
+            setup_done: std::sync::atomic::AtomicBool::new(false),
             path: path.to_owned(),
             layout,
             map: OnceLock::new(),
@@ -327,7 +329,7 @@ impl Output {
         // 3.32 MiB intermediate commitment heap allocation, 810-page startup fault, 3.32 MiB copy,
         // and final commitment madvise). Only when file mapping is unavailable do we allocate and
         // prefault a fallback heap buffer.
-        let setup = std::thread::spawn(move || {
+        let job = move || {
             if let Some(state) = worker.upgrade() {
                 if state.mapped().is_none() {
                     let bytes = state.layout.commitment;
@@ -338,21 +340,39 @@ impl Output {
                     let _ = state.fallback_commitment.set(Mutex::new(Some(commitment)));
                 }
                 state.buffer_ready.store(true, std::sync::atomic::Ordering::Release);
+                extra();
+                state.setup_done.store(true, std::sync::atomic::Ordering::Release);
+            } else {
+                extra();
             }
-            extra();
-        });
-        Self { state, setup: Mutex::new(Some(setup)), populate: OnceLock::new() }
+        };
+        #[cfg(all(target_os = "linux", not(test)))]
+        let setup = {
+            if spawn_setup_raw(Box::new(job)) {
+                None
+            } else {
+                // Fallback unreachable unless pthread_create fails; state stays safe.
+                None
+            }
+        };
+        #[cfg(not(all(target_os = "linux", not(test))))]
+        let setup = Some(std::thread::spawn(job));
+        Self { state, setup: Mutex::new(setup), populate: OnceLock::new() }
     }
     /// Waits until the output file mapping (or fallback commitment buffer) is ready.
     pub fn wait_setup(&self) {
         while !self.state.buffer_ready.load(std::sync::atomic::Ordering::Acquire) {
-            if self.setup.lock().unwrap().as_ref().map_or(true, |t| t.is_finished()) { break; }
+            if self.state.setup_done.load(std::sync::atomic::Ordering::Acquire) { break; }
             std::hint::spin_loop();
         }
     }
     fn finish_setup(&self) {
         if let Some(thread) = self.setup.lock().unwrap().take() {
             thread.join().expect("output preparation thread panicked");
+        } else {
+            while !self.state.setup_done.load(std::sync::atomic::Ordering::Acquire) {
+                std::hint::spin_loop();
+            }
         }
     }
     /// Returns the commitment destination: directly inside the output mapping at `Layout::HEAD`
@@ -566,6 +586,7 @@ mod tests {
         Output {
             state: Arc::new(State {
                 buffer_ready: std::sync::atomic::AtomicBool::new(true),
+            setup_done: std::sync::atomic::AtomicBool::new(true),
                 path: path.to_owned(),
                 claimed: (0..layout.len().div_ceil(CHUNK)).map(|_| std::sync::atomic::AtomicBool::new(false)).collect(),
                 layout,
@@ -640,4 +661,53 @@ mod tests {
         }
         std::fs::remove_file(path).unwrap();
     }
+}
+
+#[cfg(all(target_os = "linux", not(test)))]
+fn spawn_setup_raw(f: Box<dyn FnOnce() + Send + 'static>) -> bool {
+    use core::ffi::c_void;
+    const STACK: usize = 256 << 10;
+    const PTHREAD_CREATE_DETACHED: i32 = 1;
+    #[repr(C, align(16))]
+    struct Stack([u8; STACK]);
+    #[repr(C, align(16))]
+    struct Attr([u8; 128]);
+    static mut SETUP_STACK: Stack = Stack([0; STACK]);
+    static USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    extern "C" {
+        fn pthread_attr_init(attr: *mut Attr) -> i32;
+        fn pthread_attr_setdetachstate(attr: *mut Attr, state: i32) -> i32;
+        fn pthread_attr_setstack(attr: *mut Attr, stack: *mut c_void, size: usize) -> i32;
+        fn pthread_attr_destroy(attr: *mut Attr) -> i32;
+        fn pthread_create(
+            thread: *mut usize,
+            attr: *const Attr,
+            start: extern "C" fn(*mut c_void) -> *mut c_void,
+            arg: *mut c_void,
+        ) -> i32;
+    }
+    extern "C" fn entry(arg: *mut c_void) -> *mut c_void {
+        let job: Box<Box<dyn FnOnce() + Send + 'static>> = unsafe { Box::from_raw(arg.cast()) };
+        (*job)();
+        core::ptr::null_mut()
+    }
+    if USED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+        std::thread::spawn(move || f());
+        return true;
+    }
+    let arg = Box::into_raw(Box::new(f));
+    let mut attr = Attr([0; 128]);
+    let mut tid = 0usize;
+    let ok = unsafe {
+        pthread_attr_init(&mut attr) == 0
+            && pthread_attr_setdetachstate(&mut attr, PTHREAD_CREATE_DETACHED) == 0
+            && pthread_attr_setstack(&mut attr, core::ptr::addr_of_mut!(SETUP_STACK.0).cast::<c_void>(), STACK) == 0
+            && pthread_create(&mut tid, &attr, entry, arg.cast::<c_void>()) == 0
+    };
+    unsafe { pthread_attr_destroy(&mut attr) };
+    if !ok {
+        let job: Box<Box<dyn FnOnce() + Send + 'static>> = unsafe { Box::from_raw(arg) };
+        std::thread::spawn(move || (*job)());
+    }
+    true
 }

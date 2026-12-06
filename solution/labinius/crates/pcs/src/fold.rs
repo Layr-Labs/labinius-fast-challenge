@@ -1335,6 +1335,10 @@ pub static FOLD_TEAMS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU
 pub static FOLD_DETACHED: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// The parts of other teams' last tasks the teams of the last bitsliced fold took.
 pub static FOLD_STEALS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// DIAG: bit 1 skips slicing, bit 2 skips accumulation (timing experiments only).
+pub static FOLD_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+/// DIAG: microseconds from the start of the last bitsliced fold to its team dispatch (plan).
+pub static FOLD_PLAN_US: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
 /// The diagnostics above as ` fold_end_us=a/b/.. fold_tasks=a/b/.. fold_teams=n fold_detached=n`.
 pub fn fold_report(workers: usize) -> String {
@@ -3179,7 +3183,7 @@ mod bitsliced {
                 for j in cols.clone() {
                     let src = words.as_ptr().add((group.first + j) * column_words + block * LANES);
                     let next_src = if j + 1 < cols.end { src.add(column_words) } else { src };
-                    slice::<true>(src, planes.add(GUARD + j * STRIDE), next_src);
+                    if super::FOLD_MODE.load(Relaxed) & 1 == 0 { slice::<true>(src, planes.add(GUARD + j * STRIDE), next_src); }
                 }
             } else if p <= hi {
                 let gi = p - 1;
@@ -3231,7 +3235,7 @@ mod bitsliced {
                 while sliced < columns {
                     let src = column(c0 + sliced);
                     let next_src = if sliced + 1 < columns { src.add(column_words) } else { src };
-                    slice::<true>(src, next.add(GUARD + (c0 + sliced) * STRIDE), next_src);
+                    if super::FOLD_MODE.load(Relaxed) & 1 == 0 { slice::<true>(src, next.add(GUARD + (c0 + sliced) * STRIDE), next_src); }
                     sliced += 1;
                 }
             } else if flags & MERGE != 0 && p == hi + 1 {
@@ -3384,6 +3388,7 @@ mod bitsliced {
         let lines = (LANES / 4) * columns;
         stream.rate = if chunks == 0 { 0 } else { (lines * 9 * 256).div_ceil(chunks * 8).min(256 * STREAM_MAX) as u32 };
         let terms_ptr = group.terms.as_ptr();
+        let diag_mode = super::FOLD_MODE.load(core::sync::atomic::Ordering::Relaxed);
         for q in pairs {
             // The requested columns are sliced, together, once the stream has gone
             // through `STREAM_AHEAD` of them (or through the last): for the second
@@ -3393,7 +3398,7 @@ mod bitsliced {
             if sliced < columns && stream.at >= stream.end && (requested == columns || requested >= sliced + ahead) {
                 while sliced < requested {
                     let src = column(c0 + sliced);
-                    slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src);
+                    if diag_mode & 1 == 0 { slice::<false>(src, next.add(GUARD + (c0 + sliced) * STRIDE), src); }
                     sliced += 1;
                 }
             }
@@ -3420,7 +3425,7 @@ mod bitsliced {
             debug_assert!(off0 <= mid0 && mid0 <= off1 && off1 <= group.terms.len());
             let pos = core::slice::from_raw_parts(terms_ptr.add(off0), mid0 - off0);
             let neg = core::slice::from_raw_parts(terms_ptr.add(mid0), off1 - mid0);
-            accumulate_pair_inner::<FIRST>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream);
+            if diag_mode & 2 == 0 { accumulate_pair_inner::<FIRST>(cur, pos, neg, acc.add(2 * q * BITS), &mut stream); }
         }
         sliced
     }
@@ -3458,6 +3463,7 @@ mod bitsliced {
         workers: usize,
         wire: Option<&mut [i32]>,
     ) -> Vec<RingElement> {
+        let diag_t_start = std::time::Instant::now();
         assert_eq!(WIRE, wire.is_some());
         assert!(!WIRE || FUSED);
         assert!(GROUP > 0 && (GUARD + GROUP * STRIDE) * 8 <= u16::MAX as usize);
@@ -3495,6 +3501,7 @@ mod bitsliced {
             out.as_mut_ptr() as usize
         };
         let t0 = std::time::Instant::now();
+        super::FOLD_PLAN_US.store(diag_t_start.elapsed().as_micros() as u32, std::sync::atomic::Ordering::Relaxed);
         // Teams of hyperthread siblings ([`Team`]) when the workers can be placed as pairs on
         // the cores' two hyperthreads (the placement the commitment uses).
         let paired = if FUSED && workers >= 4 && workers % 2 == 0 && tasks >= workers / 2 && !groups.is_empty() && groups.len() + 3 < 256 {

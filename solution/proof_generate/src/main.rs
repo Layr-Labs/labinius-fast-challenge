@@ -3173,6 +3173,24 @@ fn prove_table(
         }
     }
     let fold_time = clock.elapsed();
+    // DIAG (timing experiment, not a candidate): re-run the fold with slicing and/or the
+    // accumulation switched off, into scratch, and report each variant's wall time and plan time.
+    let diag_fold = {
+        use std::sync::atomic::Ordering::Relaxed;
+        let main_plan = labinius::fold::FOLD_PLAN_US.load(Relaxed);
+        let mut parts = vec![format!(" diag_fold_main_plan_us={}", main_plan)];
+        for mode in [0u8, 1, 2, 3, 0] {
+            labinius::fold::FOLD_MODE.store(mode, Relaxed);
+            let t = std::time::Instant::now();
+            let v = labinius::fold::fold_witness_bitsliced(values, COLUMNS, &challenges, COLUMN_LEN / 128, primes[0], workers);
+            let us = t.elapsed().as_micros();
+            std::hint::black_box(&v);
+            drop(v);
+            parts.push(format!(" diag_fold_m{}={}/{}", mode, us, labinius::fold::FOLD_PLAN_US.load(Relaxed)));
+        }
+        labinius::fold::FOLD_MODE.store(0, Relaxed);
+        parts.concat()
+    };
     // The file-backed table is no longer read. Drop its page-table entries on every core now,
     // so process exit does not have to walk them on one CPU inside the timed window.
     #[cfg(target_os = "linux")]
@@ -3206,7 +3224,7 @@ fn prove_table(
         labinius::fold::FOLD_USED_GFNI.load(std::sync::atomic::Ordering::Relaxed),
         v_tr_tail_len,
         huge::BUMPS_AFTER_LEND.load(std::sync::atomic::Ordering::Relaxed),
-        labinius::simd::commit::sms::worker_report(workers), labinius::fold::fold_report(workers)));
+        labinius::simd::commit::sms::worker_report(workers), format!("{}{}", labinius::fold::fold_report(workers), diag_fold)));
     proof
 }
 

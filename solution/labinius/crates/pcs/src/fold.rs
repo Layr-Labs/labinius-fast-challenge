@@ -2070,15 +2070,15 @@ mod bitsliced {
         macro_rules! two {
             ($off:expr, $leaf:ident) => {{
                 if PF_AHEAD > 0 {
-                    let fa = planes.add(*t.add($off + PF_AHEAD) as usize) as *const i8;
-                    let fb = planes.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8;
+                    let fa = planes.add((*t.add($off + PF_AHEAD) as usize) & 0x3f) as *const i8;
+                    let fb = planes.add((*t.add($off + 1 + PF_AHEAD) as usize) & 0x3f) as *const i8;
                     _mm_prefetch::<_MM_HINT_T0>(fa);
                     _mm_prefetch::<_MM_HINT_T0>(fa.add(64));
                     _mm_prefetch::<_MM_HINT_T0>(fb);
                     _mm_prefetch::<_MM_HINT_T0>(fb.add(64));
                 }
-                let pa = planes.add(*t.add($off) as usize);
-                let pb = planes.add(*t.add($off + 1) as usize);
+                let pa = planes.add((*t.add($off) as usize) & 0x3f);
+                let pb = planes.add((*t.add($off + 1) as usize) & 0x3f);
                 let a0 = _mm512_load_si512(pa as *const __m512i);
                 let b0 = _mm512_load_si512(pb as *const __m512i);
                 let a1 = _mm512_load_si512(pa.add(8) as *const __m512i);
@@ -2254,15 +2254,15 @@ mod bitsliced {
         macro_rules! two {
             ($off:expr, $leaf:ident) => {{
                 if PF_AHEAD > 0 {
-                    let fa = planes.add(*t.add($off + PF_AHEAD) as usize) as *const i8;
-                    let fb = planes.add(*t.add($off + 1 + PF_AHEAD) as usize) as *const i8;
+                    let fa = planes.add((*t.add($off + PF_AHEAD) as usize) & 0x3f) as *const i8;
+                    let fb = planes.add((*t.add($off + 1 + PF_AHEAD) as usize) & 0x3f) as *const i8;
                     _mm_prefetch::<_MM_HINT_T0>(fa);
                     _mm_prefetch::<_MM_HINT_T0>(fa.add(64));
                     _mm_prefetch::<_MM_HINT_T0>(fb);
                     _mm_prefetch::<_MM_HINT_T0>(fb.add(64));
                 }
-                let pa = planes.add(*t.add($off) as usize);
-                let pb = planes.add(*t.add($off + 1) as usize);
+                let pa = planes.add((*t.add($off) as usize) & 0x3f);
+                let pb = planes.add((*t.add($off + 1) as usize) & 0x3f);
                 let a0 = _mm512_load_si512(pa as *const __m512i);
                 let b0 = _mm512_load_si512(pb as *const __m512i);
                 let a1 = _mm512_load_si512(pa.add(8) as *const __m512i);

@@ -10,6 +10,8 @@ use crate::simd::ntt::gen_small;
 /// The five-digit Eisenstein-pair codec with zero-syndrome shaping, and its recovery.
 #[path="sms_pair_codec.rs"]pub mod pair_codec;
 #[path="sms_side_decode.rs"]pub mod side_decode;
+/// The AMX-INT8 (TMUL) sink of Sapphire Rapids, with its public tiles and run-time detection.
+#[path="sms_amx.rs"]pub mod amx;
 
 pub const P: u16 = 9721;
 pub use crate::repair176_runtime::{Public as RepairPublic,Key as RepairKeys};
@@ -199,6 +201,8 @@ pub struct SmsKeys<'a> {
     pub elements: usize,
     pub repair:Option<RepairKeys<'a>>,
     pub parity:Option<crate::repair_class20_runtime::ParityKey<'a>>,
+    /// The AMX sink's public tiles and chunk biases ([`amx`]); `None` keeps the `vpdpwssd` sink.
+    pub amx:Option<amx::AmxKeys<'a>>,
 }
 
 /// Owned [`SmsKeys`] together with the certificate of their recovery.
@@ -219,11 +223,15 @@ pub struct SmsKeyData {
     pub risk_per_column: f64,
     /// The smallest and largest `sqrt(mu / 3)` over the lane-classes (`side_decode::class_mu`).
     pub sigma_range: (f64, f64),
+    /// [`amx::image`] and [`amx::bias_image`] of `pairs` and `mur`.
+    pub amx_a: Vec<u8>,
+    pub amx_bias: Vec<i32>,
 }
 
 impl SmsKeyData {
     pub fn keys(&self) -> SmsKeys<'_> {
-        SmsKeys { pairs: &self.pairs, mur: &self.mur, mu: &self.mu, elements: self.elements, repair:Some(self.repair.key()),parity:None }
+        let amx = (!self.amx_a.is_empty()).then(|| amx::AmxKeys { a: &self.amx_a, bias: &self.amx_bias });
+        SmsKeys { pairs: &self.pairs, mur: &self.mur, mu: &self.mu, elements: self.elements, repair:Some(self.repair.key()),parity:None, amx }
     }
 }
 
@@ -388,7 +396,8 @@ impl SmsKeyData {
         let mu=mu.into_iter().map(|v|v.rem_euclid(TAIL_MODULUS as i64) as u32).collect();
         let mur = initial_bias_from_means(&mean_residues, elements);
         let parity = crate::repair_class20_runtime::ParityData { elements, words: Vec::new() };
-        SmsKeyData { pairs, mur, mu, elements, margin, margins, repair, parity, risk_per_column, sigma_range }
+        let (amx_a, amx_bias) = (amx::image(&pairs, elements), amx::bias_image(&pairs, &mur, elements));
+        SmsKeyData { pairs, mur, mu, elements, margin, margins, repair, parity, risk_per_column, sigma_range, amx_a, amx_bias }
     }
 }
 
@@ -1353,6 +1362,13 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     // Each auxiliary stream starts at fold_bias - scaled_NTT(mean) for this chunk.
     let first_chunk = chunk_at(np, range.start);
     let mut bias = keys.mur.as_ptr().add(first_chunk * N * DIGITS);
+    // The TMUL sink (`amx`): its public tiles and chunk biases, when the keys carry them, the
+    // full-step path runs and the CPU, OS and kernel grant AMX ([`amx::enabled`]).
+    // Every step must be a full 16-batch one (half, chunk and fold boundaries on multiples of 16;
+    // the production shape always is), since the chunk biases sum the public offset per chunk.
+    let full_steps = hl % 16 == 0 && CHUNK_PAIRS % 16 == 0 && FOLD_PAIRS % 16 == 0 && (hl % CHUNK_PAIRS) % 16 == 0;
+    let amx_keys = keys.amx.filter(|x| full_steps && bench_mode() == 0 && x.check(keys.elements) && amx::enabled());
+    let mut amx_bias = amx_keys.map_or(core::ptr::null(), |x| x.bias.as_ptr().add(first_chunk * N * STREAMS));
     let acc = ws.acc[0].v.as_mut_ptr() as *mut i32;
     let w = ws.w.as_mut_ptr() as *mut i16;
     // A unit in a slot stages its quarters one ahead, on two sets of tail blocks.
@@ -1375,6 +1391,8 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
         let local=b%hl;let ic=local%CHUNK_PAIRS;
         let limit=(FOLD_PAIRS-ic%FOLD_PAIRS).min(CHUNK_PAIRS-ic).min(hl-local).min(end-b);
         let step=if bench_mode()==0 && limit>=16 {16}else{8};
+        // The TMUL sink's chunk biases assume every step of a chunk is a full one.
+        assert!(amx_keys.is_none() || step == 16);
         // The next step's witness words (16 columns x 1 KB, 256 KB apart): the hardware
         // prefetchers only follow some of the sixteen streams, and the table comes from DRAM.
         if INPUT_PREFETCH && b + LOCK < end {
@@ -1417,7 +1435,23 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                     s.f_settle();
                 }
             }
-            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16), *const i32) = if drain_step {
+            let k = match amx_keys {
+                Some(x) => { debug_assert!(b % 16 == 0); x.a.as_ptr().add((b / 16) * N * amx::A_SLOT) as *const u32 }
+                None => k,
+            };
+            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16), *const i32) = if amx_keys.is_some() {
+                if drain_step {
+                    (if pending4.is_some() { amx::sink_blk27_drain::<1> } else { amx::sink_blk27_drain::<0> }, ws.pend.as_mut_ptr() as *const i32)
+                } else {
+                    let ff = match (fold_now, first) {
+                        (true, true) => amx::sink_blk27::<true, true>,
+                        (false, true) => amx::sink_blk27::<false, true>,
+                        (true, false) => amx::sink_blk27::<true, false>,
+                        (false, false) => amx::sink_blk27::<false, false>,
+                    };
+                    (ff, amx_bias)
+                }
+            } else if drain_step {
                 (if pending4.is_some() { wide_sink_blk27_drain::<1> } else { wide_sink_blk27_drain::<0> }, ws.pend.as_mut_ptr() as *const i32)
             } else {
                 let ff = match (fold_now, first) {
@@ -1514,6 +1548,9 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
             let drained = step == 16 && !first;
             let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
             bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
+            if let Some(x) = amx_keys {
+                amx_bias = x.bias.as_ptr().add((chunk + 1) * N * STREAMS);
+            }
             // Digit 4 fills one bank of `pend[2]`: a chunk whose successor this unit also takes
             // leaves it there (bank 0) and the successor inverts both banks together.
             let four = |more: bool, pending: &mut Option<usize>| -> [BankJob; 2] {

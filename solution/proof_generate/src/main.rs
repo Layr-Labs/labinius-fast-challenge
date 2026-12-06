@@ -1435,6 +1435,20 @@ static SMS_LIMITS:Aligned64<[u8;SMS_LIMITS_LEN]>=Aligned64(*include_bytes!(conca
 const SMS_PARITY_LEN:usize=include_bytes!(concat!(env!("OUT_DIR"),"/sms-parity.bin")).len();
 static SMS_PARITY:Aligned2M<[u8;SMS_PARITY_LEN]>=Aligned2M(*include_bytes!(concat!(env!("OUT_DIR"),"/sms-parity.bin")));
 
+// The AMX sink's public tiles (`sms::amx::image`, 64 MB) and chunk biases, derived at build time
+// from the key image above alone (no instance data).
+const SMS_AMX_LEN:usize=include_bytes!(concat!(env!("OUT_DIR"),"/sms-amx.bin")).len();
+static SMS_AMX:Aligned2M<[u8;SMS_AMX_LEN]>=Aligned2M(*include_bytes!(concat!(env!("OUT_DIR"),"/sms-amx.bin")));
+const SMS_AMX_BIAS_LEN:usize=include_bytes!(concat!(env!("OUT_DIR"),"/sms-amx-bias.bin")).len();
+static SMS_AMX_BIAS:Aligned64<[u8;SMS_AMX_BIAS_LEN]>=Aligned64(*include_bytes!(concat!(env!("OUT_DIR"),"/sms-amx-bias.bin")));
+
+/// The embedded AMX data when it fits the shape and the process may use AMX.
+fn sms_amx_embedded() -> Option<labinius::simd::commit::sms::amx::AmxKeys<'static>> {
+    use labinius::simd::commit::sms::amx;
+    let keys = unsafe { amx::AmxKeys { a: &SMS_AMX.0, bias: std::slice::from_raw_parts(SMS_AMX_BIAS.0.as_ptr() as *const i32, SMS_AMX_BIAS_LEN / 4) } };
+    (cfg!(target_endian = "little") && keys.check(RING_ELEMENTS) && amx::enabled()).then_some(keys)
+}
+
 /// The embedded single-transform keys, read in place, if the build host made them for this
 /// shape.
 fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
@@ -1462,6 +1476,7 @@ fn sms_embedded() -> Option<labinius::simd::commit::sms::SmsKeys<'static>> {
                 elements: RING_ELEMENTS,
                 words: std::slice::from_raw_parts(SMS_PARITY.0.as_ptr().cast::<u64>(), SMS_PARITY_LEN / 8),
             }),
+            amx: sms_amx_embedded(),
         })
     }
 }
@@ -2561,6 +2576,9 @@ fn advise_key_images() {
             SMS_PAIRS.0.len(),
             sys::MADV_HUGEPAGE,
         );
+        if SMS_AMX_LEN != 0 {
+            sys::madvise(SMS_AMX.0.as_ptr() as *mut core::ffi::c_void, SMS_AMX_LEN, sys::MADV_HUGEPAGE);
+        }
         // Include the aligned object padding so both 2 MiB ranges can be promoted.
         sys::madvise(
             SMS_PARITY.0.as_ptr() as *mut core::ffi::c_void,
@@ -2649,8 +2667,11 @@ fn prove_table(
         let mut rbuf: Vec<[u32; N]> = Vec::with_capacity(COLUMNS * 2);
         let rbuf_dst = rbuf.as_mut_ptr() as usize;
         let rbuf_pages = (COLUMNS * 2 * core::mem::size_of::<[u32; N]>()).div_ceil(2 << 20);
-        let pairs_addr = SMS_PAIRS.0.as_ptr() as usize;
-        let pairs_len = SMS_PAIRS.0.len();
+        // The commitment reads the AMX tiles instead of the pair words when it runs on the TMUL.
+        let (pairs_addr, pairs_len) = match sms_keys.as_ref().and_then(|k| k.amx) {
+            Some(x) => (x.a.as_ptr() as usize, x.a.len()),
+            None => (SMS_PAIRS.0.as_ptr() as usize, SMS_PAIRS.0.len()),
+        };
         let par_addr = SMS_PARITY.0.as_ptr() as usize;
         let par_len = SMS_PARITY_LEN;
         const CHUNK2M: usize = 1 << 21;

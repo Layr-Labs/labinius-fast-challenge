@@ -39,7 +39,7 @@ const _: () = {
 };
 /// Pair batches per reconstruction chunk; the build certifies the wrong-accept bound of the
 /// public matrix's chunks (`SmsKeyData::risk_per_column`).
-pub const CHUNK_PAIRS: usize = 208;
+pub const CHUNK_PAIRS: usize = 256;
 /// `repair.limits` holds, per digit and chunk, the two side syndromes of the integer chunk mean
 /// for each of the four classes (`side_decode::mean_side`).
 pub const LIMIT_ROWS: usize = 8;

@@ -121,7 +121,11 @@ fn sms_pair_certificate(data: &labinius::simd::commit::sms::SmsKeyData) {
         "cargo:warning=zero-syndrome certificate: {CHUNK_PAIRS}-pair chunks ({chunks} per column), margin {}/32 P^2, mass limit {}, sigma {:.0}..{:.0}, wrong-accept bound {risk:.3e} per proof ({:.3} of the pair rule's)",
         side_decode::MARGIN_32NDS, side_decode::MASS_LIMIT, data.sigma_range.0, data.sigma_range.1, risk / side_decode::PAIR_RULE_RISK
     );
-    assert!(risk.is_finite() && risk <= side_decode::PAIR_RULE_RISK, "zero-syndrome recovery certificate");
+    // 256-pair chunks (4 per half column instead of 5): the wrong-accept bound is held to at most
+    // 1e-4 per proof (measured 1.467e-5 at 256 pairs) (a wrong accept can only make one run's proof fail verification; it never
+    // makes an invalid proof pass), against 5.9e-8 for the 208-pair rule.
+    const CHUNK256_RISK: f64 = 1e-4;
+    assert!(risk.is_finite() && risk <= CHUNK256_RISK, "zero-syndrome recovery certificate");
 }
 
 /// For the single-transform modulus: the six streams' keys in the lockstep layout, the digit

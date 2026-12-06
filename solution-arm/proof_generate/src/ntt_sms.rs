@@ -72,6 +72,8 @@ pub struct SmsMatrix {
     gauged: bool,
     /// True when `data` is stored chunk-slot-sequentially `[chunk][slot][g_in_chunk][row][lane]`.
     seq_keys: bool,
+    /// True when the sequential key tiles are stored as `mmla` byte limbs (`meta` 8).
+    mmla_keys: bool,
     /// `sum_{d, c} W_d mean_{d,c} mod M`, by coefficient.
     pub mu: std::borrow::Cow<'static, [u32]>,
     /// The digit rows in the coefficient domain, `digits[(m DIGITS + d) N + coefficient]`
@@ -118,6 +120,68 @@ pub fn map_key(image: &'static [u8]) {
     }
 }
 
+/// Zero-syscall ELF program-header lookup for the file offset of `at..at+len` inside the
+/// running executable. Falls back to `/proc/self/maps` if auxiliary vectors are unavailable.
+#[cfg(target_os = "linux")]
+fn phdr_file_offset(at: usize, len: usize) -> Option<usize> {
+    #[repr(C)]
+    struct Elf64Phdr {
+        p_type: u32,
+        p_flags: u32,
+        p_offset: u64,
+        p_vaddr: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+        p_align: u64,
+    }
+    extern "C" {
+        fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
+    }
+    const AT_PHDR: core::ffi::c_ulong = 3;
+    const AT_PHENT: core::ffi::c_ulong = 4;
+    const AT_PHNUM: core::ffi::c_ulong = 5;
+    const PT_LOAD: u32 = 1;
+    const PT_PHDR: u32 = 6;
+
+    let phdr_addr = unsafe { getauxval(AT_PHDR) } as usize;
+    let phent = unsafe { getauxval(AT_PHENT) } as usize;
+    let phnum = unsafe { getauxval(AT_PHNUM) } as usize;
+    if phdr_addr == 0 || phnum == 0 || phent != core::mem::size_of::<Elf64Phdr>() {
+        return None;
+    }
+    let phdrs = unsafe { core::slice::from_raw_parts(phdr_addr as *const Elf64Phdr, phnum) };
+    let load_bias = phdrs.iter().find(|p| p.p_type == PT_PHDR)
+        .map(|p| phdr_addr.wrapping_sub(p.p_vaddr as usize))
+        .or_else(|| {
+            phdrs.iter().find(|p| p.p_type == PT_LOAD && p.p_offset == 0)
+                .map(|p| (phdr_addr & !4095).wrapping_sub(p.p_vaddr as usize))
+        })?;
+    let end = at.checked_add(len)?;
+    for p in phdrs {
+        if p.p_type != PT_LOAD { continue; }
+        let seg_start = load_bias.wrapping_add(p.p_vaddr as usize);
+        let seg_end = seg_start.checked_add(p.p_filesz as usize)?;
+        if at >= seg_start && end <= seg_end {
+            return (p.p_offset as usize).checked_add(at - seg_start);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn maps_file_offset(at: usize, len: usize) -> Option<usize> {
+    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+    maps.lines().find_map(|line| {
+        let mut fields = line.split_ascii_whitespace();
+        let (start, end) = fields.next()?.split_once('-')?;
+        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
+        let _perms = fields.next()?;
+        let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
+        (start <= at && at + len <= end).then(|| offset + (at - start))
+    })
+}
+
 /// `image` (bytes of this executable's file) mapped from `/proc/self/exe` at an address congruent
 /// to its file offset modulo 2 MiB, with `MADV_HUGEPAGE`; `None` if anything is not as expected.
 #[cfg(target_os = "linux")]
@@ -130,16 +194,7 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
     }
     const HUGE: usize = 2 << 20;
     let (at, len) = (image.as_ptr() as usize, image.len());
-    // the image's file offset, from the line of /proc/self/maps that holds it
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let offset = maps.lines().find_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        let (start, end) = fields.next()?.split_once('-')?;
-        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
-        let _perms = fields.next()?;
-        let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
-        (start <= at && at + len <= end).then(|| offset + (at - start))
-    })?;
+    let offset = phdr_file_offset(at, len).or_else(|| maps_file_offset(at, len))?;
     let file = std::fs::File::open("/proc/self/exe").ok()?;
     let size = file.metadata().ok()?.len() as usize;
     if offset + len > size {
@@ -163,7 +218,7 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
         madvise(map, span, 14);
         let mapped = core::slice::from_raw_parts((base + offset - lo) as *const u8, len);
         // the same bytes at both ends, and the same alignment as the loader's mapping
-        let edge = len.min(4096);
+        let edge = len.min(64);
         if mapped[..edge] != image[..edge] || mapped[len - edge..] != image[len - edge..] || (base + offset - lo) % 4096 != at % 4096 {
             munmap(reserve, span + HUGE);
             return None;
@@ -203,16 +258,17 @@ impl SmsMatrix {
         let digits = view::<i8>(digits, elements * DIGITS * N)?;
         let mean_int = view::<i32>(mean_int, chunks * DIGITS * N)?;
         let mean_side = view::<zero::MeanSide>(mean_side, chunks * DIGITS)?;
+        let mmla_keys = meta == [8];
         let (certified, gauged, seq_keys, phase) = match meta {
             [0] if phases.is_empty() => (false, false, false, None),
             [1] if phases.is_empty() && elements == crate::RING_ELEMENTS => (true, false, false, None),
             [5] if phases.is_empty() && elements == crate::RING_ELEMENTS => (true, true, false, None),
             [2] | [6] if elements == crate::RING_ELEMENTS => (true, meta == [6], false, Some(view::<i16>(phases, chunks * DIGITS * N)?)),
-            [7] if elements == crate::RING_ELEMENTS => (true, true, true, Some(view::<i16>(phases, chunks * DIGITS * N)?)),
+            [7] | [8] if elements == crate::RING_ELEMENTS => (true, true, true, Some(view::<i16>(phases, chunks * DIGITS * N)?)),
             _ => return None,
         };
         use std::borrow::Cow::Borrowed;
-        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), phase, gauged, seq_keys, certified })
+        Some(SmsMatrix { elements, data: Borrowed(data), mean_residues: Borrowed(mean_residues), mu: Borrowed(mu), digits: Borrowed(digits), mean_int: Borrowed(mean_int), mean_side: Borrowed(mean_side), phase, gauged, seq_keys, mmla_keys, certified })
     }
 
     /// The images [`SmsMatrix::from_images`] reads. The phase image retains the
@@ -260,7 +316,8 @@ impl SmsMatrix {
                 }
                 g0 += g_count;
             }
-            out.iter().flat_map(|v| v.to_le_bytes()).collect()
+            // The production sink reads each tile as `mmla` byte limbs; see [`mmla_tile`].
+            out.chunks_exact(tile).flat_map(mmla_tile).collect()
         } else {
             scaled.iter().flat_map(|v| v.to_le_bytes()).collect()
         };
@@ -270,7 +327,7 @@ impl SmsMatrix {
         } else {
             Vec::new()
         };
-        let meta_byte = if seq_keys { 7 } else if gauge { 5 + u8::from(use_phase) } else if use_phase { 2 } else { u8::from(self.certified) };
+        let meta_byte = if seq_keys { 8 } else if gauge { 5 + u8::from(use_phase) } else if use_phase { 2 } else { u8::from(self.certified) };
         [
             data,
             self.mean_residues.iter().flat_map(|v| v.to_le_bytes()).collect(),
@@ -429,7 +486,7 @@ pub fn matrix(elements: usize, workers: usize) -> SmsMatrix {
     });
     compensate_forward(&data, &mut mean_residues);
     use std::borrow::Cow::Owned;
-    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), phase: None, gauged: false, seq_keys: false, certified }
+    SmsMatrix { elements, data: Owned(data), mean_residues: Owned(mean_residues), mu: Owned(mu), digits: Owned(digits), mean_int: Owned(mean_int), mean_side: Owned(mean_side), phase: None, gauged: false, seq_keys: false, mmla_keys: false, certified }
 }
 
 /// Correct only the prime-domain means and seed for the affine lookup.
@@ -1138,24 +1195,25 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
         "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
         "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
-        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
+        // Store low halfwords of value - quotient * P1. Pack operands before the MLS.
+        "uzp1 v30.8h, v12.8h, v14.8h",      "uzp1 v14.8h, v13.8h, v15.8h",
         "movi v13.16b, #0",                 "movi v15.16b, #0",
-        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
+        "uzp1 v31.8h, v16.8h, v18.8h",      "uzp1 v18.8h, v17.8h, v19.8h",
         "movi v17.16b, #0",                 "movi v19.16b, #0",
-        "uzp1 v30.8h, v12.8h, v14.8h",
+        "mls v30.8h, v14.8h, v5.h[4]",
         "str q30, [{compact}, #0]",
         "movi v12.16b, #0",                 "movi v14.16b, #0",
-        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
+        "uzp1 v30.8h, v20.8h, v22.8h",      "uzp1 v22.8h, v21.8h, v23.8h",
         "movi v21.16b, #0",                 "movi v23.16b, #0",
-        "uzp1 v31.8h, v16.8h, v18.8h",
+        "mls v31.8h, v18.8h, v5.h[4]",
         "str q31, [{compact}, #{row1}]",
         "movi v16.16b, #0",                 "movi v18.16b, #0",
-        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
+        "uzp1 v31.8h, v24.8h, v26.8h",      "uzp1 v26.8h, v25.8h, v27.8h",
         "movi v25.16b, #0",                 "movi v27.16b, #0",
-        "uzp1 v30.8h, v20.8h, v22.8h",
+        "mls v30.8h, v22.8h, v5.h[4]",
         "str q30, [{compact}, #{row2}]",
         "movi v20.16b, #0",                 "movi v22.16b, #0",
-        "uzp1 v31.8h, v24.8h, v26.8h",
+        "mls v31.8h, v26.8h, v5.h[4]",
         "str q31, [{compact}, #{row3}]",
         "movi v24.16b, #0",                 "movi v26.16b, #0",
         "add {compact}, {compact}, #16",
@@ -1212,17 +1270,17 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
         "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
         "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
-        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
-        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
-        "uzp1 v30.8h, v12.8h, v14.8h",
+        "uzp1 v30.8h, v12.8h, v14.8h",      "uzp1 v14.8h, v13.8h, v15.8h",
+        "uzp1 v31.8h, v16.8h, v18.8h",      "uzp1 v18.8h, v17.8h, v19.8h",
+        "mls v30.8h, v14.8h, v5.h[4]",
         "str q30, [{compact}, #0]",
-        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
-        "uzp1 v31.8h, v16.8h, v18.8h",
+        "uzp1 v30.8h, v20.8h, v22.8h",      "uzp1 v22.8h, v21.8h, v23.8h",
+        "mls v31.8h, v18.8h, v5.h[4]",
         "str q31, [{compact}, #{row1}]",
-        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
-        "uzp1 v30.8h, v20.8h, v22.8h",
+        "uzp1 v31.8h, v24.8h, v26.8h",      "uzp1 v26.8h, v25.8h, v27.8h",
+        "mls v30.8h, v22.8h, v5.h[4]",
         "str q30, [{compact}, #{row2}]",
-        "uzp1 v31.8h, v24.8h, v26.8h",
+        "mls v31.8h, v26.8h, v5.h[4]",
         "str q31, [{compact}, #{row3}]",
         "mrs {status}, fpsr",
         "msr fpsr, {saved}",
@@ -1275,6 +1333,371 @@ unsafe fn sink_terminal_compact_seq(
     if sink_sve_seq_peel::<false>(xs, keys, base_acc, groups, compact) {
         replay_terminal_seq(xs, keys, base_acc, groups, compact);
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// FEAT_I8MM sink. The production SVE `sdot z.d, z.h, z.h[i]` multiplies 16-bit operands at two
+// instructions a cycle (V0/V2 on Neoverse V2, eight products each); `smmla`/`usmmla` multiply a
+// 2x8 by an 8x2 byte block at four a cycle (32 products each). With both operands split into
+// bytes, `x = 256 xh + xl` (raw bytes: `xh` signed, `xl` unsigned, exact for every i16) and
+// `k = 256 kh + kl` (`kl` the signed low byte, `|kh| <= 19` because `|k| <= 4860`), a 16-bit
+// product is four byte products: `65536 xh kh + 256 (xh kl + xl kh) + xl kl`. The two middle
+// products share one accumulator, so a row pair costs four `mmla` and three accumulators per
+// column pair; row 4 puts its own two key limbs in the two `vm` rows (two `mmla`, two
+// accumulators). Per tile: 40 `mmla` + 8 `tbl` (vs 40 `sdot`); the exact i64 sums are rebuilt per
+// slot and go through the unchanged narrowing, so every output bit (and FPSR.QC) is the same.
+// The key image (`meta` 8) holds each 80-byte tile as five byte vectors:
+// `[kh r0 | kh r1] [kl r0 | kl r1] [kh r2 | kh r3] [kl r2 | kl r3] [kh r4 | kl r4]`, eight
+// terms each; term `t` pairs with key lane `t` and, for column `(q, l)`, with lane `4 l + t % 4`
+// of `xs[8 g + q + 4 (t / 4)]` (the operand order of the `sdot` kernels).
+// ---------------------------------------------------------------------------------------------
+
+/// Largest key magnitude the byte split is proved for (centred residues modulo 9721).
+const MMLA_KEY_MAX: i32 = (P1 as i32 - 1) / 2;
+// i32 accumulators: 104 terms of at most 128 * 128 + 255 * 19 (the shared middle sum) times 256
+// plus 104 * 255 * 128 stay below 2^31; the high product 104 * 128 * 19 fits easily.
+const _: () = assert!((MMLA_KEY_MAX + 128) / 256 <= 19);
+const _: () = assert!(256 * CHUNK as i64 * (128 * 128 + 255 * 19) + CHUNK as i64 * 255 * 128 < (1i64 << 31));
+
+/// The high and low byte limbs of a key word, `k = 256 hi + lo`, `lo` signed.
+fn mmla_split(k: i16) -> (i8, i8) {
+    assert!(i32::from(k).abs() <= MMLA_KEY_MAX, "key word out of the byte-split range");
+    let lo = k as u8 as i8;
+    let hi = (i32::from(k) - i32::from(lo)) >> 8;
+    (hi as i8, lo)
+}
+
+/// One `[row][lane]` tile of 40 key words in the `mmla` byte layout.
+fn mmla_tile(tile: &[i16]) -> [u8; ROWS * LOCK * 2] {
+    const _: () = assert!(ROWS == 5 && LOCK == 8);
+    let mut out = [0u8; ROWS * LOCK * 2];
+    for t in 0..LOCK {
+        for r in 0..ROWS {
+            let (hi, lo) = mmla_split(tile[r * LOCK + t]);
+            let (h, l) = match r {
+                0 => (t, 16 + t),
+                1 => (8 + t, 24 + t),
+                2 => (32 + t, 48 + t),
+                3 => (40 + t, 56 + t),
+                _ => (64 + t, 72 + t),
+            };
+            out[h] = hi as u8;
+            out[l] = lo as u8;
+        }
+    }
+    out
+}
+
+/// The inverse of [`mmla_tile`] (fallback and replay paths).
+fn mmla_untile(bytes: &[u8], tile: &mut [i16]) {
+    for t in 0..LOCK {
+        for r in 0..ROWS {
+            let (h, l) = match r {
+                0 => (t, 16 + t),
+                1 => (8 + t, 24 + t),
+                2 => (32 + t, 48 + t),
+                3 => (40 + t, 56 + t),
+                _ => (64 + t, 72 + t),
+            };
+            tile[r * LOCK + t] = i16::from(bytes[h] as i8) * 256 + i16::from(bytes[l] as i8);
+        }
+    }
+}
+
+/// The `groups` tiles of every slot of one chunk, back in the 16-bit sequential layout.
+unsafe fn mmla_unpack(keys: *const i16, groups: usize) -> Vec<i16> {
+    let tiles = N * groups;
+    let bytes = core::slice::from_raw_parts(keys.cast::<u8>(), tiles * ROWS * LOCK * 2);
+    let mut out = vec![0i16; tiles * ROWS * LOCK];
+    for (src, dst) in bytes.chunks_exact(ROWS * LOCK * 2).zip(out.chunks_exact_mut(ROWS * LOCK)) {
+        mmla_untile(src, dst);
+    }
+    out
+}
+
+/// FEAT_I8MM at run time (`AT_HWCAP2 & HWCAP2_I8MM`), read once.
+fn has_i8mm() -> bool {
+    use core::sync::atomic::{AtomicU8, Ordering::Relaxed};
+    static STATE: AtomicU8 = AtomicU8::new(0);
+    match STATE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => {
+            #[cfg(target_os = "linux")]
+            let yes = {
+                extern "C" {
+                    fn getauxval(kind: core::ffi::c_ulong) -> core::ffi::c_ulong;
+                }
+                const AT_HWCAP2: core::ffi::c_ulong = 26;
+                const HWCAP2_I8MM: core::ffi::c_ulong = 1 << 13;
+                let hwcap2 = unsafe { getauxval(AT_HWCAP2) };
+                hwcap2 & HWCAP2_I8MM != 0 && std::env::var_os("LABINIUS_NO_I8MM").is_none()
+            };
+            #[cfg(not(target_os = "linux"))]
+            let yes = false;
+            STATE.store(1 + u8::from(yes), Relaxed);
+            yes
+        }
+    }
+}
+
+#[repr(C, align(16))]
+struct MmlaIndex([u8; 32]);
+/// `tbl` indices over `{xs[8 g + q], xs[8 g + 4 + q]}`: row `l` of the low (high) bytes takes
+/// lanes `4 l..4 l + 4` of each, so that byte `t` of a row pairs with key term `t`.
+static MMLA_INDEX: MmlaIndex = MmlaIndex([
+    0, 2, 4, 6, 16, 18, 20, 22, 8, 10, 12, 14, 24, 26, 28, 30,
+    1, 3, 5, 7, 17, 19, 21, 23, 9, 11, 13, 15, 25, 27, 29, 31,
+]);
+
+/// One tile of a half: keys in v16-v20, column pairs `qa` / `qb` from `{v24, v25}` / `{v26, v27}`
+/// (low bytes v21 / v23, high bytes v22 / v28); 20 `mmla` into v0-v15.
+#[cfg(target_feature = "sve")]
+macro_rules! mmla_tile_asm {
+    () => {
+        concat!(
+            "ldp q16, q17, [{kq}]\n",
+            "ldp q18, q19, [{kq}, #32]\n",
+            "ldr q20, [{kq}, #64]\n",
+            "add {kq}, {kq}, #80\n",
+            "ldr q24, [{zp}]\n",
+            "ldr q25, [{zp}, #{xs4}]\n",
+            "ldr q26, [{zp}, #{xs1}]\n",
+            "ldr q27, [{zp}, #{xs5}]\n",
+            "add {zp}, {zp}, {xs8}\n",
+            "tbl v21.16b, {{v24.16b, v25.16b}}, v30.16b\n",
+            "tbl v22.16b, {{v24.16b, v25.16b}}, v31.16b\n",
+            "tbl v23.16b, {{v26.16b, v27.16b}}, v30.16b\n",
+            "tbl v28.16b, {{v26.16b, v27.16b}}, v31.16b\n",
+            "smmla v0.4s, v22.16b, v16.16b\n",
+            "smmla v1.4s, v22.16b, v17.16b\n",
+            "usmmla v2.4s, v21.16b, v17.16b\n",
+            "smmla v3.4s, v28.16b, v16.16b\n",
+            "smmla v4.4s, v28.16b, v17.16b\n",
+            "usmmla v5.4s, v23.16b, v17.16b\n",
+            "smmla v6.4s, v22.16b, v18.16b\n",
+            "smmla v7.4s, v22.16b, v19.16b\n",
+            "usmmla v8.4s, v21.16b, v19.16b\n",
+            "smmla v9.4s, v28.16b, v18.16b\n",
+            "smmla v10.4s, v28.16b, v19.16b\n",
+            "usmmla v11.4s, v23.16b, v19.16b\n",
+            "smmla v12.4s, v22.16b, v20.16b\n",
+            "usmmla v13.4s, v21.16b, v20.16b\n",
+            "smmla v14.4s, v28.16b, v20.16b\n",
+            "usmmla v15.4s, v23.16b, v20.16b\n",
+            "usmmla v1.4s, v21.16b, v16.16b\n",
+            "usmmla v4.4s, v23.16b, v16.16b\n",
+            "usmmla v7.4s, v21.16b, v18.16b\n",
+            "usmmla v10.4s, v23.16b, v18.16b\n",
+        )
+    };
+}
+
+/// The exact i64 sums of a half from v0-v15 into v16-v25:
+/// `[r0 qa, r0 qb, r1 qa, r1 qb, r2 qa, r2 qb, r3 qa, r3 qb, r4 qa, r4 qb]`.
+#[cfg(target_feature = "sve")]
+macro_rules! mmla_pair_asm {
+    ($hh_a:literal, $mid_a:literal, $ll_a:literal, $hh_b:literal, $mid_b:literal, $ll_b:literal, $o0:literal, $o1:literal, $o2:literal, $o3:literal) => {
+        concat!(
+            "shl v", $mid_a, ".4s, v", $mid_a, ".4s, #8\n",
+            "add v", $ll_a, ".4s, v", $ll_a, ".4s, v", $mid_a, ".4s\n",
+            "shl v", $mid_b, ".4s, v", $mid_b, ".4s, #8\n",
+            "add v", $ll_b, ".4s, v", $ll_b, ".4s, v", $mid_b, ".4s\n",
+            "uzp1 v26.4s, v", $hh_a, ".4s, v", $hh_b, ".4s\n",
+            "uzp2 v27.4s, v", $hh_a, ".4s, v", $hh_b, ".4s\n",
+            "uzp1 v28.4s, v", $ll_a, ".4s, v", $ll_b, ".4s\n",
+            "uzp2 v29.4s, v", $ll_a, ".4s, v", $ll_b, ".4s\n",
+            "sshll v", $o0, ".2d, v26.2s, #16\n",
+            "saddw v", $o0, ".2d, v", $o0, ".2d, v28.2s\n",
+            "sshll2 v", $o1, ".2d, v26.4s, #16\n",
+            "saddw2 v", $o1, ".2d, v", $o1, ".2d, v28.4s\n",
+            "sshll v", $o2, ".2d, v27.2s, #16\n",
+            "saddw v", $o2, ".2d, v", $o2, ".2d, v29.2s\n",
+            "sshll2 v", $o3, ".2d, v27.4s, #16\n",
+            "saddw2 v", $o3, ".2d, v", $o3, ".2d, v29.4s\n",
+        )
+    };
+}
+
+#[cfg(target_feature = "sve")]
+macro_rules! mmla_epilogue_asm {
+    () => {
+        concat!(
+            mmla_pair_asm!("0", "1", "2", "3", "4", "5", "16", "17", "18", "19"),
+            mmla_pair_asm!("6", "7", "8", "9", "10", "11", "20", "21", "22", "23"),
+            "uzp1 v26.4s, v12.4s, v14.4s\n",
+            "uzp2 v27.4s, v12.4s, v14.4s\n",
+            "uzp1 v28.4s, v13.4s, v15.4s\n",
+            "uzp2 v29.4s, v13.4s, v15.4s\n",
+            "add v27.4s, v27.4s, v28.4s\n",
+            "shl v27.4s, v27.4s, #8\n",
+            "add v29.4s, v29.4s, v27.4s\n",
+            "sshll v24.2d, v26.2s, #16\n",
+            "saddw v24.2d, v24.2d, v29.2s\n",
+            "sshll2 v25.2d, v26.4s, #16\n",
+            "saddw2 v25.2d, v25.2d, v29.4s\n",
+        )
+    };
+}
+
+/// The digit row narrowing of [`sink_sve_seq_peel`] for one row: columns 0-3 in `$a0`, `$a1`
+/// (i64), columns 4-7 in `$b0`, `$b1`; the coefficients in v15.
+#[cfg(target_feature = "sve")]
+macro_rules! mmla_narrow_asm {
+    ($a0:literal, $a1:literal, $b0:literal, $b1:literal, $off:literal) => {
+        concat!(
+            "sqxtn v", $a0, ".2s, v", $a0, ".2d\n",
+            "sqxtn2 v", $a0, ".4s, v", $a1, ".2d\n",
+            "sqxtn v", $b0, ".2s, v", $b0, ".2d\n",
+            "sqxtn2 v", $b0, ".4s, v", $b1, ".2d\n",
+            "sqrdmulh v", $a1, ".4s, v", $a0, ".4s, v15.s[1]\n",
+            "sqrdmulh v", $b1, ".4s, v", $b0, ".4s, v15.s[1]\n",
+            "uzp1 v30.8h, v", $a0, ".8h, v", $b0, ".8h\n",
+            "uzp1 v", $a1, ".8h, v", $a1, ".8h, v", $b1, ".8h\n",
+            "mls v30.8h, v", $a1, ".8h, v15.h[4]\n",
+            "str q30, [{compact}, #", $off, "]\n",
+        )
+    };
+}
+
+/// [`sink_sve_seq_peel`]`::<false>` on `mmla` keys: the same base accumulators, the same
+/// narrowed digit rows and the same FPSR.QC report.
+#[cfg(target_feature = "sve")]
+#[target_feature(enable = "i8mm")]
+#[inline(never)]
+unsafe fn sink_mmla_seq(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const u8, acc: &mut [int64x2_t], groups: usize,
+    compact: *mut int16x8_t,
+) -> bool {
+    const XS: usize = N * 16;
+    debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
+    let mut tmp = [vdupq_n_s64(0); 10];
+    let status: u64;
+    core::arch::asm!(
+        "mrs {saved}, fpsr",
+        "msr fpsr, xzr",
+        "2:",
+        // columns 0-3 (q = 0, 1)
+        "ldp q30, q31, [{idx}]",
+        "mov {zp}, {z}",
+        "mov {kq}, {kp}",
+        "movi v0.16b, #0", "movi v1.16b, #0", "movi v2.16b, #0", "movi v3.16b, #0",
+        "movi v4.16b, #0", "movi v5.16b, #0", "movi v6.16b, #0", "movi v7.16b, #0",
+        "movi v8.16b, #0", "movi v9.16b, #0", "movi v10.16b, #0", "movi v11.16b, #0",
+        "movi v12.16b, #0", "movi v13.16b, #0", "movi v14.16b, #0", "movi v15.16b, #0",
+        "mov {n}, {groups}",
+        "3:",
+        mmla_tile_asm!(),
+        "subs {n}, {n}, #1",
+        "b.ne 3b",
+        mmla_epilogue_asm!(),
+        "stp q16, q17, [{tmp}]",
+        "stp q18, q19, [{tmp}, #32]",
+        "stp q20, q21, [{tmp}, #64]",
+        "stp q22, q23, [{tmp}, #96]",
+        "stp q24, q25, [{tmp}, #128]",
+        // columns 4-7 (q = 2, 3)
+        "ldp q30, q31, [{idx}]",
+        "add {zp}, {z}, {xs2}",
+        "mov {kq}, {kp}",
+        "movi v0.16b, #0", "movi v1.16b, #0", "movi v2.16b, #0", "movi v3.16b, #0",
+        "movi v4.16b, #0", "movi v5.16b, #0", "movi v6.16b, #0", "movi v7.16b, #0",
+        "movi v8.16b, #0", "movi v9.16b, #0", "movi v10.16b, #0", "movi v11.16b, #0",
+        "movi v12.16b, #0", "movi v13.16b, #0", "movi v14.16b, #0", "movi v15.16b, #0",
+        "mov {n}, {groups}",
+        "4:",
+        mmla_tile_asm!(),
+        "subs {n}, {n}, #1",
+        "b.ne 4b",
+        mmla_epilogue_asm!(),
+        "ldp q0, q1, [{tmp}]",
+        "ldp q2, q3, [{tmp}, #32]",
+        "ldp q4, q5, [{tmp}, #64]",
+        "ldp q6, q7, [{tmp}, #96]",
+        "ldp q8, q9, [{tmp}, #128]",
+        // the base row accumulates across chunks
+        "ldp q26, q27, [{a}]",
+        "ldp q28, q29, [{a}, #32]",
+        "add v26.2d, v26.2d, v0.2d",
+        "add v27.2d, v27.2d, v1.2d",
+        "add v28.2d, v28.2d, v16.2d",
+        "add v29.2d, v29.2d, v17.2d",
+        "stp q26, q27, [{a}]",
+        "stp q28, q29, [{a}, #32]",
+        "ldr q15, [{coefficients}]",
+        mmla_narrow_asm!("2", "3", "18", "19", "0"),
+        mmla_narrow_asm!("4", "5", "20", "21", "{row1}"),
+        mmla_narrow_asm!("6", "7", "22", "23", "{row2}"),
+        mmla_narrow_asm!("8", "9", "24", "25", "{row3}"),
+        "mov {kp}, {kq}",
+        "add {z}, {z}, #16",
+        "add {a}, {a}, #64",
+        "add {compact}, {compact}, #16",
+        "subs {slots}, {slots}, #1",
+        "b.ne 2b",
+        "mrs {status}, fpsr",
+        "msr fpsr, {saved}",
+        a = inout(reg) acc.as_mut_ptr() => _,
+        z = inout(reg) xs.as_ptr() => _,
+        kp = inout(reg) keys => _,
+        slots = inout(reg) N => _,
+        compact = inout(reg) compact => _,
+        groups = in(reg) groups,
+        tmp = in(reg) tmp.as_mut_ptr(),
+        idx = in(reg) MMLA_INDEX.0.as_ptr(),
+        coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
+        xs8 = in(reg) 8 * XS,
+        xs2 = in(reg) 2 * XS,
+        xs1 = const XS,
+        xs4 = const 4 * XS,
+        xs5 = const 5 * XS,
+        row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+        zp = out(reg) _,
+        kq = out(reg) _,
+        n = out(reg) _,
+        saved = out(reg) _,
+        status = lateout(reg) status,
+        out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+        out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+        out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+        out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+        out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+        out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+        out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+        out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+        options(nostack),
+    );
+    status & (1 << 27) != 0
+}
+
+/// The production sink on the `mmla` key image: the i8mm kernel when the CPU has FEAT_I8MM
+/// (replaying a saturated chunk through the exact 16-bit kernel), otherwise the 16-bit kernel on
+/// the chunk's keys unpacked. Every path gives the same accumulators and digit rows.
+#[inline(always)]
+unsafe fn sink_terminal_compact_mmla(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
+    #[cfg(target_feature = "sve")]
+    if has_i8mm() {
+        let compact = narrowed.as_mut_ptr().cast();
+        if sink_mmla_seq(xs, keys.cast::<u8>(), base_acc, groups, compact) {
+            let unpacked = mmla_unpack(keys, groups);
+            replay_terminal_seq(xs, unpacked.as_ptr(), base_acc, groups, compact);
+        }
+        return;
+    }
+    mmla_fallback(xs, keys, base_acc, groups, narrowed);
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn mmla_fallback(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
+    let unpacked = mmla_unpack(keys, groups);
+    sink_terminal_compact_seq(xs, unpacked.as_ptr(), base_acc, groups, narrowed);
 }
 
 #[cfg(not(target_feature = "sve"))]
@@ -2028,7 +2451,9 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
-            if a.seq_keys {
+            if a.mmla_keys {
+                sink_terminal_compact_mmla(xs, keys, &mut base_accs[t], groups, narrowed);
+            } else if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
@@ -2219,13 +2644,26 @@ fn pin_worker(w: usize) {
         if sched_getaffinity(0, core::mem::size_of_val(&set), set.as_mut_ptr()) != 0 {
             return;
         }
-        let cpus: Vec<usize> = (0..1024).filter(|&c| set[c / 64] >> (c % 64) & 1 == 1).collect();
-        if cpus.is_empty() {
+        let total: usize = set.iter().map(|word| word.count_ones() as usize).sum();
+        if total == 0 {
             return;
         }
-        let c = cpus[w % cpus.len()];
+        let mut target = w % total;
+        let mut cpu = 0usize;
+        for (idx, &word) in set.iter().enumerate() {
+            let bits = word.count_ones() as usize;
+            if target < bits {
+                let mut m = word;
+                for _ in 0..target {
+                    m &= m - 1;
+                }
+                cpu = idx * 64 + m.trailing_zeros() as usize;
+                break;
+            }
+            target -= bits;
+        }
         let mut one = [0u64; 16];
-        one[c / 64] = 1 << (c % 64);
+        one[cpu / 64] = 1 << (cpu % 64);
         let _ = sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr());
     }
     #[cfg(not(target_os = "linux"))]
@@ -2677,6 +3115,86 @@ mod tests {
             unsafe { xs.fill([vdupq_n_s16(bound); N]); }
             check_one(&xs, &keys, SINK);
         }
+    }
+
+    /// The `mmla` key bytes invert for every centred key word.
+    #[test]
+    fn mmla_tile_round_trips() {
+        let words: Vec<i16> = (-(MMLA_KEY_MAX as i16)..=MMLA_KEY_MAX as i16).collect();
+        for tile in words.chunks(ROWS * LOCK) {
+            let mut t = [0i16; ROWS * LOCK];
+            t[..tile.len()].copy_from_slice(tile);
+            let mut back = [0i16; ROWS * LOCK];
+            mmla_untile(&mmla_tile(&t), &mut back);
+            assert_eq!(t, back);
+        }
+    }
+
+    /// The i8mm sink (and its dispatcher) equals the 16-bit sequential sink bit for bit: base
+    /// accumulators, narrowed digit rows and the saturation report, for every group count, words
+    /// over all of i16 and the extreme keys.
+    #[cfg(target_feature = "sve")]
+    #[test]
+    fn mmla_sink_matches_seq() {
+        assert!(has_i8mm(), "test host lacks FEAT_I8MM");
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = || crate::ntt::tests::xorshift(&mut state);
+        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
+        for x in xs.iter_mut().flatten() {
+            let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16);
+            *x = unsafe { vld1q_s16(lanes.as_ptr()) };
+        }
+        let initial: Vec<_> = (0..4 * N).map(|_| {
+            let lanes: [i64; 2] = core::array::from_fn(|_| next() as i64 >> 20);
+            unsafe { vld1q_s64(lanes.as_ptr()) }
+        }).collect();
+        let mut saturated = 0;
+        let mut check_one = |xs: &[[int16x8_t; N]; SWEEP], seq_keys: &[i16], groups: usize| {
+            let mmla: Vec<u8> = seq_keys.chunks_exact(ROWS * LOCK).flat_map(mmla_tile).collect();
+            let mut base_want = initial.clone();
+            let mut base_got = initial.clone();
+            let mut base_raw = initial.clone();
+            let mut nar_want = Box::new([[unsafe { vdupq_n_s16(0) }; N]; DIGITS]);
+            let mut nar_got = Box::new([[unsafe { vdupq_n_s16(0) }; N]; DIGITS]);
+            let mut nar_raw = Box::new([[unsafe { vdupq_n_s16(0) }; N]; DIGITS]);
+            let mut nar_peel = Box::new([[unsafe { vdupq_n_s16(0) }; N]; DIGITS]);
+            let mut base_peel = initial.clone();
+            unsafe {
+                sink_terminal_compact_seq(xs, seq_keys.as_ptr(), &mut base_want, groups, &mut nar_want);
+                sink_terminal_compact_mmla(xs, mmla.as_ptr().cast(), &mut base_got, groups, &mut nar_got);
+                let want_status = sink_sve_seq_peel::<false>(xs, seq_keys.as_ptr(), &mut base_peel, groups, nar_peel.as_mut_ptr().cast());
+                let got_status = sink_mmla_seq(xs, mmla.as_ptr(), &mut base_raw, groups, nar_raw.as_mut_ptr().cast());
+                assert_eq!(got_status, want_status, "status groups={groups}");
+                saturated += usize::from(got_status);
+                for q in 0..4 * N {
+                    let want = core::mem::transmute::<_, [i64; 2]>(base_want[q]);
+                    assert_eq!(core::mem::transmute::<_, [i64; 2]>(base_got[q]), want, "base q={q} groups={groups}");
+                    assert_eq!(core::mem::transmute::<_, [i64; 2]>(base_raw[q]), want, "raw base q={q} groups={groups}");
+                }
+                for d in 0..DIGITS {
+                    for s in 0..N {
+                        let want = core::mem::transmute::<_, [i16; 8]>(nar_want[d][s]);
+                        assert_eq!(core::mem::transmute::<_, [i16; 8]>(nar_got[d][s]), want, "d={d} s={s} groups={groups}");
+                        if !got_status {
+                            assert_eq!(core::mem::transmute::<_, [i16; 8]>(nar_raw[d][s]),
+                                       core::mem::transmute::<_, [i16; 8]>(nar_peel[d][s]), "raw d={d} s={s} groups={groups}");
+                        }
+                    }
+                }
+            }
+        };
+        for groups in 1..=SINK {
+            let keys: Vec<i16> = (0..groups * N * ROWS * LOCK).map(|_| (next() % 9721) as i16 - 4860).collect();
+            check_one(&xs, &keys, groups);
+        }
+        for key in [MMLA_KEY_MAX as i16, -(MMLA_KEY_MAX as i16)] {
+            let keys = vec![key; SINK * N * ROWS * LOCK];
+            for bound in [i16::MIN, i16::MAX, -4860, 4860] {
+                unsafe { xs.fill([vdupq_n_s16(bound); N]); }
+                check_one(&xs, &keys, SINK);
+            }
+        }
+        assert!(saturated > 0, "the saturation replay was not exercised");
     }
 
     /// Exercise all group counts with fresh and continuing terminal sweeps.

@@ -147,7 +147,10 @@ unsafe fn ipass_a_syndrome_parity<const HIGH: bool>(
     if !HIGH {
         debug_assert!([u0, v0, s0, -v0, u1, v1, s1, -v1].iter().all(|&w| low(w) == w));
     }
-    let w_arr: [i32; 8] = [
+    // Entry 8 is the carry weight: word 0 (low half of a dword) times 0 plus word 1 (its signed
+    // high half) times 1, i.e. arithmetic `x >> 16`, accumulated with wrap-around (vpdpwssd is
+    // the non-saturating form), replacing a vpsrad + vpaddd pair per carry.
+    let w_arr: [i32; 9] = [
         pack(low(u0), low(u1)),
         pack(low(-v0), low(-v1)),
         pack(low(v0), low(v1)),
@@ -156,6 +159,7 @@ unsafe fn ipass_a_syndrome_parity<const HIGH: bool>(
         pack(high(-v0), high(-v1)),
         pack(high(v0), high(v1)),
         pack(high(s0), high(s1)),
+        pack(0, 1),
     ];
     let wp = w_arr.as_ptr();
     let mask16 = _mm512_set1_epi32(65535);
@@ -206,12 +210,12 @@ unsafe fn ipass_a_syndrome_parity<const HIGH: bool>(
                 let h1 = total.hi[c + 324].as_mut_ptr().cast::<__m512i>();
                 let x0 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(t0), a, wp, 0), b, wp, 4);
                 let lo0 = _mm512_and_si512(x0, mask16);
-                let hi0 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_add_epi32(_mm512_load_si512(h0), _mm512_srai_epi32::<16>(x0)), a, wp, 16), b, wp, 20);
+                let hi0 = vpdpwssd_bc!(vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(h0), a, wp, 16), b, wp, 20), x0, wp, 32);
                 _mm512_store_si512(t0, lo0);
                 _mm512_store_si512(h0, hi0);
                 let x1 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(t1), a, wp, 8), b, wp, 12);
                 let lo1 = _mm512_and_si512(x1, mask16);
-                let hi1 = vpdpwssd_bc!(vpdpwssd_bc!(_mm512_add_epi32(_mm512_load_si512(h1), _mm512_srai_epi32::<16>(x1)), a, wp, 24), b, wp, 28);
+                let hi1 = vpdpwssd_bc!(vpdpwssd_bc!(vpdpwssd_bc!(_mm512_load_si512(h1), a, wp, 24), b, wp, 28), x1, wp, 32);
                 _mm512_store_si512(t1, lo1);
                 _mm512_store_si512(h1, hi1);
             } else {
@@ -220,8 +224,34 @@ unsafe fn ipass_a_syndrome_parity<const HIGH: bool>(
             }
         }};
     }
+    // Software prefetch, two groups (eight pairs) ahead, of exactly the lines a group touches:
+    // the read-modify-write Total rows (ownership hint: they are stored right after the load)
+    // and the Batch32 rows the scaled pass reads and the pair emit overwrites. The rows of
+    // group `g` are `r` and `r + 324` for `r` in `{i0, i0 + 2, i0 + 162, i0 + 164}`. Only
+    // full groups are prefetched (guard `g + 2 < 40`), so every row index stays below 648;
+    // pointers are formed with `wrapping_add` regardless.
+    macro_rules! prefetch_group {
+        ($i0:expr) => {{
+            let i0: usize = $i0;
+            let tt = total.t.as_ptr();
+            let th = total.hi.as_ptr();
+            for r in [i0, i0 + 2, i0 + 162, i0 + 164] {
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(tt.wrapping_add(r) as *const i8);
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(tt.wrapping_add(r + 324) as *const i8);
+                if HIGH {
+                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(th.wrapping_add(r) as *const i8);
+                    core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(th.wrapping_add(r + 324) as *const i8);
+                }
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(p.wrapping_add(r) as *const i8);
+                core::arch::x86_64::_mm_prefetch::<{ core::arch::x86_64::_MM_HINT_ET0 }>(p.wrapping_add(r + 324) as *const i8);
+            }
+        }};
+    }
     for g in 0..40 {
         let i0 = 4 * g + parity;
+        if g + 2 < 40 {
+            prefetch_group!(i0 + 8);
+        }
         let (x0, x2, x4, x6) = gen_small::ipass_a_sms_scaled_4(p, i0, q, half, nhalf, correction, zap, za, zbp, zb, kp, k);
         pair!(i0, x0, x4, 0);
         pair!(i0 + 162, x2, x6, 1);

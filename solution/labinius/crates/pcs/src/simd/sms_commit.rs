@@ -2202,7 +2202,7 @@ struct UnitShared<'a> {
 /// job's blocks); the other, which only takes any while it has no unit to run, one.
 const TAIL_BLOCKS: u32 = 6;
 const TAILS_FIRST_TAKES: u32 = 6;
-const UNITS_FIRST_TAKES: u32 = 2;
+const UNITS_FIRST_TAKES: u32 = 4;
 /// A slot holds no unit; a thread is inside its unit; its unit is suspended on a posted job.
 const SLOT_EMPTY: u32 = 0;
 const SLOT_RUNNING: u32 = 1;

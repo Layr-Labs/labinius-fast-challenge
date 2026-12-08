@@ -1329,6 +1329,14 @@ unsafe fn tail27_out_of_line<const Q: u16>(bp: *const i16, op: *mut i16, t4: *co
 pub trait SliceSink<const H: usize> {
     /// Rows `r0..r1` (of 27) of block `blk`, whose `H` transforms are stored at `w`.
     unsafe fn rows(&mut self, blk: usize, w: [*const i16; H], r0: usize, r1: usize);
+    /// With `true`, the synchronous driver runs each leaf's [`Self::rows_blk`] right after that
+    /// leaf's tail, while part of its transform is still in L1, instead of after all six tails of
+    /// the quarter. The rows are the same either way: leaf `j`'s rows read only block `j`, which
+    /// the quarter's later tails do not write. A constant per sink type, never a runtime choice.
+    #[inline(always)]
+    fn fuse_leaves(&self) -> bool {
+        false
+    }
     /// All 27 rows (`0..27`) of block `blk`, whose `H` contiguous 27-vector transforms start at `w0`.
     #[inline(always)]
     unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {

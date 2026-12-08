@@ -650,6 +650,46 @@ impl vb::SliceSink<16> for WideSinkDyn {
     }
 }
 
+/// [`WideSinkDyn`] with [`vb::SliceSink::fuse_leaves`]: the synchronous driver gives it each
+/// leaf's rows right after that leaf's tail. Every other method delegates to the inner sink. It
+/// is a separate type, not a flag in `WideSinkDyn`, so `WideSinkDyn` and the drivers instantiated
+/// on it, which the hyperthread-paired path runs, keep their code. Used by [`group_fused`] only.
+struct WideSinkFused(WideSinkDyn);
+impl vb::SliceSink<16> for WideSinkFused {
+    #[inline(always)]
+    fn fuse_leaves(&self) -> bool {
+        true
+    }
+    #[inline(always)]
+    unsafe fn ahead(&mut self) -> *mut i16 {
+        vb::SliceSink::<16>::ahead(&mut self.0)
+    }
+    #[inline(always)]
+    unsafe fn post_tails(&mut self, k: usize, wbuf: *mut i16) {
+        vb::SliceSink::<16>::post_tails(&mut self.0, k, wbuf)
+    }
+    #[inline(always)]
+    unsafe fn await_tails(&mut self, k: usize) {
+        vb::SliceSink::<16>::await_tails(&mut self.0, k)
+    }
+    #[inline(always)]
+    unsafe fn primed(&mut self) -> bool {
+        vb::SliceSink::<16>::primed(&mut self.0)
+    }
+    #[inline(always)]
+    unsafe fn prime(&mut self) -> bool {
+        vb::SliceSink::<16>::prime(&mut self.0)
+    }
+    #[inline(always)]
+    unsafe fn rows(&mut self, blk: usize, w: [*const i16; 16], r0: usize, r1: usize) {
+        vb::SliceSink::<16>::rows(&mut self.0, blk, w, r0, r1)
+    }
+    #[inline(always)]
+    unsafe fn rows_blk(&mut self, blk: usize, w0: *const i16) {
+        vb::SliceSink::<16>::rows_blk(&mut self.0, blk, w0)
+    }
+}
+
 struct WideSink<const RED: bool, const FIRST: bool = false> {
     k: *const u32,
     acc: *mut i32,
@@ -1326,6 +1366,14 @@ unsafe fn slice_step_r3pair_partial16(
     }
 }
 
+/// All-zero words that stand in for the missing columns of a partial group (`g < 16`).
+///
+/// A single static at module level, so that every commit routine that needs one passes
+/// [`slice_step_r3pair_partial16`] the same `zero_ptr`. LLVM specialises that cold slicer on the
+/// address. A second zero table would make it a real argument, which changes the slicer's code
+/// and, through function merging, that of the sink drivers the hyperthread-paired path runs.
+static ZERO64: [B128; 8 * 16] = [B128::ZERO; 8 * 16];
+
 /// Commits a group of up to 16 columns across the pair batches `range` and writes its `2 g` rows
 /// to `dst`. `sync(b_done)` is called at every [`PP`] boundary so hyperthread siblings can share
 /// the key stream in L2. `claim(b)` is called at every chunk boundary `b` inside the range before
@@ -1339,7 +1387,6 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
     let hl = np / 2;
     let aligned = |b: usize| b == np || (b % hl) % CHUNK_PAIRS == 0;
     assert!(range == (0..np) || (aligned(range.start) && aligned(range.end) && range.start < range.end && range.start / hl == (range.end - 1) / hl), "whole chunks of one half");
-    static ZERO64: [B128; 8 * 16] = [B128::ZERO; 8 * 16];
     let kbase = keys.pairs.as_ptr();
     // LOCK=8's FIRST sink broadcasts each digit's bias and overwrites all
     // digit accumulators before use. Only the base stream needs a fill here.
@@ -1446,6 +1493,281 @@ unsafe fn group<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys
                 idx,
                 w,
                 &mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime },
+                &mut fill_all,
+            );
+            primed = prime;
+        } else {
+            // The producer requests each h once, in order. Partial groups use
+            // enough zero words for all LOCK pointer advances.
+            let mut source = |_h: usize, out: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+                if _h == 0 {
+                    for p in &mut cols16[g..] {
+                        *p = ZERO64.as_ptr();
+                    }
+                }
+                if _h == 0 && 1 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if _h + 2 < step {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(16).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                } else if _h + 1 == step && b_src + step < end {
+                    for l in 0..g {
+                        let p = cols16[l].wrapping_add(8).cast::<i8>();
+                        _mm_prefetch::<_MM_HINT_T1>(p);
+                        _mm_prefetch::<_MM_HINT_T1>(p.wrapping_add(64));
+                    }
+                }
+                if _h & 1 == 1 {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_second_into(&cols16, &mut *out.sub(1), &mut *out);
+                } else {
+                    crate::simd::transpose_f162::slice_b128_cols16_r3pair_pair_first_into(&cols16, &mut *out);
+                }
+                for p in &mut cols16 { *p = p.add(8); }
+            };
+            if mode == 2 || mode == 4 {
+                for h in 0..LOCK { source(h, idx.add(h)); }
+            }
+            if mode == 4 { b+=step; continue; }
+            if mode == 1 {
+                struct Nop;
+                impl vb::SliceSink<LOCK> for Nop { unsafe fn rows(&mut self, _: usize, w: [*const i16; LOCK], _: usize, _: usize) { core::hint::black_box(w); } }
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Nop, &mut source);
+            } else if mode == 2 {
+                let mut sk = Sink::<false> { k, acc, b: bias };
+                for kk in 0..24 { vb::SliceSink::<LOCK>::rows(&mut sk, kk, core::array::from_fn(|h| w.add(32 * 27 * h) as *const i16), 0, 27); }
+            } else if first && fold_now {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true, true> { k, acc, b: bias }, &mut source);
+            } else if first {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false, true> { k, acc, b: bias }, &mut source);
+            } else if fold_now {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<true> { k, acc, b: bias }, &mut source);
+            } else {
+                vb::ntt_bin_batch32_r3pair_source::<P, LOCK, true, true, _, _>(idx, w,&mut Sink::<false> { k, acc, b: bias }, &mut source);
+            }
+        }
+        sync(b + step);
+        // Chunk ends: every CHUNK_PAIRS pair batches into a half, and the half's end.
+        let (e, cph) = (b + step, chunks_per_half(np));
+        let (eh, local) = ((e - 1) / hl, e - (e - 1) / hl * hl);
+        if (local % CHUNK_PAIRS == 0 || local == hl) && mode != 3 {
+            let drained = step == 16 && !first;
+            let chunk = eh * cph + (local - 1) / CHUNK_PAIRS;
+            bias = keys.mur.as_ptr().add((chunk + 1) * N * DIGITS);
+            // Digit 4 fills one bank of `pend[2]`: a chunk whose successor this unit also takes
+            // leaves it there (bank 0) and the successor inverts both banks together.
+            let four = |more: bool, pending: &mut Option<usize>| -> [BankJob; 2] {
+                match pending.take() {
+                    Some(p) => [Some((4, p)), Some((4, chunk))],
+                    None if more => { *pending = Some(chunk); [None, None] }
+                    None => [Some((4, chunk)), None],
+                }
+            };
+            let bank4 = usize::from(pending4.is_some());
+            // A unit in a slot that goes on with another chunk leaves this chunk's reconstruction
+            // to its core as background work (`Slot::f_post`): it reads only the drained rows and
+            // adds only into the totals, which the unit touches again at its next drain and at its
+            // rows, where it settles the work first. The claim comes first then.
+            if let Some(s) = slot.filter(|_| drained && e < end) {
+                if claim(e) {
+                    s.f_post(FJob {
+                        chunk,
+                        g,
+                        pend: ws.pend.as_mut_ptr(),
+                        total: ws.total.as_mut_ptr(),
+                        keys: keys as *const SmsKeys as *const SmsKeys<'static>,
+                        cols: cols.as_ptr() as *const &'static [B128],
+                        ncols: cols.len(),
+                        flags: Vec::new(),
+                        four: four(true, &mut pending4),
+                    });
+                    b += step;
+                    continue;
+                }
+                end = e;
+            }
+            let more = e < end && claim(e);
+            if e < end && !more {
+                end = e;
+            }
+            if let Some(s) = slot {
+                // (A chunk's drain step settles the previous chunk's work; this covers any chunk
+                // without one.)
+                s.f_settle();
+            }
+            let four = four(more, &mut pending4);
+            for (piece, banks) in PIECES.iter().enumerate() {
+                let pd = if !drained && piece < 2 { &mut ws.pend[0] } else { &mut ws.pend[piece] };
+                let banks = if piece == 2 { four } else { banks.map(|b| b.map(|d| (d, chunk))) };
+                for blk in 0..4 {
+                    if !drained {
+                        match piece {
+                            2 => finish_stream_bank_blk(&mut ws.acc[0], 5, pd, blk, bank4),
+                            _ => finish_stream_pair_blk_interleaved(&mut ws.acc[0], 1 + 2 * piece, 2 + 2 * piece, pd, blk),
+                        }
+                    }
+                    if banks.iter().any(Option::is_some) {
+                        gen_small::intt_sms_scaled_blk_9721(pd, blk);
+                    }
+                }
+                if banks.iter().any(Option::is_some) {
+                    reconstruct_banks(pd, banks, keys, cols, &mut ws.total[0], g, &mut repair_flags);
+                }
+            }
+            if !repair_flags.is_empty(){apply_repair_flags(&mut repair_flags,&mut ws.total[0]);}
+        }
+        b+=step;
+    }
+    if let Some(s) = slot {
+        s.f_settle();
+    }
+    // Stream 0 started from the bias of the whole range's folds; a range cut short took fewer.
+    let corr = (P as i32 - fold_bias(folds_in_range(np, end..range.end))) % P as i32;
+    match out {
+        RowsOut::Full => write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, RowsMode::Full, corr),
+        RowsOut::Part(state) => {
+            let mut done = state.lock().unwrap();
+            let len = end - range.start;
+            let mode = if *done == 0 { RowsMode::First } else if *done + len < np { RowsMode::Middle } else { RowsMode::Second };
+            assert!(*done + len <= np && (*done, len) != (0, np));
+            write_rows(&mut ws.acc[0], &mut ws.total[0], keys, g, dst, mode, corr);
+            *done += len;
+        }
+    }
+    end
+}
+
+/// [`group`] with the leaf-fused sink ([`WideSinkFused`]), for the non-paired dispatch of
+/// [`commit_columns_rows_impl`]: the same arguments, contract and rows.
+///
+/// It is a copy rather than `group` made generic over its sink. The hyperthread-paired path
+/// (`commit_paired`, `commit_roles`) runs only on cores with two hyperthreads, which no test here
+/// has. It is kept safe by compiling to the same machine code as before. A generic `group` would
+/// re-specialise its symbols. And any value this copy passed into a callee it shares with `group`
+/// that `group` does not pass (a second zero table, another constant) would change those callees
+/// through constant propagation and function merging. So the body must stay `group`'s except
+/// for the sink (`group_fused_copy` checks this): change the two together.
+#[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,avx512vbmi2,avx512vnni,gfni")]
+unsafe fn group_fused<F: FnMut(usize), C: FnMut(usize) -> bool>(cols: &[&[B128]], keys: &SmsKeys, np: usize, range: core::ops::Range<usize>, out: RowsOut, ws: &mut SmsWorker, dst: *mut [u32; N], slot: Option<&Slot>, mut sync: F, mut claim: C) -> usize {
+    let g = cols.len();
+    let mut repair_flags=Vec::<RepairFlag>::new();
+    assert!(g >= 1 && g <= 16 && (np / 2) % LOCK == 0 && ((np / 2) % CHUNK_PAIRS) % LOCK == 0 && 2 * np == keys.elements);
+    let hl = np / 2;
+    let aligned = |b: usize| b == np || (b % hl) % CHUNK_PAIRS == 0;
+    assert!(range == (0..np) || (aligned(range.start) && aligned(range.end) && range.start < range.end && range.start / hl == (range.end - 1) / hl), "whole chunks of one half");
+    let kbase = keys.pairs.as_ptr();
+    // LOCK=8's FIRST sink broadcasts each digit's bias and overwrites all
+    // digit accumulators before use. Only the base stream needs a fill here.
+    // Other lock sizes and diagnostic modes retain their original initialization.
+    let initial_streams = if LOCK == 8 && bench_mode() == 0 { 1 } else { STREAMS };
+    for s in 0..initial_streams {
+        // Stream 0 runs over the range; the digits' spans are whole chunks of it.
+        let b = if s == 0 { fold_bias(folds_in_range(np,range.clone())) } else { fold_bias(1) };
+        fill_stream(&mut ws.acc[0], s, b);
+    }
+    // Each auxiliary stream starts at fold_bias - scaled_NTT(mean) for this chunk.
+    let first_chunk = chunk_at(np, range.start);
+    let mut bias = keys.mur.as_ptr().add(first_chunk * N * DIGITS);
+    let acc = ws.acc[0].v.as_mut_ptr() as *mut i32;
+    let w = ws.w.as_mut_ptr() as *mut i16;
+    // A unit in a slot stages its quarters one ahead, on two sets of tail blocks.
+    let slot_ptr = slot.map_or(core::ptr::null(), |s| s as *const Slot);
+    let w2 = if slot.is_some() {
+        if ws.w2.is_empty() {
+            ws.w2 = zeroed_slice(6 * 16 + 2);
+        }
+        ws.w2.as_mut_ptr() as *mut i16
+    } else {
+        core::ptr::null_mut()
+    };
+    // Whether the step about to start had its quarter 0 staged during the step before it.
+    let mut primed = false;
+    // The chunk whose digit 4 waits in bank 0 of `pend[2]` for its successor's.
+    let mut pending4: Option<usize> = None;
+    let mut b=range.start;
+    let mut end=range.end;
+    while b<end {
+        let local=b%hl;let ic=local%CHUNK_PAIRS;
+        let limit=(FOLD_PAIRS-ic%FOLD_PAIRS).min(CHUNK_PAIRS-ic).min(hl-local).min(end-b);
+        let step=if bench_mode()==0 && limit>=16 {16}else{8};
+        // The next step's witness words (16 columns x 1 KB, 256 KB apart): the hardware
+        // prefetchers only follow some of the sixteen streams, and the table comes from DRAM.
+        if INPUT_PREFETCH && b + LOCK < end {
+            for l in 0..g {
+                let p = cols[l].as_ptr().add(8 * (b + LOCK)) as *const i8;
+                for line in 0..(8 * LOCK * 16) / 64 {
+                    _mm_prefetch::<_MM_HINT_T1>(p.add(64 * line));
+                }
+            }
+        }
+        let idx = ws.idx.as_mut_ptr();
+        // A step whose first quarter was staged during the step before it has been sliced: its
+        // source only slices the step after it.
+        let b_src = if primed { b + step } else { b };
+        let mut cols16 = [ZERO64.as_ptr(); 16];
+        if g == 16 {
+            for l in 0..16 {
+                cols16[l] = cols.get_unchecked(l).as_ptr().add(8 * b_src);
+            }
+        } else {
+            for l in 0..g {
+                cols16[l] = cols.get_unchecked(l).as_ptr().add(8 * b_src);
+            }
+        }
+        let k = kbase.add((b / LOCK) * LOCK_WORDS);
+        // A chunk's first step cancels its public mean in the NTT domain.
+        // The FIRST sink overwrites the auxiliary accumulators from that image.
+        let first = (b - b / hl * hl) % CHUNK_PAIRS == 0;
+        // Fold every64 pairs within a chunk, and at every chunk/half end.
+        let fold_now = {let local=b+step-(b/hl)*hl;let in_chunk=(b-(b/hl)*hl)%CHUNK_PAIRS+step;in_chunk%FOLD_PAIRS==0||local%CHUNK_PAIRS==0||local==hl};
+        let mode = bench_mode();
+        if (mode == 0 || mode == 3) && step == 16 {
+            // A chunk's last step drains its MAC sums straight into the three packed rows of
+            // its digit pairs (dadon f6db96fd), instead of storing the streams and finishing them.
+            let local_chk = (b + step) - ((b + step) - 1) / hl * hl;
+            let drain_step = !first && mode != 3 && (local_chk % CHUNK_PAIRS == 0 || local_chk == hl);
+            if drain_step {
+                // This step drains into the rows the previous chunk's reconstruction reads.
+                if let Some(s) = slot {
+                    s.f_settle();
+                }
+            }
+            let (f, b_arg): (unsafe fn(*const u32, *mut i32, *const i32, usize, *const i16), *const i32) = if drain_step {
+                (if pending4.is_some() { wide_sink_blk27_drain::<1> } else { wide_sink_blk27_drain::<0> }, ws.pend.as_mut_ptr() as *const i32)
+            } else {
+                let ff = match (fold_now, first) {
+                    (true, true) => wide_sink_blk27::<true, true>,
+                    (false, true) => wide_sink_blk27::<false, true>,
+                    (true, false) => wide_sink_blk27::<true, false>,
+                    (false, false) => wide_sink_blk27::<false, false>,
+                };
+                (ff, bias)
+            };
+            // A unit that stages a quarter ahead stages the next step's first quarter during this
+            // step, unless the step ends its chunk (the reconstruction and the claim of the next
+            // chunk come first) or its range.
+            let prime = !w2.is_null() && b + 16 < end && { let l = (b + 16) - (b + 15) / hl * hl; l % CHUNK_PAIRS != 0 && l != hl };
+            let mut b_cur = b_src;
+            let mut fill_all = |dst_idx: *mut crate::simd::transpose_f162::SmsR3PairIndex32| {
+                let pf_next = b_cur + 16 < end;
+                if g == 16 {
+                    slice_step_r3pair_full16(&mut cols16, dst_idx, pf_next);
+                } else {
+                    slice_step_r3pair_partial16(&mut cols16, g, ZERO64.as_ptr(), dst_idx, pf_next);
+                }
+                b_cur += 16;
+            };
+            vb::ntt_bin_batch32_r3pair_source_batch::<P, 16, true, true, _, _>(
+                idx,
+                w,
+                &mut WideSinkFused(WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime }),
                 &mut fill_all,
             );
             primed = prime;
@@ -2872,18 +3194,25 @@ fn commit_columns_rows_impl(keys: &SmsKeys, columns: &[&[B128]], workers: usize,
         let workers = workers.clamp(1, groups);
         let next = std::sync::atomic::AtomicUsize::new(0);
         let placement = crate::par::CorePlacement::for_logical(workers).or_else(|| crate::par::CorePlacement::for_workers(workers));
+        // The work units of commit_roles (unit_schedule: every group's first half, then the
+        // second halves, the last groups' cut into chunk-granular end pieces) rather than whole
+        // groups, so that a runner delayed by another task on its CPU holds up the others for a
+        // small unit only. Each unit adds its part of the group's rows under the group's lock
+        // (RowsOut::Part); the rows do not depend on which runner takes which unit, or when.
+        // Units run group_fused, whose sink takes each leaf's rows right after its tail.
+        let schedule = unit_schedule(np, groups, 0);
+        let locks: Vec<std::sync::Mutex<usize>> = (0..groups).map(|_| std::sync::Mutex::new(0)).collect();
         crate::par::pool().run(workers, |worker| {
             let _guard = placement.as_ref().and_then(|p| p.pin(worker));
             let mut ws: Option<SmsWorker> = None;
             loop {
-                let gi = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                if gi >= groups {
-                    break;
-                }
+                let unit = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let Some((gi, range)) = schedule.get(unit) else { break };
+                let gi = *gi;
                 let c0 = gi * g;
                 let gc = g.min(columns.len() - c0);
                 let ws = ws.get_or_insert_with(SmsWorker::new);
-                unsafe { group(&columns[c0..c0 + gc], keys, np, 0..np, RowsOut::Full, ws, (dst as *mut [u32; N]).add(2 * c0), None, |_| {}, |_| true) };
+                unsafe { group_fused(&columns[c0..c0 + gc], keys, np, range.clone(), RowsOut::Part(&locks[gi]), ws, (dst as *mut [u32; N]).add(2 * c0), None, |_| {}, |_| true) };
             }
         });
     }
@@ -3641,5 +3970,31 @@ mod wide16_streams {
             drain::<6, 1>();
             drain::<7, 0>();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod group_fused_copy {
+    //! [`super::group_fused`] must stay [`super::group`]'s text except for its name and its sink.
+
+    /// The text of `unsafe fn <name><..` up to its closing brace at column 0.
+    fn function(src: &str, name: &str) -> String {
+        let head = format!("\nunsafe fn {name}<");
+        let start = src.find(&head).unwrap_or_else(|| panic!("no fn {name}")) + 1;
+        let len = src[start..].find("\n}\n").expect("closing brace") + 2;
+        src[start..start + len].to_string()
+    }
+
+    #[test]
+    fn differs_from_group_only_in_name_and_sink() {
+        let src = include_str!("sms_commit.rs");
+        let group = function(src, "group");
+        let sink = "&mut WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime },";
+        assert_eq!(group.matches(sink).count(), 1, "group builds its sink once");
+        let expected = group
+            .replacen("unsafe fn group<", "unsafe fn group_fused<", 1)
+            .replacen(sink, "&mut WideSinkFused(WideSinkDyn { k, acc, b: b_arg, f, slot: slot_ptr, w2, primed, prime }),", 1);
+        assert_eq!(function(src, "group_fused"), expected);
     }
 }

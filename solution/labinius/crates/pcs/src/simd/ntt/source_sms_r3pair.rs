@@ -945,6 +945,9 @@ unsafe fn ntt_bin_batch32_r3pair_source_sync<
     t: &Tables,
 ) {
     let blk_elems = 32 * r3pair_blk_vecs(H);
+    // Sinks that fuse leaves (SliceSink::fuse_leaves) take each leaf's rows right after its tail.
+    // `fuse` is a constant of the sink type, so each instantiation keeps exactly one of the orders.
+    let fuse = sink.fuse_leaves();
     for k in 0..4usize {
         if FUSED && k == 0 {
             fill_all(idx);
@@ -969,9 +972,14 @@ unsafe fn ntt_bin_batch32_r3pair_source_sync<
             let kind = if j == 0 { 1usize } else if j == 4 { 2usize } else { 0usize };
             let tw_inc = if has_next && H >= 9 { 384usize } else { 0usize };
             tail27_sms_run(bpj, H, kind | tw_inc, t4, t56, next_bp);
+            if fuse {
+                sink.rows_blk(6 * k + j, wbuf.add(blk_elems * j));
+            }
         }
-        for j in 0..6usize {
-            sink.rows_blk(6 * k + j, wbuf.add(blk_elems * j));
+        if !fuse {
+            for j in 0..6usize {
+                sink.rows_blk(6 * k + j, wbuf.add(blk_elems * j));
+            }
         }
     }
 }

@@ -525,6 +525,13 @@ unsafe fn dot(acc: *mut int64x2_t, a: &[int16x8_t; 4], b: &[int16x8_t; 4], key: 
 const SINK: usize = CHUNK / LOCK;
 /// Elements transformed per sweep: up to thirteen tiles, each accumulator read and written once.
 const SWEEP: usize = SINK * LOCK;
+
+// One pad vector rotates the transform-row stride modulo a cache line.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SweepRow([int16x8_t; N], [int16x8_t; 1]);
+const SWEEP_STRIDE: usize = core::mem::size_of::<SweepRow>();
+const _: () = assert!(SWEEP_STRIDE == 649 * 16);
 const _: () = assert!(CHUNK % SWEEP == 0 && SWEEP % LOCK == 0);
 
 type NarrowedDigits = [[int16x8_t; N]; DIGITS];
@@ -618,12 +625,12 @@ macro_rules! narrow_saturated_all {
 #[cfg(target_feature = "sve")]
 #[inline(never)]
 unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
     const { assert!(!REPLAY || (FRESH && TERMINAL)) };
     const { assert!(!COMPACT || (FRESH && TERMINAL)) };
-    const XS: usize = N * 16;
+    const XS: usize = SWEEP_STRIDE;
     const KS: usize = N * ROWS * LOCK * 2;
     const _: () = assert!(ROWS == 5 && LOCK == 8);
     debug_assert!((!COMPACT && acc.len() == ROWS * 4 * N || COMPACT && acc.len() == 4 * N) && (1..=SINK).contains(&groups));
@@ -814,7 +821,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
-unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
+unsafe fn sink<const FRESH: bool>(xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
     sink_sve::<FRESH, false, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
 }
 
@@ -822,7 +829,7 @@ unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
 unsafe fn sink_terminal<const FRESH: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
@@ -834,7 +841,7 @@ unsafe fn sink_terminal<const FRESH: bool>(
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink_terminal_compact(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
@@ -847,7 +854,7 @@ unsafe fn sink_terminal_compact(
 #[cold]
 #[inline(never)]
 unsafe fn replay_terminal<const COMPACT: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
     // The first pass has committed the base row. Replace only the four digit outputs.
@@ -860,10 +867,10 @@ unsafe fn replay_terminal<const COMPACT: bool>(
 #[cfg(target_feature = "sve")]
 #[inline(never)]
 unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
-    const XS: usize = N * 16;
+    const XS: usize = SWEEP_STRIDE;
     const _: () = assert!(ROWS == 5 && LOCK == 8);
     debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
     if REPLAY {
@@ -1259,7 +1266,7 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
 #[cold]
 #[inline(never)]
 unsafe fn replay_terminal_seq(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
     sink_sve_seq_peel::<true>(xs, keys, acc, groups, compact);
@@ -1268,7 +1275,7 @@ unsafe fn replay_terminal_seq(
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink_terminal_compact_seq(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
@@ -1280,7 +1287,7 @@ unsafe fn sink_terminal_compact_seq(
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
 unsafe fn sink_terminal_compact_seq(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     debug_assert!(base_acc.len() == 4 * N && (1..=SINK).contains(&groups));
@@ -1289,7 +1296,7 @@ unsafe fn sink_terminal_compact_seq(
         let mut digits = [[vdupq_n_s64(0); 4]; DIGITS];
         for g in 0..groups {
             let tile = keys.add((s * groups + g) * ROWS * LOCK);
-            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].get_unchecked(s));
+            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].0.get_unchecked(s));
             let (a, b): (&[int16x8_t; 4], &[int16x8_t; 4]) = (&*(y.as_ptr() as *const _), &*(y.as_ptr().add(4) as *const _));
             dot(basep.add(4 * s), a, b, vld1q_s16(tile));
             for d in 0..DIGITS {
@@ -1307,7 +1314,7 @@ unsafe fn sink_terminal_compact_seq(
 #[inline(never)]
 #[cfg_attr(not(test), allow(dead_code))]
 unsafe fn sink_terminal<const FRESH: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     sink::<FRESH>(xs, keys, acc, groups);
@@ -1319,7 +1326,7 @@ unsafe fn sink_terminal<const FRESH: bool>(
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
 unsafe fn sink_terminal_compact(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     debug_assert!(base_acc.len() == 4 * N && (1..=SINK).contains(&groups));
@@ -1328,7 +1335,7 @@ unsafe fn sink_terminal_compact(
         let mut digits = [[vdupq_n_s64(0); 4]; DIGITS];
         for g in 0..groups {
             let tile = keys.add(g * N * ROWS * LOCK + s * ROWS * LOCK);
-            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].get_unchecked(s));
+            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].0.get_unchecked(s));
             let (a, b): (&[int16x8_t; 4], &[int16x8_t; 4]) = (&*(y.as_ptr() as *const _), &*(y.as_ptr().add(4) as *const _));
             dot(basep.add(4 * s), a, b, vld1q_s16(tile));
             for d in 0..DIGITS {
@@ -1346,13 +1353,13 @@ unsafe fn sink_terminal_compact(
 /// The same products for development on AArch64 hosts without SVE.
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
-unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
+unsafe fn sink<const FRESH: bool>(xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
     debug_assert!(acc.len() == ROWS * 4 * N && (1..=SINK).contains(&groups));
     let accp = acc.as_mut_ptr();
     for g in 0..groups {
         let tile = keys.add(g * N * ROWS * LOCK);
         for s in 0..N {
-            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].get_unchecked(s));
+            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].0.get_unchecked(s));
             let (a, b): (&[int16x8_t; 4], &[int16x8_t; 4]) = (&*(y.as_ptr() as *const _), &*(y.as_ptr().add(4) as *const _));
             for r in 0..ROWS {
                 if FRESH && g == 0 && r > 0 {
@@ -1870,7 +1877,7 @@ unsafe fn forward_batch_diagonal_full(
     count: usize,
     next_e: usize,
     nib: &mut [uint8x16_t; N / 4],
-    xs: &mut [[int16x8_t; N]; SWEEP],
+    xs: &mut [SweepRow; SWEEP],
     sc: &mut [int16x8_t; N],
     kern: &Kernel,
 ) {
@@ -1901,9 +1908,9 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+            replay_tail_diagonal(sc, &mut xs.get_unchecked_mut(i.wrapping_sub(1)).0, kern);
         }
-        let x = xs.get_unchecked_mut(i);
+        let x = &mut xs.get_unchecked_mut(i).0;
         lut_pass_packed_inline(nib, sc, kern);
         pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
     }
@@ -1915,7 +1922,7 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(count - 1), kern);
+            replay_tail_diagonal(sc, &mut xs.get_unchecked_mut(count - 1).0, kern);
         }
     }
 }
@@ -1931,7 +1938,7 @@ unsafe fn forward_batch_diagonal(
     next_t: usize,
     next_e: usize,
     nib: &mut [uint8x16_t; N / 4],
-    xs: &mut [[int16x8_t; N]; SWEEP],
+    xs: &mut [SweepRow; SWEEP],
     sc: &mut [int16x8_t; N],
     kern: &Kernel,
 ) {
@@ -1951,7 +1958,7 @@ unsafe fn forward_batch_diagonal(
         }
         let at = pass_words(wt, elements, e, i);
         indices_asm_inline(&at, nib);
-        let x = &mut xs[i];
+        let x = &mut xs[i].0;
         lut_pass_inline(nib, sc, kern);
         if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
@@ -1968,7 +1975,7 @@ unsafe fn sums_k<const V: u8>(
     worker: usize,
     hook: bool,
     nib: &mut [uint8x16_t; N / 4],
-    xs: &mut [[int16x8_t; N]; SWEEP],
+    xs: &mut [SweepRow; SWEEP],
     sc: &mut [int16x8_t; N],
     base_accs: &mut [[int64x2_t; 4 * N]; K],
     narrowed: &mut NarrowedDigits,
@@ -2023,7 +2030,7 @@ unsafe fn sums_k<const V: u8>(
                     }
                     let at = pass_words(wt, a.elements, e, i);
                     indices_asm(&at, nib);
-                    let x = &mut xs[i];
+                    let x = &mut xs[i].0;
                     lut_pass2(nib, sc, kern);
                     tail::<V>(sc, x, kern);
                 }
@@ -2052,7 +2059,7 @@ unsafe fn sums_k<const V: u8>(
                     d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                     [dv16.add(d * N), dv16.add((d + 1) * N)],
-                    [&mut *sc, &mut xs[0]],
+                    [&mut *sc, &mut xs[0].0],
                     &ctx,
                     inv,
                     mode,
@@ -2162,7 +2169,7 @@ unsafe fn crt8_neon(y_vec: int16x8_t, t: [int64x2_t; 4], pv: int16x8_t) -> [u64;
 
 #[repr(C, align(64))]
 struct Scratch {
-    xs: [[int16x8_t; N]; SWEEP],
+    xs: [SweepRow; SWEEP],
     /// The transform scratch: L1-resident, reused for every transform and chunk-end inverse.
     sc: [int16x8_t; N],
     /// Compact 64-byte-stride base accumulators for up to `K = 16` concurrent batches.
@@ -2631,8 +2638,8 @@ mod tests {
     fn terminal_sink_seq_peel_matches_compact() {
         let mut state = 0x9e3779b97f4a7c15u64;
         let mut next = || crate::ntt::tests::xorshift(&mut state);
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
-        for x in xs.iter_mut().flatten() {
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
+        for x in xs.iter_mut().flat_map(|row| row.0.iter_mut()) {
             let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
             *x = unsafe { vld1q_s16(lanes.as_ptr()) };
         }
@@ -2640,7 +2647,7 @@ mod tests {
             let lanes: [i64; 2] = core::array::from_fn(|_| next() as i64 >> 33);
             unsafe { vld1q_s64(lanes.as_ptr()) }
         }).collect();
-        let check_one = |xs: &[[int16x8_t; N]; SWEEP], keys: &[i16], groups: usize| {
+        let check_one = |xs: &[SweepRow; SWEEP], keys: &[i16], groups: usize| {
             let mut seq_keys = vec![0i16; keys.len()];
             for s in 0..N {
                 for g in 0..groups {
@@ -2674,7 +2681,7 @@ mod tests {
         }
         let keys = vec![P1 as i16 / 2; SINK * N * ROWS * LOCK];
         for bound in [i16::MIN, i16::MAX] {
-            unsafe { xs.fill([vdupq_n_s16(bound); N]); }
+            unsafe { xs.fill(SweepRow([vdupq_n_s16(bound); N], [vdupq_n_s16(0); 1])); }
             check_one(&xs, &keys, SINK);
         }
     }
@@ -2683,7 +2690,7 @@ mod tests {
     #[test]
     fn terminal_sink_matches_wide() {
         unsafe fn check<const FRESH: bool>(
-            xs: &[[int16x8_t; N]; SWEEP], keys: &[i16], initial: &[int64x2_t], groups: usize,
+            xs: &[SweepRow; SWEEP], keys: &[i16], initial: &[int64x2_t], groups: usize,
         ) {
             let mut want = initial.to_vec();
             let mut got = initial.to_vec();
@@ -2708,8 +2715,8 @@ mod tests {
         }
         let mut state = 17u64;
         let mut next = || crate::ntt::tests::xorshift(&mut state);
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
-        for x in xs.iter_mut().flatten() {
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
+        for x in xs.iter_mut().flat_map(|row| row.0.iter_mut()) {
             let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
             *x = unsafe { vld1q_s16(lanes.as_ptr()) };
         }
@@ -2729,7 +2736,7 @@ mod tests {
         let keys = vec![P1 as i16 / 2; SINK * N * ROWS * LOCK];
         for bound in [i16::MIN, i16::MAX] {
             unsafe {
-                xs.fill([vdupq_n_s16(bound); N]);
+                xs.fill(SweepRow([vdupq_n_s16(bound); N], [vdupq_n_s16(0); 1]));
                 check::<true>(&xs, &keys, &initial, SINK);
             }
         }
@@ -2743,10 +2750,10 @@ mod tests {
         use core::arch::aarch64::*;
         let mut state = 23u64;
         let mut next = move || crate::ntt::tests::xorshift(&mut state);
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
         for groups in 1..=SINK {
             let keys: Vec<i16> = (0..groups * N * ROWS * LOCK).map(|_| ((next() % 9721) as i64 - 4860) as i16).collect();
-            for x in xs.iter_mut().flatten() {
+            for x in xs.iter_mut().flat_map(|row| row.0.iter_mut()) {
                 let v: [i16; 8] = core::array::from_fn(|_| next() as i16);
                 *x = unsafe { vld1q_s16(v.as_ptr()) };
             }
@@ -2801,7 +2808,7 @@ mod tests {
         let mut state = 17u64;
         let mut next = move || crate::ntt::tests::xorshift(&mut state);
         let lanes = |v: &[int16x8_t; N]| -> Vec<[i16; 8]> { v.iter().map(|&x| unsafe { core::mem::transmute(x) }).collect() };
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
         for case in 0..3 {
             let mut old_acc = vec![unsafe { vdupq_n_s64(0) }; ROWS * 4 * N];
             let mut new_acc = old_acc.clone();
@@ -2814,7 +2821,7 @@ mod tests {
                     })
                     .collect();
                 let new: Vec<i16> = old.iter().map(|&k| centered(k as i64 * KEY_SCALE, P1)).collect();
-                for x in xs.iter_mut().flatten() {
+                for x in xs.iter_mut().flat_map(|row| row.0.iter_mut()) {
                     let v: [i16; 8] = core::array::from_fn(|_| match case {
                         2 => if next() & 1 == 0 { i16::MAX } else { i16::MIN },
                         _ => next() as i16,
@@ -3012,37 +3019,37 @@ mod leap_bench {
         let raw: Vec<u8> = (0..N * 4).map(|_| crate::ntt::tests::xorshift(&mut st) as u8).collect();
         for (i, v) in nib.iter_mut().enumerate() { *v = unsafe { vld1q_u8(raw.as_ptr().add(16 * i)) }; for _ in 0..0 {} }
         for v in nib.iter_mut() { *v = unsafe { vandq_u8(*v, vdupq_n_u8(15)) }; }
-        let mut xs: Box<[[int16x8_t; N]; SWEEP]> = unsafe { Box::new(core::mem::zeroed()) };
+        let mut xs: Box<[SweepRow; SWEEP]> = unsafe { Box::new(core::mem::zeroed()) };
         let words_buf: Vec<u8> = (0..LANES * 64 * 4096).map(|_| crate::ntt::tests::xorshift(&mut st) as u8).collect();
         let words: [(*const u8, usize); LANES] = core::array::from_fn(|c| (unsafe { words_buf.as_ptr().add(c * 64 * 4096) }, 64));
         let reps = 4096;
         for _ in 0..3 {
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { let x = &mut xs[0]; pass_lut::<PB>(&nib, x, kern); pass_c::<4>(x, kern); pass_d::<PB, false>(x, kern, &[], &mut []); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { let x = &mut xs[0].0; pass_lut::<PB>(&nib, x, kern); pass_c::<4>(x, kern); pass_d::<PB, false>(x, kern, &[], &mut []); } core::hint::black_box(&mut *xs); }
             let l1 = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for r in 0..reps { unsafe { let x = &mut xs[r % SWEEP]; pass_lut::<PB>(&nib, x, kern); pass_c::<4>(x, kern); pass_d::<PB, false>(x, kern, &[], &mut []); } core::hint::black_box(&mut *xs); }
+            for r in 0..reps { unsafe { let x = &mut xs[r % SWEEP].0; pass_lut::<PB>(&nib, x, kern); pass_c::<4>(x, kern); pass_d::<PB, false>(x, kern, &[], &mut []); } core::hint::black_box(&mut *xs); }
             let l2 = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
             for r in 0..reps { unsafe { let at = pass_words(&words, 4096 * 8, (r / 8 % 512) * 8, r % 8); indices(&at, &mut nib); } core::hint::black_box(&mut *nib); }
             let ix = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { pass_lut::<PB>(&nib, &mut xs[0], kern); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { pass_lut::<PB>(&nib, &mut xs[0].0, kern); } core::hint::black_box(&mut *xs); }
             let lut = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { pass_c::<4>(&mut xs[0], kern); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { pass_c::<4>(&mut xs[0].0, kern); } core::hint::black_box(&mut *xs); }
             let pc = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { pass_d::<PB, false>(&mut xs[0], kern, &[], &mut []); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { pass_d::<PB, false>(&mut xs[0].0, kern, &[], &mut []); } core::hint::black_box(&mut *xs); }
             let pd = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { pass_d_asm(&mut xs[0], kern); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { pass_d_asm(&mut xs[0].0, kern); } core::hint::black_box(&mut *xs); }
             let pda = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { pass_c_asm(&mut xs[0], kern); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { pass_c_asm(&mut xs[0].0, kern); } core::hint::black_box(&mut *xs); }
             let pca = t.elapsed().as_nanos() as f64 / reps as f64;
             let t = std::time::Instant::now();
-            for _ in 0..reps { unsafe { pass_lut_asm(&nib, &mut xs[0], kern); } core::hint::black_box(&mut *xs); }
+            for _ in 0..reps { unsafe { pass_lut_asm(&nib, &mut xs[0].0, kern); } core::hint::black_box(&mut *xs); }
             let la = t.elapsed().as_nanos() as f64 / reps as f64;
             println!("pass_d_asm {pda:.0} ns vs pass_d {pd:.0} ns; pass_c_asm {pca:.0} ns vs pass_c {pc:.0} ns; pass_lut_asm {la:.0} vs {lut:.0} ns");
             println!("per transform (648 vectors): L1 {l1:.0} ns ({:.2} cyc/vec), cycling xs {l2:.0} ns; indices {ix:.0}, lut {lut:.0}, pass_c {pc:.0}, pass_d {pd:.0} ns", l1 * 2.99 / N as f64);

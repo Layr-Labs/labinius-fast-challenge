@@ -859,13 +859,14 @@ unsafe fn replay_terminal<const COMPACT: bool>(
 /// overlaps all 16 `sqxtn`/`sqxtn2` instructions on idle `V1/V3` pipes with the final `sdot`s on `V0/V2`.
 #[cfg(target_feature = "sve")]
 #[inline(never)]
-unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+unsafe fn sink_sve_seq_peel<const REPLAY: bool, const TILED: bool>(
+    xs: *const int16x8_t, keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
-    const XS: usize = N * 16;
+    let slots = if TILED { NODE } else { N };
+    let xs_stride = if TILED { NODE * 16 } else { N * 16 };
     const _: () = assert!(ROWS == 5 && LOCK == 8);
-    debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
+    debug_assert!(acc.len() == 4 * slots && (1..=SINK).contains(&groups));
     if REPLAY {
         core::arch::asm!(
             "2:",
@@ -921,14 +922,14 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
             "add {z}, {z}, #16",
             "subs {slots}, {slots}, #1",
             "b.ne 2b",
-            z = inout(reg) xs.as_ptr() => _,
+            z = inout(reg) xs => _,
             kp = inout(reg) keys => _,
-            slots = inout(reg) N => _,
+            slots = inout(reg) slots => _,
             groups = in(reg) groups,
-            xs4 = in(reg) 4 * XS,
-            xs1 = const XS,
-            xs2 = const 2 * XS,
-            xs3 = const 3 * XS,
+            xs4 = in(reg) 4 * xs_stride,
+            xs1 = const if TILED { NODE * 16 } else { N * 16 },
+            xs2 = const if TILED { 2 * NODE * 16 } else { 2 * N * 16 },
+            xs3 = const if TILED { 3 * NODE * 16 } else { 3 * N * 16 },
             zp = out(reg) _,
             n = out(reg) _,
             coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
@@ -1227,14 +1228,14 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "mrs {status}, fpsr",
         "msr fpsr, {saved}",
         a = inout(reg) acc.as_mut_ptr() => _,
-        z = inout(reg) xs.as_ptr() => _,
+        z = inout(reg) xs => _,
         kp = inout(reg) keys => _,
-        slots = inout(reg) N => _,
+        slots = inout(reg) slots => _,
         groups = in(reg) groups,
-        xs4 = in(reg) 4 * XS,
-        xs1 = const XS,
-        xs2 = const 2 * XS,
-        xs3 = const 3 * XS,
+        xs4 = in(reg) 4 * xs_stride,
+        xs1 = const if TILED { NODE * 16 } else { N * 16 },
+        xs2 = const if TILED { 2 * NODE * 16 } else { 2 * N * 16 },
+        xs3 = const if TILED { 3 * NODE * 16 } else { 3 * N * 16 },
         zp = out(reg) _,
         n = out(reg) _,
         saved = out(reg) _,
@@ -1262,7 +1263,7 @@ unsafe fn replay_terminal_seq(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
-    sink_sve_seq_peel::<true>(xs, keys, acc, groups, compact);
+    sink_sve_seq_peel::<true, false>(xs.as_ptr().cast(), keys, acc, groups, compact);
 }
 
 #[cfg(target_feature = "sve")]
@@ -1272,7 +1273,7 @@ unsafe fn sink_terminal_compact_seq(
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve_seq_peel::<false>(xs, keys, base_acc, groups, compact) {
+    if sink_sve_seq_peel::<false, false>(xs.as_ptr().cast(), keys, base_acc, groups, compact) {
         replay_terminal_seq(xs, keys, base_acc, groups, compact);
     }
 }
@@ -1858,12 +1859,47 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
     }
 }
 
+// A tile is one complete level-4 node across all elements in a chunk. Tail stores
+// are still contiguous within each node; the sink's eight element rows are now
+// just 432 bytes apart rather than 10,368, and each tile is consumed in order.
+const NODE: usize = 27;
+const _: () = assert!(N % NODE == 0);
+
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+unsafe fn sink_terminal_tiled(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base: &mut [int64x2_t; 4 * N],
+    groups: usize, narrowed: &mut NarrowedDigits,
+) {
+    let src = xs.as_ptr().cast::<int16x8_t>();
+    let out = narrowed.as_mut_ptr().cast::<int16x8_t>();
+    for first in (0..N).step_by(NODE) {
+        let y = src.add(first * SWEEP);
+        let k = keys.add(first * groups * ROWS * LOCK);
+        let a = &mut base[4 * first..4 * (first + NODE)];
+        let d = out.add(first);
+        if sink_sve_seq_peel::<false, true>(y, k, a, groups, d) {
+            sink_sve_seq_peel::<true, true>(y, k, a, groups, d);
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+unsafe fn replay_tail_tiled(sc: &[int16x8_t; N], dst: *mut int16x8_t, kern: &Kernel) {
+    let mut row = [vdupq_n_s16(0); N];
+    replay_tail_diagonal(sc, &mut row, kern);
+    for first in (0..N).step_by(NODE) {
+        core::ptr::copy_nonoverlapping(row.as_ptr().add(first), dst.add(first * SWEEP), NODE);
+    }
+}
+
 /// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
 /// Hoisted completely out of the generic `pass_words` path so LLVM emits zero bounds-check
 /// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn forward_batch_diagonal_full(
+unsafe fn forward_batch_diagonal_full<const TILED: bool>(
     wt: &[*const u8; LANES],
     next_wt: &[*const u8; LANES],
     e: usize,
@@ -1901,11 +1937,18 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+            if TILED {
+                replay_tail_tiled(sc, xs.as_mut_ptr().cast::<int16x8_t>().add((i - 1) * NODE), kern);
+            } else {
+                replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+            }
         }
-        let x = xs.get_unchecked_mut(i);
         lut_pass_packed_inline(nib, sc, kern);
-        pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
+        if TILED {
+            super::forward_diagonal::pass_tail_diagonal_tiled::<SWEEP>(sc, xs.as_mut_ptr().cast::<int16x8_t>().add(i * NODE), kern);
+        } else {
+            pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, xs.get_unchecked_mut(i), kern);
+        }
     }
     if count > 0 {
         let status: u64;
@@ -1915,7 +1958,11 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(count - 1), kern);
+            if TILED {
+                replay_tail_tiled(sc, xs.as_mut_ptr().cast::<int16x8_t>().add((count - 1) * NODE), kern);
+            } else {
+                replay_tail_diagonal(sc, xs.get_unchecked_mut(count - 1), kern);
+            }
         }
     }
 }
@@ -2004,9 +2051,12 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
-            if V == 18 {
+            let tiled = cfg!(target_feature = "sve") && V == 18 && a.seq_keys && all_s64 && e + count <= a.elements;
+            if tiled {
+                forward_batch_diagonal_full::<true>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+            } else if V == 18 {
                 if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                    forward_batch_diagonal_full::<false>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
                 } else {
                     forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }
@@ -2028,7 +2078,10 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
-            if a.seq_keys {
+            if tiled {
+                #[cfg(target_feature = "sve")]
+                sink_terminal_tiled(xs, keys, &mut base_accs[t], groups, narrowed);
+            } else if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
@@ -2656,6 +2709,26 @@ mod tests {
             unsafe {
                 sink_terminal_compact(xs, keys.as_ptr(), &mut base_want, groups, &mut nar_want);
                 sink_terminal_compact_seq(xs, seq_keys.as_ptr(), &mut base_got, groups, &mut nar_got);
+                #[cfg(target_feature = "sve")]
+                {
+                    let mut tiled = vec![vdupq_n_s16(0); SWEEP * N];
+                    for (i, row) in xs[..groups * LOCK].iter().enumerate() {
+                        for first in (0..N).step_by(NODE) {
+                            let at = first * SWEEP + i * NODE;
+                            tiled[at..at + NODE].copy_from_slice(&row[first..first + NODE]);
+                        }
+                    }
+                    let mut tile_base = initial.clone();
+                    let mut tile_digits = Box::new([[vdupq_n_s16(0); N]; DIGITS]);
+                    sink_terminal_tiled(
+                        &*tiled.as_ptr().cast(), seq_keys.as_ptr(),
+                        tile_base.as_mut_slice().try_into().unwrap(), groups, &mut tile_digits,
+                    );
+                    assert_eq!(tile_base.as_slice().align_to::<[i64; 2]>().1, base_got.as_slice().align_to::<[i64; 2]>().1);
+                    for (got, expected) in tile_digits.iter().zip(nar_got.iter()) {
+                        assert_eq!(got.align_to::<[i16; 8]>().1, expected.align_to::<[i16; 8]>().1);
+                    }
+                }
                 for q in 0..4 * N {
                     assert_eq!(core::mem::transmute::<_, [i64; 2]>(base_got[q]),
                                core::mem::transmute::<_, [i64; 2]>(base_want[q]), "base q={q} groups={groups}");

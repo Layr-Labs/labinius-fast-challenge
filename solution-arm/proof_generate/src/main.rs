@@ -905,10 +905,11 @@ impl Proof {
     }
 }
 
-fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
+fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript, timer: &mut Timer) -> (Vec<B128>, Vec<[[u64; 3]; 2]>, Vec<F162>, F162) {
     #[cfg(target_arch = "aarch64")]
     if let Some(prepared) = labinius::fields::lean::Prepared::new(values, hi) {
         let partials = prepared.partials();
+        timer.lap("partials");
         let value = partials.iter().zip(cf::eq_expand_b128(lo))
             .fold(B128::ZERO, |a, (&v, e)| a + v * e);
         t.absorb_b128(&[value]);
@@ -929,6 +930,7 @@ fn switch_proof(values: &[B128], lo: &[B128], hi: &[B128], t: &mut Transcript) -
     }
     let mut ws = cf::Workspace::new(LOG_PACKED, 1);
     let partials = ws.partial_evals(0, values, hi);
+    timer.lap("partials");
     let value = partials
         .iter()
         .zip(cf::eq_expand_b128(lo))
@@ -966,7 +968,7 @@ fn prove(seed: &[u8; 32], modulus: u128, values: &[B128], timer: &mut Timer, out
     let (commitment, published_commitment) = target.finish();
     let lo = t.sample_b128(b"r-lo", 7);
     let hi = t.sample_b128(b"r-hi", LOG_PACKED);
-    let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t);
+    let (partials, rounds, coords, opened) = switch_proof(values, &lo, &hi, &mut t, timer);
     t.absorb_f162(&[opened]);
     timer.lap("switch");
     let (p0, _) = split_point(&coords);
@@ -1019,7 +1021,7 @@ impl Timer {
         let mut line = String::with_capacity(256);
         line.push_str("labinius-arm");
         for phase in ["read", "commit", "switch", "row", "fold", "write"] {
-            let t = if phase == "read" { us("table") + us("pool") } else { us(phase) };
+            let t = if phase == "read" { us("table") + us("pool") } else if phase == "switch" { us("partials") + us("switch") } else { us(phase) };
             line.push_str(&format!(" {phase}_ms={}", t / 1000));
         }
         line.push_str("\nlabinius-arm-us");

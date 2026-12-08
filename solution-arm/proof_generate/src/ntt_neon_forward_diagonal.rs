@@ -5335,7 +5335,7 @@ const REPLAY_SCALE_SCALED: [(i16, i16); 9] = [
 /// (`20 -> 21 -> 22 -> 23 -> 24 -> 25`, single pinned `v15`, zero `bl`/`ret`, zero `ldr q15`
 /// inside loop, cross-node overlap = [34, 22, 45, 39, 41] instructions).
 macro_rules! forward_diagonal_loop6_ov40_body {
-    ($x:expr, $y:expr, $kern:expr; [$($ep:literal),*]; [$($op:tt)*]) => {{
+    ($x:expr, $y:expr, $kern:expr, $step:literal; [$($ep:literal),*]; [$($op:tt)*]) => {{
     let x = $x; let y = $y; let kern = $kern;
     core::arch::asm!(
         "ldr q15, [{kc}]",
@@ -5801,7 +5801,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqrdmulh v20.8h, v20.8h, v15.h[7]",
         "mla v10.8h, v23.8h, v15.h[0]",
         "sqadd v23.8h, v2.8h, v28.8h",
-        "add {y}, {y}, #432",
+        $step,
         "mla v1.8h, v3.8h, v15.h[0]",
         "mls v31.8h, v20.8h, v15.h[0]",
         "sub v20.8h, v21.8h, v10.8h",
@@ -6216,7 +6216,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mls v12.8h, v17.8h, v15.h[0]",
         "add v17.8h, v10.8h, v23.8h",
         "sub v8.8h, v10.8h, v23.8h",
-        "add {y}, {y}, #432",
+        $step,
         "mls v19.8h, v22.8h, v15.h[0]",
         "mls v9.8h, v30.8h, v15.h[0]",
         "sqsub v22.8h, v24.8h, v25.8h",
@@ -6651,7 +6651,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqrdmulh v19.8h, v19.8h, v15.h[3]",
         "sub v27.8h, v12.8h, v13.8h",
         "str q3, [{y}, #416]",
-        "add {y}, {y}, #432",
+        $step,
         "add v3.8h, v13.8h, v12.8h",
         "sub v12.8h, v18.8h, v29.8h",
         "add v18.8h, v29.8h, v18.8h",
@@ -7082,7 +7082,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mls v23.8h, v18.8h, v15.h[0]",
         "sqrdmulh v18.8h, v1.8h, v15.h[3]",
         "sqadd v28.8h, v6.8h, v21.8h",
-        "add {y}, {y}, #432",
+        $step,
         "mls v29.8h, v17.8h, v15.h[0]",
         "sub v17.8h, v3.8h, v4.8h",
         "add v1.8h, v4.8h, v3.8h",
@@ -7496,7 +7496,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqrdmulh v7.8h, v7.8h, v15.h[7]",
         "mls v22.8h, v31.8h, v15.h[0]",
         "mla v27.8h, v25.8h, v15.h[2]",
-        "add {y}, {y}, #432",
+        $step,
         "mla v13.8h, v1.8h, v15.h[2]",
         "mls v10.8h, v7.8h, v15.h[0]",
         "sqrdmulh v31.8h, v25.8h, v15.h[3]",
@@ -7898,7 +7898,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v21.8h, v12.8h, v15.h[4]",
         "mls v17.8h, v1.8h, v15.h[0]",
         "sqrdmulh v1.8h, v12.8h, v15.h[5]",
-        "add {y}, {y}, #432",
+        $step,
         "b 2b",
         ".p2align 4",
         "3:",
@@ -7991,10 +7991,10 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "sqsub v20.8h, v21.8h, v16.8h",
         "stp q19, q17, [{y}, #368]",
         "stp q18, q20, [{y}, #400]",
-        "add {y}, {y}, #432",
+        $step,
         $($ep,)*
         x = inout(reg) x.as_ptr() => _,
-        y = inout(reg) y.as_mut_ptr() => _,
+        y = inout(reg) y => _,
         c = inout(reg) kern.forward_diagonal.as_ptr() => _,
         kc = in(reg) kern.kc_diagonal.as_ptr(),
         cnt = out(reg) _,
@@ -8008,11 +8008,20 @@ macro_rules! forward_diagonal_loop6_ov40_body {
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_loop6_ov40_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
     let status: u64;
-    forward_diagonal_loop6_ov40_body!(x, y, kern; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
+    forward_diagonal_loop6_ov40_body!(x, y.as_mut_ptr(), kern, "add {y}, {y}, #432"; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
     status
 }
 
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) {
-    forward_diagonal_loop6_ov40_body!(x, y, kern; []; []);
+    forward_diagonal_loop6_ov40_body!(x, y.as_mut_ptr(), kern, "add {y}, {y}, #432"; []; []);
+}
+
+/// Write each complete 27-frequency node to its own region in the sweep buffer.
+/// Caller provides space for 24 nodes, each with a row for every transform in the sweep.
+#[inline(always)]
+pub unsafe fn pass_tail_diagonal_tiled<const SWEEP: usize>(
+    x: &[int16x8_t; N], y: *mut int16x8_t, kern: &Kernel,
+) {
+    forward_diagonal_loop6_ov40_body!(x, y, kern, "add {y}, {y}, {stride}"; []; [stride = in(reg) SWEEP * 432,]);
 }

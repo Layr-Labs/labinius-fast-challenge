@@ -2648,8 +2648,7 @@ pub unsafe fn pass_tail_guarded_diagonal(x: &[int16x8_t; N], y: &mut [int16x8_t;
 }
 
 macro_rules! forward_diagonal_nomsr_asm {
-    ($x:expr, $y:expr, $kern:expr) => {{
-    let status: u64;
+    ($x:expr, $y:expr, $kern:expr; [$($ep:literal),*]; [$($op:tt)*]) => {{
     core::arch::asm!(
         "ldr q15, [{kc}]",
         "bl 20f",
@@ -5272,28 +5271,36 @@ macro_rules! forward_diagonal_nomsr_asm {
         "stp q20, q21, [{y}, #400]",
         "ret",
         "9:",
-        "mrs {status}, fpsr",
+        $($ep,)*
         x = inout(reg) $x.as_ptr() => _,
         y = inout(reg) $y.as_mut_ptr() => _,
         c = inout(reg) $kern.forward_diagonal.as_ptr() => _,
         kc = in(reg) $kern.kc_diagonal.as_ptr(),
         out("x30") _,
-        status = lateout(reg) status,
+        $($op)*
         out("v0") _, out("v1") _, out("v2") _, out("v3") _, out("v4") _, out("v5") _, out("v6") _, out("v7") _, out("v8") _, out("v9") _, out("v10") _, out("v11") _, out("v12") _, out("v13") _, out("v14") _, out("v15") _, out("v16") _, out("v17") _, out("v18") _, out("v19") _, out("v20") _, out("v21") _, out("v22") _, out("v23") _, out("v24") _, out("v25") _, out("v26") _, out("v27") _, out("v28") _, out("v29") _, out("v30") _, out("v31") _,
         options(nostack)
     );
-    status
     }};
 }
 
 #[inline(never)]
 pub unsafe fn pass_tail_guarded_diagonal_nomsr(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    forward_diagonal_nomsr_asm!(x, y, kern)
+    let status: u64;
+    forward_diagonal_nomsr_asm!(x, y, kern; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
+    status
 }
 
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_nomsr_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
-    forward_diagonal_nomsr_asm!(x, y, kern)
+    let status: u64;
+    forward_diagonal_nomsr_asm!(x, y, kern; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
+    status
+}
+
+#[inline(always)]
+pub(super) unsafe fn pass_tail_guarded_diagonal_unrolled_nomrs(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) {
+    forward_diagonal_nomsr_asm!(x, y, kern; []; []);
 }
 
 /// Replay the complete original tail, then apply its rotated diagonal output scale

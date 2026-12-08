@@ -5335,7 +5335,7 @@ const REPLAY_SCALE_SCALED: [(i16, i16); 9] = [
 /// (`20 -> 21 -> 22 -> 23 -> 24 -> 25`, single pinned `v15`, zero `bl`/`ret`, zero `ldr q15`
 /// inside loop, cross-node overlap = [34, 22, 45, 39, 41] instructions).
 macro_rules! forward_diagonal_loop6_ov40_body {
-    ($x:expr, $y:expr, $kern:expr; [$($ep:literal),*]; [$($op:tt)*]) => {{
+    ($x:expr, $y:expr, $kern:expr, $step:literal; [$($ep:literal),*]; [$($op:tt)*]) => {{
     let x = $x; let y = $y; let kern = $kern;
     core::arch::asm!(
         "ldr q15, [{kc}]",
@@ -7898,7 +7898,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "mul v21.8h, v12.8h, v15.h[4]",
         "mls v17.8h, v1.8h, v15.h[0]",
         "sqrdmulh v1.8h, v12.8h, v15.h[5]",
-        "add {y}, {y}, #432",
+        $step,
         "b 2b",
         ".p2align 4",
         "3:",
@@ -7994,7 +7994,7 @@ macro_rules! forward_diagonal_loop6_ov40_body {
         "add {y}, {y}, #432",
         $($ep,)*
         x = inout(reg) x.as_ptr() => _,
-        y = inout(reg) y.as_mut_ptr() => _,
+        y = inout(reg) y => _,
         c = inout(reg) kern.forward_diagonal.as_ptr() => _,
         kc = in(reg) kern.kc_diagonal.as_ptr(),
         cnt = out(reg) _,
@@ -8008,11 +8008,21 @@ macro_rules! forward_diagonal_loop6_ov40_body {
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_loop6_ov40_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) -> u64 {
     let status: u64;
-    forward_diagonal_loop6_ov40_body!(x, y, kern; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
+    forward_diagonal_loop6_ov40_body!(x, y.as_mut_ptr(), kern, "add {y}, {y}, #432"; ["mrs {status}, fpsr"]; [status = lateout(reg) status,]);
     status
 }
 
 #[inline(always)]
 pub unsafe fn pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(x: &[int16x8_t; N], y: &mut [int16x8_t; N], kern: &Kernel) {
-    forward_diagonal_loop6_ov40_body!(x, y, kern; []; []);
+    forward_diagonal_loop6_ov40_body!(x, y.as_mut_ptr(), kern, "add {y}, {y}, #432"; []; []);
+}
+
+/// Write each 162-frequency quarter to its own region in the sweep buffer.
+/// Six consecutive radix-3 nodes retain the original 432-byte step; only the
+/// quarter boundary bypasses the rows for the other transforms.
+#[inline(always)]
+pub unsafe fn pass_tail_diagonal_tiled<const SWEEP: usize>(
+    x: &[int16x8_t; N], y: *mut int16x8_t, kern: &Kernel,
+) {
+    forward_diagonal_loop6_ov40_body!(x, y, kern, "add {y}, {y}, {stride}"; []; [stride = in(reg) (SWEEP - 1) * 2592 + 432,]);
 }

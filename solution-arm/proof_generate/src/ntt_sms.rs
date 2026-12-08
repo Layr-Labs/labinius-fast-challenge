@@ -1814,9 +1814,10 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
     core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
 
-/// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
-/// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
-const K: usize = 16;
+/// Number of simultaneous eight-column batches. Smaller panels keep more
+/// base and digit accumulators in private cache, at the cost of rereading
+/// the immutable key in each panel.
+const K: usize = 4;
 
 /// Single-sweep commitment over `k <= K` batches using compact 64-byte-stride base accumulators
 /// and immediate L1-hot per-batch chunk-end inversion.
@@ -2165,7 +2166,7 @@ struct Scratch {
     xs: [[int16x8_t; N]; SWEEP],
     /// The transform scratch: L1-resident, reused for every transform and chunk-end inverse.
     sc: [int16x8_t; N],
-    /// Compact 64-byte-stride base accumulators for up to `K = 16` concurrent batches.
+    /// Compact 64-byte-stride base accumulators for up to `K` concurrent batches.
     base_accs: [[int64x2_t; 4 * N]; K],
     devs: [[int32x4_t; DIGITS * 2 * N]; K],
     dev16: [[int16x8_t; DIGITS * N]; K],

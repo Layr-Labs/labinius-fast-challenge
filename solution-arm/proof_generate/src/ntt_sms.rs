@@ -973,6 +973,9 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "subs {n}, {groups}, #4",
         "b.mi 5f",
         "3:",
+        "prfm pldl1keep, [{kp}, #640]",
+        "prfm pldl1keep, [{kp}, #704]",
+        "prfm pldl1keep, [{kp}, #768]",
         // Group 0: Cyc-11 ultra-early ldp q0,q1 (9 cyc cover) + Cyc-17 ldp q2,q3
         "ldr q30, [{zp}]",
         "ldr q31, [{zp}, #{xs1}]",

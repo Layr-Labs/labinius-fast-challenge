@@ -529,6 +529,15 @@ const _: () = assert!(CHUNK % SWEEP == 0 && SWEEP % LOCK == 0);
 
 type NarrowedDigits = [[int16x8_t; N]; DIGITS];
 
+// The diagonal tail emits consecutive 27-slot bands. Within each band,
+// store [quartet][slot][lane] so all four transforms of one slot share
+// a cache line. Even the short final chunk uses the full band stride.
+const SLOT_TILE: usize = 27;
+const WITNESS_QUARTET: usize = 4;
+const _: () = assert!(SWEEP % WITNESS_QUARTET == 0);
+const _: () = assert!(N % SLOT_TILE == 0);
+const SLOT_TILE_BYTES: usize = SLOT_TILE * core::mem::size_of::<int16x8_t>();
+
 #[cfg(any(target_feature = "sve", test))]
 #[repr(C, align(16))]
 struct AlignedI32x4([i32; 4]);
@@ -859,15 +868,20 @@ unsafe fn replay_terminal<const COMPACT: bool>(
 /// overlaps all 16 `sqxtn`/`sqxtn2` instructions on idle `V1/V3` pipes with the final `sdot`s on `V0/V2`.
 #[cfg(target_feature = "sve")]
 #[inline(never)]
-unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
+unsafe fn sink_sve_seq_peel<const REPLAY: bool, const TILED: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
+    let tile_skip = (SWEEP - WITNESS_QUARTET) * SLOT_TILE_BYTES;
     const XS: usize = N * 16;
+    let xs4 = WITNESS_QUARTET * if TILED { SLOT_TILE_BYTES } else { XS };
     const _: () = assert!(ROWS == 5 && LOCK == 8);
     debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
     if REPLAY {
         core::arch::asm!(
+            ".if {tiled}",
+            "mov {band}, #{tile_size}",
+            ".endif",
             "2:",
             "movi v12.16b, #0", "movi v13.16b, #0",
             "movi v14.16b, #0", "movi v15.16b, #0",
@@ -918,17 +932,29 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
             narrow_terminal_row!(20, 21, 22, 23, "{row2}"),
             narrow_terminal_row!(24, 25, 26, 27, "{row3}"),
             "add {compact}, {compact}, #16",
-            "add {z}, {z}, #16",
+            "add {z}, {z}, #{slot_step}",
+            ".if {tiled}",
+            "subs {band}, {band}, #1",
+            "b.ne 8f",
+            "add {z}, {z}, {tile_skip}",
+            "mov {band}, #{tile_size}",
+            "8:",
+            ".endif",
             "subs {slots}, {slots}, #1",
             "b.ne 2b",
             z = inout(reg) xs.as_ptr() => _,
             kp = inout(reg) keys => _,
             slots = inout(reg) N => _,
             groups = in(reg) groups,
-            xs4 = in(reg) 4 * XS,
-            xs1 = const XS,
-            xs2 = const 2 * XS,
-            xs3 = const 3 * XS,
+            xs4 = in(reg) xs4,
+            xs1 = const { if TILED { 16 } else { N * 16 } },
+            xs2 = const { 2 * if TILED { 16 } else { N * 16 } },
+            xs3 = const { 3 * if TILED { 16 } else { N * 16 } },
+            slot_step = const { if TILED { WITNESS_QUARTET * 16 } else { 16 } },
+            tiled = const TILED as usize,
+            tile_size = const SLOT_TILE,
+            tile_skip = in(reg) tile_skip,
+            band = out(reg) _,
             zp = out(reg) _,
             n = out(reg) _,
             coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
@@ -947,6 +973,9 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
 
     let status: u64;
     core::arch::asm!(
+        ".if {tiled}",
+        "mov {band}, #{tile_size}",
+        ".endif",
         "mrs {saved}, fpsr",
         "msr fpsr, xzr",
         "ldr q5, [{coefficients}]",
@@ -1122,7 +1151,14 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sqxtn v26.2s, v26.2d",      "sqxtn2 v26.4s, v27.2d",
         "subs {slots}, {slots}, #1",
         "b.eq 6f",
-        "add {z}, {z}, #16",
+        "add {z}, {z}, #{slot_step}",
+        ".if {tiled}",
+        "subs {band}, {band}, #1",
+        "b.ne 8f",
+        "add {z}, {z}, {tile_skip}",
+        "mov {band}, #{tile_size}",
+        "8:",
+        ".endif",
         "add {a}, {a}, #64",
         "ldp q0, q1, [{kp}]",
         "ldp q8, q9, [{a}, #0]",
@@ -1231,10 +1267,15 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         kp = inout(reg) keys => _,
         slots = inout(reg) N => _,
         groups = in(reg) groups,
-        xs4 = in(reg) 4 * XS,
-        xs1 = const XS,
-        xs2 = const 2 * XS,
-        xs3 = const 3 * XS,
+        xs4 = in(reg) xs4,
+        xs1 = const { if TILED { 16 } else { N * 16 } },
+        xs2 = const { 2 * if TILED { 16 } else { N * 16 } },
+        xs3 = const { 3 * if TILED { 16 } else { N * 16 } },
+        slot_step = const { if TILED { WITNESS_QUARTET * 16 } else { 16 } },
+        tiled = const TILED as usize,
+        tile_size = const SLOT_TILE,
+        tile_skip = in(reg) tile_skip,
+        band = out(reg) _,
         zp = out(reg) _,
         n = out(reg) _,
         saved = out(reg) _,
@@ -1258,11 +1299,11 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
 #[cfg(target_feature = "sve")]
 #[cold]
 #[inline(never)]
-unsafe fn replay_terminal_seq(
+unsafe fn replay_terminal_seq<const TILED: bool>(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
-    sink_sve_seq_peel::<true>(xs, keys, acc, groups, compact);
+    sink_sve_seq_peel::<true, TILED>(xs, keys, acc, groups, compact);
 }
 
 #[cfg(target_feature = "sve")]
@@ -1271,9 +1312,18 @@ unsafe fn sink_terminal_compact_seq(
     xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
+    sink_terminal_compact_seq_layout::<false>(xs, keys, base_acc, groups, narrowed);
+}
+
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn sink_terminal_compact_seq_layout<const TILED: bool>(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    narrowed: &mut NarrowedDigits,
+) {
     let compact = narrowed.as_mut_ptr().cast();
-    if sink_sve_seq_peel::<false>(xs, keys, base_acc, groups, compact) {
-        replay_terminal_seq(xs, keys, base_acc, groups, compact);
+    if sink_sve_seq_peel::<false, TILED>(xs, keys, base_acc, groups, compact) {
+        replay_terminal_seq::<TILED>(xs, keys, base_acc, groups, compact);
     }
 }
 
@@ -1858,12 +1908,23 @@ unsafe fn prefetch_words_s64(ptrs: &[*const u8; LANES], e: usize, t: usize) {
     }
 }
 
+#[inline(always)]
+fn diagonal_transform_offset<const TILED: bool>(transform: usize) -> usize {
+    if TILED {
+        let group = transform / WITNESS_QUARTET;
+        let lane = transform % WITNESS_QUARTET;
+        group * WITNESS_QUARTET * SLOT_TILE + lane
+    } else {
+        transform * N
+    }
+}
+
 /// Dedicated zero-bounds-check, stride-64, 2-base fused forward batch loop.
 /// Hoisted completely out of the generic `pass_words` path so LLVM emits zero bounds-check
 /// overhead and replaces all `madd` prefetch address calculations with `lsl #6`.
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-unsafe fn forward_batch_diagonal_full(
+unsafe fn forward_batch_diagonal_full<const TILED: bool>(
     wt: &[*const u8; LANES],
     next_wt: &[*const u8; LANES],
     e: usize,
@@ -1874,6 +1935,8 @@ unsafe fn forward_batch_diagonal_full(
     sc: &mut [int16x8_t; N],
     kern: &Kernel,
 ) {
+    let output_stride = if TILED { SWEEP * SLOT_TILE_BYTES } else { SLOT_TILE_BYTES };
+    let output = xs.as_mut_ptr().cast::<int16x8_t>();
     core::arch::asm!("msr fpsr, xzr", options(nostack));
     if PF_L1_ON && count > 0 {
         prefetch_words_l1_s64(wt, e, 0);
@@ -1901,11 +1964,12 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+            replay_diagonal_output::<TILED>(sc, output, i - 1, kern);
         }
-        let x = xs.get_unchecked_mut(i);
         lut_pass_packed_inline(nib, sc, kern);
-        pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
+        pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline::<TILED>(
+            sc, output.add(diagonal_transform_offset::<TILED>(i)), output_stride, kern,
+        );
     }
     if count > 0 {
         let status: u64;
@@ -1915,13 +1979,33 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(count - 1), kern);
+            replay_diagonal_output::<TILED>(sc, output, count - 1, kern);
         }
     }
 }
 
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+unsafe fn replay_diagonal_output<const TILED: bool>(
+    sc: &[int16x8_t; N], output: *mut int16x8_t, transform: usize, kern: &Kernel,
+) {
+    if TILED {
+        let mut exact = [vdupq_n_s16(0); N];
+        replay_tail_diagonal(sc, &mut exact, kern);
+        let base = diagonal_transform_offset::<true>(transform);
+        for (band, tile) in exact.chunks_exact(SLOT_TILE).enumerate() {
+            let band_ptr = output.add(band * SWEEP * SLOT_TILE + base);
+            for (slot, &v) in tile.iter().enumerate() {
+                band_ptr.add(slot * WITNESS_QUARTET).write(v);
+            }
+        }
+    } else {
+        replay_tail_diagonal(sc, &mut *output.add(transform * N).cast(), kern);
+    }
+}
+
 unsafe fn forward_batch_diagonal(
     words: &[[(*const u8, usize); LANES]; K],
     wt: &[(*const u8, usize); LANES],
@@ -2000,13 +2084,17 @@ unsafe fn sums_k<const V: u8>(
         let keys = a.data.as_ptr().add(e / LOCK * N * ROWS * LOCK);
         let c = (end - 1) / CHUNK;
         let do_flush = (c + 1) % FLUSH == 0 || end == a.elements;
+        let diagonal_full = V == 18 && all_s64 && e + count <= a.elements;
+        let tiled = cfg!(target_feature = "sve") && diagonal_full && a.seq_keys;
         for t in 0..k {
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
             if V == 18 {
-                if all_s64 && e + count <= a.elements {
-                    forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                if tiled {
+                    forward_batch_diagonal_full::<true>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
+                } else if diagonal_full {
+                    forward_batch_diagonal_full::<false>(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
                 } else {
                     forward_batch_diagonal(words, wt, a.elements, e, count, next_t, next_e, nib, xs, sc, kern);
                 }
@@ -2028,6 +2116,15 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
+            #[cfg(target_feature = "sve")]
+            if tiled {
+                sink_terminal_compact_seq_layout::<true>(xs, keys, &mut base_accs[t], groups, narrowed);
+            } else if a.seq_keys {
+                sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
+            } else {
+                sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
+            }
+            #[cfg(not(target_feature = "sve"))]
             if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {

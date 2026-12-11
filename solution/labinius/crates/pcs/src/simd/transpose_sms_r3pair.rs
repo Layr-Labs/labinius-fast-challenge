@@ -14,14 +14,25 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_into(
     // 6-bit indices (256-bit YMM pairing), shrinking SmsR3PairIndex32 from 5184 B to 3456 B.
     slice_b128_cols16_sms_r3pair_compact_into(cols, out);
 }
+/// Source-column prefetch distance (in B128 elements past each column pointer) used by the
+/// formerly non-prefetching paired emitters: 32 B128 = 512 B = four 128 B column chunks ahead.
+/// One group's sink work lasts microseconds, far longer than a DRAM miss, so four groups of
+/// lead hide the latency while halving the in-flight table footprint (16 streams x 512 B = 8 KB
+/// instead of 16 KB) that competes with the accumulators and key image in a shared L1.
+const R3PAIR_PF_DEFAULT: usize = 32;
+/// Extra distance added to the callers' own prefetch distance in the `_pf` wrappers (one knob).
+const R3PAIR_PF_EXTRA: usize = 0;
+/// Paired-first emitter, routed through the prefetching variant (identical output: prefetches
+/// change no data, see `paired_direct_pq_matches_standalone_interleave`).
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_first_into(
     cols: &[*const crate::fields::scalar::B128; 16],
     out: &mut SmsR3PairIndex32,
 ) {
-    slice_b128_cols16_sms_r3pair_compact_pair_first_into(cols, out);
+    slice_b128_cols16_sms_r3pair_compact_pair_first_pf_into(cols, out, R3PAIR_PF_DEFAULT);
 }
+/// Paired-first emitter with the caller's prefetch distance plus `R3PAIR_PF_EXTRA`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_pf_into(
@@ -29,8 +40,9 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_pf_into(
     out: &mut SmsR3PairIndex32,
     pf_b128: usize,
 ) {
-    slice_b128_cols16_sms_r3pair_compact_pair_first_pf_into(cols, out, pf_b128);
+    slice_b128_cols16_sms_r3pair_compact_pair_first_pf_into(cols, out, pf_b128 + R3PAIR_PF_EXTRA);
 }
+/// Paired-second emitter, routed through the prefetching variant (identical output).
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_into(
@@ -38,8 +50,9 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_into(
     prev: &mut SmsR3PairIndex32,
     out: &mut SmsR3PairIndex32,
 ) {
-    slice_b128_cols16_sms_r3pair_compact_pair_second_into(cols, prev, out);
+    slice_b128_cols16_sms_r3pair_compact_pair_second_pf_into(cols, prev, out, R3PAIR_PF_DEFAULT);
 }
+/// Paired-second emitter with the caller's prefetch distance plus `R3PAIR_PF_EXTRA`.
 #[inline]
 #[target_feature(enable = "avx512f,avx512bw,avx512vl,avx512vbmi,gfni")]
 pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_pf_into(
@@ -48,7 +61,7 @@ pub(crate) unsafe fn slice_b128_cols16_r3pair_pair_second_pf_into(
     out: &mut SmsR3PairIndex32,
     pf_b128: usize,
 ) {
-    slice_b128_cols16_sms_r3pair_compact_pair_second_pf_into(cols, prev, out, pf_b128);
+    slice_b128_cols16_sms_r3pair_compact_pair_second_pf_into(cols, prev, out, pf_b128 + R3PAIR_PF_EXTRA);
 }
 #[cfg(test)]
 mod r3pair_index_guard {

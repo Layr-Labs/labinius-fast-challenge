@@ -137,18 +137,18 @@ fn threads() -> usize {
     labinius::par::threads()
 }
 
-/// The read-only file mapping avoids a 256 MiB copy. Other platforms retain the owned path.
+/// The read-only file mapping avoids a 256 MiB copy on Linux and macOS. Other targets retain the owned path.
 // SAFETY: the mapping is read-only and owned by the value; the set-up thread hands it to `main`.
-#[cfg(all(target_os = "linux", target_endian = "little"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_endian = "little"))]
 unsafe impl Send for Table {}
 
 enum Table {
-    #[cfg(all(target_os = "linux", target_endian = "little"))]
+    #[cfg(all(any(target_os = "linux", target_os = "macos"), target_endian = "little"))]
     Mapped { ptr: *mut u8, len: usize, span: usize },
     Owned(Vec<B128>),
 }
 
-#[cfg(all(target_os = "linux", target_endian = "little"))]
+#[cfg(all(any(target_os = "linux", target_os = "macos"), target_endian = "little"))]
 mod table_sys {
     extern "C" {
         pub fn mmap(addr: *mut u8, len: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut u8;
@@ -162,7 +162,7 @@ impl std::ops::Deref for Table {
 
     fn deref(&self) -> &[B128] {
         match self {
-            #[cfg(all(target_os = "linux", target_endian = "little"))]
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), target_endian = "little"))]
             Self::Mapped { ptr, len, .. } => {
                 // SAFETY: this mapping is read-only, alive until Drop, page aligned, and contains
                 // exactly len little-endian words. B128 is transparent over u128.
@@ -175,7 +175,7 @@ impl std::ops::Deref for Table {
 
 impl Drop for Table {
     fn drop(&mut self) {
-        #[cfg(all(target_os = "linux", target_endian = "little"))]
+        #[cfg(all(any(target_os = "linux", target_os = "macos"), target_endian = "little"))]
         if let Self::Mapped { ptr, span, .. } = self {
             unsafe { table_sys::munmap(*ptr, *span) };
         }
@@ -191,6 +191,18 @@ fn load_table(path: &str, n: usize) -> Table {
     let file = std::fs::File::open(path).expect("read witness table");
     let len = file.metadata().expect("read witness table").len();
     assert_eq!(len, 16 * n as u64, "witness table has the wrong length");
+    #[cfg(all(target_os = "macos", target_endian = "little"))]
+    if n != 0 {
+        use std::os::fd::AsRawFd;
+        let span = 16 * n;
+        // PROT_READ | MAP_PRIVATE: map the trusted input directly, without a 256 MiB copy.
+        let ptr = unsafe { table_sys::mmap(std::ptr::null_mut(), span, 1, 2, file.as_raw_fd(), 0) };
+        if ptr as isize != -1 {
+            // MADV_WILLNEED lets the kernel prepare the file pages while the worker pool starts.
+            unsafe { table_sys::madvise(ptr, span, 3) };
+            return Table::Mapped { ptr, len: n, span };
+        }
+    }
     #[cfg(all(target_os = "linux", target_endian = "little"))]
     if n != 0 {
         use std::os::fd::AsRawFd;
@@ -545,7 +557,7 @@ fn row_evaluate(values: &[B128], p0: &[F162]) -> Vec<F162> {
     }
 }
 
-const ROW_BATCH: usize = 4;
+const ROW_BATCH: usize = 16;
 
 /// The sumcheck coordinates split into the row point `p0` and the column point `p1`.
 fn split_point(coords: &[F162]) -> (Vec<F162>, Vec<F162>) {
@@ -1236,11 +1248,16 @@ mod tests {
             std::fs::write(&path, &bytes).unwrap();
             let table = load_table(path.to_str().unwrap(), n);
             assert_eq!(&*table, &words);
-            #[cfg(all(target_os = "linux", target_endian = "little"))]
+            #[cfg(target_os = "macos")]
+            assert!(n == 0 || matches!(table, Table::Mapped { .. }));
+            #[cfg(all(any(target_os = "linux", target_os = "macos"), target_endian = "little"))]
             if let Table::Mapped { ptr, len, span } = &table {
+                #[cfg(target_os = "linux")]
                 assert_eq!(*ptr as usize % (2 << 20), 0);
+                #[cfg(target_os = "linux")]
+                assert_eq!(*span % (2 << 20), 0);
                 assert_eq!(*len, n);
-                assert!(*span >= 16 * n && *span % (2 << 20) == 0);
+                assert!(*span >= 16 * n);
             }
             assert_eq!(std::fs::read(&path).unwrap(), bytes);
         }

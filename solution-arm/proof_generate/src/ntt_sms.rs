@@ -1967,6 +1967,7 @@ unsafe fn sums_k<const V: u8>(
     a: &SmsMatrix,
     worker: usize,
     hook: bool,
+    base_seed: &[i64; N],
     nib: &mut [uint8x16_t; N / 4],
     xs: &mut [[int16x8_t; N]; SWEEP],
     sc: &mut [int16x8_t; N],
@@ -2027,6 +2028,9 @@ unsafe fn sums_k<const V: u8>(
                     lut_pass2(nib, sc, kern);
                     tail::<V>(sc, x, kern);
                 }
+            }
+            if e == 0 {
+                seed_base_compact(&mut base_accs[t], base_seed);
             }
             if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
@@ -2355,10 +2359,9 @@ fn commit_v_with<const V: u8>(
                         p.len = 0;
                     }
                 }
-                seed_base_compact(&mut base_accs[t], &base_seed);
             }
             sums_k::<V>(
-                &words, k, a, worker, hook && b0 == 0,
+                &words, k, a, worker, hook && b0 == 0, &base_seed,
                 nib, xs, sc, base_accs, narrowed, devs, dev16, patches,
             );
             let pv = vdupq_n_s16(p);
@@ -2368,6 +2371,48 @@ fn commit_v_with<const V: u8>(
             unsafe fn store_5b(p: *mut u8, v: u64) {
                 (p as *mut u32).write_unaligned((v as u32).to_le());
                 *p.add(4) = (v >> 32) as u8;
+            }
+            #[inline(always)]
+            unsafe fn finalize_pair(
+                kk: usize,
+                y_ptr: *const int16x8_t,
+                dev_ptr: *const int32x4_t,
+                mu_ptr: *const u32,
+                pv: int16x8_t,
+            ) -> ([u64; LANES], [u64; LANES]) {
+                const _: () = assert!(lattice::WEIGHTS[0].0 == 1 && lattice::WEIGHTS[0].1 == 0);
+                let h = kk + N / 2;
+                let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
+                let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
+                for half in 0..2 {
+                    let x = *dev_ptr.add(2 * kk + half);
+                    let yv = *dev_ptr.add(2 * h + half);
+                    let (i, j) = (2 * half, 2 * half + 1);
+                    lo[i] = vaddw_s32(lo[i], vget_low_s32(x));
+                    lo[j] = vaddw_high_s32(lo[j], x);
+                    hi[i] = vaddw_s32(hi[i], vget_low_s32(yv));
+                    hi[j] = vaddw_high_s32(hi[j], yv);
+                }
+                for d in 1..DIGITS {
+                    let (u, v) = lattice::WEIGHTS[d];
+                    let (u, v) = (u as i32, v as i32);
+                    let w = u + v;
+                    for half in 0..2 {
+                        let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
+                        let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
+                        let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
+                        let (i, j) = (2 * half, 2 * half + 1);
+                        lo[i] = vmlal_n_s32(lo[i], xl, u);
+                        lo[j] = vmlal_high_n_s32(lo[j], x, u);
+                        lo[i] = vmlsl_n_s32(lo[i], yl, v);
+                        lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
+                        hi[i] = vmlal_n_s32(hi[i], xl, v);
+                        hi[j] = vmlal_high_n_s32(hi[j], x, v);
+                        hi[i] = vmlal_n_s32(hi[i], yl, w);
+                        hi[j] = vmlal_high_n_s32(hi[j], yv, w);
+                    }
+                }
+                (crt8_neon(*y_ptr.add(kk), lo, pv), crt8_neon(*y_ptr.add(h), hi, pv))
             }
             #[inline(always)]
             unsafe fn finalize_batch<const FULL: bool>(
@@ -2385,30 +2430,7 @@ fn commit_v_with<const V: u8>(
                 // [0, COL_STRIDE) (at kk=322: off_hi+8 = 3238 <= 3240) and upper 3 bytes are overwritten
                 // by kk+1 (and exact 5-byte store_5b on kk=323).
                 for kk in 0..N / 2 - 1 {
-                    let h = kk + N / 2;
-                    let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
-                    let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
-                    for d in 0..DIGITS {
-                        let (u, v) = lattice::WEIGHTS[d];
-                        let (u, v) = (u as i32, v as i32);
-                        let w = u + v;
-                        for half in 0..2 {
-                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
-                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
-                            let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
-                            let (i, j) = (2 * half, 2 * half + 1);
-                            lo[i] = vmlal_n_s32(lo[i], xl, u);
-                            lo[j] = vmlal_high_n_s32(lo[j], x, u);
-                            lo[i] = vmlsl_n_s32(lo[i], yl, v);
-                            lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
-                            hi[i] = vmlal_n_s32(hi[i], xl, v);
-                            hi[j] = vmlal_high_n_s32(hi[j], x, v);
-                            hi[i] = vmlal_n_s32(hi[i], yl, w);
-                            hi[j] = vmlal_high_n_s32(hi[j], yv, w);
-                        }
-                    }
-                    let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
-                    let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+                    let (out_lo, out_hi) = finalize_pair(kk, y_ptr, dev_ptr, mu_ptr, pv);
                     let off_lo = kk * W;
                     let off_hi = off_lo + HALF_OFF;
                     for c in 0..n_cols {
@@ -2419,30 +2441,7 @@ fn commit_v_with<const V: u8>(
                 }
                 {
                     let kk = N / 2 - 1;
-                    let h = kk + N / 2;
-                    let mut lo = [vdupq_n_s64(*mu_ptr.add(kk) as i64); 4];
-                    let mut hi = [vdupq_n_s64(*mu_ptr.add(h) as i64); 4];
-                    for d in 0..DIGITS {
-                        let (u, v) = lattice::WEIGHTS[d];
-                        let (u, v) = (u as i32, v as i32);
-                        let w = u + v;
-                        for half in 0..2 {
-                            let x = *dev_ptr.add(d * 2 * N + 2 * kk + half);
-                            let yv = *dev_ptr.add(d * 2 * N + 2 * h + half);
-                            let (xl, yl) = (vget_low_s32(x), vget_low_s32(yv));
-                            let (i, j) = (2 * half, 2 * half + 1);
-                            lo[i] = vmlal_n_s32(lo[i], xl, u);
-                            lo[j] = vmlal_high_n_s32(lo[j], x, u);
-                            lo[i] = vmlsl_n_s32(lo[i], yl, v);
-                            lo[j] = vmlsl_high_n_s32(lo[j], yv, v);
-                            hi[i] = vmlal_n_s32(hi[i], xl, v);
-                            hi[j] = vmlal_high_n_s32(hi[j], x, v);
-                            hi[i] = vmlal_n_s32(hi[i], yl, w);
-                            hi[j] = vmlal_high_n_s32(hi[j], yv, w);
-                        }
-                    }
-                    let out_lo = crt8_neon(*y_ptr.add(kk), lo, pv);
-                    let out_hi = crt8_neon(*y_ptr.add(h), hi, pv);
+                    let (out_lo, out_hi) = finalize_pair(kk, y_ptr, dev_ptr, mu_ptr, pv);
                     let off_lo = kk * W;
                     let off_hi = off_lo + HALF_OFF;
                     for c in 0..n_cols {

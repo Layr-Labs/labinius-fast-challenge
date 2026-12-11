@@ -1277,6 +1277,295 @@ unsafe fn sink_terminal_compact_seq(
     }
 }
 
+/// Exact `i64` digit-row partial sums of one slot (`z12..z27`, 256 bytes) carried between the two
+/// halves of a split chunk sweep.
+type SplitDigits = [[int64x2_t; 4 * DIGITS]; N];
+
+/// Groups in the first half of a split chunk sweep: `xs` then holds at most `8 * 7 = 56`
+/// transforms (567 KiB instead of 1.03 MiB), so the per-batch working set (half of `xs`, the
+/// chunk's 658 KiB of `seq_keys`, the 166 KiB carry and the batch's accumulators) stays well inside
+/// a 2 MiB private L2 and the keys are reused from L2 by all `K` batches of a chunk.
+#[inline(always)]
+const fn split_first_groups(groups: usize) -> usize {
+    groups.div_ceil(2)
+}
+
+/// One half of a `seq_keys` terminal sweep over groups `g0..g0 + groups` of a chunk of
+/// `stride_groups` groups: `keys` points at group `g0` of slot 0, `xs[8 i..]` holds group `g0 + i`.
+/// The first half (`LAST == false`) adds the base row into `base_acc` and stores the four exact
+/// digit rows to `carry`; the last half continues from `carry` and narrows the digit rows into
+/// `compact` with the saturating terminal narrowing, reporting `FPSR.QC` (`REPLAY` recomputes the
+/// last half's digit rows from the unchanged `carry` with the exact narrowing and skips the base).
+#[cfg(target_feature = "sve")]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+unsafe fn sink_sve_seq_part<const LAST: bool, const REPLAY: bool>(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: *mut SplitDigits, compact: *mut int16x8_t,
+) -> bool {
+    const { assert!(!REPLAY || LAST) };
+    const XS: usize = N * 16;
+    const _: () = assert!(ROWS == 5 && LOCK == 8 && core::mem::size_of::<[int64x2_t; 4 * DIGITS]>() == 256);
+    debug_assert!(base_acc.len() == 4 * N && (1..=SINK).contains(&groups) && groups < stride_groups);
+    macro_rules! part {
+        ([$($init:literal),*], [$($post:expr),*], [$($before:literal),*], [$($after:literal),*], $($extra:tt)*) => {
+            core::arch::asm!(
+                $($before,)*
+                "2:",
+                ".if {keep_base}",
+                "ldp q8, q9, [{a}, #0]",
+                "ldp q10, q11, [{a}, #32]",
+                ".endif",
+                $( $init, )*
+                "mov {zp}, {z}",
+                "mov {kp}, {k}",
+                "mov {n}, {groups}",
+                "3:",
+                "ldp q0, q1, [{kp}]",
+                "ldp q2, q3, [{kp}, #32]",
+                "ldr q4, [{kp}, #64]",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[0]",
+                "sdot z9.d, z7.h, z0.h[0]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[0]",
+                "sdot z13.d, z7.h, z1.h[0]",
+                "sdot z16.d, z6.h, z2.h[0]",
+                "sdot z17.d, z7.h, z2.h[0]",
+                "sdot z20.d, z6.h, z3.h[0]",
+                "sdot z21.d, z7.h, z3.h[0]",
+                "sdot z24.d, z6.h, z4.h[0]",
+                "sdot z25.d, z7.h, z4.h[0]",
+                "ldr q6, [{zp}, #{xs2}]",
+                "ldr q7, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                ".if {keep_base}",
+                "sdot z10.d, z6.h, z0.h[0]",
+                "sdot z11.d, z7.h, z0.h[0]",
+                ".endif",
+                "sdot z14.d, z6.h, z1.h[0]",
+                "sdot z15.d, z7.h, z1.h[0]",
+                "sdot z18.d, z6.h, z2.h[0]",
+                "sdot z19.d, z7.h, z2.h[0]",
+                "sdot z22.d, z6.h, z3.h[0]",
+                "sdot z23.d, z7.h, z3.h[0]",
+                "sdot z26.d, z6.h, z4.h[0]",
+                "sdot z27.d, z7.h, z4.h[0]",
+                "ldr q6, [{zp}]",
+                "ldr q7, [{zp}, #{xs1}]",
+                ".if {keep_base}",
+                "sdot z8.d, z6.h, z0.h[1]",
+                "sdot z9.d, z7.h, z0.h[1]",
+                ".endif",
+                "sdot z12.d, z6.h, z1.h[1]",
+                "sdot z13.d, z7.h, z1.h[1]",
+                "sdot z16.d, z6.h, z2.h[1]",
+                "sdot z17.d, z7.h, z2.h[1]",
+                "sdot z20.d, z6.h, z3.h[1]",
+                "sdot z21.d, z7.h, z3.h[1]",
+                "sdot z24.d, z6.h, z4.h[1]",
+                "sdot z25.d, z7.h, z4.h[1]",
+                "ldr q6, [{zp}, #{xs2}]",
+                "ldr q7, [{zp}, #{xs3}]",
+                "add {zp}, {zp}, {xs4}",
+                "add {kp}, {kp}, #80",
+                ".if {keep_base}",
+                "sdot z10.d, z6.h, z0.h[1]",
+                "sdot z11.d, z7.h, z0.h[1]",
+                ".endif",
+                "sdot z14.d, z6.h, z1.h[1]",
+                "sdot z15.d, z7.h, z1.h[1]",
+                "sdot z18.d, z6.h, z2.h[1]",
+                "sdot z19.d, z7.h, z2.h[1]",
+                "sdot z22.d, z6.h, z3.h[1]",
+                "sdot z23.d, z7.h, z3.h[1]",
+                "sdot z26.d, z6.h, z4.h[1]",
+                "sdot z27.d, z7.h, z4.h[1]",
+                "subs {n}, {n}, #1",
+                "b.ne 3b",
+                ".if {keep_base}",
+                "stp q8, q9, [{a}, #0]",
+                "stp q10, q11, [{a}, #32]",
+                ".endif",
+                $($post,)*
+                "add {a}, {a}, #64",
+                "add {z}, {z}, #16",
+                "add {k}, {k}, {kstride}",
+                "add {c}, {c}, #256",
+                "subs {slots}, {slots}, #1",
+                "b.ne 2b",
+                $($after,)*
+                keep_base = const !REPLAY as usize,
+                a = inout(reg) base_acc.as_mut_ptr() => _,
+                z = inout(reg) xs.as_ptr() => _,
+                k = inout(reg) keys => _,
+                c = inout(reg) carry => _,
+                slots = inout(reg) N => _,
+                groups = in(reg) groups,
+                kstride = in(reg) stride_groups * ROWS * LOCK * 2,
+                xs4 = in(reg) 4 * XS,
+                xs1 = const XS,
+                xs2 = const 2 * XS,
+                xs3 = const 3 * XS,
+                zp = out(reg) _,
+                kp = out(reg) _,
+                n = out(reg) _,
+                $($extra)*
+                out("v0") _, out("v1") _, out("v2") _, out("v3") _,
+                out("v4") _, out("v5") _, out("v6") _, out("v7") _,
+                out("v8") _, out("v9") _, out("v10") _, out("v11") _,
+                out("v12") _, out("v13") _, out("v14") _, out("v15") _,
+                out("v16") _, out("v17") _, out("v18") _, out("v19") _,
+                out("v20") _, out("v21") _, out("v22") _, out("v23") _,
+                out("v24") _, out("v25") _, out("v26") _, out("v27") _,
+                out("v28") _, out("v29") _, out("v30") _, out("v31") _,
+                options(nostack)
+            )
+        };
+    }
+    if !LAST {
+        part!([
+            "movi v12.16b, #0", "movi v13.16b, #0",
+            "movi v14.16b, #0", "movi v15.16b, #0",
+            "movi v16.16b, #0", "movi v17.16b, #0",
+            "movi v18.16b, #0", "movi v19.16b, #0",
+            "movi v20.16b, #0", "movi v21.16b, #0",
+            "movi v22.16b, #0", "movi v23.16b, #0",
+            "movi v24.16b, #0", "movi v25.16b, #0",
+            "movi v26.16b, #0", "movi v27.16b, #0"
+        ], [
+            "stp q12, q13, [{c}, #0]", "stp q14, q15, [{c}, #32]",
+            "stp q16, q17, [{c}, #64]", "stp q18, q19, [{c}, #96]",
+            "stp q20, q21, [{c}, #128]", "stp q22, q23, [{c}, #160]",
+            "stp q24, q25, [{c}, #192]", "stp q26, q27, [{c}, #224]"
+        ], [], [],);
+        return false;
+    }
+    if REPLAY {
+        part!([
+            "ldp q12, q13, [{c}, #0]", "ldp q14, q15, [{c}, #32]",
+            "ldp q16, q17, [{c}, #64]", "ldp q18, q19, [{c}, #96]",
+            "ldp q20, q21, [{c}, #128]", "ldp q22, q23, [{c}, #160]",
+            "ldp q24, q25, [{c}, #192]", "ldp q26, q27, [{c}, #224]"
+        ], [
+            "ldr q0, [{coefficients}]",
+            narrow_terminal_row!(12, 13, 14, 15, "0"),
+            narrow_terminal_row!(16, 17, 18, 19, "{row1}"),
+            narrow_terminal_row!(20, 21, 22, 23, "{row2}"),
+            narrow_terminal_row!(24, 25, 26, 27, "{row3}"),
+            "add {compact}, {compact}, #16"
+        ], [], [],
+            coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
+            compact = inout(reg) compact => _,
+            row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+        );
+        return false;
+    }
+    const { assert!((P1 as i64 / 2) + (V31 as i64 * P1 as i64 - (1i64 << 31)).abs() <= P1 as i64) };
+    let status: u64;
+    part!([
+        "ldp q12, q13, [{c}, #0]", "ldp q14, q15, [{c}, #32]",
+        "ldp q16, q17, [{c}, #64]", "ldp q18, q19, [{c}, #96]",
+        "ldp q20, q21, [{c}, #128]", "ldp q22, q23, [{c}, #160]",
+        "ldp q24, q25, [{c}, #192]", "ldp q26, q27, [{c}, #224]"
+    ], [
+        narrow_saturated_all!(),
+        "add {compact}, {compact}, #16"
+    ], ["mrs {saved}, fpsr", "msr fpsr, xzr", "ldr q5, [{coefficients}]"], ["mrs {status}, fpsr", "msr fpsr, {saved}"],
+        saved = out(reg) _,
+        status = lateout(reg) status,
+        coefficients = in(reg) NARROW_COEFFICIENTS.0.as_ptr(),
+        compact = inout(reg) compact => _,
+        row1 = const 16 * N, row2 = const 32 * N, row3 = const 48 * N,
+    );
+    status & (1 << 27) != 0
+}
+
+/// First half of a split `seq_keys` terminal sweep (see [`sink_sve_seq_part`]).
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn sink_seq_split_first(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: &mut SplitDigits,
+) {
+    sink_sve_seq_part::<false, false>(xs, keys, base_acc, groups, stride_groups, carry, core::ptr::null_mut());
+}
+
+/// Last half of a split `seq_keys` terminal sweep; on saturation replays only the digit rows.
+#[cfg(target_feature = "sve")]
+#[inline(always)]
+unsafe fn sink_seq_split_last(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: &mut SplitDigits, narrowed: &mut NarrowedDigits,
+) {
+    let compact = narrowed.as_mut_ptr().cast();
+    if sink_sve_seq_part::<true, false>(xs, keys, base_acc, groups, stride_groups, carry, compact) {
+        replay_seq_split_last(xs, keys, base_acc, groups, stride_groups, carry, compact);
+    }
+}
+
+#[cfg(target_feature = "sve")]
+#[cold]
+#[inline(never)]
+unsafe fn replay_seq_split_last(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: &mut SplitDigits, compact: *mut int16x8_t,
+) {
+    sink_sve_seq_part::<true, true>(xs, keys, base_acc, groups, stride_groups, carry, compact);
+}
+
+/// The split halves without SVE (see [`sink_sve_seq_part`]).
+#[cfg(not(target_feature = "sve"))]
+#[inline(never)]
+unsafe fn sink_seq_split<const LAST: bool>(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: &mut SplitDigits, narrowed: Option<&mut NarrowedDigits>,
+) {
+    debug_assert!(base_acc.len() == 4 * N && (1..=SINK).contains(&groups) && groups < stride_groups);
+    let basep = base_acc.as_mut_ptr();
+    let mut narrowed = narrowed;
+    for s in 0..N {
+        let mut digits = if LAST { carry[s] } else { [vdupq_n_s64(0); 4 * DIGITS] };
+        for g in 0..groups {
+            let tile = keys.add((s * stride_groups + g) * ROWS * LOCK);
+            let y: [int16x8_t; LOCK] = core::array::from_fn(|i| *xs[LOCK * g + i].get_unchecked(s));
+            let (a, b): (&[int16x8_t; 4], &[int16x8_t; 4]) = (&*(y.as_ptr() as *const _), &*(y.as_ptr().add(4) as *const _));
+            dot(basep.add(4 * s), a, b, vld1q_s16(tile));
+            for d in 0..DIGITS {
+                dot(digits.as_mut_ptr().add(4 * d), a, b, vld1q_s16(tile.add((d + 1) * LOCK)));
+            }
+        }
+        if LAST {
+            let out = narrowed.as_deref_mut().expect("the last half narrows");
+            for d in 0..DIGITS {
+                out[d][s] = narrow_digit_slice(&*(digits.as_ptr().add(4 * d) as *const [int64x2_t; 4]));
+            }
+        } else {
+            carry[s] = digits;
+        }
+    }
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn sink_seq_split_first(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: &mut SplitDigits,
+) {
+    sink_seq_split::<false>(xs, keys, base_acc, groups, stride_groups, carry, None);
+}
+
+#[cfg(not(target_feature = "sve"))]
+#[inline(always)]
+unsafe fn sink_seq_split_last(
+    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    stride_groups: usize, carry: &mut SplitDigits, narrowed: &mut NarrowedDigits,
+) {
+    sink_seq_split::<true>(xs, keys, base_acc, groups, stride_groups, carry, Some(narrowed));
+}
+
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
 unsafe fn sink_terminal_compact_seq(
@@ -1814,6 +2103,9 @@ unsafe fn replay_tail_diagonal(sc: &[int16x8_t; N], x: &mut [int16x8_t; N], kern
     core::arch::asm!("msr fpsr, xzr", options(nostack));
 }
 
+/// Split every full `seq_keys` chunk sweep into two halves (see [`split_first_groups`]).
+const SPLIT_SWEEP: bool = true;
+
 /// Batches sharing a single sweep over the SMS key matrix (16 batches = all 128 columns of one
 /// worker at 8 threads, so the 26.5 MiB key matrix is streamed exactly once per worker).
 const K: usize = 16;
@@ -1975,6 +2267,7 @@ unsafe fn sums_k<const V: u8>(
     devs: &mut [[int32x4_t; DIGITS * 2 * N]; K],
     dev16: &mut [[int16x8_t; DIGITS * N]; K],
     patches: &mut [[zero::PatchLog; DIGITS]; K],
+    carry: &mut SplitDigits,
 ) {
     let kern = kernel(PB);
     let inv = lazy_inverse(PB);
@@ -2004,7 +2297,17 @@ unsafe fn sums_k<const V: u8>(
             let wt = &words[t];
             let next_t = if t + 1 < k { t + 1 } else { 0 };
             let next_e = if t + 1 < k { e } else { e + l };
-            if V == 18 {
+            // Split the chunk's groups in two halves so `xs` only ever holds half a chunk and the
+            // chunk's keys stay L2-resident across all `k` batches (see `split_first_groups`).
+            let split = V == 18 && SPLIT_SWEEP && all_s64 && a.seq_keys && groups >= 2 && e + count <= a.elements;
+            if split {
+                let ga = split_first_groups(groups);
+                let (ca, gb) = (ga * LOCK, groups - ga);
+                forward_batch_diagonal_full(&ptr_table[t], &ptr_table[t], e, ca, e + ca, nib, xs, sc, kern);
+                sink_seq_split_first(xs, keys, &mut base_accs[t], ga, groups, carry);
+                forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e + ca, gb * LOCK, next_e, nib, xs, sc, kern);
+                sink_seq_split_last(xs, keys.add(ga * ROWS * LOCK), &mut base_accs[t], gb, groups, carry, narrowed);
+            } else if V == 18 {
                 if all_s64 && e + count <= a.elements {
                     forward_batch_diagonal_full(&ptr_table[t], &ptr_table[next_t], e, count, next_e, nib, xs, sc, kern);
                 } else {
@@ -2028,7 +2331,8 @@ unsafe fn sums_k<const V: u8>(
                     tail::<V>(sc, x, kern);
                 }
             }
-            if a.seq_keys {
+            if split {
+            } else if a.seq_keys {
                 sink_terminal_compact_seq(xs, keys, &mut base_accs[t], groups, narrowed);
             } else {
                 sink_terminal_compact(xs, keys, &mut base_accs[t], groups, narrowed);
@@ -2173,6 +2477,8 @@ struct Scratch {
     nib: [uint8x16_t; N / 4],
     y: [int16x8_t; N],
     patches: [[zero::PatchLog; DIGITS]; K],
+    /// The digit-row carry between the halves of a split chunk sweep.
+    carry: SplitDigits,
 }
 
 const ARENA: usize = 4 << 20;
@@ -2327,7 +2633,7 @@ fn commit_v_with<const V: u8>(
     for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
         let worker = first * workers / columns;
         pin_worker(worker);
-        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, patches } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
+        let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, patches, carry } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
         let count = block.len() / (N * width);
         let batch_words = |b: usize| -> [(*const u8, usize); LANES] {
@@ -2359,7 +2665,7 @@ fn commit_v_with<const V: u8>(
             }
             sums_k::<V>(
                 &words, k, a, worker, hook && b0 == 0,
-                nib, xs, sc, base_accs, narrowed, devs, dev16, patches,
+                nib, xs, sc, base_accs, narrowed, devs, dev16, patches, carry,
             );
             let pv = vdupq_n_s16(p);
             assert!(a.mu.len() >= N);
@@ -2676,6 +2982,60 @@ mod tests {
         for bound in [i16::MIN, i16::MAX] {
             unsafe { xs.fill([vdupq_n_s16(bound); N]); }
             check_one(&xs, &keys, SINK);
+        }
+    }
+
+    /// The split chunk sweep (first half into the carry, last half narrowing, half-chunk `xs`)
+    /// is bit-identical to the single `seq_keys` sweep for every split group count, including
+    /// the saturating replay.
+    #[test]
+    fn split_seq_sweep_matches_single_sweep() {
+        eprintln!("split_seq_sweep: sve = {}", cfg!(target_feature = "sve"));
+        let mut state = 0x2545f4914f6cdd1du64;
+        let mut next = || crate::ntt::tests::xorshift(&mut state);
+        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
+        for x in xs.iter_mut().flatten() {
+            let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
+            *x = unsafe { vld1q_s16(lanes.as_ptr()) };
+        }
+        let initial: Vec<_> = (0..4 * N).map(|_| {
+            let lanes: [i64; 2] = core::array::from_fn(|_| next() as i64 >> 33);
+            unsafe { vld1q_s64(lanes.as_ptr()) }
+        }).collect();
+        let check = |xs: &[[int16x8_t; N]; SWEEP], seq_keys: &[i16], groups: usize| {
+            let ga = split_first_groups(groups);
+            let mut half = Box::new([[unsafe { vdupq_n_s16(0x5a5a) }; N]; SWEEP]);
+            let mut carry = Box::new([[unsafe { vdupq_n_s64(-7) }; 4 * DIGITS]; N]);
+            let mut base_want = initial.clone();
+            let mut base_got = initial.clone();
+            let mut nar_want = Box::new([[unsafe { vdupq_n_s16(0) }; N]; DIGITS]);
+            let mut nar_got = Box::new([[unsafe { vdupq_n_s16(1) }; N]; DIGITS]);
+            unsafe {
+                sink_terminal_compact_seq(xs, seq_keys.as_ptr(), &mut base_want, groups, &mut nar_want);
+                half[..ga * LOCK].copy_from_slice(&xs[..ga * LOCK]);
+                sink_seq_split_first(&half, seq_keys.as_ptr(), &mut base_got, ga, groups, &mut carry);
+                half[..(groups - ga) * LOCK].copy_from_slice(&xs[ga * LOCK..groups * LOCK]);
+                sink_seq_split_last(&half, seq_keys.as_ptr().add(ga * ROWS * LOCK), &mut base_got, groups - ga, groups, &mut carry, &mut nar_got);
+                for q in 0..4 * N {
+                    assert_eq!(core::mem::transmute::<_, [i64; 2]>(base_got[q]),
+                               core::mem::transmute::<_, [i64; 2]>(base_want[q]), "base q={q} groups={groups}");
+                }
+                for d in 0..DIGITS {
+                    for s in 0..N {
+                        assert_eq!(core::mem::transmute::<_, [i16; 8]>(nar_got[d][s]),
+                                   core::mem::transmute::<_, [i16; 8]>(nar_want[d][s]), "d={d} s={s} groups={groups}");
+                    }
+                }
+            }
+        };
+        for groups in 2..=SINK {
+            let keys: Vec<i16> = (0..groups * N * ROWS * LOCK).map(|_| (next() % 9721) as i16 - 4860).collect();
+            check(&xs, &keys, groups);
+        }
+        let keys = vec![P1 as i16 / 2; SINK * N * ROWS * LOCK];
+        for bound in [i16::MIN, i16::MAX] {
+            unsafe { xs.fill([vdupq_n_s16(bound); N]); }
+            check(&xs, &keys, SINK);
         }
     }
 

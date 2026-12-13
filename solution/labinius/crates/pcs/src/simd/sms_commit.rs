@@ -2199,10 +2199,12 @@ struct UnitShared<'a> {
 
 /// Tail blocks of a quarter, and how many of them a thread takes at a time: the one that takes
 /// tails first, all a job has left (one locked instruction per job, behind the stores of a whole
-/// job's blocks); the other, which only takes any while it has no unit to run, one.
+/// job's blocks); the other, which only takes any while it has no unit to run, one. The unit-
+/// first thread also checks for tail work after every unit step (one take before re-checking
+/// units): with 2, paired A/B measured it 0.4-0.8 ms slower over the commitment's ragged end.
 const TAIL_BLOCKS: u32 = 6;
 const TAILS_FIRST_TAKES: u32 = 6;
-const UNITS_FIRST_TAKES: u32 = 2;
+const UNITS_FIRST_TAKES: u32 = 1;
 /// A slot holds no unit; a thread is inside its unit; its unit is suspended on a posted job.
 const SLOT_EMPTY: u32 = 0;
 const SLOT_RUNNING: u32 = 1;

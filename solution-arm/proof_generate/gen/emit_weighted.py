@@ -50,6 +50,7 @@ def build_band(band):
         out = (add(a, s0), add(a, s1), sub(sub(a, s0), s1),
                sub(sub(b, d0), d1), add(b, d0), add(b, d1))
         for k, value in enumerate(out):
+            k = weighted_tables.output_node(k, band)
             ins.append(Ins("T", [], [value], f"str q{{s0}}, [XPTR, #{16 * (j + 27 * k)}]"))
         for step in ins[first:]:
             step.g = j - 9 * band

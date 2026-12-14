@@ -2202,7 +2202,11 @@ struct UnitShared<'a> {
 /// job's blocks); the other, which only takes any while it has no unit to run, one.
 const TAIL_BLOCKS: u32 = 6;
 const TAILS_FIRST_TAKES: u32 = 6;
-const UNITS_FIRST_TAKES: u32 = 2;
+/// One, as the comment above says (the record had 2): the units-first thread returns to its own
+/// unit after every stolen block, which trims the siblings' end-of-commitment spread. Paired
+/// sandboxed A/B on an 8-vCPU 8488C, 2026-12-14: commit -0.46 +- 0.35 ms, in-process total
+/// -0.77 +- 0.48 ms over 20 fresh-seed rounds; same sign in three earlier campaigns.
+const UNITS_FIRST_TAKES: u32 = 1;
 /// A slot holds no unit; a thread is inside its unit; its unit is suspended on a posted job.
 const SLOT_EMPTY: u32 = 0;
 const SLOT_RUNNING: u32 = 1;

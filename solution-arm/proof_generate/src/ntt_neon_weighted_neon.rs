@@ -38,7 +38,8 @@ pub(in super::super) unsafe fn pass_lut_weighted_neon(
                     vaddq_s16(b, d1),
                 ];
                 for (k, value) in values.into_iter().enumerate() {
-                    out[162 * n + j + 27 * k] = value;
+                    let node = 3 * (k / 3) + (k + 3 - band) % 3;
+                    out[162 * n + j + 27 * node] = value;
                 }
             }
         }

@@ -101,11 +101,14 @@ fn weighted_lut_signed_intervals() {
         for (band, table) in bands.iter().enumerate() {
             let bscale = (qscale as i64 * plan.root(BAND_EXPS[n] * band + if band == 2 { BAND2_TWIST } else { 0 }) as i64 % P as i64) as i32;
             for t in 0..6 {
+                let power = t / 2;
+                let rotation = plan.root(648 * ((3 - band) * power % 3)) as i32;
+                let scaled = (bscale * rotation).rem_euclid(P);
                 for pat in 0..if t == 0 { 16 } else { 8 } {
                     assert_eq!(
                         (table[(t + usize::from(t != 0)) + pat / 8][pat % 8] as i32
                             - table[t + usize::from(t != 0)][0] as i32
-                            - bscale * kern.lut[n][t][pat] as i32)
+                            - scaled * kern.lut[n][t][pat] as i32)
                             .rem_euclid(P),
                         0
                     );
@@ -120,7 +123,7 @@ fn weighted_lut_signed_intervals() {
                         assert_eq!(
                             (table[t + 5][pat] as i32
                                 - table[t + 5][0] as i32
-                                - bscale * (root * kern.lut[n][t][pat] as i32).rem_euclid(P))
+                                - scaled * (root * kern.lut[n][t][pat] as i32).rem_euclid(P))
                                 .rem_euclid(P),
                             0
                         );
@@ -161,10 +164,11 @@ fn weighted_lut_signed_intervals() {
                     b0 - b2 - odd,
                 ];
                 for i in 0..6 {
-                    assert_eq!((out[i] - offset[i] - bscale * want[i].rem_euclid(P)).rem_euclid(P), 0);
-                    range[0][i] = include(range[0][i], out[i]);
+                    let node = (i / 3) * 3 + (i + 3 - band) % 3;
+                    assert_eq!((out[i] - offset[i] - bscale * want[node].rem_euclid(P)).rem_euclid(P), 0);
+                    range[0][node] = include(range[0][node], out[i]);
                     if indices[0] < 8 {
-                        range[1][i] = include(range[1][i], out[i]);
+                        range[1][node] = include(range[1][node], out[i]);
                     }
                 }
             }
@@ -184,6 +188,27 @@ fn weighted_lut_signed_intervals() {
         }
     }
     assert!(seen.into_iter().all(|found| found));
+
+    // For the fast diagonal level 4, exactly one band per node is multiplied.
+    // The two raw operands can combine with either a reduced twiddle product or a
+    // reduced epsilon product without wrapping. Raw + raw is separately guarded.
+    let kc = &kern.kc_diagonal[0];
+    let all = (i16::MIN as i32, i16::MAX as i32);
+    let mut product = 0;
+    for i in [2, 4, 6] {
+        let (lo, hi) = mul(all, &kc[i..]);
+        product = product.max(-lo).max(hi);
+    }
+    checked(2 * product);
+    for (n, input) in x.chunks_exact(27).enumerate() {
+        let multiplied = [2, 1, 0, 0, 2, 1][n % 6];
+        for (i, &(lo, hi)) in input.iter().enumerate() {
+            if i / 9 != multiplied {
+                checked(lo - product);
+                checked(hi + product);
+            }
+        }
+    }
 
     // Exact band-scaled fallback tail (`pass_tail_band_exact`): every first input reduced,
     // general `kc_band[n][4..]` on all 24 nodes (handles `BAND2_TWIST = 432`).
@@ -259,7 +284,8 @@ fn weighted_lut_matches_scalar() {
                     for lane in 0..LANES {
                         let select = OFFSETS.map(|o| bytes[packed_slot(j + o) + lane] as usize);
                         for (k, value) in butterfly(table, select, checked).into_iter().enumerate() {
-                            expected[162 * n + j + 27 * k][lane] = value as i16;
+                            let node = 3 * (k / 3) + (k + 3 - j / 9) % 3;
+                            expected[162 * n + j + 27 * node][lane] = value as i16;
                         }
                     }
                 }
@@ -274,6 +300,19 @@ fn weighted_lut_matches_scalar() {
                 assert_eq!(*got, expected);
                 x
             };
+            #[cfg(target_feature = "sve")]
+            {
+                // The production batch reads two consecutive groups of four
+                // elements. Its index layout differs from packed_slot.
+                let mut packed = [vdupq_n_u8(0); GROUPS];
+                let mut out = [vdupq_n_s16(i16::MIN); N];
+                let base = words.as_ptr().cast::<u8>();
+                indices_contiguous_inline(base, base.add(256), &mut packed);
+                super::pass_lut_weighted_packed_inline(&packed, &mut out);
+                let got: &[[i16; LANES]; N] = core::mem::transmute(&out);
+                assert_eq!(*got, expected);
+            }
+            check_diagonal(&x, kern);
             let mut y = [vdupq_n_s16(0); N];
             let status = pass_tail_guarded(&x, &mut y, kern);
             if status & (1 << 27) != 0 {
@@ -294,5 +333,59 @@ fn weighted_lut_matches_scalar() {
                 }
             }
         }
+    }
+}
+
+/// Compare representatives modulo p. A saturated transform must be discarded.
+unsafe fn check_diagonal(x: &[int16x8_t; N], kern: &Kernel) -> bool {
+    let mut actual = [vdupq_n_s16(0); N];
+    let mut exact = [vdupq_n_s16(0); N];
+    let saved: u64;
+    core::arch::asm!("mrs {old}, fpsr", "msr fpsr, xzr", old = out(reg) saved, options(nostack));
+    let status = pass_tail_guarded_diagonal_loop6_ov40_inline(x, &mut actual, kern);
+    core::arch::asm!("msr fpsr, {old}", old = in(reg) saved, options(nostack));
+    if status & (1 << 27) != 0 {
+        return true;
+    }
+    pass_tail_band_exact_diagonal(x, &mut exact, kern);
+    let a: &[[i16; LANES]; N] = core::mem::transmute(&actual);
+    let e: &[[i16; LANES]; N] = core::mem::transmute(&exact);
+    for slot in 0..N {
+        for lane in 0..LANES {
+            assert_eq!((a[slot][lane] as i32 - e[slot][lane] as i32) % P, 0, "{slot} {lane}");
+        }
+    }
+    false
+}
+
+#[test]
+fn diagonal_guards_unreduced_band_pairs() {
+    let kern = &kernels()[1];
+    unsafe {
+        let zero = [vdupq_n_s16(0); N];
+        assert!(!check_diagonal(&zero, kern));
+        for node in [2, 3, 8, 9, 14, 15, 20, 21] {
+            for sign in [-1, 1] {
+                let mut x = zero;
+                x[27 * node + 9] = vdupq_n_s16(18000);
+                x[27 * node + 18] = vdupq_n_s16(sign * 17000);
+                assert!(check_diagonal(&x, kern), "node {node} sign {sign}");
+            }
+        }
+    }
+}
+
+#[test]
+fn ungauged_tail_detects_wide_first_band() {
+    // Legal lookup outputs for node 2. The two Barrett products are 7388
+    // and 7101, so their sum with 25751 must trigger exact replay.
+    let kern = &kernels()[1];
+    unsafe {
+        let mut x = [vdupq_n_s16(0); N];
+        x[54] = vdupq_n_s16(25751);
+        x[63] = vdupq_n_s16(17681);
+        x[72] = vdupq_n_s16(15556);
+        let mut y = [vdupq_n_s16(0); N];
+        assert_ne!(pass_tail_guarded(&x, &mut y, kern) & (1 << 27), 0);
     }
 }

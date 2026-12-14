@@ -2249,6 +2249,18 @@ pub fn commit(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut
     }
 }
 
+// Use the same byte ranges for hashing and writing. Partition whole SIMD batches
+// so a short final batch never creates an empty leading worker.
+fn commit_edges(columns: usize, workers: usize) -> Vec<(usize, usize)> {
+    let batches = columns.div_ceil(LANES);
+    let workers = workers.clamp(1, batches.max(1));
+    let offset = |b: usize| (b * LANES).min(columns) * N * 5;
+    (0..workers).map(|w| {
+        let (start, end) = labinius::par::block(batches, workers, w, 1);
+        (offset(start), offset(end))
+    }).collect()
+}
+
 /// [`commit`], overlapping the transcript's BLAKE3 subtree hashing into early-finishing commit
 /// workers (while each worker's commitment slice is still hot in private L2). Returns `true`
 /// when `t` has already absorbed `out`; returns `false` if the caller should absorb `out` itself.
@@ -2260,22 +2272,12 @@ pub fn commit_with_transcript(
     out: &mut [u8],
     t: &mut labinius::challenge::Transcript,
 ) -> bool {
-    const W: usize = 5;
-    let len = 4 * a.elements;
-    let columns = values.len() / len;
-    let unit = N * W;
-    let actual_workers = workers.clamp(1, columns.div_ceil(LANES).max(1));
-    let edges: Vec<(usize, usize)> = (0..actual_workers)
-        .map(|w| {
-            let (s, e) = labinius::par::block(columns, actual_workers, w, LANES);
-            (s * unit, e * unit)
-        })
-        .collect();
+    let edges = commit_edges(values.len() / (4 * a.elements), workers);
     let job = t.prepare_bytes_parallel(out.len(), &edges);
     if a.gauged {
-        commit_v_with::<18>(values, a, workers, q, out, true, job.as_ref());
+        commit_v_with::<18>(values, a, &edges, q, out, true, job.as_ref());
     } else {
-        commit_v_with::<17>(values, a, workers, q, out, true, job.as_ref());
+        commit_v_with::<17>(values, a, &edges, q, out, true, job.as_ref());
     }
     if let Some(job) = job {
         t.finish_bytes_parallel(job, out);
@@ -2288,13 +2290,14 @@ pub fn commit_with_transcript(
 /// [`commit`] with levels 4 to 6 by [`tail`]`::<V>` (the same output for every `V`); `hook`
 /// runs [`BETWEEN`] on a staggered schedule across key chunks.
 pub fn commit_v<const V: u8>(values: &[B128], a: &SmsMatrix, workers: usize, q: u128, out: &mut [u8], hook: bool) {
-    commit_v_with::<V>(values, a, workers, q, out, hook, None)
+    let edges = commit_edges(values.len() / (4 * a.elements), workers);
+    commit_v_with::<V>(values, a, &edges, q, out, hook, None)
 }
 
 fn commit_v_with<const V: u8>(
     values: &[B128],
     a: &SmsMatrix,
-    workers: usize,
+    edges: &[(usize, usize)],
     q: u128,
     out: &mut [u8],
     hook: bool,
@@ -2317,15 +2320,18 @@ fn commit_v_with<const V: u8>(
         fn drop(&mut self) { unsafe { std::alloc::dealloc(self.ptr, self.layout); } }
     }
     let stride = ARENA.max(core::mem::size_of::<Scratch>());
-    let slab_layout = std::alloc::Layout::from_size_align(stride * workers.max(1), core::mem::align_of::<Scratch>()).expect("slab layout");
+    let slab_layout = std::alloc::Layout::from_size_align(stride * edges.len(), core::mem::align_of::<Scratch>()).expect("slab layout");
     let slab_ptr = unsafe { std::alloc::alloc_zeroed(slab_layout) };
     if slab_ptr.is_null() { std::alloc::handle_alloc_error(slab_layout); }
     let out_addr = out.as_ptr() as usize;
     let out_len = out.len();
     let slab = Slab { ptr: slab_ptr, layout: slab_layout };
     let slab_base = slab.ptr as usize;
-    for_blocks(out, N * width, LANES, workers, |first, block| unsafe {
-        let worker = first * workers / columns;
+    // Rounded column offsets cannot recover the worker index. Enumerating the
+    // disjoint blocks gives each task exclusive access to its slab slot.
+    let blocks = labinius::par::split_mut(out, edges);
+    labinius::par::for_each(blocks.into_iter().enumerate(), |(worker, block)| unsafe {
+        let first = edges[worker].0 / (N * width);
         pin_worker(worker);
         let Scratch { xs, sc, base_accs, devs, dev16, narrowed, nib, y, patches } = &mut *(slab_base.wrapping_add(worker * stride) as *mut Scratch);
         let p = P1 as i16;
@@ -2342,7 +2348,7 @@ fn commit_v_with<const V: u8>(
             })
         };
         let batches = count.div_ceil(LANES);
-        let mut targets: Vec<&mut [u8]> = block.chunks_mut(LANES * N * width).collect();
+        let mut targets = block.chunks_mut(LANES * N * width);
         let mut words = [[(ZERO_WORDS.as_ptr() as *const u8, 0usize); LANES]; K];
         for b0 in (0..batches).step_by(K) {
             let k = K.min(batches - b0);
@@ -2456,7 +2462,7 @@ fn commit_v_with<const V: u8>(
                 narrow_base_compact(&base_accs[t], y);
                 super::inverse_folded::<PB>(y);
                 let dev = &devs[t];
-                let target = &mut *targets[b0 + t];
+                let target = targets.next().expect("one output chunk per batch");
                 let cols = target.len() / (N * width);
                 if cols == LANES {
                     finalize_batch::<true>(y.as_ptr(), dev.as_ptr(), mu_ptr, target.as_mut_ptr(), LANES, pv);
@@ -2465,7 +2471,7 @@ fn commit_v_with<const V: u8>(
                 }
             }
         }
-        drop(targets);
+        debug_assert_eq!(targets.len(), 0);
         if let Some(job) = prehash {
             job.worker_done_and_help(first * N * width, out_addr as *const u8, out_len);
         }
@@ -2475,6 +2481,22 @@ fn commit_v_with<const V: u8>(
 #[cfg(test)]
 mod chunk_bench {
     use super::*;
+
+    #[test]
+    fn commitment_ranges_cover_partial_and_uneven_batches() {
+        for (columns, workers) in [(9, 3), (1019, 10), (1024, 10), (1024, 8)] {
+            let edges = commit_edges(columns, workers);
+            assert_eq!(edges.len(), workers.min(columns.div_ceil(LANES)));
+            let mut next = 0;
+            for (start, end) in edges {
+                assert_eq!(start, next);
+                assert_eq!(start % (LANES * N * 5), 0);
+                assert!(start < end);
+                next = end;
+            }
+            assert_eq!(next, columns * N * 5);
+        }
+    }
 
     /// One digit row's chunk end, the record's three passes against [`chunk_row`]: `cargo test
     /// --release chunk_end_timing -- --ignored --nocapture` (on the board's core).

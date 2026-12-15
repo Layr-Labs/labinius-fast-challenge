@@ -121,6 +121,49 @@ pub fn map_key(image: &'static [u8]) {
 /// `image` (bytes of this executable's file) mapped from `/proc/self/exe` at an address congruent
 /// to its file offset modulo 2 MiB, with `MADV_HUGEPAGE`; `None` if anything is not as expected.
 #[cfg(target_os = "linux")]
+fn elf_file_offset(at: usize, len: usize) -> Option<usize> {
+    const AT_PHDR: usize = 3;
+    const AT_PHENT: usize = 4;
+    const AT_PHNUM: usize = 5;
+    const PT_LOAD: u32 = 1;
+    const PT_PHDR: u32 = 6;
+    #[repr(C)]
+    struct Elf64Phdr {
+        p_type: u32,
+        p_flags: u32,
+        p_offset: u64,
+        p_vaddr: u64,
+        p_paddr: u64,
+        p_filesz: u64,
+        p_memsz: u64,
+        p_align: u64,
+    }
+    extern "C" {
+        fn getauxval(kind: usize) -> usize;
+    }
+    let phdr = unsafe { getauxval(AT_PHDR) };
+    let phent = unsafe { getauxval(AT_PHENT) };
+    let phnum = unsafe { getauxval(AT_PHNUM) };
+    if phdr == 0 || phent != core::mem::size_of::<Elf64Phdr>() || phnum == 0 || phnum > 128 {
+        return None;
+    }
+    let phdrs = unsafe { core::slice::from_raw_parts(phdr as *const Elf64Phdr, phnum) };
+    let bias = phdrs
+        .iter()
+        .find(|p| p.p_type == PT_PHDR)
+        .map(|p| phdr.wrapping_sub(p.p_vaddr as usize))?;
+    phdrs.iter().find_map(|p| {
+        if p.p_type != PT_LOAD {
+            return None;
+        }
+        let seg_start = bias.wrapping_add(p.p_vaddr as usize);
+        let seg_end = seg_start.checked_add(p.p_filesz as usize)?;
+        (seg_start <= at && at.checked_add(len)? <= seg_end)
+            .then(|| (p.p_offset as usize) + (at - seg_start))
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn map_image(image: &'static [u8]) -> Option<usize> {
     use std::os::fd::AsRawFd;
     extern "C" {
@@ -130,15 +173,16 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
     }
     const HUGE: usize = 2 << 20;
     let (at, len) = (image.as_ptr() as usize, image.len());
-    // the image's file offset, from the line of /proc/self/maps that holds it
-    let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
-    let offset = maps.lines().find_map(|line| {
-        let mut fields = line.split_ascii_whitespace();
-        let (start, end) = fields.next()?.split_once('-')?;
-        let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
-        let _perms = fields.next()?;
-        let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
-        (start <= at && at + len <= end).then(|| offset + (at - start))
+    let offset = elf_file_offset(at, len).or_else(|| {
+        let maps = std::fs::read_to_string("/proc/self/maps").ok()?;
+        maps.lines().find_map(|line| {
+            let mut fields = line.split_ascii_whitespace();
+            let (start, end) = fields.next()?.split_once('-')?;
+            let (start, end) = (usize::from_str_radix(start, 16).ok()?, usize::from_str_radix(end, 16).ok()?);
+            let _perms = fields.next()?;
+            let offset = usize::from_str_radix(fields.next()?, 16).ok()?;
+            (start <= at && at + len <= end).then(|| offset + (at - start))
+        })
     })?;
     let file = std::fs::File::open("/proc/self/exe").ok()?;
     let size = file.metadata().ok()?.len() as usize;
@@ -163,7 +207,7 @@ fn map_image(image: &'static [u8]) -> Option<usize> {
         madvise(map, span, 14);
         let mapped = core::slice::from_raw_parts((base + offset - lo) as *const u8, len);
         // the same bytes at both ends, and the same alignment as the loader's mapping
-        let edge = len.min(4096);
+        let edge = len.min(64);
         if mapped[..edge] != image[..edge] || mapped[len - edge..] != image[len - edge..] || (base + offset - lo) % 4096 != at % 4096 {
             munmap(reserve, span + HUGE);
             return None;
@@ -527,6 +571,25 @@ const SINK: usize = CHUNK / LOCK;
 const SWEEP: usize = SINK * LOCK;
 const _: () = assert!(CHUNK % SWEEP == 0 && SWEEP % LOCK == 0);
 
+/// One 648-slot transform row padded by 1 vector (`16 B`, stride `10,384 B = 162.25` cache lines)
+/// to stagger consecutive rows across 16-byte L1D sub-banks in the SVE2 sink without altering
+/// producer/consumer access order.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SweepRow([int16x8_t; N], [int16x8_t; 1]);
+const SWEEP_STRIDE: usize = core::mem::size_of::<SweepRow>();
+const _: () = assert!(SWEEP_STRIDE == (N + 1) * 16);
+
+impl core::ops::Deref for SweepRow {
+    type Target = [int16x8_t; N];
+    #[inline(always)]
+    fn deref(&self) -> &[int16x8_t; N] { &self.0 }
+}
+impl core::ops::DerefMut for SweepRow {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut [int16x8_t; N] { &mut self.0 }
+}
+
 type NarrowedDigits = [[int16x8_t; N]; DIGITS];
 
 #[cfg(any(target_feature = "sve", test))]
@@ -618,12 +681,12 @@ macro_rules! narrow_saturated_all {
 #[cfg(target_feature = "sve")]
 #[inline(never)]
 unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, const COMPACT: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
     const { assert!(!REPLAY || (FRESH && TERMINAL)) };
     const { assert!(!COMPACT || (FRESH && TERMINAL)) };
-    const XS: usize = N * 16;
+    const XS: usize = SWEEP_STRIDE;
     const KS: usize = N * ROWS * LOCK * 2;
     const _: () = assert!(ROWS == 5 && LOCK == 8);
     debug_assert!((!COMPACT && acc.len() == ROWS * 4 * N || COMPACT && acc.len() == 4 * N) && (1..=SINK).contains(&groups));
@@ -814,7 +877,7 @@ unsafe fn sink_sve<const FRESH: bool, const TERMINAL: bool, const REPLAY: bool, 
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
-unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
+unsafe fn sink<const FRESH: bool>(xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
     sink_sve::<FRESH, false, false, false>(xs, keys, acc, groups, core::ptr::null_mut());
 }
 
@@ -822,7 +885,7 @@ unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16
 #[inline(always)]
 #[cfg_attr(not(test), allow(dead_code))]
 unsafe fn sink_terminal<const FRESH: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
@@ -834,7 +897,7 @@ unsafe fn sink_terminal<const FRESH: bool>(
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink_terminal_compact(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
@@ -847,7 +910,7 @@ unsafe fn sink_terminal_compact(
 #[cold]
 #[inline(never)]
 unsafe fn replay_terminal<const COMPACT: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
     // The first pass has committed the base row. Replace only the four digit outputs.
@@ -860,10 +923,10 @@ unsafe fn replay_terminal<const COMPACT: bool>(
 #[cfg(target_feature = "sve")]
 #[inline(never)]
 unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) -> bool {
-    const XS: usize = N * 16;
+    const XS: usize = SWEEP_STRIDE;
     const _: () = assert!(ROWS == 5 && LOCK == 8);
     debug_assert!(acc.len() == 4 * N && (1..=SINK).contains(&groups));
     if REPLAY {
@@ -1138,26 +1201,24 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
         "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
         "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
-        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
-        "movi v13.16b, #0",                 "movi v15.16b, #0",
-        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
-        "movi v17.16b, #0",                 "movi v19.16b, #0",
-        "uzp1 v30.8h, v12.8h, v14.8h",
+        "uzp1 v30.8h, v12.8h, v14.8h",      "uzp1 v13.8h, v13.8h, v15.8h",
+        "uzp1 v31.8h, v16.8h, v18.8h",      "uzp1 v17.8h, v17.8h, v19.8h",
+        "mls v30.8h, v13.8h, v5.h[4]",      "mls v31.8h, v17.8h, v5.h[4]",
+        "movi v12.16b, #0",                 "movi v13.16b, #0",
+        "movi v14.16b, #0",                 "movi v15.16b, #0",
         "str q30, [{compact}, #0]",
-        "movi v12.16b, #0",                 "movi v14.16b, #0",
-        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
-        "movi v21.16b, #0",                 "movi v23.16b, #0",
-        "uzp1 v31.8h, v16.8h, v18.8h",
+        "movi v16.16b, #0",                 "movi v17.16b, #0",
         "str q31, [{compact}, #{row1}]",
-        "movi v16.16b, #0",                 "movi v18.16b, #0",
-        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
-        "movi v25.16b, #0",                 "movi v27.16b, #0",
-        "uzp1 v30.8h, v20.8h, v22.8h",
+        "movi v18.16b, #0",                 "movi v19.16b, #0",
+        "uzp1 v30.8h, v20.8h, v22.8h",      "uzp1 v21.8h, v21.8h, v23.8h",
+        "uzp1 v31.8h, v24.8h, v26.8h",      "uzp1 v25.8h, v25.8h, v27.8h",
+        "mls v30.8h, v21.8h, v5.h[4]",      "mls v31.8h, v25.8h, v5.h[4]",
+        "movi v20.16b, #0",                 "movi v21.16b, #0",
+        "movi v22.16b, #0",                 "movi v23.16b, #0",
         "str q30, [{compact}, #{row2}]",
-        "movi v20.16b, #0",                 "movi v22.16b, #0",
-        "uzp1 v31.8h, v24.8h, v26.8h",
+        "movi v24.16b, #0",                 "movi v25.16b, #0",
         "str q31, [{compact}, #{row3}]",
-        "movi v24.16b, #0",                 "movi v26.16b, #0",
+        "movi v26.16b, #0",                 "movi v27.16b, #0",
         "add {compact}, {compact}, #16",
         "b 2b",
         // Out-of-line 1-group remainder loop for groups % 3 != 1 (chunk 39 has groups=5).
@@ -1212,17 +1273,15 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
         "sqrdmulh v17.4s, v16.4s, v5.s[1]", "sqrdmulh v19.4s, v18.4s, v5.s[1]",
         "sqrdmulh v21.4s, v20.4s, v5.s[1]", "sqrdmulh v23.4s, v22.4s, v5.s[1]",
         "sqrdmulh v25.4s, v24.4s, v5.s[1]", "sqrdmulh v27.4s, v26.4s, v5.s[1]",
-        "mls v12.4s, v13.4s, v5.s[2]",      "mls v14.4s, v15.4s, v5.s[2]",
-        "mls v16.4s, v17.4s, v5.s[2]",      "mls v18.4s, v19.4s, v5.s[2]",
-        "uzp1 v30.8h, v12.8h, v14.8h",
+        "uzp1 v30.8h, v12.8h, v14.8h",      "uzp1 v13.8h, v13.8h, v15.8h",
+        "uzp1 v31.8h, v16.8h, v18.8h",      "uzp1 v17.8h, v17.8h, v19.8h",
+        "mls v30.8h, v13.8h, v5.h[4]",      "mls v31.8h, v17.8h, v5.h[4]",
         "str q30, [{compact}, #0]",
-        "mls v20.4s, v21.4s, v5.s[2]",      "mls v22.4s, v23.4s, v5.s[2]",
-        "uzp1 v31.8h, v16.8h, v18.8h",
         "str q31, [{compact}, #{row1}]",
-        "mls v24.4s, v25.4s, v5.s[2]",      "mls v26.4s, v27.4s, v5.s[2]",
-        "uzp1 v30.8h, v20.8h, v22.8h",
+        "uzp1 v30.8h, v20.8h, v22.8h",      "uzp1 v21.8h, v21.8h, v23.8h",
+        "uzp1 v31.8h, v24.8h, v26.8h",      "uzp1 v25.8h, v25.8h, v27.8h",
+        "mls v30.8h, v21.8h, v5.h[4]",      "mls v31.8h, v25.8h, v5.h[4]",
         "str q30, [{compact}, #{row2}]",
-        "uzp1 v31.8h, v24.8h, v26.8h",
         "str q31, [{compact}, #{row3}]",
         "mrs {status}, fpsr",
         "msr fpsr, {saved}",
@@ -1259,7 +1318,7 @@ unsafe fn sink_sve_seq_peel<const REPLAY: bool>(
 #[cold]
 #[inline(never)]
 unsafe fn replay_terminal_seq(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     compact: *mut int16x8_t,
 ) {
     sink_sve_seq_peel::<true>(xs, keys, acc, groups, compact);
@@ -1268,7 +1327,7 @@ unsafe fn replay_terminal_seq(
 #[cfg(target_feature = "sve")]
 #[inline(always)]
 unsafe fn sink_terminal_compact_seq(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     let compact = narrowed.as_mut_ptr().cast();
@@ -1280,7 +1339,7 @@ unsafe fn sink_terminal_compact_seq(
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
 unsafe fn sink_terminal_compact_seq(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     debug_assert!(base_acc.len() == 4 * N && (1..=SINK).contains(&groups));
@@ -1307,7 +1366,7 @@ unsafe fn sink_terminal_compact_seq(
 #[inline(never)]
 #[cfg_attr(not(test), allow(dead_code))]
 unsafe fn sink_terminal<const FRESH: bool>(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     sink::<FRESH>(xs, keys, acc, groups);
@@ -1319,7 +1378,7 @@ unsafe fn sink_terminal<const FRESH: bool>(
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
 unsafe fn sink_terminal_compact(
-    xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
+    xs: &[SweepRow; SWEEP], keys: *const i16, base_acc: &mut [int64x2_t], groups: usize,
     narrowed: &mut NarrowedDigits,
 ) {
     debug_assert!(base_acc.len() == 4 * N && (1..=SINK).contains(&groups));
@@ -1346,7 +1405,7 @@ unsafe fn sink_terminal_compact(
 /// The same products for development on AArch64 hosts without SVE.
 #[cfg(not(target_feature = "sve"))]
 #[inline(never)]
-unsafe fn sink<const FRESH: bool>(xs: &[[int16x8_t; N]; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
+unsafe fn sink<const FRESH: bool>(xs: &[SweepRow; SWEEP], keys: *const i16, acc: &mut [int64x2_t], groups: usize) {
     debug_assert!(acc.len() == ROWS * 4 * N && (1..=SINK).contains(&groups));
     let accp = acc.as_mut_ptr();
     for g in 0..groups {
@@ -1870,7 +1929,7 @@ unsafe fn forward_batch_diagonal_full(
     count: usize,
     next_e: usize,
     nib: &mut [uint8x16_t; N / 4],
-    xs: &mut [[int16x8_t; N]; SWEEP],
+    xs: &mut [SweepRow; SWEEP],
     sc: &mut [int16x8_t; N],
     kern: &Kernel,
 ) {
@@ -1901,9 +1960,9 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(i.wrapping_sub(1)), kern);
+            replay_tail_diagonal(sc, &mut xs.get_unchecked_mut(i.wrapping_sub(1)).0, kern);
         }
-        let x = xs.get_unchecked_mut(i);
+        let x = &mut xs.get_unchecked_mut(i).0;
         lut_pass_packed_inline(nib, sc, kern);
         pass_tail_guarded_diagonal_loop6_ov40_nomrs_inline(sc, x, kern);
     }
@@ -1915,7 +1974,7 @@ unsafe fn forward_batch_diagonal_full(
             options(nostack, preserves_flags)
         );
         if status & (1 << 27) != 0 {
-            replay_tail_diagonal(sc, xs.get_unchecked_mut(count - 1), kern);
+            replay_tail_diagonal(sc, &mut xs.get_unchecked_mut(count - 1).0, kern);
         }
     }
 }
@@ -1931,7 +1990,7 @@ unsafe fn forward_batch_diagonal(
     next_t: usize,
     next_e: usize,
     nib: &mut [uint8x16_t; N / 4],
-    xs: &mut [[int16x8_t; N]; SWEEP],
+    xs: &mut [SweepRow; SWEEP],
     sc: &mut [int16x8_t; N],
     kern: &Kernel,
 ) {
@@ -1951,9 +2010,9 @@ unsafe fn forward_batch_diagonal(
         }
         let at = pass_words(wt, elements, e, i);
         indices_asm_inline(&at, nib);
-        let x = &mut xs[i];
+        let x = &mut xs[i].0;
         lut_pass_inline(nib, sc, kern);
-        if pass_tail_guarded_diagonal_loop6_ov40_inline(sc, x, kern) & (1 << 27) != 0 {
+        if pass_tail_guarded_diagonal_nomsr_inline(sc, x, kern) & (1 << 27) != 0 {
             replay_tail_diagonal(sc, x, kern);
         }
     }
@@ -1968,7 +2027,7 @@ unsafe fn sums_k<const V: u8>(
     worker: usize,
     hook: bool,
     nib: &mut [uint8x16_t; N / 4],
-    xs: &mut [[int16x8_t; N]; SWEEP],
+    xs: &mut [SweepRow; SWEEP],
     sc: &mut [int16x8_t; N],
     base_accs: &mut [[int64x2_t; 4 * N]; K],
     narrowed: &mut NarrowedDigits,
@@ -2023,7 +2082,7 @@ unsafe fn sums_k<const V: u8>(
                     }
                     let at = pass_words(wt, a.elements, e, i);
                     indices_asm(&at, nib);
-                    let x = &mut xs[i];
+                    let x = &mut xs[i].0;
                     lut_pass2(nib, sc, kern);
                     tail::<V>(sc, x, kern);
                 }
@@ -2052,7 +2111,7 @@ unsafe fn sums_k<const V: u8>(
                     d,
                     [dv.add(d * 2 * N), dv.add((d + 1) * 2 * N)],
                     [dv16.add(d * N), dv16.add((d + 1) * N)],
-                    [&mut *sc, &mut xs[0]],
+                    [&mut *sc, &mut xs[0].0],
                     &ctx,
                     inv,
                     mode,
@@ -2162,7 +2221,7 @@ unsafe fn crt8_neon(y_vec: int16x8_t, t: [int64x2_t; 4], pv: int16x8_t) -> [u64;
 
 #[repr(C, align(64))]
 struct Scratch {
-    xs: [[int16x8_t; N]; SWEEP],
+    xs: [SweepRow; SWEEP],
     /// The transform scratch: L1-resident, reused for every transform and chunk-end inverse.
     sc: [int16x8_t; N],
     /// Compact 64-byte-stride base accumulators for up to `K = 16` concurrent batches.
@@ -2219,11 +2278,24 @@ fn pin_worker(w: usize) {
         if sched_getaffinity(0, core::mem::size_of_val(&set), set.as_mut_ptr()) != 0 {
             return;
         }
-        let cpus: Vec<usize> = (0..1024).filter(|&c| set[c / 64] >> (c % 64) & 1 == 1).collect();
-        if cpus.is_empty() {
+        let total: usize = set.iter().map(|w| w.count_ones() as usize).sum();
+        if total == 0 {
             return;
         }
-        let c = cpus[w % cpus.len()];
+        let mut nth = w % total;
+        let mut c = 0usize;
+        'find: for (idx, &word) in set.iter().enumerate() {
+            let mut m = word;
+            while m != 0 {
+                let tz = m.trailing_zeros() as usize;
+                if nth == 0 {
+                    c = idx * 64 + tz;
+                    break 'find;
+                }
+                nth -= 1;
+                m &= m - 1;
+            }
+        }
         let mut one = [0u64; 16];
         one[c / 64] = 1 << (c % 64);
         let _ = sched_setaffinity(0, core::mem::size_of_val(&one), one.as_ptr());
@@ -2631,16 +2703,18 @@ mod tests {
     fn terminal_sink_seq_peel_matches_compact() {
         let mut state = 0x9e3779b97f4a7c15u64;
         let mut next = || crate::ntt::tests::xorshift(&mut state);
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
-        for x in xs.iter_mut().flatten() {
-            let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
-            *x = unsafe { vld1q_s16(lanes.as_ptr()) };
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
+        for row in xs.iter_mut() {
+            for x in row.0.iter_mut() {
+                let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
+                *x = unsafe { vld1q_s16(lanes.as_ptr()) };
+            }
         }
         let initial: Vec<_> = (0..4 * N).map(|_| {
             let lanes: [i64; 2] = core::array::from_fn(|_| next() as i64 >> 33);
             unsafe { vld1q_s64(lanes.as_ptr()) }
         }).collect();
-        let check_one = |xs: &[[int16x8_t; N]; SWEEP], keys: &[i16], groups: usize| {
+        let check_one = |xs: &[SweepRow; SWEEP], keys: &[i16], groups: usize| {
             let mut seq_keys = vec![0i16; keys.len()];
             for s in 0..N {
                 for g in 0..groups {
@@ -2674,7 +2748,7 @@ mod tests {
         }
         let keys = vec![P1 as i16 / 2; SINK * N * ROWS * LOCK];
         for bound in [i16::MIN, i16::MAX] {
-            unsafe { xs.fill([vdupq_n_s16(bound); N]); }
+            unsafe { xs.fill(SweepRow([vdupq_n_s16(bound); N], [vdupq_n_s16(0); 1])); }
             check_one(&xs, &keys, SINK);
         }
     }
@@ -2683,7 +2757,7 @@ mod tests {
     #[test]
     fn terminal_sink_matches_wide() {
         unsafe fn check<const FRESH: bool>(
-            xs: &[[int16x8_t; N]; SWEEP], keys: &[i16], initial: &[int64x2_t], groups: usize,
+            xs: &[SweepRow; SWEEP], keys: &[i16], initial: &[int64x2_t], groups: usize,
         ) {
             let mut want = initial.to_vec();
             let mut got = initial.to_vec();
@@ -2708,10 +2782,12 @@ mod tests {
         }
         let mut state = 17u64;
         let mut next = || crate::ntt::tests::xorshift(&mut state);
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
-        for x in xs.iter_mut().flatten() {
-            let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
-            *x = unsafe { vld1q_s16(lanes.as_ptr()) };
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
+        for row in xs.iter_mut() {
+            for x in row.0.iter_mut() {
+                let lanes: [i16; 8] = core::array::from_fn(|_| next() as i16 % 28000);
+                *x = unsafe { vld1q_s16(lanes.as_ptr()) };
+            }
         }
         let initial: Vec<_> = (0..ROWS * 4 * N).map(|_| {
             let lanes: [i64; 2] = core::array::from_fn(|_| next() as i64 >> 33);
@@ -2729,7 +2805,7 @@ mod tests {
         let keys = vec![P1 as i16 / 2; SINK * N * ROWS * LOCK];
         for bound in [i16::MIN, i16::MAX] {
             unsafe {
-                xs.fill([vdupq_n_s16(bound); N]);
+                xs.fill(SweepRow([vdupq_n_s16(bound); N], [vdupq_n_s16(0); 1]));
                 check::<true>(&xs, &keys, &initial, SINK);
             }
         }
@@ -2743,12 +2819,14 @@ mod tests {
         use core::arch::aarch64::*;
         let mut state = 23u64;
         let mut next = move || crate::ntt::tests::xorshift(&mut state);
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
         for groups in 1..=SINK {
             let keys: Vec<i16> = (0..groups * N * ROWS * LOCK).map(|_| ((next() % 9721) as i64 - 4860) as i16).collect();
-            for x in xs.iter_mut().flatten() {
-                let v: [i16; 8] = core::array::from_fn(|_| next() as i16);
-                *x = unsafe { vld1q_s16(v.as_ptr()) };
+            for row in xs.iter_mut() {
+                for x in row.0.iter_mut() {
+                    let v: [i16; 8] = core::array::from_fn(|_| next() as i16);
+                    *x = unsafe { vld1q_s16(v.as_ptr()) };
+                }
             }
             let garbage: Vec<i64> = (0..ROWS * 8 * N).map(|_| (next() >> 24) as i64 - (1 << 39)).collect();
             let mut fresh = vec![unsafe { vdupq_n_s64(0) }; ROWS * 4 * N];
@@ -2801,7 +2879,7 @@ mod tests {
         let mut state = 17u64;
         let mut next = move || crate::ntt::tests::xorshift(&mut state);
         let lanes = |v: &[int16x8_t; N]| -> Vec<[i16; 8]> { v.iter().map(|&x| unsafe { core::mem::transmute(x) }).collect() };
-        let mut xs = Box::new([[unsafe { vdupq_n_s16(0) }; N]; SWEEP]);
+        let mut xs = Box::new([SweepRow([unsafe { vdupq_n_s16(0) }; N], [unsafe { vdupq_n_s16(0) }; 1]); SWEEP]);
         for case in 0..3 {
             let mut old_acc = vec![unsafe { vdupq_n_s64(0) }; ROWS * 4 * N];
             let mut new_acc = old_acc.clone();
@@ -2814,12 +2892,14 @@ mod tests {
                     })
                     .collect();
                 let new: Vec<i16> = old.iter().map(|&k| centered(k as i64 * KEY_SCALE, P1)).collect();
-                for x in xs.iter_mut().flatten() {
-                    let v: [i16; 8] = core::array::from_fn(|_| match case {
-                        2 => if next() & 1 == 0 { i16::MAX } else { i16::MIN },
-                        _ => next() as i16,
-                    });
-                    *x = unsafe { vld1q_s16(v.as_ptr()) };
+                for row in xs.iter_mut() {
+                    for x in row.0.iter_mut() {
+                        let v: [i16; 8] = core::array::from_fn(|_| match case {
+                            2 => if next() & 1 == 0 { i16::MAX } else { i16::MIN },
+                            _ => next() as i16,
+                        });
+                        *x = unsafe { vld1q_s16(v.as_ptr()) };
+                    }
                 }
                 unsafe {
                     sink::<false>(&xs, old.as_ptr(), &mut old_acc, groups);

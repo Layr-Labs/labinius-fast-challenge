@@ -2504,8 +2504,9 @@ pub(super) unsafe fn inv_l654_diag_nofpsr(
     );
 }
 
-/// Round 23: Optimized `inv_l3210_odd_pair_opt` (moves 12 L2 `r13`s to 6 L1 `r13`s +
-/// Neoverse-V2 pipe-aware interleaved L3/L2/L1/unsplit schedule, zero spills).
+/// Interleaved L3/L2/L1/unsplit pair. Keep two L2 reductions on the L3 sum
+/// branch. Four unreduced r13 results can total 40848 before the L1 reduction.
+/// Reducing one operand of each sum/difference pair keeps the input in i16.
 #[inline(never)]
 pub(super) unsafe fn inv_l3210_odd_pair_opt(
     p0: *mut int16x8_t,
@@ -2709,8 +2710,10 @@ pub(super) unsafe fn inv_l3210_odd_pair_opt(
         "sub v18.8h, v11.8h, v10.8h",
         "add v11.8h, v11.8h, v10.8h",
         "mls v28.8h, v30.8h, v15.h[0]",
+        "srshr v10.8h, v11.8h, #13",
         "sqrdmulh v30.8h, v22.8h, v4.h[5]",
         "add v22.8h, v17.8h, v20.8h",
+        "mls v11.8h, v10.8h, v15.h[0]",
         "sub v10.8h, v17.8h, v20.8h",
         "mul v17.8h, v6.8h, v4.h[6]",
         "sqrdmulh v20.8h, v6.8h, v4.h[7]",
@@ -2730,9 +2733,11 @@ pub(super) unsafe fn inv_l3210_odd_pair_opt(
         "add v4.8h, v5.8h, v1.8h",
         "mul v8.8h, v31.8h, v14.h[2]",
         "sqrdmulh v5.8h, v31.8h, v14.h[3]",
+        "srshr v1.8h, v4.8h, #13",
         "sub v31.8h, v2.8h, v23.8h",
         "mls v3.8h, v25.8h, v15.h[0]",
         "mls v22.8h, v30.8h, v15.h[0]",
+        "mls v4.8h, v1.8h, v15.h[0]",
         "add v25.8h, v2.8h, v23.8h",
         "add v30.8h, v11.8h, v20.8h",
         "sub v23.8h, v11.8h, v20.8h",

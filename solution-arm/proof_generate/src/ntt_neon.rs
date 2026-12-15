@@ -2613,11 +2613,21 @@ mod tests {
                 nibbles(&m, &mut want);
                 mca_indices(&ptrs, &mut got);
             }
-            let want = pack(&want);
-            let (got, want): ([u8; 16 * GROUPS], [u8; 16 * GROUPS]) = unsafe { (core::mem::transmute(got), core::mem::transmute(*want)) };
+            // The packed producer stores one nibble per lane. The mask path
+            // encodes it for a halfword lookup on SVE or two byte lookups on NEON.
+            let want: [[u16; LANES]; GROUPS] = unsafe { core::mem::transmute(want) };
+            let got: [u8; 16 * GROUPS] = unsafe { core::mem::transmute(got) };
             for j in 0..GROUPS {
                 let at = packed_slot(j);
-                assert_eq!(got[at..at + 8], want[at..at + 8], "case {case} group {j}");
+                for lane in 0..LANES {
+                    let v = got[at + lane];
+                    assert!(v < 16);
+                    #[cfg(target_feature = "sve")]
+                    let index = u16::from(v);
+                    #[cfg(not(target_feature = "sve"))]
+                    let index = u16::from_le_bytes([2 * v, 2 * v + 1]);
+                    assert_eq!(index, want[j][lane], "case {case} group {j} lane {lane}");
+                }
             }
         }
     }

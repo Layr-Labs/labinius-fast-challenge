@@ -1241,7 +1241,7 @@ pub(super) unsafe fn materialize_prefix(words: &[B128], weights: &[F162], start:
     let wk: Vec<[uint64x2_t; 3]> = weights.iter().map(|w| w.0.map(|x| vdupq_n_u64(x))).collect();
     const PAIRS: usize = 128;
     let z = vdupq_n_u64(0);
-    let mut scratch = vec![[[z; 4]; 2]; PAIRS];
+    let mut scratch = [[[z; 4]; 2]; PAIRS];
     for first in (0..len).step_by(2 * PAIRS) {
         let pairs = ((len - first) / 2).min(PAIRS);
         for (group, ws) in wk.chunks(MAT_GROUP).enumerate() {

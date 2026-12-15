@@ -22,7 +22,16 @@ fn main() {
     }
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_FEATURE");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        std::fs::write(
+            dir.join("text-pad.ld"),
+            "SECTIONS\n{\n  .text.pad :\n  {\n    BYTE(0);\n    . = ALIGN(0x200000);\n  }\n}\nINSERT AFTER .fini;\n",
+        )
+        .expect("write the code segment's padding script");
+        println!("cargo:rustc-link-arg-bins=-Wl,-T,{}", dir.join("text-pad.ld").display());
+    }
     static_link(&dir);
+    whole_write_link(&dir);
     // The hybrid matrix is no longer the default's: its image stays empty and `--modulus` with
     // the hybrid modulus builds it at run time.
     std::fs::write(dir.join("hybrid-matrix.bin"), Vec::<u8>::new()).expect("write the matrix image");
@@ -121,4 +130,48 @@ fn image() -> Vec<u8> {
 #[cfg(not(target_arch = "aarch64"))]
 fn image() -> Vec<u8> {
     Vec::new()
+}
+
+/// Have the linked binary written to its path in one `write`, so its page cache comes in 2 MiB
+/// folios throughout (ported from x86 ee89c1db by kaankolcu).
+fn whole_write_link(out: &std::path::Path) {
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("linux") {
+        return;
+    }
+    let cc = env::var("RUSTC_LINKER").or_else(|_| env::var("CC")).unwrap_or_else(|_| "cc".into());
+    let Some(real) = std::process::Command::new(&cc)
+        .arg("-print-prog-name=ld")
+        .output()
+        .ok()
+        .and_then(|o| String::from_utf8(o.stdout).ok())
+        .map(|s| s.trim().to_string())
+        .and_then(|name| {
+            let p = PathBuf::from(&name);
+            if p.is_absolute() {
+                Some(p)
+            } else {
+                env::var_os("PATH").and_then(|path| env::split_paths(&path).map(|d| d.join(&name)).find(|c| c.is_file()))
+            }
+        })
+    else {
+        println!("cargo:warning=whole-write link: system ld not found");
+        return;
+    };
+    let dir = out.join("whole-write-ld");
+    std::fs::create_dir_all(&dir).expect("create the linker wrapper directory");
+    let wrapper = dir.join("ld");
+    std::fs::write(
+        &wrapper,
+        format!(
+            "#!/bin/sh\n\"{}\" \"$@\" || exit $?\nout=a.out\nprev=\nfor a in \"$@\"; do\n  [ \"$prev\" = \"-o\" ] && out=\"$a\"\n  prev=\"$a\"\ndone\n[ -f \"$out\" ] || exit 0\ntmp=\"$out.whole.$$\"\nif dd if=\"$out\" of=\"$tmp\" bs=256M status=none && chmod --reference=\"$out\" \"$tmp\" && mv -f \"$tmp\" \"$out\"; then :; else rm -f \"$tmp\"; fi\nexit 0\n",
+            real.display()
+        ),
+    )
+    .expect("write the linker wrapper");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).expect("make the linker wrapper executable");
+    }
+    println!("cargo:rustc-link-arg-bins=-B{}/", dir.display());
 }

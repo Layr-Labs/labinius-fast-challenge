@@ -1370,9 +1370,15 @@ pub mod neon {
 
         fn width(_h: usize) -> Workspace {
             let layout = std::alloc::Layout::new::<WsBuf>();
-            let ptr = unsafe { std::alloc::alloc_zeroed(layout) as *mut WsBuf };
+            let ptr = unsafe { std::alloc::alloc(layout) as *mut WsBuf };
             if ptr.is_null() {
                 std::alloc::handle_alloc_error(layout);
+            }
+            unsafe {
+                // Only `planes` needs zero-initialization (halo/guard slots); `lo`/`hi` are
+                // zeroed per block before `pass` and `tmp` is written before read.
+                let p = core::ptr::addr_of_mut!((*ptr).planes) as *mut u8;
+                core::ptr::write_bytes(p, 0, core::mem::size_of::<[u64; BIAS_PLANES + PLANES + 1]>());
             }
             Workspace {
                 buf: unsafe { Box::from_raw(ptr) },

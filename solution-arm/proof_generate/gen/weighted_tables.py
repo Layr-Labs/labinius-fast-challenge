@@ -2,13 +2,10 @@
 P = 9721
 ZETA = 7086  # ntt::primitive_root(9721)
 
-# Quarter scales. Band 0 enters level 4 unreduced on every node, and band 1 too on the unit
-# nodes 6*q + 0 and 6*q + 4 once their red13(b) is dropped, so the guarded level-4 outputs of a
-# unit node clip with the spread of raw a + raw b. Each scale is, among the scales that keep
-# every table sum in i16 and the regular nodes' level-4 no-overflow interval proof, one with a
-# small var(a) + var(b) on the unit nodes (sigma 6312 / 6794 / 6820 / 6448, from 6749 / 7087 /
-# 7299 / 6943 with the former 2875, 148, 781, 1216) and a regular band-0 sigma below 5200.
-QUARTER_SCALE = (4504, 1145, 631, 2394)
+# Search the nonzero scales up to sign for each quarter. Choose small upper tails
+# for sums of the two bands that enter level 4 without reduction. The signed
+# interval test checks the selected tables and the exact replay independently.
+QUARTER_SCALE = (117, 1115, 4035, 255)
 # Level-4 twiddle exponent of node 6*q + 0 in each quarter. Pre-multiplying band b
 # (j in 9*b .. 9*b + 8) by zeta^(BAND_EXPS[q] * b) turns nodes 6*q + 0 (t4_eff = +1)
 # and 6*q + 4 (t4_eff = zeta^324 = -eps^2) into unit-twiddle level-4 butterflies.
@@ -27,7 +24,11 @@ def centered(value):
 def tables(node, band):
     exponents = (162, 1134, 810, 1782)
     tau = root(exponents[node] // 2)
-    rho = root(exponents[node] // 6)
+    # Multiplying rho by eps^(-band) rotates both radix-3 triples. The values
+    # computed as a - s0 - s1 and b - d0 - d1 have the widest signed ranges.
+    # Route them to nodes (2,3), (1,5), (0,4) in bands 0,1,2 respectively.
+    # Those are exactly the inputs with a level-4 Barrett product.
+    rho = root(exponents[node] // 6 - 648 * band)
     eps, eps2 = root(648), root(1296)
     coefficients = (1, tau, rho, rho * tau, rho * rho, rho * rho * tau,
                     eps * rho, eps * rho * tau, eps2 * rho * rho, eps2 * rho * rho * tau)
@@ -58,6 +59,10 @@ def tables(node, band):
     return [values[0][:8], values[0][8:], *values[1:]]
 
 
+def output_node(k, band):
+    return 3 * (k // 3) + (k - band) % 3
+
+
 def forward_bias():
     exponents = (324, 1620)
     for r in (2, 2, 3):
@@ -70,7 +75,7 @@ def forward_bias():
             s, t = x1 + y1 + x2 + y2, u1 + v1 + u2 + v2
             d, e = y1 + x2 - x1 - y2, v1 + u2 - u1 - v2
             for k, v in enumerate((a + s, a + t, a - s - t, b - d - e, b + d, b + e)):
-                base = (6 * q + k) * 27 + 9 * band
+                base = (6 * q + output_node(k, band)) * 27 + 9 * band
                 for j in range(9):
                     bias[base + j] = v
     for level, width in enumerate((9, 3, 1)):

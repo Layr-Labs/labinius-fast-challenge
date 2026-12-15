@@ -81,16 +81,16 @@ unsafe fn syn_nearest_flagged(a: __m512i, b: __m512i, ab: __m512i, score: __m512
 /// Exact `x mod 487`, centered, for `|x| < 2^31`, as `i32` lanes.
 #[inline(always)]
 unsafe fn syn_reduce(x: __m512i) -> __m512i {
-    let q = _mm512_set1_pd(SYN_Q as f64);
-    let inv = _mm512_set1_pd(1.0 / SYN_Q as f64);
-    let half = |v: __m256i| {
-        let f = _mm512_cvtepi32_pd(v);
-        let k = _mm512_roundscale_pd::<{ _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC }>(_mm512_mul_pd(f, inv));
-        _mm512_cvtpd_epi32(_mm512_fnmadd_pd(k, q, f))
-    };
-    let lo = half(_mm512_castsi512_si256(x));
-    let hi = half(_mm512_extracti64x4_epi64::<1>(x));
-    _mm512_inserti64x4::<1>(_mm512_castsi256_si512(lo), hi)
+    let m = _mm512_set1_epi64(((1i64 << 32) + (SYN_Q as i64 / 2)) / SYN_Q as i64);
+    let q = _mm512_set1_epi32(SYN_Q);
+    let half_q = _mm512_set1_epi32(SYN_Q / 2);
+    let neg_half_q = _mm512_set1_epi32(-(SYN_Q / 2));
+    let pe = _mm512_srai_epi64::<32>(_mm512_mul_epi32(x, m));
+    let po = _mm512_mul_epi32(_mm512_srli_epi64::<32>(x), m);
+    let k = _mm512_mask_blend_epi32(0xAAAA, pe, po);
+    let r = _mm512_sub_epi32(x, _mm512_mullo_epi32(k, q));
+    let r = _mm512_mask_sub_epi32(r, _mm512_cmp_epi32_mask(r, half_q, _MM_CMPINT_NLE), r, q);
+    _mm512_mask_add_epi32(r, _mm512_cmp_epi32_mask(r, neg_half_q, _MM_CMPINT_LT), r, q)
 }
 
 /// `vpdpwssd acc, a, dword ptr [ptr + off]{1to16}`: keeps broadcast weights out of ZMM registers.
